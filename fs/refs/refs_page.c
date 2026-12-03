@@ -353,8 +353,13 @@ static int parse_node(struct refs_page *pg)
 		u32 off = kidx_off(pg, i);
 		int ret;
 
-		if (off < rs)
-			return page_bad(pg, "row before the row area");
+		/*
+		 * Inside the row area: on 1.x the offset is a full u32, and
+		 * ihdr + off would wrap below the index header (review fourth
+		 * pass); a row there is never read
+		 */
+		if (off < rs || off >= re)
+			return page_bad(pg, "row outside the row area");
 		ret = check_row(pg, pg->ihdr + off, pg->ihdr + re);
 		if (ret)
 			return ret;

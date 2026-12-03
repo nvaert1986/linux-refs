@@ -98,15 +98,19 @@ struct refs_ino_node {
 	u64 dir_id;
 	u64 file_number;	/* 0 for a directory */
 	bool is_dir;		/* part of the key: no file number is reserved */
+	bool moved;		/* part of the key: a moved file's original ID */
 	u64 ino;
 };
 
-static int refs_ino_cmp(u64 d1, u64 f1, bool dir, const struct refs_ino_node *n)
+static int refs_ino_cmp(u64 d1, u64 f1, bool dir, bool moved,
+			const struct refs_ino_node *n)
 {
 	if (d1 != n->dir_id)
 		return d1 < n->dir_id ? -1 : 1;
 	if (dir != n->is_dir)
 		return dir ? -1 : 1;
+	if (moved != n->moved)
+		return moved ? -1 : 1;
 	if (f1 != n->file_number)
 		return f1 < n->file_number ? -1 : 1;
 	return 0;
@@ -114,7 +118,7 @@ static int refs_ino_cmp(u64 d1, u64 f1, bool dir, const struct refs_ino_node *n)
 
 /* The table's number for a file ID, made when new; 0 when out of memory */
 static u64 refs_ino_mapped(struct refs_sb_info *sbi, u64 dir_id, u64 fnum,
-			   bool dir)
+			   bool dir, bool moved)
 {
 	struct rb_node **p = &sbi->ino_map.rb_node, *parent = NULL;
 	struct refs_ino_node *n;
@@ -123,17 +127,19 @@ static u64 refs_ino_mapped(struct refs_sb_info *sbi, u64 dir_id, u64 fnum,
 	while (*p) {
 		n = rb_entry(*p, struct refs_ino_node, rb);
 		parent = *p;
-		c = refs_ino_cmp(dir_id, fnum, dir, n);
+		c = refs_ino_cmp(dir_id, fnum, dir, moved, n);
 		if (!c)
 			return n->ino;
 		p = c < 0 ? &(*p)->rb_left : &(*p)->rb_right;
 	}
-	n = kmalloc(sizeof(*n), GFP_KERNEL);
+	/* charged to the memory cgroup that first meets the file ID */
+	n = kmalloc(sizeof(*n), GFP_KERNEL_ACCOUNT);
 	if (!n)
 		return 0;
 	n->dir_id = dir_id;
 	n->file_number = fnum;
 	n->is_dir = dir;
+	n->moved = moved;
 	n->ino = BIT_ULL(62) | ++sbi->ino_next;
 	rb_link_node(&n->rb, parent, p);
 	rb_insert_color(&n->rb, &sbi->ino_map);
@@ -159,24 +165,29 @@ void refs_ino_map_free(struct refs_sb_info *sbi)
  * @sbi: the volume (its lock held, or the mount not yet visible)
  * @e: the entry
  *
- * Directories: their object ID, below 2^58 (true on every volume seen).
- * Files: bit 63, the directory ID shifted by 32 and the file number, when
- * both fit. Anything else: bit 62 and a number from a per-mount counter,
- * kept in a table for the life of the mount, so two file IDs never share
- * an inode number (no hash: a collision would make tar or rsync take two
- * files for hard links). The virtual inodes of the stream folder use bit
- * 61 (refs_virt_ino()).
+ * The file ID is the entry's identity (refs_entry_id()). Directories:
+ * their object ID, below 2^58 (true on every volume seen). Files: bit 63,
+ * the directory ID shifted by 32 and the file number, when both fit.
+ * Anything else, and every moved file (its original ID can be another
+ * file's computed one, F-NS-042): bit 62 and a number from a per-mount
+ * counter, kept in a table for the life of the mount, so two file IDs
+ * never share an inode number (no hash: a collision would make tar or
+ * rsync take two files for hard links). The virtual inodes of the stream
+ * folder use bit 61 (refs_virt_ino()).
  *
  * Return: the inode number, or 0 when out of memory.
  */
 u64 refs_ino_of(struct refs_sb_info *sbi, const struct refs_entry *e)
 {
+	struct refs_file_id id;
+
+	refs_entry_id(e, &id);
 	if (e->is_dir)
-		return e->dir_id && e->dir_id < BIT_ULL(58) ? e->dir_id :
-		       refs_ino_mapped(sbi, e->dir_id, 0, true);
-	if (e->dir_id < BIT_ULL(31) && e->file_number < BIT_ULL(32))
-		return BIT_ULL(63) | e->dir_id << 32 | e->file_number;
-	return refs_ino_mapped(sbi, e->dir_id, e->file_number, false);
+		return id.dir && id.dir < BIT_ULL(58) ? id.dir :
+		       refs_ino_mapped(sbi, id.dir, 0, true, false);
+	if (!id.moved && id.dir < BIT_ULL(31) && id.number < BIT_ULL(32))
+		return BIT_ULL(63) | id.dir << 32 | id.number;
+	return refs_ino_mapped(sbi, id.dir, id.number, false, id.moved);
 }
 
 /**
@@ -195,8 +206,7 @@ bool refs_entry_is_link(const struct refs_entry *e)
  * virtual inode) and, for a stream file, the stream name
  */
 struct refs_iget_key {
-	u64 dir_id;
-	u64 file_number;
+	struct refs_file_id id;
 	u64 ino;
 	u8 kind;
 	const u8 *sname;
@@ -207,10 +217,9 @@ static int refs_iget_test(struct inode *inode, void *data)
 {
 	const struct refs_iget_key *k = data;
 	const struct refs_inode_info *ri = REFS_I(inode);
-	const struct refs_entry *e = &ri->e;
 
-	return ri->kind == k->kind && e->dir_id == k->dir_id &&
-	       (e->is_dir ? 0 : e->file_number) == k->file_number &&
+	return ri->kind == k->kind && ri->id.dir == k->id.dir &&
+	       ri->id.number == k->id.number && ri->id.moved == k->id.moved &&
 	       ri->slen == k->slen &&
 	       (!k->slen || !memcmp(ri->sname, k->sname, 2U * k->slen));
 }
@@ -228,8 +237,7 @@ static int refs_iget_set(struct inode *inode, void *data)
 	}
 	ri->kind = k->kind;
 	ri->slen = k->slen;
-	ri->e.dir_id = k->dir_id;
-	ri->e.file_number = k->file_number;
+	ri->id = k->id;
 	inode->i_ino = k->ino;	/* iget5_locked() only hashes on it */
 	return 0;
 }
@@ -247,17 +255,24 @@ static int refs_iget_set(struct inode *inode, void *data)
  * gives 32 bits): apart from the directories' IDs and the files' bit 63 or
  * 62 (refs_ino_of()). The kinds of 1.0 have bit 60 clear, so their numbers
  * are those of 1.0; a snapshot and a stream of one name differ in the
- * kind. The inode cache keys on the full key, so a collision can only
- * make two inode numbers equal.
+ * kind. The owner is its identity (refs_entry_id()); a moved owner's
+ * hash is mixed once more, so it does not repeat an unmoved file's with
+ * the same pair. The inode cache keys on the full key, so a collision can
+ * only make two inode numbers equal.
  *
  * Return: the inode number.
  */
 u64 refs_virt_ino(u8 kind, const struct refs_entry *owner, const u8 *sname,
 		  u16 slen)
 {
-	u64 h = hash_64(owner->dir_id ^
-			hash_64(owner->is_dir ? 0 : owner->file_number, 64), 64);
+	struct refs_file_id id;
+	u64 h;
 	u32 i;
+
+	refs_entry_id(owner, &id);
+	h = hash_64(id.dir ^ hash_64(id.number, 64), 64);
+	if (id.moved)
+		h = hash_64(h ^ 0x6d6f766564ULL, 64);	/* "moved" */
 
 	for (i = 0; i < 2U * slen; i++)
 		h = (h ^ sname[i]) * 0x100000001B3ULL;
@@ -344,8 +359,8 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
 			u32 depth)
 {
 	struct refs_sb_info *sbi = REFS_SB(sb);
-	struct refs_iget_key k = { e->dir_id, e->is_dir ? 0 : e->file_number,
-				   refs_ino_of(sbi, e), REFS_K_REAL };
+	struct refs_iget_key k = { .ino = refs_ino_of(sbi, e),
+				   .kind = REFS_K_REAL };
 	const struct refs_record *r = &e->rec;
 	struct refs_inode_info *ri;
 	struct inode *inode;
@@ -354,6 +369,7 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
 
 	if (!k.ino)
 		return ERR_PTR(-ENOMEM);
+	refs_entry_id(e, &k.id);
 	inode = iget5_locked(sb, k.ino, refs_iget_test, refs_iget_set, &k);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
@@ -422,14 +438,14 @@ struct inode *refs_iget_virt(struct super_block *sb, u8 kind,
 			     const struct refs_entry *owner, const u8 *sname,
 			     u16 slen, u64 ssize)
 {
-	struct refs_iget_key k = { owner->dir_id,
-				   owner->is_dir ? 0 : owner->file_number,
-				   refs_virt_ino(kind, owner, sname, slen),
-				   kind, sname, slen };
+	struct refs_iget_key k = { .ino = refs_virt_ino(kind, owner, sname,
+							slen),
+				   .kind = kind, .sname = sname, .slen = slen };
 	struct refs_sb_info *sbi = REFS_SB(sb);
 	struct refs_inode_info *ri;
 	struct inode *inode;
 
+	refs_entry_id(owner, &k.id);
 	inode = iget5_locked(sb, k.ino, refs_iget_test, refs_iget_set, &k);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);

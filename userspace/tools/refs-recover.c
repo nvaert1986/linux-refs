@@ -125,9 +125,9 @@ static void report(FILE *f, bool json, const char *path,
 	if (!json) {
 		/* C1 controls pass safe_component(): escaped here (R4) */
 		fprintf(f, "%-11s %14llu  %s%s%s\n", refs_rr_status_name(r->status),
-			(unsigned long long)r->size, refs_tool_text(path),
+			(unsigned long long)r->size, refs_tool_text_path(path),
 			copied ? "  -> " : "",
-			copied ? refs_tool_text(copied) : "");
+			copied ? refs_tool_text_path(copied) : "");
 		return;
 	}
 	fprintf(f, "{\"path\":");
@@ -144,8 +144,8 @@ static void report(FILE *f, bool json, const char *path,
 		r->checksummed ? "true" : "false",
 		r->resident ? "true" : "false");
 	fprintf(f, ",\"file_id\":\"%llx:%llx\",\"page_clock\":%llu",
-		(unsigned long long)rf->dir_id,
-		(unsigned long long)rf->file_number,
+		(unsigned long long)rf->id_dir,
+		(unsigned long long)rf->id_number,
 		(unsigned long long)rf->clock);
 	fprintf(f, ",\"page_lcn\":%llu,\"page\":\"%s\"",
 		(unsigned long long)rf->lcn,
@@ -242,8 +242,8 @@ int main(int argc, char **argv)
 
 		if (refs_rr_path(rr, f, path, sizeof(path) - 16)) {
 			snprintf(path, sizeof(path), "lost+found/file-%llx-%llx",
-				 (unsigned long long)f->dir_id,
-				 (unsigned long long)f->file_number);
+				 (unsigned long long)f->id_dir,
+				 (unsigned long long)f->id_number);
 		}
 		/* the verdict first, without writing */
 		ret = refs_rr_read(rr, f, NULL, NULL, &r);

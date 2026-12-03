@@ -84,8 +84,7 @@ static struct refs_tool tool = {
 };
 
 struct hardlink {
-	u64 file_number;
-	u64 dir_id;
+	struct refs_file_id id;	/* refs_entry_id() */
 	char *path;		/* relative to DEST */
 };
 
@@ -602,11 +601,14 @@ static int make_link(struct ctx *c, int dirfd, const char *name,
 /* The first name of a hard-linked file, by file ID (FR-020) */
 static struct hardlink *hl_find(struct ctx *c, const struct refs_entry *e)
 {
+	struct refs_file_id id;
 	size_t i;
 
+	refs_entry_id(e, &id);
 	for (i = 0; i < c->nhl; i++)
-		if (c->hl[i].file_number == e->file_number &&
-		    c->hl[i].dir_id == e->dir_id)
+		if (c->hl[i].id.number == id.number &&
+		    c->hl[i].id.dir == id.dir &&
+		    c->hl[i].id.moved == id.moved)
 			return &c->hl[i];
 	return NULL;
 }
@@ -626,8 +628,7 @@ static void hl_add(struct ctx *c, const struct refs_entry *e,
 	c->hl[c->nhl].path = strdup(path);
 	if (!c->hl[c->nhl].path)
 		return;
-	c->hl[c->nhl].file_number = e->file_number;
-	c->hl[c->nhl].dir_id = e->dir_id;
+	refs_entry_id(e, &c->hl[c->nhl].id);
 	c->nhl++;
 }
 

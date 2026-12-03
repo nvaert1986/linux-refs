@@ -101,10 +101,97 @@ static void ino_virtual(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, snap >> 58, 0x8ULL | REFS_K_SNAPFILE);
 }
 
+/* A sub-type 1 file whose record holds the original ID (F-REC-023) */
+static struct refs_entry moved(u64 dir_id, u64 file_number, u64 orig_number,
+			       u64 orig_dir)
+{
+	struct refs_entry e = ent(false, dir_id, file_number);
+
+	e.subtype = 1;
+	e.rec.file_number = file_number;
+	e.rec.orig_number = orig_number;
+	e.rec.orig_dir = orig_dir;
+	return e;
+}
+
+/*
+ * Files moved on 3.4 (F-REC-023, F-NS-042, review finding 21): on a 3.4
+ * volume that Server 2025 upgraded a moved file keeps its original number
+ * at +0x58, which an unmoved file of its new directory can hold. Moved
+ * files take numbers from the table in their own key space, by their
+ * original ID; every unmoved file keeps its computed number.
+ */
+static void ino_moved(struct kunit *test)
+{
+	struct refs_sb_info *sbi = kunit_kzalloc(test, sizeof(*sbi), GFP_KERNEL);
+	static const u8 s1[4] = { 's', 0, '1', 0 };
+	struct refs_entry a = moved(0x701, 2, 0, 0);	/* never moved */
+	struct refs_entry f0 = moved(0x702, 2, 0, 0);
+	struct refs_entry m = moved(0x701, 2, 2, 0x702);	/* upgraded 3.4 */
+	struct refs_entry m19 = moved(0x701, 5, 3, 0x702);	/* Server 2019 */
+	struct refs_entry back = moved(0x701, 5, 2, 0x701);	/* moved back */
+	struct refs_entry half = moved(0x701, 5, 2, 0);	/* +0x68 0 */
+	struct refs_entry bad = moved(0x701, 2, 2, 0x702);
+	struct refs_entry hl = moved(0x701, 9, 2, 0x702);
+	struct refs_entry u5 = moved(0x701, 5, 0, 0);
+	u64 ia, if0, im, im19, iback;
+
+	KUNIT_ASSERT_NOT_NULL(test, sbi);
+	ia = refs_ino_of(sbi, &a);
+	if0 = refs_ino_of(sbi, &f0);
+	KUNIT_EXPECT_EQ(test, ia, BIT_ULL(63) | 0x701ULL << 32 | 2);
+	KUNIT_EXPECT_EQ(test, if0, BIT_ULL(63) | 0x702ULL << 32 | 2);
+	KUNIT_EXPECT_EQ(test, refs_ino_of(sbi, &half),
+			BIT_ULL(63) | 0x701ULL << 32 | 5);
+	KUNIT_EXPECT_TRUE(test, RB_EMPTY_ROOT(&sbi->ino_map));
+
+	im = refs_ino_of(sbi, &m);
+	im19 = refs_ino_of(sbi, &m19);
+	iback = refs_ino_of(sbi, &back);
+	KUNIT_EXPECT_EQ(test, im & (BIT_ULL(63) | BIT_ULL(62) | BIT_ULL(61)),
+			BIT_ULL(62));
+	KUNIT_EXPECT_NE(test, im, ia);
+	KUNIT_EXPECT_NE(test, im, if0);
+	KUNIT_EXPECT_NE(test, im, im19);
+	KUNIT_EXPECT_NE(test, im19, if0);
+	KUNIT_EXPECT_NE(test, iback, ia);
+	KUNIT_EXPECT_NE(test, iback, im);
+	/* stable while mounted; unmoved files unchanged after the moves */
+	KUNIT_EXPECT_EQ(test, refs_ino_of(sbi, &m), im);
+	KUNIT_EXPECT_EQ(test, refs_ino_of(sbi, &a), ia);
+
+	/*
+	 * A damaged record is not read for an original ID, and a hard link's
+	 * name keeps its reference pair: both computed as before
+	 */
+	bad.rec_err = -EIO;
+	KUNIT_EXPECT_EQ(test, refs_ino_of(sbi, &bad), ia);
+	hl.subtype = 2;
+	KUNIT_EXPECT_EQ(test, refs_ino_of(sbi, &hl),
+			BIT_ULL(63) | 0x701ULL << 32 | 9);
+
+	/* the stream folders and stream files of a moved file are its own */
+	KUNIT_EXPECT_NE(test, refs_virt_ino(REFS_K_SLIST, &m, NULL, 0),
+			refs_virt_ino(REFS_K_SLIST, &a, NULL, 0));
+	KUNIT_EXPECT_NE(test, refs_virt_ino(REFS_K_SLIST, &m, NULL, 0),
+			refs_virt_ino(REFS_K_SLIST, &f0, NULL, 0));
+	KUNIT_EXPECT_NE(test, refs_virt_ino(REFS_K_SFILE, &m, s1, 2),
+			refs_virt_ino(REFS_K_SFILE, &a, s1, 2));
+	KUNIT_EXPECT_NE(test, refs_virt_ino(REFS_K_SFILE, &back, s1, 2),
+			refs_virt_ino(REFS_K_SFILE, &a, s1, 2));
+	/* an unmoved file's virtual numbers are those of 1.5.1 */
+	KUNIT_EXPECT_EQ(test, refs_virt_ino(REFS_K_SFILE, &half, s1, 2),
+			refs_virt_ino(REFS_K_SFILE, &u5, s1, 2));
+	KUNIT_EXPECT_EQ(test, refs_virt_ino(REFS_K_SFILE, &u5, s1, 2),
+			0x2c00000062595b86ULL);
+	refs_ino_map_free(sbi);
+}
+
 static struct kunit_case refs_ino_cases[] = {
 	KUNIT_CASE(ino_computed),
 	KUNIT_CASE(ino_mapped),
 	KUNIT_CASE(ino_virtual),
+	KUNIT_CASE(ino_moved),
 	{}
 };
 

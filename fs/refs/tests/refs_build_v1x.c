@@ -238,6 +238,15 @@ static u32 record(u8 *v, bool dir, u64 parent_or_self, u64 fno, u64 size,
 	return len;
 }
 
+/*
+ * A 1.x file record without attribute rows, file number @fno, for tests
+ * of the record parser; @v holds at least 0x200 bytes. Returns its length.
+ */
+u32 rb_v1x_record(u8 *v, u64 fno)
+{
+	return record(v, false, 0, fno, 0, 0, NULL, 0);
+}
+
 /* An attribute row key: total length, offset 0, simple key (F-REC-027) */
 static u16 akey(u8 *k, u32 vlen, u16 type, const char *name)
 {

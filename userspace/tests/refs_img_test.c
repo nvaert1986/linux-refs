@@ -2959,7 +2959,15 @@ static void parent_folder_all_formats(struct kunit *test)
 	q2_chain_file(test, &d, "child.qcow2", "link.qcow2");
 	ret = open_file(&d, "child.qcow2", NULL, &dev, &info);
 	expect_refused(test, "link out of the folder", ret, dev, &info);
-	KUNIT_EXPECT_NOT_NULL(test, strstr(info.msg, "outside the image's folder"));
+	KUNIT_EXPECT_NOT_NULL(test, strstr(info.msg, "parent not found in the image's folder"));
+	/* a dangling link gives the same answer: no existence oracle (R6) */
+	tpath(&far, "none.qcow2", to, sizeof(to));
+	tpath(&d, "gone.qcow2", path, sizeof(path));
+	KUNIT_ASSERT_EQ(test, symlink(to, path), 0);
+	q2_chain_file(test, &d, "child2.qcow2", "gone.qcow2");
+	ret = open_file(&d, "child2.qcow2", NULL, &dev, &info);
+	expect_refused(test, "dangling link", ret, dev, &info);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(info.msg, "parent not found in the image's folder"));
 	/* a link to an image inside the folder: followed */
 	q2_chain_file(test, &d, "base.qcow2", NULL);
 	tpath(&d, "base.qcow2", to, sizeof(to));

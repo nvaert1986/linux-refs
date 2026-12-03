@@ -215,6 +215,21 @@ static void v1x_pages(struct kunit *test)
 	make_page(d, BLK, TID, false, 0, 0, 2, REFS_ROW_FLAG_COMPACT);
 	KUNIT_EXPECT_EQ(test, parse(test, d, BLK, TID, false),
 			-REFS_EFSCORRUPTED);		/* no compact rows */
+	/*
+	 * A key index offset whose sum with the index header wraps in 32
+	 * bits to 8, where a bare row header (size 0x10, nothing else; the
+	 * unchecked clock field and zeros) lies outside the row area: refused
+	 */
+	ih = make_page(d, BLK, TID, false, 0, 0, 2, 0);
+	rb_put32(d + 0x08, REFS_ROW_HDR_SIZE);
+	rb_put32(d + ih + 0x400, (u32)(8 - ih));
+	KUNIT_EXPECT_EQ(test, parse(test, d, BLK, TID, false),
+			-REFS_EFSCORRUPTED);
+	/* a key index offset at or past the end of the row area */
+	ih = make_page(d, BLK, TID, false, 0, 0, 2, 0);
+	rb_put32(d + ih + 0x400, 0x20 + 2 * 0x28);
+	KUNIT_EXPECT_EQ(test, parse(test, d, BLK, TID, false),
+			-REFS_EFSCORRUPTED);
 }
 
 /* Page references (T002; F-V1X-006, F-V1X-030) */

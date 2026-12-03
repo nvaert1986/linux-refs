@@ -44,6 +44,7 @@ struct ctx {
 	u64 n;
 	u64 after;
 	char open[1024];	/* the path of the last "open table" */
+	char topen[1024];	/* the same for text output, parts escaped */
 };
 
 /* A key as text: an object ID, a name, a small number, or hex */
@@ -105,10 +106,11 @@ static void json_str(const char *s)
 static int each(void *vctx, const struct refs_log_rec *r)
 {
 	struct ctx *c = vctx;
-	char path[2048] = "", part[1024], extra[1100] = "", t[32];
+	char path[2048] = "", tpath[2048] = "", part[1024];
+	char extra[1100] = "", textra[4400] = "", t[32];
 	const u8 *k, *v;
 	u32 holder, schema, klen, vlen, i;
-	size_t n = 0;
+	size_t n = 0, tn = 0;
 
 	c->n++;
 	c->after += r->after;
@@ -118,29 +120,41 @@ static int each(void *vctx, const struct refs_log_rec *r)
 		key_text(holder, k, klen, part, sizeof(part));
 		n += (size_t)snprintf(path + n, sizeof(path) - n, "%s%s",
 				      i ? " / " : "", part);
+		/* text: each part escaped before the joining (name spoofing) */
+		tn = refs_tool_text_cat(tpath, sizeof(tpath), tn,
+					i ? " / " : "",
+					refs_tool_text_name(part));
 		if (n >= sizeof(path))
 			break;
 	}
 	/* a record without a path works on the last opened table (F-LOG-005) */
-	if (r->op == 0x00)
+	if (r->op == 0x00) {
 		snprintf(c->open, sizeof(c->open), "%s", path);
-	else if (!r->npath && c->open[0])
+		snprintf(c->topen, sizeof(c->topen), "%s", tpath);
+	} else if (!r->npath && c->open[0]) {
 		snprintf(path, sizeof(path), "[%s]", c->open);
+		snprintf(tpath, sizeof(tpath), "[%s]", c->topen);
+	}
 	if (r->op == 0x05 && !refs_log_value(r, 1, &v, &vlen) && r->npath &&
 	    !refs_log_path(r, r->npath - 1, &holder, &schema, &k, &klen)) {
 		key_text(holder, v, vlen, part, sizeof(part));
 		snprintf(extra, sizeof(extra), "-> %s", part);
+		snprintf(textra, sizeof(textra), "-> %s",
+			 refs_tool_text_name(part));
 	} else if (r->op == 0x04 && !refs_log_value(r, 0, &v, &vlen) &&
 		   vlen >= REFS_SI_ALLOC_OFF) {
 		time_text(refs_le64(v + REFS_SI_WRITE_OFF), t, sizeof(t));
 		snprintf(extra, sizeof(extra), "size %llu, written %s",
 			 (unsigned long long)refs_le64(v + REFS_SI_SIZE_OFF), t);
+		snprintf(textra, sizeof(textra), "%s", extra);
 	} else if ((r->op == 0x01 || r->op == 0x02 || r->op == 0x03) &&
 		   !refs_log_value(r, 0, &v, &vlen) && r->npath &&
 		   !refs_log_path(r, r->npath - 1, &holder, &schema, &k,
 				  &klen)) {
 		key_text(schema, v, vlen, part, sizeof(part));
 		snprintf(extra, sizeof(extra), "row %s", part);
+		snprintf(textra, sizeof(textra), "row %s",
+			 refs_tool_text_name(part));
 	}
 	if (c->json) {
 		printf("{\"lsn\":\"0x%llx\",\"after_checkpoint\":%s,\"batch\":%u,\"record\":%u,",
@@ -157,8 +171,8 @@ static int each(void *vctx, const struct refs_log_rec *r)
 	}
 	printf("%c 0x%010llx  %-26s %s%s%s\n", r->after ? '+' : ' ',
 	       (unsigned long long)r->lsn, refs_log_op_name(r->op),
-	       refs_tool_text(path), *extra ? "  " : "",
-	       refs_tool_text(extra));
+	       refs_tool_text(tpath), *textra ? "  " : "",
+	       refs_tool_text(textra));
 	return 0;
 }
 

@@ -37,6 +37,11 @@ struct refs_times {
  * @reparse_tag: reparse tag (F-REC-021), 0 when none
  * @file_number: file number (F-REC-022); 0 for directory records, whose
  *	field holds something else on 3.4 and 3.7
+ * @orig_number: original file number (F-REC-023): the number a file
+ *	moved to another directory on 3.4 had in its first directory; 0
+ *	otherwise, and always 0 for directory and 1.x records
+ * @orig_dir: original directory (F-REC-023): that first directory's
+ *	object ID; 0 as @orig_number
  * @link_count: number of names (F-REC-024)
  */
 struct refs_record {
@@ -50,6 +55,8 @@ struct refs_record {
 	u64 alloc_size;
 	u32 reparse_tag;
 	u64 file_number;
+	u64 orig_number;
+	u64 orig_dir;
 	u32 link_count;
 };
 

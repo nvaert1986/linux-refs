@@ -383,8 +383,90 @@ static void tool_text_escapes(struct kunit *test)
 				     "a\\xc2\\x9b2J\xc2\xa0"), 0);
 }
 
+/* Text listings: separators in a stored name are escaped per component */
+static void tool_text_separators(struct kunit *test)
+{
+	const char *plain = "report v2.txt";
+
+	KUNIT_EXPECT_PTR_EQ(test, refs_tool_text_name(plain), plain);
+	KUNIT_EXPECT_EQ(test, strcmp(refs_tool_text_name("a -> /etc/x\n"),
+				     "a -\\x3e \\x2fetc\\x2fx\\x0a"), 0);
+	/* the plain variant keeps both characters */
+	KUNIT_EXPECT_EQ(test, strcmp(refs_tool_text("a -> b/c"), "a -> b/c"), 0);
+	/* a path keeps its '/', '>' goes */
+	KUNIT_EXPECT_EQ(test, strcmp(refs_tool_text_path("d/a  -> b"),
+				     "d/a  -\\x3e b"), 0);
+}
+
+/* A C1 control (U+009B) next to '/' and '>': two bytes, then the separator */
+static void tool_text_c1_next_to_separator(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, strcmp(refs_tool_text_name("\xc2\x9b/\xc2\x80>"),
+				     "\\xc2\\x9b\\x2f\\xc2\\x80\\x3e"), 0);
+	KUNIT_EXPECT_EQ(test, strcmp(refs_tool_text_name(">\xc2\x9b/"),
+				     "\\x3e\\xc2\\x9b\\x2f"), 0);
+	/* U+00A0 is no control and stays */
+	KUNIT_EXPECT_EQ(test, strcmp(refs_tool_text_name("/\xc2\xa0>"),
+				     "\\x2f\xc2\xa0\\x3e"), 0);
+}
+
+/* A long name is cut at 16 KiB between escapes, never inside one */
+static void tool_text_cut_keeps_escapes(struct kunit *test)
+{
+	char *in = malloc(20001);
+	const char *out;
+	size_t len, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, in);
+	memset(in, '/', 20000);
+	in[20000] = 0;
+	out = refs_tool_text_name(in);
+	len = strlen(out);
+	KUNIT_EXPECT_LT(test, len, (size_t)16384);
+	KUNIT_EXPECT_GT(test, len, (size_t)16000);
+	KUNIT_EXPECT_EQ(test, len % 4, (size_t)0);
+	for (i = 0; i < len; i += 4)
+		KUNIT_EXPECT_EQ(test, strncmp(out + i, "\\x2f", 4), 0);
+	free(in);
+}
+
+/* Four results stay valid together (the arguments of one printf) */
+static void tool_text_slot_ring(struct kunit *test)
+{
+	const char *a = refs_tool_text_name("a>"), *b = refs_tool_text_name("b/");
+	const char *c = refs_tool_text("c\n"), *d = refs_tool_text_path("d>");
+
+	KUNIT_EXPECT_EQ(test, strcmp(a, "a\\x3e"), 0);
+	KUNIT_EXPECT_EQ(test, strcmp(b, "b\\x2f"), 0);
+	KUNIT_EXPECT_EQ(test, strcmp(c, "c\\x0a"), 0);
+	KUNIT_EXPECT_EQ(test, strcmp(d, "d\\x3e"), 0);
+}
+
+/* A joined path is cut between escapes; without escapes at the same byte */
+static void tool_text_cat_cuts_between_escapes(struct kunit *test)
+{
+	char buf[8];
+	size_t pos;
+
+	pos = refs_tool_text_cat(buf, sizeof(buf), 0, "", "ab");
+	pos = refs_tool_text_cat(buf, sizeof(buf), pos, "/", "c\\x2fd");
+	/* "ab/c" fits (4 more bytes would end at 8 incl. NUL): the escape
+	 * "\x2f" does not and is dropped whole
+	 */
+	KUNIT_EXPECT_EQ(test, strcmp(buf, "ab/c"), 0);
+	KUNIT_EXPECT_EQ(test, pos, (size_t)4);
+	pos = refs_tool_text_cat(buf, sizeof(buf), 0, "", "abcdefghij");
+	KUNIT_EXPECT_EQ(test, strcmp(buf, "abcdefg"), 0);
+	KUNIT_EXPECT_EQ(test, pos, (size_t)7);
+}
+
 static struct kunit_case refs_user_test_cases[] = {
 	KUNIT_CASE(tool_text_escapes),
+	KUNIT_CASE(tool_text_separators),
+	KUNIT_CASE(tool_text_c1_next_to_separator),
+	KUNIT_CASE(tool_text_cut_keeps_escapes),
+	KUNIT_CASE(tool_text_slot_ring),
+	KUNIT_CASE(tool_text_cat_cuts_between_escapes),
 	KUNIT_CASE(filedev_reads),
 	KUNIT_CASE(filedev_open_errors),
 	KUNIT_CASE(allocation_failure),

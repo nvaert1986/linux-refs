@@ -888,6 +888,7 @@ struct pair_ctx {
 	u8 *last;
 	u16 last_len;
 	bool have_last;
+	bool delivered;
 	bool skipping;
 	int fn_ret;
 };
@@ -912,6 +913,7 @@ static int pair_row(void *ctx, const struct refs_row *row)
 		pc->fn_ret = ret;
 		return ret;
 	}
+	pc->delivered = true;
 	if (pc->last) {
 		memcpy(pc->last, row->key, row->key_len);
 		pc->last_len = row->key_len;
@@ -960,7 +962,8 @@ int refs_pair_iter(struct refs_tree_pair *p, refs_row_fn fn, void *ctx,
 		if (!ret || pc.fn_ret)
 			goto out;
 		pair_switch(p, ret);
-		if (pc.have_last && !pc.cmp)
+		/* no key to resume after: the second copy would repeat rows */
+		if (pc.delivered && !pc.cmp)
 			goto out;
 	}
 	pc.skipping = true;

@@ -165,10 +165,13 @@ static const struct dir *find_dir(const struct dirs *ds, u64 id)
 
 /*
  * The folder's path: the live tree's names, and for folders it no longer
- * has, the names of the journal's last record of them (*@from_journal)
+ * has, the names of the journal's last record of them (*@from_journal).
+ * With @text each name is escaped by refs_tool_text_name() before the
+ * joining, so that a stored '/' is no folder level; the cut at @size falls
+ * between escapes.
  */
 static void dir_path(const struct dirs *live, const struct dirs *gone, u64 id,
-		     char *out, size_t size, bool *from_journal)
+		     char *out, size_t size, bool *from_journal, bool text)
 {
 	const struct dir *chain[256];
 	u32 n = 0, i;
@@ -196,8 +199,16 @@ static void dir_path(const struct dirs *live, const struct dirs *gone, u64 id,
 		pos = w > 0 ? (size_t)w : 0;
 	}
 	for (i = n; i-- > 0 && pos < size;) {
+		const char *nm = chain[i]->name ? chain[i]->name : "?";
+
+		if (text) {	/* cut between escapes, as the plain form cuts */
+			pos = refs_tool_text_cat(out, size, pos,
+						 pos ? "/" : "",
+						 refs_tool_text_name(nm));
+			continue;
+		}
 		w = snprintf(out + pos, size - pos, "%s%s", pos ? "/" : "",
-			     chain[i]->name ? chain[i]->name : "?");
+			     nm);
 		if (w < 0)
 			break;
 		pos += (size_t)w;
@@ -268,7 +279,8 @@ static int each(void *vctx, const struct refs_usn_rec *r)
 				      sizeof(name));
 	if (r->major == 2)	/* a 64-bit reference: no path (F-USN-006) */
 		pdir = 0;
-	dir_path(c->ds, &c->gone, pdir, dir, sizeof(dir), &from_journal);
+	dir_path(c->ds, &c->gone, pdir, dir, sizeof(dir), &from_journal,
+		 !c->json);
 	refs_usn_reasons(r->reason, reasons, sizeof(reasons));
 	if (r->time >= FILETIME_UNIX) {
 		tt = (time_t)((r->time - FILETIME_UNIX) / 10000000);
@@ -298,7 +310,7 @@ static int each(void *vctx, const struct refs_usn_rec *r)
 	}
 	printf("%10llu %s  %-34s %s%s%s\n", (unsigned long long)r->usn, t,
 	       reasons, refs_tool_text(dir), *dir ? "/" : "",
-	       refs_tool_text(name));
+	       refs_tool_text_name(name));
 	return 0;
 }
 

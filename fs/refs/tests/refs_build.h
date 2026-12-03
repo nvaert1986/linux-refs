@@ -400,7 +400,25 @@ enum rb_ns_fault {
 	RB_NS_CYCLE,		/* Many holds "loop", a reference to the root */
 	RB_NS_CASE_DUP,		/* Case: case duplicates on all, no flag */
 	RB_NS_BAD_ORDER,	/* the first two name rows swapped */
+	RB_NS_SPOOF,		/* Readme.txt and Docs hold '>' and '/' in the name */
+	/*
+	 * A file moved into Docs on 3.4 (F-REC-023, F-NS-042): Docs holds
+	 * "moved.bin" under 0x20 row RB_NS_MOVED_ROW. No defect: Windows
+	 * writes these. MOVED: as Server 2025 on an upgraded 3.4, +0x58 2
+	 * (the number of a.txt in Docs), original ID (2, Many). MOVED_2019:
+	 * +0x58 is the new number, original ID (3, Many). MOVED_BACK: the
+	 * original directory is Docs itself, (2, Docs). ORIG_HALF: +0x60 set,
+	 * +0x68 0; ORIG_DIR_ONLY: +0x60 0, +0x68 set: both not moved.
+	 */
+	RB_NS_MOVED,
+	RB_NS_MOVED_2019,
+	RB_NS_MOVED_BACK,
+	RB_NS_ORIG_HALF,
+	RB_NS_ORIG_DIR_ONLY,
 };
+
+/* The moved file of RB_NS_MOVED to RB_NS_ORIG_DIR_ONLY: its number in Docs */
+#define RB_NS_MOVED_ROW	5
 
 /* The hard-linked file: three names, record in Docs (3.7 and 3.14) */
 #define RB_NS_LINK_FNO	9
@@ -477,6 +495,10 @@ u32 rb_upcase_rows(u8 *keys, struct rb_row *rows, const u8 *tab, u8 *cnt,
  * @attr: stored attributes of the file record
  * @link_dir: for a name of a hard-linked file, the directory whose 0x40
  *	row holds its record (F-NS-019); 0 otherwise
+ * @row_number: the number of its 0x20 row (F-NS-042) when not
+ *	@file_number (a moved file), else 0
+ * @orig_number: record +0x60, the original file number (F-REC-023)
+ * @orig_dir: record +0x68, the original directory (F-REC-023)
  */
 struct rb_nsent {
 	u64 parent;
@@ -486,6 +508,9 @@ struct rb_nsent {
 	u64 subdir;
 	u32 attr;
 	u64 link_dir;
+	u64 row_number;
+	u64 orig_number;
+	u64 orig_dir;
 };
 
 #define RB_NS_NDIRS	5
@@ -510,6 +535,7 @@ enum rb_v1x_fault {
 };
 
 u8 rb_v1x_data_byte(u64 block, u32 off);
+u32 rb_v1x_record(u8 *v, u64 fno);
 u8 *rb_v1x_volume(u8 minor, int fault, u64 *bytes);
 
 #endif /* REFS_TEST_BUILD_H */

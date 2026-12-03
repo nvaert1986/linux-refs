@@ -232,7 +232,7 @@ static void get_details(const char *path, const struct refs_entry *e,
 		ret = refs_reparse_read(gns, e, &d->rp);
 		if (ret) {
 			fprintf(stderr, "refs-ls: %s: reparse point: %s (%d)\n",
-				refs_tool_text(path), refs_tool_errtext(ret), ret);
+				path, refs_tool_errtext(ret), ret);
 			status = 1;
 		} else if (d->rp.subst) {
 			d->link = true;
@@ -245,13 +245,13 @@ static void get_details(const char *path, const struct refs_entry *e,
 	ret = refs_stream_list(gns, e, count_stream, d);
 	if (ret) {
 		fprintf(stderr, "refs-ls: %s: named streams: %s (%d)\n",
-			refs_tool_text(path), refs_tool_errtext(ret), ret);
+			path, refs_tool_errtext(ret), ret);
 		status = 1;
 	}
 	ret = refs_ea_read(gns, e, &d->eas);
 	if (ret) {
 		fprintf(stderr, "refs-ls: %s: extended attributes: %s (%d)\n",
-			refs_tool_text(path), refs_tool_errtext(ret), ret);
+			path, refs_tool_errtext(ret), ret);
 		status = 1;
 	}
 }
@@ -304,22 +304,34 @@ static void put_target(const char *s)
 	}
 }
 
-static void print_entry(const char *path, const char *name,
-			const struct refs_entry *e)
+/*
+ * @path: the path as it is (--json)
+ * @spath: the same ready for text output and messages (each name escaped
+ * by refs_tool_text_name(), see on_entry())
+ * @name: the stored name, display form
+ * The file ID shown (id=, JSON "file_number" and "dir_id") is the one
+ * Windows reports, refs_entry_id(): for a file moved on 3.4 its original
+ * ID (F-REC-023), else the location as before.
+ */
+static void print_entry(const char *path, const char *spath,
+			const char *name, const struct refs_entry *e)
 {
 	struct details d = { .listing = json };
 	char at[40];
 	const struct refs_record *r = &e->rec;
+	struct refs_file_id id;
 	char t[4][96];
 	int i;
 
+	refs_entry_id(e, &id);
+
 	if (e->rec_err) {
 		fprintf(stderr, "refs-ls: %s: cannot be read (%d)\n",
-			refs_tool_text(path), e->rec_err);
+			spath, e->rec_err);
 		status = 1;
 	}
 	if (json || long_fmt) {
-		get_details(path, e, &d);
+		get_details(spath, e, &d);
 		attr_text(r->attributes, at, sizeof(at));
 	}
 	if (json) {
@@ -335,8 +347,8 @@ static void print_entry(const char *path, const char *name,
 		json_str(name);
 		printf(",\"type\":\"%s\",\"file_number\":%" PRIu64
 		       ",\"dir_id\":%" PRIu64 ",\"error\":%d",
-		       kind_word(e, true), e->file_number, e->dir_id,
-		       e->rec_err);
+		       kind_word(e, true), id.number,
+		       id.dir, e->rec_err);
 		if (!e->rec_err) {
 			printf(",\"size\":%" PRIu64, r->size);
 			printf(",\"alloc_size\":%" PRIu64, r->alloc_size);
@@ -369,12 +381,12 @@ static void print_entry(const char *path, const char *name,
 		goto out;
 	}
 	if (!long_fmt) {
-		printf("%s\n", refs_tool_text(recursive ? path : name));
+		printf("%s\n", recursive ? spath : refs_tool_text_name(name));
 		goto out;
 	}
 	if (e->rec_err) {
 		printf("%-4s %s (unreadable)\n", e->is_dir ? "dir" : "file",
-		       refs_tool_text(recursive ? path : name));
+		       recursive ? spath : refs_tool_text_name(name));
 		goto out;
 	}
 	filetime(r->t.creation, t[0], sizeof(t[0]));
@@ -383,14 +395,14 @@ static void print_entry(const char *path, const char *name,
 	filetime(r->t.access, t[3], sizeof(t[3]));
 	printf("%-4s %12" PRIu64 " %s %-6s %c links=%u id=%016" PRIx64
 	       "%016" PRIx64, kind_word(e, false), r->size, t[1], at,
-	       d.nstreams || d.nsnaps ? 's' : '-', r->link_count, e->dir_id,
-	       e->file_number);
+	       d.nstreams || d.nsnaps ? 's' : '-', r->link_count, id.dir,
+	       id.number);
 	if ((r->reparse_tag || e->ref_reparse_tag) && !d.link)
 		printf(" reparse=0x%08x",
 		       r->reparse_tag ? r->reparse_tag : e->ref_reparse_tag);
 	if (d.eas.n)
 		printf(" eas=%u", d.eas.n);	/* spec 015 T005 */
-	printf(" %s", refs_tool_text(recursive ? path : name));
+	printf(" %s", recursive ? spath : refs_tool_text_name(name));
 	if (d.link) {
 		fputs(" -> ", stdout);
 		put_target(d.subst);
@@ -406,11 +418,13 @@ out:
 /* Children of one directory, collected before recursing */
 struct child {
 	char *path;
+	char *tpath;	/* path for text output, names escaped */
 	u64 dir_id;
 };
 
 struct list_ctx {
 	const char *parent;
+	const char *tparent;
 	struct child *kids;
 	size_t nkids, maxkids;
 };
@@ -419,11 +433,17 @@ static int on_entry(void *ctx, const struct refs_entry *e)
 {
 	struct list_ctx *lc = ctx;
 	char name[3 * 2 * REFS_NS_NAME_MAX + 8], path[PATH_MAX_BYTES];
+	char tpath[PATH_MAX_BYTES];
+	size_t tn;
 
 	refs_utf16_to_display(e->name, e->name_len, name, sizeof(name));
 	snprintf(path, sizeof(path), "%s%s%s", lc->parent,
 		 *lc->parent ? "/" : "", name);
-	print_entry(path, name, e);
+	/* each name escaped before the joining: a stored '/' is no level */
+	tn = refs_tool_text_cat(tpath, sizeof(tpath), 0, "", lc->tparent);
+	refs_tool_text_cat(tpath, sizeof(tpath), tn,
+			   *lc->tparent ? "/" : "", refs_tool_text_name(name));
+	print_entry(path, tpath, name, e);
 	if (recursive && e->is_dir && !e->rec_err) {
 		if (lc->nkids == lc->maxkids) {
 			size_t m = lc->maxkids ? 2 * lc->maxkids : 16;
@@ -435,37 +455,43 @@ static int on_entry(void *ctx, const struct refs_entry *e)
 			lc->maxkids = m;
 		}
 		lc->kids[lc->nkids].path = strdup(path);
+		lc->kids[lc->nkids].tpath = strdup(tpath);
 		lc->kids[lc->nkids].dir_id = e->dir_id;
-		if (!lc->kids[lc->nkids].path)
+		if (!lc->kids[lc->nkids].path || !lc->kids[lc->nkids].tpath) {
+			free(lc->kids[lc->nkids].path);
+			free(lc->kids[lc->nkids].tpath);
 			return -ENOMEM;
+		}
 		lc->nkids++;
 	}
 	return 0;
 }
 
 static void list_dir(struct refs_ns *ns, u64 dir_id, const char *path,
-		     int depth)
+		     const char *tpath, int depth)
 {
-	struct list_ctx lc = { .parent = path };
+	struct list_ctx lc = { .parent = path, .tparent = tpath };
 	size_t i;
 	int ret;
 
 	if (!visit(dir_id)) {
 		fprintf(stderr, "refs-ls: %s: directory reached twice, skipped\n",
-			refs_tool_text(path));
+			tpath);
 		status = 1;
 		return;
 	}
 	ret = refs_ns_list(ns, dir_id, REFS_NS_INFO, on_entry, &lc);
 	if (ret) {
 		fprintf(stderr, "refs-ls: %s: cannot be listed (%d)\n",
-			*path ? refs_tool_text(path) : "/", ret);
+			*path ? tpath : "/", ret);
 		status = 1;
 	}
 	for (i = 0; i < lc.nkids; i++) {
 		if (depth + 1 < MAX_DEPTH)
-			list_dir(ns, lc.kids[i].dir_id, lc.kids[i].path, depth + 1);
+			list_dir(ns, lc.kids[i].dir_id, lc.kids[i].path,
+				 lc.kids[i].tpath, depth + 1);
 		free(lc.kids[i].path);
+		free(lc.kids[i].tpath);
 	}
 	free(lc.kids);
 }
@@ -546,13 +572,15 @@ int main(int argc, char **argv)
 			refs_tool_errtext(ret), ret);
 		status = 1;
 	} else if (e.is_dir) {
-		char p[PATH_MAX_BYTES];
+		char p[PATH_MAX_BYTES], tp[PATH_MAX_BYTES];
 
 		snprintf(p, sizeof(p), "%s", path);
 		/* "a/b/" lists as "a/b" */
 		while (*p && p[strlen(p) - 1] == '/')
 			p[strlen(p) - 1] = 0;
-		list_dir(ns, e.dir_id, p, 0);
+		/* the first path is as typed: its '/' are the user's own */
+		refs_tool_text_cat(tp, sizeof(tp), 0, "", refs_tool_text(p));
+		list_dir(ns, e.dir_id, p, tp, 0);
 	} else {
 		/* print the name as stored, the path as given */
 		char name[3 * 2 * REFS_NS_NAME_MAX + 8];
@@ -563,7 +591,7 @@ int main(int argc, char **argv)
 					      sizeof(name));
 		else
 			snprintf(name, sizeof(name), "%s", base ? base + 1 : path);
-		print_entry(path, name, &e);
+		print_entry(path, refs_tool_text(path), name, &e);
 	}
 	if (json)
 		printf("%s\n", first_json ? "[]" : "\n]");

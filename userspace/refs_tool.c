@@ -3,6 +3,7 @@
  * refs_tool.c - options, partition choice and messages shared by the
  * tools (spec 006 FR-011, FR-040, plan "Common options"). Userspace only.
  */
+#include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -265,20 +266,6 @@ void refs_idset_free(struct refs_idset *s)
 #define TEXT_SLOTS	4
 #define TEXT_BYTES	16384
 
-/**
- * refs_tool_text() - a name for text output: control characters (C0,
- *	DEL and C1) as \\xHH per byte, as ls -b does
- * @s: a display-form name or path
- *
- * A stored name may hold a newline or an escape sequence; printed as it is
- * it forges lines for scripts reading the output, or reaches the terminal
- * (review finding 12). The display form itself is unchanged: \\x is not
- * one of its escapes, so the result is unambiguous. JSON output escapes
- * on its own.
- *
- * Return: @s, or one of a few static buffers (enough for the arguments of
- * one printf); cut at TEXT_BYTES.
- */
 /*
  * Bytes to escape at @p: 1 for C0 controls and DEL, 2 for a C1 control in
  * UTF-8 (U+0080 to U+009F, C2 80 to C2 9F: CSI is among them; review N4)
@@ -295,7 +282,19 @@ static size_t text_control(const char *p)
 	return 0;
 }
 
-const char *refs_tool_text(const char *s)
+/* Text escaping: controls always; '>' and '/' as the flags say */
+#define TEXT_GT		1u	/* '>' as \x3e */
+#define TEXT_SLASH	2u	/* '/' as \x2f */
+
+static size_t text_special(const char *p, unsigned int flags)
+{
+	if ((*p == '>' && (flags & TEXT_GT)) ||
+	    (*p == '/' && (flags & TEXT_SLASH)))
+		return 1;
+	return text_control(p);
+}
+
+static const char *text_escape(const char *s, unsigned int flags)
 {
 	static char buf[TEXT_SLOTS][TEXT_BYTES];
 	static unsigned int slot;
@@ -304,13 +303,13 @@ const char *refs_tool_text(const char *s)
 	size_t n = 0;
 
 	for (p = s; *p; p++)
-		if (text_control(p))
+		if (text_special(p, flags))
 			break;
 	if (!*p)
 		return s;
 	o = buf[slot++ % TEXT_SLOTS];
 	for (p = s; *p && n + 9 < TEXT_BYTES; p++) {
-		size_t k = text_control(p);
+		size_t k = text_special(p, flags);
 
 		if (!k) {
 			o[n++] = *p;
@@ -325,6 +324,111 @@ const char *refs_tool_text(const char *s)
 	}
 	o[n] = 0;
 	return o;
+}
+
+/**
+ * refs_tool_text() - a name for text output: control characters (C0,
+ *	DEL and C1) as \\xHH per byte, as ls -b does
+ * @s: a display-form name or path
+ *
+ * A stored name may hold a newline or an escape sequence; printed as it is
+ * it forges lines for scripts reading the output, or reaches the terminal
+ * (review finding 12). The display form itself is unchanged: \\x is not
+ * one of its escapes, so the result is unambiguous. JSON output escapes
+ * on its own.
+ *
+ * Return: @s, or one of a few static buffers (enough for the arguments of
+ * one printf); cut at TEXT_BYTES.
+ */
+const char *refs_tool_text(const char *s)
+{
+	return text_escape(s, 0);
+}
+
+/**
+ * refs_tool_text_name() - one stored name for text output, next to a
+ *	separator the tool prints itself
+ * @s: a display-form name (one path component, never a whole path)
+ *
+ * Like refs_tool_text(), and also '>' as \\x3e and '/' as \\x2f: a name
+ * holding " -> " or "/" cannot imitate a link or a deeper folder in a
+ * listing (review item "text listings: separators can be spoofed").
+ * Windows names hold neither character, so names on a real volume print
+ * as before. Escape each component before joining; the separators the
+ * tool adds stay as they are. JSON output is exact and does not use this.
+ *
+ * Return: @s, or one of the static buffers of refs_tool_text().
+ */
+const char *refs_tool_text_name(const char *s)
+{
+	return text_escape(s, TEXT_GT | TEXT_SLASH);
+}
+
+/**
+ * refs_tool_text_path() - a path made of safe components for text output
+ * @s: a relative path whose components hold no '/' of their own
+ *
+ * Like refs_tool_text(), and also '>' as \\x3e so that the path cannot
+ * hold the " -> " a tool prints after it. The '/' separators stay.
+ *
+ * Return: @s, or one of the static buffers of refs_tool_text().
+ */
+const char *refs_tool_text_path(const char *s)
+{
+	return text_escape(s, TEXT_GT);
+}
+
+/*
+ * Bytes of the unit at @s that a cut must not split: a "\\" pair of the
+ * display form, a "\xHH" escape of the text functions, else one byte
+ */
+static size_t text_unit(const char *s)
+{
+	if (s[0] == '\\' && s[1] == '\\')
+		return 2;
+	if (s[0] == '\\' && s[1] == 'x' && isxdigit((unsigned char)s[2]) &&
+	    isxdigit((unsigned char)s[3]))
+		return 4;
+	return 1;
+}
+
+/**
+ * refs_tool_text_cat() - append text to a joined path of escaped names
+ * @out: the buffer
+ * @size: its size including the terminating NUL
+ * @pos: bytes in @out now
+ * @sep: a separator printed by the tool, or ""
+ * @s: a name made by refs_tool_text_name() (or an earlier result of this)
+ *
+ * Appends @sep and @s. When they do not fit, the result is cut as
+ * refs_tool_text() cuts (no marker), but only between escapes, so a cut
+ * never leaves half of a "\xHH". With the same @size as the buffer of the
+ * plain path, a path without escapes is cut at the same byte.
+ *
+ * Return: the new number of bytes in @out.
+ */
+size_t refs_tool_text_cat(char *out, size_t size, size_t pos, const char *sep,
+			  const char *s)
+{
+	const char *piece[2] = { sep, s };
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		const char *p = piece[i];
+
+		while (*p) {
+			size_t u = text_unit(p);
+
+			if (pos + u >= size)
+				goto done;
+			memcpy(out + pos, p, u);
+			pos += u;
+			p += u;
+		}
+	}
+done:
+	out[pos] = 0;
+	return pos;
 }
 
 /**

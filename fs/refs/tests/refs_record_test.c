@@ -6,6 +6,7 @@
  */
 #include <kunit/test.h>
 
+#include "../refs_format.h"
 #include "../refs_le.h"
 #include "../refs_record.h"
 #include "../refs_util.h"
@@ -134,10 +135,63 @@ static void record_refusals(struct kunit *test)
 						&r), -REFS_EFSCORRUPTED);
 }
 
+/*
+ * The original file ID (F-REC-023): +0x60 and +0x68 of a file record, read
+ * on every 3.x version (set only in files moved on 3.4, but a reader takes
+ * it whatever the version), never in a directory record or a 1.x record
+ */
+static void record_original_id(struct kunit *test)
+{
+	struct refs_record s = src, r;
+	u8 val[RB_REC_LEN], v1x[0x200] = {};
+	u8 *si = val + REFS_REC_STDINFO_OFF;
+	unsigned int i;
+	u32 len;
+
+	s.orig_number = 2;
+	s.orig_dir = 0x701;
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		const struct refs_bparams *bp = &rb_layouts[i];
+
+		rb_record(val, bp, false, &s);
+		KUNIT_EXPECT_EQ(test, refs_le64(si + REFS_SI_ORIG_FILENO_OFF), 2);
+		KUNIT_EXPECT_EQ(test, refs_le64(si + REFS_SI_ORIG_DIR_OFF), 0x701);
+		KUNIT_ASSERT_EQ(test, refs_record_parse(val, sizeof(val),
+							REFS_REC_FILE, &r), 0);
+		KUNIT_EXPECT_EQ(test, r.orig_number, 2);
+		KUNIT_EXPECT_EQ(test, r.orig_dir, 0x701);
+		KUNIT_EXPECT_EQ(test, r.file_number, 0x42);
+		/* a file never moved */
+		rb_record(val, bp, false, &src);
+		KUNIT_ASSERT_EQ(test, refs_record_parse(val, sizeof(val),
+							REFS_REC_FILE, &r), 0);
+		KUNIT_EXPECT_EQ(test, r.orig_number, 0);
+		KUNIT_EXPECT_EQ(test, r.orig_dir, 0);
+		/* a directory record: the bytes are not an original ID */
+		rb_record(val, bp, true, &src);
+		rb_put64(si + REFS_SI_ORIG_FILENO_OFF, 2);
+		rb_put64(si + REFS_SI_ORIG_DIR_OFF, 0x701);
+		KUNIT_ASSERT_EQ(test, refs_record_parse(val, sizeof(val),
+							REFS_REC_DIR, &r), 0);
+		KUNIT_EXPECT_EQ(test, r.orig_number, 0);
+		KUNIT_EXPECT_EQ(test, r.orig_dir, 0);
+	}
+	/* ReFS 1.x: +0x60 to +0x6F hold other fields (F-V1X-018, F-V1X-036) */
+	len = rb_v1x_record(v1x, 0x42);
+	rb_put64(v1x + REFS_REC_STDINFO_OFF + REFS_SI_ORIG_FILENO_OFF, 2);
+	rb_put64(v1x + REFS_REC_STDINFO_OFF + REFS_SI_ORIG_DIR_OFF, 0x701);
+	KUNIT_ASSERT_EQ(test, refs_record_parse_ex(v1x, len, REFS_REC_FILE, true,
+						   &r), 0);
+	KUNIT_EXPECT_EQ(test, r.file_number, 0x42);
+	KUNIT_EXPECT_EQ(test, r.orig_number, 0);
+	KUNIT_EXPECT_EQ(test, r.orig_dir, 0);
+}
+
 static struct kunit_case refs_record_test_cases[] = {
 	KUNIT_CASE(record_layouts),
 	KUNIT_CASE(record_attribute_rules),
 	KUNIT_CASE(record_refusals),
+	KUNIT_CASE(record_original_id),
 	{}
 };
 

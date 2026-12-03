@@ -8,6 +8,7 @@
  * is then a deleted file of an unknown folder, whose data clusters a live
  * file uses (so never complete or unverified with data). Userspace only.
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -51,11 +52,13 @@ static void close_all(struct refs_rr *rr, struct refs_volume *vol,
 }
 
 /*
- * Copy the root directory's root page to clusters at virtual LCNs that
+ * Copy directory @dir's root page to clusters at virtual LCNs that
  * translate there; @self_skew shifts the self LCNs
- * written into the copy (0: right; else a copy that names another place)
+ * written into the copy (0: right; else a copy that names another place).
+ * In the copy every u64 @from (when not 0) becomes @to.
  */
-static void plant_copy(struct kunit *test, struct rr_vol *rv, u64 self_skew)
+static void plant_copy_ex(struct kunit *test, struct rr_vol *rv, u64 dir,
+			  u64 self_skew, u64 from, u64 to)
 {
 	struct refs_volume *vol;
 	struct refs_dev *dev;
@@ -69,7 +72,7 @@ static void plant_copy(struct kunit *test, struct rr_vol *rv, u64 self_skew)
 	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
 	cpp = vol->vbr.clusters_per_page;
 	ps = vol->vbr.page_size;
-	KUNIT_ASSERT_EQ(test, refs_obj_lookup(vol, 0x600, &o), 0);
+	KUNIT_ASSERT_EQ(test, refs_obj_lookup(vol, dir, &o), 0);
 	for (i = 0; i < cpp; i++)
 		KUNIT_ASSERT_EQ(test, refs_vlcn_to_lcn(&vol->cmap,
 						       o.root.lcn[i], &src[i]), 0);
@@ -100,6 +103,9 @@ static void plant_copy(struct kunit *test, struct rr_vol *rv, u64 self_skew)
 			 i < cpp ? v + i + self_skew : 0);
 	rb_put64(page + REFS_HDR_TABLE_LO_OFF, GONE_DIR);
 	rb_put64(page + REFS_HDR_CLOCK_OFF, 1);
+	for (i = 0; from && i + 8 <= ps; i++)
+		if (refs_le64(page + i) == from)
+			rb_put64(page + i, to);
 	for (i = 0; i < cpp; i++)
 		memcpy(rv->img + dst[i] * cs, page + (u64)i * cs, cs);
 	free(page);
@@ -107,10 +113,17 @@ static void plant_copy(struct kunit *test, struct rr_vol *rv, u64 self_skew)
 	refs_dev_put(dev);
 }
 
-static void make_vol(struct kunit *test, struct rr_vol *rv, int layout)
+static void plant_copy(struct kunit *test, struct rr_vol *rv, u64 self_skew)
 {
-	struct rb_vol_opts o = { .nobj = 3, .per_leaf = 8, .ns = true,
-				 .ns_dirs = true };
+	plant_copy_ex(test, rv, 0x600, self_skew, 0, 0);
+}
+
+/* A namespace volume with @fault; leaves of @per_leaf rows */
+static void make_vol_ex(struct kunit *test, struct rr_vol *rv, int layout,
+			int fault, u32 per_leaf)
+{
+	struct rb_vol_opts o = { .nobj = 3, .per_leaf = per_leaf, .ns = true,
+				 .ns_dirs = true, .ns_fault = fault };
 
 	rv->b = rb_layouts[layout];
 	if (rv->b.cluster_size == 4096)
@@ -118,6 +131,11 @@ static void make_vol(struct kunit *test, struct rr_vol *rv, int layout)
 	rv->img = rb_volume_ex(&rv->b, &o);
 	KUNIT_ASSERT_NOT_NULL(test, rv->img);
 	rv->bytes = rb_bytes(&rv->b);
+}
+
+static void make_vol(struct kunit *test, struct rr_vol *rv, int layout)
+{
+	make_vol_ex(test, rv, layout, RB_NS_OK, 8);
 }
 
 /* Nothing deleted: nothing found (spec 025 SC-002) */
@@ -207,10 +225,95 @@ static void rr_wrong_place(struct kunit *test)
 	}
 }
 
+/*
+ * Names of 255 unpaired surrogate units (six display bytes each, 1530) are
+ * shown whole, in the name and in the path (review fourth pass, RR_NAME_MAX)
+ */
+static void rr_long_surrogate_name(struct kunit *test)
+{
+	static u8 u[2 * REFS_NS_NAME_MAX];
+	static char path[4096];
+	struct refs_rr_file f = {};
+	char want[6 * REFS_NS_NAME_MAX + 1], *name;
+	size_t i, n = 0;
+
+	for (i = 0; i < REFS_NS_NAME_MAX; i++) {
+		/* high surrogates only: none has a low unit after it */
+		u16 c = 0xD800 + i;
+
+		u[2 * i] = c & 0xFF;
+		u[2 * i + 1] = c >> 8;
+		n += snprintf(want + n, sizeof(want) - n, "\\u%04x", c);
+	}
+	KUNIT_ASSERT_EQ(test, n, 6 * REFS_NS_NAME_MAX);
+	name = refs_rr_name_utf8(u, REFS_NS_NAME_MAX);
+	KUNIT_ASSERT_NOT_NULL(test, name);
+	KUNIT_EXPECT_EQ(test, strlen(name), n);
+	KUNIT_EXPECT_EQ(test, strcmp(name, want), 0);
+	f.dir_id = REFS_NS_ROOT;
+	f.name = name;
+	KUNIT_ASSERT_EQ(test, refs_rr_path(NULL, &f, path, sizeof(path)), 0);
+	KUNIT_EXPECT_EQ(test, strcmp(path, want), 0);
+	free(name);
+}
+
+/*
+ * A file moved on 3.4 (F-REC-023, review finding 21): the outdated copy of
+ * Docs holds moved.bin with its original ID (2, 0x702) and a.txt with the
+ * same +0x58. The copy of moved.bin is the live file (same ID and creation
+ * time) and is not listed; given another creation time it is a deleted
+ * file whose file ID is the original one, while the location stays the
+ * copy's table and +0x58. Unmoved files: file ID = location, as before.
+ */
+static void rr_moved_file(struct kunit *test)
+{
+	static const int layouts[] = { 0, 3 };	/* 3.4 */
+	const u64 ct = 133000000000000000ULL + RB_NS_MOVED_ROW * 1000;
+	unsigned int l, k;
+
+	for (l = 0; l < ARRAY_SIZE(layouts); l++) {
+		for (k = 0; k < 2; k++) {
+			struct refs_volume *vol;
+			struct refs_dev *dev;
+			struct refs_ns *ns;
+			struct refs_rr *rr;
+			struct rr_vol rv;
+			u32 i, moved = 0, plain = 0;
+
+			make_vol_ex(test, &rv, layouts[l], RB_NS_MOVED, 60);
+			plant_copy_ex(test, &rv, 0x701, 0, k ? ct : 0, ct + 7);
+			KUNIT_ASSERT_EQ(test, open_search(test, &rv, &rr, &vol,
+							  &ns, &dev), 0);
+			for (i = 0; i < refs_rr_count(rr); i++) {
+				const struct refs_rr_file *f = refs_rr_get(rr, i);
+
+				KUNIT_EXPECT_EQ(test, f->dir_id, GONE_DIR);
+				if (strcmp(f->name, "moved.bin")) {
+					plain++;
+					KUNIT_EXPECT_EQ(test, f->id_dir, GONE_DIR);
+					KUNIT_EXPECT_EQ(test, f->id_number,
+							f->file_number);
+					continue;
+				}
+				moved++;
+				KUNIT_EXPECT_EQ(test, f->file_number, 2);
+				KUNIT_EXPECT_EQ(test, f->id_dir, 0x702);
+				KUNIT_EXPECT_EQ(test, f->id_number, 2);
+			}
+			KUNIT_EXPECT_EQ(test, plain, 3);	/* a, B, mega */
+			KUNIT_EXPECT_EQ(test, moved, k);
+			close_all(rr, vol, ns, dev);
+			refs_free(rv.img);
+		}
+	}
+}
+
 static struct kunit_case refs_recover_test_cases[] = {
+	KUNIT_CASE(rr_long_surrogate_name),
 	KUNIT_CASE(rr_nothing_deleted),
 	KUNIT_CASE(rr_outdated_copy),
 	KUNIT_CASE(rr_wrong_place),
+	KUNIT_CASE(rr_moved_file),
 	{}
 };
 

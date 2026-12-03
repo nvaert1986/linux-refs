@@ -103,6 +103,8 @@ static inline struct refs_sb_info *REFS_SB(struct super_block *sb)
  * struct refs_inode_info - a file, directory or link of the volume
  * @e: its entry (the stored name copied into @name16): what the core
  *	needs to read its record, data and reparse point
+ * @id: its identity (of the owner for a virtual inode), refs_entry_id():
+ *	the inode cache's key with @kind, @sname and @slen
  * @name16: the stored name
  * @case_sensitive: a directory whose names are case-sensitive (F-NS-024)
  * @stream: a file's data stream, opened on first use (refs_file.c)
@@ -118,6 +120,7 @@ static inline struct refs_sb_info *REFS_SB(struct super_block *sb)
  */
 struct refs_inode_info {
 	struct refs_entry e;
+	struct refs_file_id id;
 	u8 name16[2 * REFS_NS_NAME_MAX];
 	bool case_sensitive;
 	struct refs_stream *stream;

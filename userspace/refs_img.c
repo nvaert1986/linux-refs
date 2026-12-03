@@ -806,8 +806,12 @@ int img_open_parent(struct img_open *o, const char *const *cands, u32 ncand,
 			outside = true;
 			continue;
 		}
+		/*
+		 * A name in the folder that resolves outside it (a symbolic
+		 * link) is answered as "not found", like a missing file, so the
+		 * message does not tell whether its target exists (review R6)
+		 */
 		fd = open_inside(cands[i], real_dir, &why);
-		outside = outside || why == CAND_OUTSIDE;
 		no_proc = no_proc || why == CAND_NO_PROC;
 		if (fd < 0)
 			continue;
@@ -821,7 +825,8 @@ int img_open_parent(struct img_open *o, const char *const *cands, u32 ncand,
 	if (outside)
 		return img_fail(o, -EOPNOTSUPP,
 				"a stored parent path lies outside the image's folder (give it with --parent)");
-	return img_fail(o, -ENOENT, "parent not found%s%s (give --parent)",
+	return img_fail(o, -ENOENT,
+			"parent not found in the image's folder%s%s (give --parent)",
 			ncand ? ": " : "", ncand ? cands[0] : "");
 done:
 	if (ret)

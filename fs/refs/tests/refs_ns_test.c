@@ -487,6 +487,8 @@ static void ns_key_order(struct kunit *test)
 		{ 'a', 'b' }, { 'a', '_' }, { 0xC4 }, { 0xE4 }, { 0xFF21 },
 		{ 0xFF41 } };
 	static const u16 none[1], one[2] = { 'x' };
+	static const u16 last[] = { 0xFFFF, 0xFFFF, 0 };
+	static const u8 sep[] = { 0x31, 0, 0, 0, 0xff, 0xff };
 	u16 *map = kunit_kzalloc(test, 2 * REFS_UPCASE_ENTRIES, GFP_KERNEL);
 	u8 a[32], b[32];
 	u16 al, bl;
@@ -537,9 +539,22 @@ static void ns_key_order(struct kunit *test)
 			-REFS_EFSCORRUPTED);
 	KUNIT_EXPECT_EQ(test, refs_ns_key_cmp(map, a, 2, a, al, &c),
 			-REFS_EFSCORRUPTED);
+	/* an unknown type orders by its number; two of one type cannot */
 	rb_put16(a, 0x50);
-	KUNIT_EXPECT_EQ(test, refs_ns_key_cmp(map, a, al, b, 24, &c),
+	KUNIT_ASSERT_EQ(test, refs_ns_key_cmp(map, a, al, b, 24, &c), 0);
+	KUNIT_EXPECT_GT(test, c, 0);
+	KUNIT_EXPECT_EQ(test, refs_ns_key_cmp(map, a, al, a, al, &c),
 			-EOPNOTSUPP);
+	/* a Windows separator after the last name of a leaf (F-BTREE-061) */
+	bl = dkey(b, 0x30, last);
+	KUNIT_ASSERT_EQ(test, refs_ns_key_cmp(map, b, bl, sep, sizeof(sep), &c),
+			0);
+	KUNIT_EXPECT_LT(test, c, 0);
+	memset(b, 0, 24);
+	rb_put16(b, 0x40);
+	KUNIT_ASSERT_EQ(test, refs_ns_key_cmp(map, sep, sizeof(sep), b, 24, &c),
+			0);
+	KUNIT_EXPECT_LT(test, c, 0);
 }
 
 /* Order faults and case duplicates without the flag are refused */
@@ -703,6 +718,102 @@ static void ns_hard_link_faults(struct kunit *test)
 	nsvol_close(&v);
 }
 
+/* The identity of @name in @dir (refs_entry_id()); its record must read */
+static void ident(struct kunit *test, struct nsvol *v, u64 dir,
+		  const char *name, struct refs_file_id *id,
+		  struct refs_entry *e)
+{
+	KUNIT_ASSERT_EQ(test, look(v, dir, name, e, NULL), 0);
+	KUNIT_EXPECT_EQ(test, e->rec_err, 0);
+	refs_entry_id(e, id);
+}
+
+static bool same_id(const struct refs_file_id *a, const struct refs_file_id *b)
+{
+	return a->dir == b->dir && a->number == b->number &&
+	       a->moved == b->moved;
+}
+
+/*
+ * A file moved on 3.4 (F-REC-023, F-NS-042, review finding 21): its
+ * identity is its original file ID, in the key space of moved files, so it
+ * never meets the unmoved file that holds the same +0x58 in its directory
+ * (a.txt) or the same pair in its first directory (Many/f000, f001).
+ * Unmoved files keep (holding directory, +0x58), and a record with only
+ * one of +0x60 and +0x68 set is not moved. Every 3.x layout: a reader takes the original
+ * ID whatever the version.
+ */
+static void ns_moved_files(struct kunit *test)
+{
+	struct rb_nsent *all = kunit_kzalloc(test, RB_NS_MAX * sizeof(*all),
+					     GFP_KERNEL);
+	static const int faults[] = { RB_NS_MOVED, RB_NS_MOVED_2019,
+				      RB_NS_MOVED_BACK, RB_NS_ORIG_HALF,
+				      RB_NS_ORIG_DIR_ONLY };
+	unsigned int i, f;
+
+	KUNIT_ASSERT_NOT_NULL(test, all);
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct refs_bparams bp = ns_layout(i);
+
+		if (bp.minor < 4)
+			continue;	/* 1.x records have no +0x60 */
+		for (f = 0; f < ARRAY_SIZE(faults); f++) {
+			struct refs_file_id m, a, f0, f1, want;
+			struct got g = { .all = all, .dir = 0x701 };
+			struct refs_entry e;
+			struct nsvol v;
+
+			g.nall = rb_ns_entries(all, &bp, faults[f]);
+			KUNIT_ASSERT_EQ(test, nsvol_open(&v, &bp, faults[f]), 0);
+			/* the listing: every name once, records as built */
+			KUNIT_EXPECT_EQ(test, refs_ns_list(v.ns, 0x701, REFS_NS_INFO,
+							   check_entry, &g), 0);
+			KUNIT_EXPECT_EQ(test, g.n, expected(&g));
+			KUNIT_EXPECT_EQ(test, g.bad, 0);
+			KUNIT_EXPECT_EQ(test, g.rec_errs, 0);
+
+			ident(test, &v, 0x701, "moved.bin", &m, &e);
+			/* the location is unchanged: holder and +0x58 */
+			KUNIT_EXPECT_EQ(test, e.dir_id, 0x701);
+			KUNIT_EXPECT_EQ(test, e.file_number,
+					faults[f] == RB_NS_MOVED ||
+					faults[f] == RB_NS_MOVED_BACK ? 2 :
+					RB_NS_MOVED_ROW);
+			ident(test, &v, 0x701, "a.txt", &a, &e);
+			ident(test, &v, 0x702, "f000", &f0, &e);
+			ident(test, &v, 0x702, "f001", &f1, &e);
+			/* unmoved files: as before */
+			want = (struct refs_file_id){ 0x701, 2, false };
+			KUNIT_EXPECT_TRUE(test, same_id(&a, &want));
+			want = (struct refs_file_id){ 0x702, 2, false };
+			KUNIT_EXPECT_TRUE(test, same_id(&f0, &want));
+			want = (struct refs_file_id){ 0x702, 3, false };
+			KUNIT_EXPECT_TRUE(test, same_id(&f1, &want));
+			switch (faults[f]) {
+			case RB_NS_MOVED:
+				want = (struct refs_file_id){ 0x702, 2, true };
+				break;
+			case RB_NS_MOVED_2019:
+				want = (struct refs_file_id){ 0x702, 3, true };
+				break;
+			case RB_NS_MOVED_BACK:
+				want = (struct refs_file_id){ 0x701, 2, true };
+				break;
+			default:	/* +0x60 or +0x68 0: not moved */
+				want = (struct refs_file_id){ 0x701,
+							      RB_NS_MOVED_ROW,
+							      false };
+			}
+			KUNIT_EXPECT_TRUE(test, same_id(&m, &want));
+			KUNIT_EXPECT_FALSE(test, same_id(&m, &a));
+			KUNIT_EXPECT_FALSE(test, same_id(&m, &f0));
+			KUNIT_EXPECT_FALSE(test, same_id(&m, &f1));
+			nsvol_close(&v);
+		}
+	}
+}
+
 static int resolve(struct nsvol *v, const char *path, struct refs_entry *e)
 {
 	u8 *buf = refs_zalloc(2 * 9000);
@@ -779,6 +890,7 @@ static struct kunit_case refs_ns_test_cases[] = {
 	KUNIT_CASE(ns_record_copy),
 	KUNIT_CASE(ns_hard_links),
 	KUNIT_CASE(ns_hard_link_faults),
+	KUNIT_CASE(ns_moved_files),
 	KUNIT_CASE(ns_resolve),
 	{}
 };

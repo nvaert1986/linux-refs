@@ -56,8 +56,9 @@ enum node_kind { NK_REAL, NK_MIRROR, NK_SLIST, NK_SFILE, NK_SNAPLIST,
 struct node {
 	fuse_ino_t ino;
 	u8 kind;		/* enum node_kind */
-	u64 dir_id;		/* the file ID (F-NS-019); of the owner when */
-	u64 file_number;	/* the node is virtual */
+	u64 dir_id;		/* the identity (refs_entry_id()); of the */
+	u64 file_number;	/* owner when the node is virtual */
+	bool moved;
 	u8 *sname;		/* NK_SFILE, NK_SNAPFILE: the name as stored */
 	u16 slen;		/* its length in code units */
 	u64 ssize;		/* NK_SFILE, NK_SNAPFILE: the size */
@@ -117,10 +118,11 @@ static struct {
 
 /* ---------- node table (callers hold fs.lock) ---------- */
 
-static u32 hash_id(u8 kind, u64 dir_id, u64 file_number, const u8 *sname,
+static u32 hash_id(u8 kind, const struct refs_file_id *id, const u8 *sname,
 		   u16 slen)
 {
-	u64 h = (dir_id ^ (u64)kind << 56) * 0x9E3779B97F4A7C15ULL ^ file_number;
+	u64 h = (id->dir ^ (u64)kind << 56 ^ (u64)id->moved << 63) *
+		0x9E3779B97F4A7C15ULL ^ id->number;
 	u32 i;
 
 	for (i = 0; i < 2U * slen; i++)
@@ -138,15 +140,15 @@ static struct node *node_by_ino(fuse_ino_t ino)
 	return NULL;
 }
 
-static struct node *node_find(u8 kind, u64 dir_id, u64 file_number,
+static struct node *node_find(u8 kind, const struct refs_file_id *id,
 			      const u8 *sname, u16 slen)
 {
 	struct node *n;
 
-	for (n = fs.by_id[hash_id(kind, dir_id, file_number, sname, slen)]; n;
-	     n = n->next_id)
-		if (n->kind == kind && n->dir_id == dir_id &&
-		    n->file_number == file_number && n->slen == slen &&
+	for (n = fs.by_id[hash_id(kind, id, sname, slen)]; n; n = n->next_id)
+		if (n->kind == kind && n->dir_id == id->dir &&
+		    n->file_number == id->number && n->moved == id->moved &&
+		    n->slen == slen &&
 		    (!slen || !memcmp(n->sname, sname, 2U * slen)))
 			return n;
 	return NULL;
@@ -157,16 +159,20 @@ static int link_target(const struct node *n, char *out, size_t size);
 
 /*
  * The node of kind @kind for entry @e (created when new): @sname, @slen and
- * @ssize for a stream file; the lookup count is not changed
+ * @ssize for a stream file; the lookup count is not changed. Nodes are
+ * keyed by the entry's identity (refs_entry_id()): a moved file on 3.4
+ * gets its own node even where its +0x58 is another file's number.
  */
 static struct node *node_get_kind(u8 kind, const struct refs_entry *e,
 				  const struct node *p, const u8 *sname,
 				  u16 slen, u64 ssize)
 {
-	u64 fnum = e->is_dir ? 0 : e->file_number;
-	struct node *n = node_find(kind, e->dir_id, fnum, sname, slen);
+	struct refs_file_id id;
+	struct node *n;
 	u32 h;
 
+	refs_entry_id(e, &id);
+	n = node_find(kind, &id, sname, slen);
 	if (n)
 		return n;
 	n = calloc(1, sizeof(*n));
@@ -184,8 +190,9 @@ static struct node *node_get_kind(u8 kind, const struct refs_entry *e,
 	n->slen = slen;
 	n->ssize = ssize;
 	n->ino = fs.next_ino++;
-	n->dir_id = e->dir_id;
-	n->file_number = e->is_dir ? 0 : e->file_number;
+	n->dir_id = id.dir;
+	n->file_number = id.number;
+	n->moved = id.moved;
 	n->level = p ? p->level + 1 : 0;
 	n->parent = p ? p->ino : FUSE_ROOT_ID;
 	n->e = *e;
@@ -195,7 +202,7 @@ static struct node *node_get_kind(u8 kind, const struct refs_entry *e,
 	} else {
 		n->e.name = NULL;
 	}
-	h = hash_id(kind, n->dir_id, n->file_number, sname, slen);
+	h = hash_id(kind, &id, sname, slen);
 	n->h = h;
 	n->next_id = fs.by_id[h];
 	fs.by_id[h] = n;
@@ -515,7 +522,7 @@ static void op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 		ret = ENOENT;	/* no stored name is spelt like this */
 		goto err;
 	}
-	ret = refs_ns_lookup(fs.ns, p->dir_id, name16, units, &e, stored);
+	ret = refs_ns_lookup(fs.ns, p->e.dir_id, name16, units, &e, stored);
 	if (ret) {
 		ret = fuse_err(ret);
 		goto err;
@@ -821,7 +828,7 @@ static int mirror_list(struct node *n, struct dirlist *l)
 	if (has_streams(&n->e) &&
 	    !dent_virtual(l, NK_SLIST, &n->e, REFS_MAP_OWN, 1))
 		return -ENOMEM;
-	ret = refs_ns_list(fs.ns, n->dir_id, REFS_NS_INFO, collect, &all);
+	ret = refs_ns_list(fs.ns, n->e.dir_id, REFS_NS_INFO, collect, &all);
 	for (i = 0; !ret && i < all.n; i++) {
 		struct dent *a = &all.d[i], *d;
 		u8 kind;
@@ -874,7 +881,7 @@ static int list_node(struct node *n, struct dirlist *l)
 		ret = refs_map_snapshots(fs.ns, &n->e, collect_stream, &sc);
 		return ret == REFS_ITER_STOP ? 0 : ret;
 	default:
-		ret = refs_ns_list(fs.ns, n->dir_id, REFS_NS_INFO, collect, l);
+		ret = refs_ns_list(fs.ns, n->e.dir_id, REFS_NS_INFO, collect, l);
 		if (!ret && n->ino == FUSE_ROOT_ID && fs.sdir_shown &&
 		    !dent_virtual(l, NK_MIRROR, &n->e, fs.sdir, strlen(fs.sdir)))
 			ret = -ENOMEM;

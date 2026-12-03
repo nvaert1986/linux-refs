@@ -416,6 +416,22 @@ static void btree_pair(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, p.first_bad);
 	c.fail_at = 0;
 
+	/*
+	 * Without a comparator a walk that already delivered rows cannot
+	 * resume on the second copy: it fails instead of repeating rows
+	 */
+	KUNIT_ASSERT_EQ(test, damage(&tv, leaf_lcn(&tv, 0, 7)), 0);
+	pair_of(&tv, &p);
+	p.t[0].cmp = NULL;
+	p.t[1].cmp = NULL;
+	c.n = 0;
+	KUNIT_EXPECT_EQ(test, refs_pair_iter(&p, collect, &c, NULL),
+			-REFS_EFSBADCRC);
+	KUNIT_EXPECT_LT(test, c.n, 60);
+	refs_dev_put(tv.ov);
+	KUNIT_ASSERT_EQ(test, tv_build(&tv, &b4, 60, 4, 4, 0, 60), 0);
+	pair_of(&tv, &p);
+
 	/* both copies damaged */
 	KUNIT_ASSERT_EQ(test, damage(&tv, leaf_lcn(&tv, 0, 3)), 0);
 	KUNIT_ASSERT_EQ(test, damage(&tv, leaf_lcn(&tv, 1, 5)), 0);

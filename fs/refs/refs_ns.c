@@ -89,7 +89,9 @@ void refs_ns_close(struct refs_ns *ns)
  * Key type of a directory row for comparisons. Every key has a 16-bit key
  * type; 0x20 and 0x40 keys hold the file number at +0x08 (F-NS-026); name
  * keys (0x30) are the type, the sub-type and UTF-16 units, also in the
- * shortened separators of inner nodes (F-BTREE-061).
+ * shortened separators of inner nodes (F-BTREE-061). -EOPNOTSUPP for
+ * another type still sets @type: inner-node separators can carry one that
+ * no row has (0x31 between the last name and the next leaf).
  */
 static int dirkey_type(const u8 *k, u16 len, u16 *type)
 {
@@ -111,18 +113,21 @@ static int dirkey_cmp(const u16 *map, const u8 *a, u16 alen, const u8 *b,
 		      u16 blen, bool raw_ties, int *res)
 {
 	u16 ta, tb, na, nb, n, i;
-	int ret;
+	int aerr, berr;
 
-	ret = dirkey_type(a, alen, &ta);
-	if (!ret)
-		ret = dirkey_type(b, blen, &tb);
-	if (ret)
-		return ret;
+	aerr = dirkey_type(a, alen, &ta);
+	berr = dirkey_type(b, blen, &tb);
+	if (aerr && aerr != -EOPNOTSUPP)
+		return aerr;
+	if (berr && berr != -EOPNOTSUPP)
+		return berr;
 	/* key type first, as a 16-bit number (F-NS-025) */
 	if (ta != tb) {
 		*res = ta < tb ? -1 : 1;
 		return 0;
 	}
+	if (aerr)
+		return aerr;
 	if (ta == KEY_OWN) {
 		*res = 0;
 		return 0;
@@ -265,7 +270,8 @@ static int key_cmp_v1x_nocase(const void *ctx, const u8 *a, u16 alen,
  * @res: set to <0, 0 or >0
  *
  * Return: 0, -REFS_EFSCORRUPTED for a key without the form of its key
- * type, -EOPNOTSUPP for an unknown key type.
+ * type, -EOPNOTSUPP for two keys of one unknown key type (keys of
+ * different types order by type alone).
  */
 int refs_ns_key_cmp(const void *ctx, const u8 *a, u16 alen, const u8 *b,
 		    u16 blen, int *res)
@@ -420,6 +426,47 @@ int refs_ns_row_entry_ex(const struct refs_row *row, u64 dir_id, bool v1x,
 		return ns_bad(dir_id, "reference without directory");
 	e->rec_err = -ENODATA;	/* resolved by the caller (FR-050) */
 	return 0;
+}
+
+/**
+ * refs_entry_id() - the identity of an entry: the file ID Windows reports
+ * @e: the entry
+ * @id: result
+ *
+ * A file whose record holds an original file ID (F-REC-023: +0x60 and
+ * +0x68 both not 0, only in files moved on 3.4) is identified by it, as
+ * Windows does, in the key space of moved files: on a 3.4 volume that
+ * Server 2025 upgraded, a moved file keeps its original number at +0x58,
+ * which another file of its new directory can hold (F-NS-042), so the
+ * location (@e->dir_id, @e->file_number) is not unique there. Any other
+ * sub-type 1 file: (holding directory, +0x58), as before. A hard link's
+ * name (sub-type 2): its reference pair, the same for every name of the
+ * file and known before its record is read. A directory: (object ID, 0).
+ * Only the record's own fields are used: no I/O, and the same result for
+ * every copy of an entry.
+ *
+ * F-NS-043's reader rule takes the original ID when +0x60 is not 0. On a
+ * volume Windows wrote that is the same as requiring both: +0x68 is a
+ * directory's object ID, and those are 0x520, 0x600 and 0x701 up
+ * (F-OBJ-019, F-OBJ-022, F-OBJ-023), never 0; a record with only one of
+ * the two set is not Windows' and is taken as not moved. The fallback
+ * number is +0x58 instead of the number of the 0x20 row that names the
+ * file (F-NS-042's rule): the two are equal on every volume Windows made
+ * or wrote except for moved files, which take the first branch (F-NS-042),
+ * and +0x58 needs no scan of the directory's 0x20 rows.
+ */
+void refs_entry_id(const struct refs_entry *e, struct refs_file_id *id)
+{
+	if (!e->is_dir && e->subtype == NAME_FILE && !e->rec_err &&
+	    e->rec.orig_number && e->rec.orig_dir) {
+		id->dir = e->rec.orig_dir;
+		id->number = e->rec.orig_number;
+		id->moved = true;
+		return;
+	}
+	id->dir = e->dir_id;
+	id->number = e->is_dir ? 0 : e->file_number;
+	id->moved = false;
 }
 
 struct own_ctx {

@@ -1575,6 +1575,10 @@ void rb_record(u8 *val, const struct refs_bparams *bp, bool dir,
 	/* directories on 3.4/3.7 hold another counter here (F-REC-022) */
 	rb_put64(si + REFS_SI_FILENO_OFF,
 		 dir ? (bp->minor < 14 ? 3 : 0) : src->file_number);
+	if (!dir) {	/* F-REC-023: 0 except in files moved on 3.4 */
+		rb_put64(si + REFS_SI_ORIG_FILENO_OFF, src->orig_number);
+		rb_put64(si + REFS_SI_ORIG_DIR_OFF, src->orig_dir);
+	}
 	rb_put32(si + REFS_SI_LINKS_OFF, src->link_count);
 	rb_put32(ih + REFS_IHDR_ROWS_START_OFF, REFS_IHDR_SIZE);
 	rb_put32(ih + REFS_IHDR_ROWS_END_OFF, REFS_IHDR_SIZE);
@@ -2642,6 +2646,7 @@ static void nsent_ascii(struct rb_nsent *e, u64 parent, const char *name,
 {
 	u16 i;
 
+	memset(e, 0, sizeof(*e));	/* @out may hold another volume's list */
 	e->parent = parent;
 	for (i = 0; name[i] && i < RB_NS_NAME_MAX; i++)
 		e->name[i] = (u8)name[i];
@@ -2703,16 +2708,51 @@ u32 rb_ns_entries(struct rb_nsent *out, const struct refs_bparams *bp,
 		nsent_ascii(&out[n++], 0x600, "hl-c.bin", RB_NS_LINK_FNO, 0, 0x20);
 		out[n - 1].link_dir = RB_NS_LINK_DIR;
 	}
+	/* a file moved into Docs on 3.4 (F-REC-023, F-NS-042) */
+	if (fault >= RB_NS_MOVED && fault <= RB_NS_ORIG_DIR_ONLY) {
+		struct rb_nsent *m = &out[n++];
+
+		nsent_ascii(m, 0x701, "moved.bin", 2, 0, 0x20);
+		m->row_number = RB_NS_MOVED_ROW;
+		m->orig_number = 2;
+		m->orig_dir = 0x702;
+		if (fault == RB_NS_MOVED_2019) {
+			m->file_number = RB_NS_MOVED_ROW;
+			m->row_number = 0;
+			m->orig_number = 3;
+		} else if (fault == RB_NS_MOVED_BACK) {
+			m->orig_dir = 0x701;
+		} else if (fault == RB_NS_ORIG_HALF) {
+			m->file_number = RB_NS_MOVED_ROW;
+			m->row_number = 0;
+			m->orig_dir = 0;
+		} else if (fault == RB_NS_ORIG_DIR_ONLY) {
+			m->file_number = RB_NS_MOVED_ROW;
+			m->row_number = 0;
+			m->orig_number = 0;
+		}
+	}
+	/* names no Windows volume holds: they imitate " -> " and a folder level */
+	if (fault == RB_NS_SPOOF) {
+		nsent_ascii(&out[0], 0x600, "x -> /etc/passwd", 2, 0, 0x20);
+		nsent_ascii(&out[3], 0x600, "d>/e", 0, 0x701, 0);
+	}
 	/* a reference back to the root: a cycle for path resolution */
 	if (fault == RB_NS_CYCLE)
 		nsent_ascii(&out[n++], 0x702, "loop", 0, 0x600, 0);
 	return n;
 }
 
-/* Invented metadata of an entry's record */
+/* The number of an entry's 0x20 row (F-NS-042) */
+static u64 ns_row_number(const struct rb_nsent *e)
+{
+	return e->row_number ? e->row_number : e->file_number;
+}
+
+/* Invented metadata of an entry's record (by its 0x20 row number) */
 void rb_ns_record_info(const struct rb_nsent *e, struct refs_record *r)
 {
-	u64 base = 133000000000000000ULL + e->file_number * 1000 + e->subdir;
+	u64 base = 133000000000000000ULL + ns_row_number(e) * 1000 + e->subdir;
 
 	memset(r, 0, sizeof(*r));
 	r->t.creation = base;
@@ -2720,9 +2760,11 @@ void rb_ns_record_info(const struct rb_nsent *e, struct refs_record *r)
 	r->t.change = base + 2;
 	r->t.access = base + 3;
 	r->attributes_raw = e->attr;
-	r->size = e->subdir ? 0 : e->file_number * 100;
+	r->size = e->subdir ? 0 : ns_row_number(e) * 100;
 	r->alloc_size = e->subdir ? 0 : (r->size + 4095) / 4096 * 4096;
 	r->file_number = e->file_number;
+	r->orig_number = e->orig_number;
+	r->orig_dir = e->orig_dir;
 	r->link_count = e->link_dir ? 3 : 1;
 }
 
@@ -2752,7 +2794,7 @@ static void ns_sort(const u16 *map, const struct rb_nsent **e, u32 n,
 		for (j = i; j > 0; j--) {
 			const struct rb_nsent *t = e[j];
 			bool after = by_number ?
-				e[j - 1]->file_number > t->file_number :
+				ns_row_number(e[j - 1]) > ns_row_number(t) :
 				ns_name_cmp(map, e[j - 1], t) > 0;
 
 			if (!after)
@@ -2847,7 +2889,7 @@ static u32 rb_ns_dir_rows(const struct refs_bparams *bp, const u16 *map,
 		memset(k, 0, 24);
 		rb_put16(k, 0x20);
 		rb_put16(k + 2, 0x8000);
-		rb_put64(k + 8, e->file_number);
+		rb_put64(k + 8, ns_row_number(e));
 		memset(v, 0, 12);
 		rb_put16(v + 8, 0x0C);
 		rb_put16(v + 10, 2 * e->len);

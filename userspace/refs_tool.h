@@ -99,6 +99,10 @@ int refs_tool_open(const struct refs_tool *t, const char *image,
 		   struct refs_dev **dev);
 const char *refs_tool_errtext(int err);
 const char *refs_tool_text(const char *s);
+const char *refs_tool_text_name(const char *s);
+const char *refs_tool_text_path(const char *s);
+size_t refs_tool_text_cat(char *out, size_t size, size_t pos, const char *sep,
+			  const char *s);
 
 /* A set of 64-bit IDs (visited directories), hashed */
 struct refs_idset {

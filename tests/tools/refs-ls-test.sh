@@ -66,6 +66,46 @@ e=$?
 [[ $e == 1 ]] || fail "damaged record: exit $e"
 grep -qxF B.TXT <<<"$out" || fail "damaged record: listing stopped"
 
+# review item "text listings: separators can be spoofed": names holding '>'
+# and '/' (no Windows volume has them) print escaped per component in text
+# output; --json stays exact
+"$B/rb-write" 2 ns-spoof "$tmp/v.img" || fail "rb-write ns-spoof"
+out=$("$B/refs-ls" "$tmp/v.img")
+grep -qxF 'x -\x3e \x2fetc\x2fpasswd' <<<"$out" || fail "spoof: root name not escaped"
+grep -qxF 'd\x3e\x2fe' <<<"$out" || fail "spoof: folder name not escaped"
+out=$("$B/refs-ls" -R "$tmp/v.img")
+grep -qxF 'd\x3e\x2fe/a.txt' <<<"$out" || fail "spoof: -R path '$out'"
+[[ $(grep -c '^d/e\|>' <<<"$out") == 0 ]] || fail "spoof: raw separator in -R"
+out=$("$B/refs-ls" -l -R "$tmp/v.img")
+grep -q ' x -\\x3e \\x2fetc\\x2fpasswd$' <<<"$out" || fail "spoof: -l name"
+grep -q ' d\\x3e\\x2fe/a.txt$' <<<"$out" || fail "spoof: -l -R path"
+grep -q '>' <<<"$out" && fail "spoof: -l holds a raw '>'"
+"$B/refs-ls" -R --json "$tmp/v.img" >"$tmp/j" &&
+	python3 -I -c 'import json,sys; n=[e["path"] for e in json.load(open(sys.argv[1]))]; sys.exit("x -> /etc/passwd" not in n or "d>/e/a.txt" not in n)' \
+		"$tmp/j" || fail "spoof: --json is not exact"
+
+# a file moved on 3.4 (F-REC-023, review finding 21): its ID is the
+# original one (2 in Many, 0x702), its neighbour a.txt with the same +0x58
+# keeps its own; the plain volume's listing is the same apart from it
+for l in 0 3; do
+	"$B/rb-write" "$l" ns-moved "$tmp/m.img" || { fail "rb-write ns-moved $l"; continue; }
+	"$B/rb-write" "$l" ns "$tmp/v.img" || { fail "rb-write ns $l"; continue; }
+	out=$("$B/refs-ls" -l "$tmp/m.img" /Docs)
+	grep -q ' id=00000000000007020000000000000002 moved.bin$' <<<"$out" ||
+		fail "moved $l: id of moved.bin '$out'"
+	grep -q ' id=00000000000007010000000000000002 a.txt$' <<<"$out" ||
+		fail "moved $l: id of a.txt '$out'"
+	diff <("$B/refs-ls" -l -R "$tmp/m.img" | grep -v ' Docs/moved\.bin$') \
+		<("$B/refs-ls" -l -R "$tmp/v.img") >/dev/null ||
+		fail "moved $l: other entries differ"
+	"$B/refs-ls" -R --json "$tmp/m.img" >"$tmp/j" &&
+		python3 -I -c '
+import json, sys
+d = {e["path"]: (e["dir_id"], e["file_number"]) for e in json.load(open(sys.argv[1]))}
+sys.exit(d.get("Docs/moved.bin") != (0x702, 2) or d.get("Docs/a.txt") != (0x701, 2))
+' "$tmp/j" || fail "moved $l: --json ids"
+done
+
 # not ReFS, usage
 head -c 1048576 /dev/zero >"$tmp/z.img"
 "$B/refs-ls" "$tmp/z.img" >/dev/null 2>&1

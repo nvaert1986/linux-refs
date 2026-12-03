@@ -324,6 +324,8 @@
 #define REFS_SI_ALLOC_OFF		0x38	/* F-REC-018, u64 */
 #define REFS_SI_REPARSE_OFF		0x54	/* F-REC-021, u32 */
 #define REFS_SI_FILENO_OFF		0x58	/* F-REC-022, u64 */
+#define REFS_SI_ORIG_FILENO_OFF		0x60	/* F-REC-023, u64 */
+#define REFS_SI_ORIG_DIR_OFF		0x68	/* F-REC-023, u64 */
 #define REFS_SI_LINKS_OFF		0x70	/* F-REC-024, u32 */
 
 /*

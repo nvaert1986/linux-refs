@@ -207,6 +207,23 @@ for mode in bad-objtree pair-differ bad-objtab bad-supb ok ns-badrec; do
 	fi
 done
 
+# a file moved on 3.4 (F-REC-023, review finding 21): moved.bin holds
+# a.txt's +0x58 in Docs, but is a file of its own (node, inode, size, time)
+for l in 0 3; do
+	"$B/rb-write" "$l" ns-moved "$tmp/m.img" || { fail "rb-write ns-moved $l"; continue; }
+	mnt "m$l" "$tmp/m.img" || { fail "moved $l: mount"; continue; }
+	m="$tmp/m$l"
+	# stat moved.bin first: a shared node would hand a.txt its record
+	got=$(stat -c '%i %s' "$m/Docs/moved.bin" "$m/Docs/a.txt" "$m/Readme.txt")
+	[[ $(cut -d' ' -f1 <<<"$got" | sort -u | wc -l) == 3 ]] ||
+		fail "moved $l: inode numbers shared: $got"
+	[[ $(cut -d' ' -f2 <<<"$got" | tr '\n' ' ') == "500 200 200 " ]] ||
+		fail "moved $l: sizes $got"
+	[[ $(stat -c %.9Y "$m/Docs/moved.bin" | tr -d .) == "$(ft_ns 5 0)" ]] ||
+		fail "moved $l: time of moved.bin"
+	umnt "m$l"
+done
+
 if ((fails)); then
 	echo "refs-fuse-test: $fails failed"
 	exit 1

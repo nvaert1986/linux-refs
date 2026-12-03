@@ -6,9 +6,10 @@
  * Usage: rb-write LAYOUT MODE FILE [PREFIX]
  *   LAYOUT  0 to 5: 3.4, 3.7, 3.14 with 4 KiB, then the same with 64 KiB
  *   MODE    ok | bad-objtree | pair-differ | bad-objtab | bad-supb | ns |
- *           ns-badrec | cz-lz4 | cz-zstd
+ *           ns-badrec | ns-spoof | ns-moved | cz-lz4 | cz-zstd
  *           (ns: a namespace volume with the upcase table and the
- *           directories of the builder; 4 KiB layouts get 256 clusters)
+ *           directories of the builder; 4 KiB layouts get 256 clusters;
+ *           ns-moved: with a file moved into Docs, RB_NS_MOVED)
  *   PREFIX  bytes of zeros before the volume (to test --offset)
  */
 #include <fcntl.h>
@@ -133,7 +134,8 @@ int main(int argc, char **argv)
 			z.format = REFS_CZ_FORMAT_ZSTD;
 		o.cz = &z;
 	}
-	if (!strcmp(mode, "ns") || !strcmp(mode, "ns-badrec")) {
+	if (!strcmp(mode, "ns") || !strcmp(mode, "ns-badrec") ||
+	    !strcmp(mode, "ns-spoof") || !strcmp(mode, "ns-moved")) {
 		nsbp = *bp;
 		if (nsbp.cluster_size == 4096)
 			nsbp.clusters = RB_BIG_CLUSTERS;
@@ -143,6 +145,10 @@ int main(int argc, char **argv)
 		o.ns_dirs = true;
 		if (!strcmp(mode, "ns-badrec"))
 			o.ns_fault = RB_NS_BAD_REC;
+		if (!strcmp(mode, "ns-spoof"))
+			o.ns_fault = RB_NS_SPOOF;
+		if (!strcmp(mode, "ns-moved"))
+			o.ns_fault = RB_NS_MOVED;
 	}
 	/* recN: a seed record value of kind N for fuzz_data (spec 005 T016) */
 	if (!strncmp(mode, "rec", 3) && mode[3] >= '0' &&
@@ -226,7 +232,8 @@ int main(int argc, char **argv)
 	else if (!strcmp(mode, "vbr-newer"))
 		older_backup(vol, false, 1);
 	else if (strcmp(mode, "ok") && strcmp(mode, "pair-differ") &&
-		 strcmp(mode, "ns") && strcmp(mode, "ns-badrec") && !o.cz)
+		 strcmp(mode, "ns") && strcmp(mode, "ns-badrec") &&
+		 strcmp(mode, "ns-spoof") && strcmp(mode, "ns-moved") && !o.cz)
 		goto usage;
 
 	fd = open(argv[3], O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -241,7 +248,8 @@ int main(int argc, char **argv)
 	return 0;
 usage:
 	fprintf(stderr, "usage: rb-write LAYOUT MODE FILE [PREFIX]\n"
-		"MODE: ok, bad-objtree, pair-differ, bad-objtab, bad-supb, ns, ns-badrec,\n"
+		"MODE: ok, bad-objtree, pair-differ, bad-objtab, bad-supb, ns, ns-badrec, ns-spoof,\n"
+		"      ns-moved (a file moved into Docs on 3.4),\n"
 		"      cz-lz4, cz-zstd (container 4 compressed into container 5),\n"
 		"      vbr-upgraded, vbr-older (backup VBR of an older version,\n"
 		"      with or without flag 0x80), vbr-newer (of a newer one),\n"

@@ -45,7 +45,8 @@
 #define RR_SCAN_CHUNK		0x100000U
 #define RR_READ_CHUNK		0x100000U
 #define RR_MAX_DEPTH		256
-#define RR_NAME_MAX		(3 * REFS_NS_NAME_MAX + 8)
+/* the display form of a name of 255 units needs up to 6 bytes per unit */
+#define RR_NAME_MAX		(6 * REFS_NS_NAME_MAX + 8)
 
 /* ---- a small hash table of (u64, u64) keys ---- */
 
@@ -196,12 +197,24 @@ struct refs_rr {
 	struct refs_rr_stats st;
 };
 
-static char *name_utf8(const u8 *name, u16 units)
+/**
+ * refs_rr_name_utf8() - the display form of a stored name
+ * @name: the name, UTF-16LE
+ * @units: its length in code units
+ *
+ * The result is sized by the conversion itself, so a name is never cut
+ * (an unpaired surrogate unit becomes the six bytes \uXXXX).
+ *
+ * Return: the name in a new buffer, or NULL when out of memory.
+ */
+char *refs_rr_name_utf8(const u8 *name, u16 units)
 {
-	char buf[RR_NAME_MAX];
+	size_t len = refs_utf16_to_display(name, units, NULL, 0);
+	char *out = malloc(len + 1);
 
-	refs_utf16_to_display(name, units, buf, sizeof(buf));
-	return strdup(buf);
+	if (out)
+		refs_utf16_to_display(name, units, out, len + 1);
+	return out;
 }
 
 static int dir_note(struct refs_rr *rr, u64 id, u64 parent, u64 clock,
@@ -215,7 +228,7 @@ static int dir_note(struct refs_rr *rr, u64 id, u64 parent, u64 clock,
 		d = &rr->dirs[i - 1];
 		if (d->clock >= clock)
 			return 0;		/* a newer (or the live) name */
-		n = name_utf8(name, units);
+		n = refs_rr_name_utf8(name, units);
 		if (!n)
 			return -ENOMEM;
 		free(d->name);
@@ -232,7 +245,7 @@ static int dir_note(struct refs_rr *rr, u64 id, u64 parent, u64 clock,
 	d->id = id;
 	d->parent = parent;
 	d->clock = clock;
-	d->name = name_utf8(name, units);
+	d->name = refs_rr_name_utf8(name, units);
 	if (!d->name)
 		return -ENOMEM;
 	rr->ndirs++;
@@ -340,6 +353,7 @@ static int live_entry(void *ctx, const struct refs_entry *e)
 {
 	struct live_ctx *lc = ctx;
 	struct refs_rr *rr = lc->rr;
+	struct refs_file_id id;
 	struct refs_record r;
 	u64 *n;
 	int ret;
@@ -372,9 +386,13 @@ static int live_entry(void *ctx, const struct refs_entry *e)
 	}
 	rr->st.live_files++;
 	/* IDs are reused after a delete: the creation time tells the files
-	 * apart (a file keeps it in every copy of its row)
+	 * apart (a file keeps it in every copy of its row). The ID is the one
+	 * Windows reports (refs_entry_id()): a file moved on 3.4 keeps its
+	 * original ID, so its copy from before the move, in its first
+	 * directory, still counts as this live file (F-REC-023).
 	 */
-	ret = rr_map_put3(&rr->live_files, e->dir_id, e->file_number,
+	refs_entry_id(e, &id);
+	ret = rr_map_put3(&rr->live_files, id.dir, id.number,
 			  e->rec_err ? 0 : e->rec.t.creation, 1);
 	if (ret)
 		return ret;
@@ -412,10 +430,12 @@ static int walk_live(struct refs_rr *rr, u64 dir, u32 depth)
 
 /* ---- 2. and 3. the scan ---- */
 
+/* Copies of one file are those with its ID (refs_entry_id()) and ctime */
 static int candidate(struct refs_rr *rr, const struct refs_entry *e,
-		     const struct refs_row *row, u64 clock, u64 lcn, u64 vlcn)
+		     const struct refs_file_id *id, const struct refs_row *row,
+		     u64 clock, u64 lcn, u64 vlcn)
 {
-	u32 i = rr_map_get3(&rr->cand_map, e->dir_id, e->file_number,
+	u32 i = rr_map_get3(&rr->cand_map, id->dir, id->number,
 			    e->rec.t.creation);
 	struct refs_rr_file *f;
 	u8 *val;
@@ -424,7 +444,7 @@ static int candidate(struct refs_rr *rr, const struct refs_entry *e,
 	if (i && rr->files[i - 1].clock >= clock)
 		return 0;		/* a newer copy is known */
 	val = malloc(row->val_len ? row->val_len : 1);
-	name = name_utf8(e->name, e->name_len);
+	name = refs_rr_name_utf8(e->name, e->name_len);
 	if (!val || !name) {
 		free(val);
 		free(name);
@@ -441,7 +461,7 @@ static int candidate(struct refs_rr *rr, const struct refs_entry *e,
 		rr->files = f;
 		i = ++rr->nfiles;
 		memset(&rr->files[i - 1], 0, sizeof(*f));
-		if (rr_map_put3(&rr->cand_map, e->dir_id, e->file_number,
+		if (rr_map_put3(&rr->cand_map, id->dir, id->number,
 				e->rec.t.creation, i)) {
 			free(val);	/* review, below the bar */
 			free(name);
@@ -453,6 +473,8 @@ static int candidate(struct refs_rr *rr, const struct refs_entry *e,
 	free(f->name);
 	f->dir_id = e->dir_id;
 	f->file_number = e->file_number;
+	f->id_dir = id->dir;
+	f->id_number = id->number;
 	f->clock = clock;
 	f->lcn = lcn;
 	f->page_vlcn = vlcn;
@@ -466,6 +488,7 @@ static int candidate(struct refs_rr *rr, const struct refs_entry *e,
 static int dir_page(struct refs_rr *rr, struct refs_page *pg, u64 clock,
 		    u64 lcn, u64 vlcn)
 {
+	struct refs_file_id id;
 	struct refs_row row;
 	struct refs_entry e;
 	u32 i;
@@ -479,13 +502,14 @@ static int dir_page(struct refs_rr *rr, struct refs_page *pg, u64 clock,
 		memset(&e, 0, sizeof(e));
 		if (refs_ns_row_entry(&row, pg->table_id, &e))
 			continue;
+		refs_entry_id(&e, &id);
 		if (e.is_dir) {
 			ret = dir_note(rr, e.dir_id, pg->table_id, clock,
 				       e.name, e.name_len);
 		} else if (e.subtype == 1 && !e.rec_err &&
-			   !rr_map_get3(&rr->live_files, e.dir_id,
-					e.file_number, e.rec.t.creation)) {
-			ret = candidate(rr, &e, &row, clock, lcn, vlcn);
+			   !rr_map_get3(&rr->live_files, id.dir, id.number,
+					e.rec.t.creation)) {
+			ret = candidate(rr, &e, &id, &row, clock, lcn, vlcn);
 		} else {
 			ret = 0;
 		}
@@ -831,6 +855,7 @@ static void safe_component(const char *in, char *out, size_t size)
 int refs_rr_path(const struct refs_rr *rr, const struct refs_rr_file *f,
 		 char *out, size_t size)
 {
+	/* names have at most 255 units (F-NS-038): RR_NAME_MAX holds any */
 	char comp[RR_NAME_MAX], *tmp;
 	u64 dir = f->dir_id;
 	u32 depth = 0, i;

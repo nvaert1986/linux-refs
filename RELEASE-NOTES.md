@@ -1,3 +1,59 @@
+# linux-refs 1.5.2 release notes
+
+Release date: 2026-12-04. Release gate: passed on 54963c2 in the night of
+2026-12-03 (checks, the Storage Spaces part and fuzzing segments 1 to 4 at
+the 1.1 budget: 15 minutes per harness, 20,000 volumes per kernel
+campaign); the later commits change only these notes and the packaging
+versions. tests/lab/compare-release.sh --data: 960 outputs on 240 lab
+volumes identical to 1.5.1.
+A fix release of the 1.5 long-term series: no new features and no change
+to the reading of volumes Windows writes apart from the fixes below (tool
+output on every lab volume compared with 1.5.1).
+
+Fixed:
+- **Directories that split at a key-type boundary could not be opened**
+  (ReFS 3.x; reported with a fix in public pull request #1, thank you).
+  When a large directory's table splits between its last name row and the
+  rows that follow it, Windows writes a separator key of a type no row has
+  (0x31). 1.5.1 refused that key, so the directory showed as `d?????????`
+  and every lookup in it failed with EOPNOTSUPP. Keys of different types
+  now order by their type first (F-NS-025); two keys of one unknown type
+  are still refused, and listing still refuses rows of an unknown type.
+- **Wrong data for files moved on ReFS 3.4 volumes that Windows Server
+  2025 upgraded** (rest of review finding 21). There a file moved to
+  another directory keeps its original number in its record, and another
+  file of its new directory can hold that number. refs-fuse and the kernel
+  driver took both names for one file: the second showed the first one's
+  inode, size and data (seen with Windows' own test volumes). A file moved
+  on 3.4 is now identified by the original file ID its record holds, as
+  Windows reports it (F-REC-023, F-NS-042), in a key space of its own, so
+  it never shares a node or inode with another file. Its inode number in
+  the kernel now comes from the per-mount table. refs-ls prints that file
+  ID (`id=` and `--json` "dir_id"/"file_number"; also for files moved on
+  Server 2019's 3.4, which had no wrong data). refs-recover matches older
+  copies of a moved file by it, so a live file's copies from before its
+  move are no longer listed as deleted (seen on Windows' upgraded 3.4
+  test volumes), and prints it as the `--json` "file_id" and in the
+  `lost+found/file-DIR-NUMBER` name of a deleted moved file. Volumes
+  without moved files: no change to inode numbers or any output.
+
+Robustness (from the 1.5.1 code reviews' remaining low findings):
+- ReFS 1.x: a key-index entry whose offset wraps around is refused as
+  corrupt instead of read from the wrong place inside the page.
+- Kernel: the inode-number table is charged to the memory cgroup of the
+  task that mounts or reads the volume.
+- A table walk without a key comparison that fails part way no longer
+  restarts on the table's second copy and repeats rows (no reader uses
+  such a walk today).
+- refs-recover: long names of surrogate pairs are no longer cut.
+- Disk images: a stored parent name that is a symbolic link to a file
+  outside the image's folder now gets the same answer as a missing
+  parent, so the message no longer tells whether that file exists.
+- Text output of refs-ls, refs-log, refs-usn and refs-recover escapes `>`
+  and `/` inside a stored name (`\x3e`, `\x2f`), so a name cannot imitate
+  a link arrow or a path level. Windows names never contain them, so
+  output for real volumes is unchanged; `--json` output is unchanged.
+
 # linux-refs 1.5.1 release notes
 
 Release date: 2026-11-28. Release gate: passed in the night of

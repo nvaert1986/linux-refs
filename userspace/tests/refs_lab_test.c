@@ -437,6 +437,7 @@ static void lab_ns_lookups(struct kunit *test)
 		while (fscanf(f, "%d %d %llu %llu %u %16399s", &var, &isdir, &fno,
 			      &did, &lc, hex) == 6) {
 			size_t len = strlen(hex) / 2, k;
+			struct refs_file_id id;
 			struct refs_entry e;
 			int ret;
 
@@ -446,9 +447,11 @@ static void lab_ns_lookups(struct kunit *test)
 			len = k;
 			ret = refs_ns_resolve(ns, path, len / 2, &e, NULL);
 			n++;
+			/* the file ID Windows reports (F-REC-023, F-NS-020) */
+			refs_entry_id(&e, &id);
 			if (ret || e.rec_err || e.is_dir != isdir ||
-			    e.dir_id != did ||
-			    (!isdir && (e.file_number != fno ||
+			    id.dir != did ||
+			    (!isdir && (id.number != fno ||
 					e.rec.link_count != lc))) {
 				if (bad++ < 3)
 					printf("        # %s: path %s: %d/%d\n",
@@ -472,7 +475,8 @@ struct lab_ent {
 	u16 len;
 	u16 subtype;
 	bool is_dir;
-	u64 fno, dir;
+	u64 fno, dir;		/* where the record is (refs_ns_record()) */
+	struct refs_file_id id;	/* refs_entry_id() */
 };
 
 struct lab_dir {
@@ -503,6 +507,7 @@ static int lab_collect(void *ctx, const struct refs_entry *e)
 	x->is_dir = e->is_dir;
 	x->fno = e->file_number;
 	x->dir = e->dir_id;
+	refs_entry_id(e, &x->id);
 	return 0;
 }
 
@@ -543,10 +548,21 @@ static int lab_expect(const struct lab_dir *d, const u16 *map, bool cs,
 	return hit;
 }
 
+static bool same_id(const struct refs_file_id *a, const struct refs_file_id *b)
+{
+	return a->dir == b->dir && a->number == b->number &&
+	       a->moved == b->moved;
+}
+
+/* The same entry: kind, place of the record and identity */
 static bool lab_same(const struct refs_entry *e, const struct lab_ent *x)
 {
+	struct refs_file_id id;
+
+	refs_entry_id(e, &id);
 	return e->subtype == x->subtype && e->is_dir == x->is_dir &&
-	       e->file_number == x->fno && e->dir_id == x->dir;
+	       e->file_number == x->fno && e->dir_id == x->dir &&
+	       same_id(&id, &x->id);
 }
 
 /* Counters of one image's search cross-check */
@@ -596,9 +612,7 @@ static void lab_check_name(struct lab_xc *xc, const struct lab_dir *d,
 		return;
 	xc->scans++;
 	cret = refs_ns_lookup_scan(xc->ns, xc->dir, nm, x->len, &ce, NULL);
-	if (cret != sret || (!sret && (ce.file_number != se.file_number ||
-				       ce.dir_id != se.dir_id ||
-				       ce.subtype != se.subtype))) {
+	if (cret != sret || (!sret && !lab_same(&ce, &d->e[want]))) {
 		if (xc->bad++ < 3)
 			printf("        # %s: dir 0x%llx name %zu/%d: scan %d, search %d\n",
 			       xc->dataset, (unsigned long long)xc->dir, j, k,

@@ -40,9 +40,11 @@ struct refs_ns {
  * @name: UTF-16LE name as stored
  * @name_len: length in code units
  * @subtype: 1 (the value is the file record) or 2 (a reference)
- * @file_number: low half of the file ID; 0 for directories
- * @dir_id: high half of the file ID: the directory holding the record, or
- *	the directory's own object ID
+ * @file_number: the record's file number (F-REC-022) or, for a reference,
+ *	its file number (F-NS-010); 0 for directories. With @dir_id it
+ *	locates the record; the file's identity is refs_entry_id().
+ * @dir_id: the directory holding the record, or the directory's own
+ *	object ID
  * @is_dir: a subdirectory
  * @ref_reparse_tag: reparse tag of a reference (F-NS-016), 0 otherwise
  * @rec: the record, when resolved
@@ -58,6 +60,21 @@ struct refs_entry {
 	u32 ref_reparse_tag;
 	struct refs_record rec;
 	int rec_err;
+};
+
+/**
+ * struct refs_file_id - what identifies a file or directory: the file ID
+ *	Windows reports (F-NS-020, F-REC-023), see refs_entry_id()
+ * @dir: high half: the directory ID
+ * @number: low half: the file number; 0 for a directory
+ * @moved: a file moved to another directory on 3.4: @dir and @number are
+ *	its original file ID (F-REC-023). Moved files form a key space of
+ *	their own, so they never share an identity with an unmoved file.
+ */
+struct refs_file_id {
+	u64 dir;
+	u64 number;
+	bool moved;
 };
 
 typedef int (*refs_entry_fn)(void *ctx, const struct refs_entry *e);
@@ -83,6 +100,7 @@ int refs_ns_row_entry(const struct refs_row *row, u64 dir_id,
 		      struct refs_entry *e);
 int refs_ns_row_entry_ex(const struct refs_row *row, u64 dir_id, bool v1x,
 			 struct refs_entry *e);
+void refs_entry_id(const struct refs_entry *e, struct refs_file_id *id);
 int refs_ns_stat_dir(struct refs_ns *ns, u64 dir_id, struct refs_record *r);
 int refs_ns_list(struct refs_ns *ns, u64 dir_id, unsigned int flags,
 		 refs_entry_fn fn, void *ctx);

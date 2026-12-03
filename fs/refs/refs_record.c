@@ -132,8 +132,12 @@ int refs_record_parse_ex(const u8 *val, u32 len, enum refs_rec_kind kind,
 		return -REFS_EFSCORRUPTED;
 	r->reparse_tag = refs_le32(si + REFS_SI_REPARSE_OFF);
 	r->link_count = refs_le32(si + REFS_SI_LINKS_OFF);
-	if (!r->is_dir)
+	if (!r->is_dir) {
 		r->file_number = refs_le64(si + REFS_SI_FILENO_OFF);
+		/* 0 except in files moved on 3.4 (F-REC-023, F-NS-042) */
+		r->orig_number = refs_le64(si + REFS_SI_ORIG_FILENO_OFF);
+		r->orig_dir = refs_le64(si + REFS_SI_ORIG_DIR_OFF);
+	}
 attributes:
 	/*
 	 * Only the bits Windows reports (F-NS-039): internal ones such as

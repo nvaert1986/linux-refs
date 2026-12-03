@@ -21,8 +21,13 @@ enum refs_rr_status {
 
 /**
  * struct refs_rr_file - one deleted file found in an outdated page
- * @dir_id: the directory that held it (high half of the file ID)
- * @file_number: low half of the file ID
+ * @dir_id: the directory that held it; its record's child pages carry it
+ *	as table ID (F-REC-008)
+ * @file_number: its record's file number (+0x58, F-REC-022)
+ * @id_dir: high half of its file ID as Windows reports it
+ *	(refs_entry_id(); for a file moved on 3.4 its original directory,
+ *	F-REC-023), else @dir_id
+ * @id_number: low half of that file ID, else @file_number
  * @clock: the page clock (+0x10) of the newest copy it was found in
  * @lcn: where that page copy was found
  * @name: its name, UTF-8
@@ -37,6 +42,8 @@ enum refs_rr_status {
 struct refs_rr_file {
 	u64 dir_id;
 	u64 file_number;
+	u64 id_dir;
+	u64 id_number;
 	u64 clock;
 	u64 lcn;
 	char *name;
@@ -116,5 +123,6 @@ int refs_rr_path(const struct refs_rr *rr, const struct refs_rr_file *f,
 int refs_rr_read(struct refs_rr *rr, const struct refs_rr_file *f,
 		 refs_rr_write_fn fn, void *ctx, struct refs_rr_result *res);
 const char *refs_rr_status_name(enum refs_rr_status s);
+char *refs_rr_name_utf8(const u8 *name, u16 units);
 
 #endif /* REFS_RECOVER_H */
