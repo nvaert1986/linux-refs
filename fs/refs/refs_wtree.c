@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_wtree.c - the B+ tree writer's tree handle and its root counters
+ * (spec 032 T014).
+ *
+ * Shared core: compiled unchanged into the kernel module and the userspace
+ * library.
+ *
+ * Writer choices, not format facts:
+ *  - the counters are exact: the 3.4 stream tables and global root 11
+ *    (table 0x0F) that Windows leaves one above the leaf rows
+ *    (F-BTREE-024) are counted again when the handle is opened, so the
+ *    first root the writer makes holds the true counts; other tables are
+ *    trusted (exact on every image, F-BTREE-023, F-BTREE-024);
+ *  - refs_wtree_recount() counts with the reader's page functions, never
+ *    with the counters it checks, and bounds the walk by the depth limit of
+ *    the reader and by the number of pages the volume holds.
+ */
+#include "refs_util.h"
+#include "refs_wtree.h"
+
+/* Stream tables and table 0x0F can hold a count above their rows */
+#define REFS_WTREE_SCHEMA_STREAM1	0x1A0
+#define REFS_WTREE_SCHEMA_STREAM2	0x200
+#define REFS_WTREE_TID_GLOBAL11		0x0F
+
+/**
+ * refs_wtree_open() - open a tree for the writer
+ * @wt: the handle; overwritten
+ * @t: the reader's view of the tree; it must outlive the handle
+ * @pol: the version's policy
+ *
+ * Reads the root and takes its two counters as the starting point of the
+ * deltas, except for the tables whose counters Windows leaves one too high
+ * (stream tables, global root 11; F-BTREE-024): those are counted again by
+ * walking the tree, so that the writer writes exact counts (FR-005).
+ *
+ * Return: 0, or the reader's error for the root page.
+ */
+int refs_wtree_open(struct refs_wtree *wt, const struct refs_tree *t,
+		    const struct refs_wpolicy *pol)
+{
+	struct refs_page *pg = NULL;
+	int ret;
+
+	if (!wt || !t || !pol || !t->pc)
+		return -EINVAL;
+	memset(wt, 0, sizeof(*wt));
+	ret = refs_tree_root(t, &pg);
+	if (ret)
+		return ret;
+	wt->t = t;
+	wt->pol = pol;
+	wt->schema = pg->schema;
+	if (!t->emb)
+		wt->root = *t->root;
+	wt->pages_below = pg->pages_below;
+	wt->tree_rows = pg->tree_rows;
+	if (pg->schema == REFS_WTREE_SCHEMA_STREAM1 ||
+	    pg->schema == REFS_WTREE_SCHEMA_STREAM2 ||
+	    t->table_id == REFS_WTREE_TID_GLOBAL11)
+		ret = refs_wtree_recount(t, &wt->pages_below, &wt->tree_rows);
+	refs_page_put(pg);
+	return ret;
+}
+
+static int bump(u64 *v, s64 delta)
+{
+	if (delta < 0) {
+		if (-(u64)delta > *v)
+			return -EINVAL;
+		*v -= -(u64)delta;
+	} else {
+		if (*v + (u64)delta < *v)
+			return -EINVAL;
+		*v += (u64)delta;
+	}
+	return 0;
+}
+
+/**
+ * refs_wtree_pages() - change the count of pages below the root
+ * @wt: the tree
+ * @delta: +1 or +2 for a split, -1 for a freed page, and so on
+ *
+ * Return: 0, or -EINVAL when the count would go below zero (nothing
+ * changes).
+ */
+int refs_wtree_pages(struct refs_wtree *wt, s64 delta)
+{
+	return bump(&wt->pages_below, delta);
+}
+
+/**
+ * refs_wtree_rows() - change the count of leaf rows
+ * @wt: the tree
+ * @delta: +1 for an insert, -1 for a delete
+ *
+ * Return: 0, or -EINVAL when the count would go below zero (nothing
+ * changes).
+ */
+int refs_wtree_rows(struct refs_wtree *wt, s64 delta)
+{
+	return bump(&wt->tree_rows, delta);
+}
+
+/* Counts the pages and leaf rows under @pg, which is at level @pg->level */
+static int count_below(const struct refs_tree *t, const struct refs_page *pg,
+		       u32 depth, u64 max_pages, u64 *pages, u64 *rows)
+{
+	u32 i, cpp = t->pc->v->clusters_per_page;
+	int ret = 0;
+
+	if (!pg->level) {
+		*rows += pg->nrows;
+		return 0;
+	}
+	if (depth >= REFS_MAX_DEPTH)
+		return -REFS_EFSCORRUPTED;
+	for (i = 0; i < pg->nrows && !ret; i++) {
+		struct refs_pageref ref;
+		struct refs_page *child;
+		struct refs_row row;
+
+		refs_page_row(pg, i, &row);
+		ret = refs_pageref_parse(row.val, row.val_len, REFS_REF_ROW_SIZE,
+					 cpp, &ref);
+		if (ret)
+			return ret;
+		if (++*pages > max_pages)
+			return -REFS_EFSCORRUPTED;
+		ret = refs_page_read(t->pc, t->cmap, &ref, t->table_id,
+				     refs_tree_page_flags(t), &child);
+		if (ret)
+			return ret;
+		if (child->level != pg->level - 1)
+			ret = -REFS_EFSCORRUPTED;
+		else
+			ret = count_below(t, child, depth + 1, max_pages, pages,
+					  rows);
+		refs_page_put(child);
+	}
+	return ret;
+}
+
+/**
+ * refs_wtree_recount() - count a tree's pages and leaf rows again
+ * @t: the tree, with the root to count from
+ * @pages_below: set to the pages below the root: the pages of the tree
+ *	less one, or for an embedded root all of its pages
+ * @tree_rows: set to the leaf rows of the whole tree
+ *
+ * Walks every page with the reader's page functions and does not look at
+ * the counters of the index root, so it also counts a tree whose counters
+ * are wrong.
+ *
+ * Return: 0, or the reader's error (-REFS_EFSCORRUPTED for a tree that
+ * is deeper than the limit or holds more pages than the volume).
+ */
+int refs_wtree_recount(const struct refs_tree *t, u64 *pages_below,
+		       u64 *tree_rows)
+{
+	struct refs_page *root = NULL;
+	u64 pages = 0, rows = 0;
+	int ret;
+
+	ret = refs_tree_root(t, &root);
+	if (ret)
+		return ret;
+	ret = count_below(t, root, 0,
+			  t->pc->v->clusters / t->pc->v->clusters_per_page,
+			  &pages, &rows);
+	refs_page_put(root);
+	if (ret)
+		return ret;
+	*pages_below = pages;
+	*tree_rows = rows;
+	return 0;
+}
+
+/**
+ * refs_wtree_check() - the handle's counters against the tree
+ * @wt: the tree, after an edit
+ *
+ * The counters kept by deltas, and the ones in the current root page (when
+ * it is written), must both equal a recount (FR-005): exact, not an upper
+ * bound.
+ *
+ * Return: 0, -REFS_EFSCORRUPTED when a counter is off, or the error of
+ * the recount.
+ */
+int refs_wtree_check(const struct refs_wtree *wt)
+{
+	struct refs_tree t = *wt->t;
+	struct refs_page *root = NULL;
+	u64 pages, rows;
+	int ret;
+
+	if (!t.emb)
+		t.root = &wt->root;
+	ret = refs_wtree_recount(&t, &pages, &rows);
+	if (ret)
+		return ret;
+	if (pages != wt->pages_below || rows != wt->tree_rows)
+		return -REFS_EFSCORRUPTED;
+	ret = refs_tree_root(&t, &root);
+	if (ret)
+		return ret;
+	if (root->pages_below != pages || root->tree_rows != rows)
+		ret = -REFS_EFSCORRUPTED;
+	refs_page_put(root);
+	return ret;
+}

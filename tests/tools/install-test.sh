@@ -23,7 +23,9 @@ pkg-config --atleast-version=3.10 fuse3 2>/dev/null && tools="$tools refs-fuse"
 want=$( { for t in $tools; do
 		echo "opt/refs/bin/$t"
 		echo "opt/refs/share/man/man1/$t.1"
-	done; } | sort)
+	done
+		echo "opt/refs/sbin/mkfs.refs"
+		echo "opt/refs/share/man/man8/mkfs.refs.8"; } | sort)
 
 make -s install PREFIX=/opt/refs DESTDIR="$tmp" >"$tmp.log" 2>&1 ||
 	fail "make install: $(tail -3 "$tmp.log")"
@@ -36,6 +38,18 @@ for t in $tools; do
 	MANWIDTH=80 man -l "$tmp/opt/refs/share/man/man1/$t.1" 2>/dev/null |
 		grep -q "^NAME" || fail "$t.1 does not render"
 done
+# mkfs.refs (spec 040): sbin and man8
+"$tmp/opt/refs/sbin/mkfs.refs" --version | grep -q "^mkfs.refs (linux-refs) " ||
+	fail "mkfs.refs does not run"
+[[ $(stat -c %a "$tmp/opt/refs/sbin/mkfs.refs") == 755 ]] || fail "mkfs.refs mode"
+MANWIDTH=80 man -l "$tmp/opt/refs/share/man/man8/mkfs.refs.8" 2>/dev/null |
+	grep -q "^NAME" || fail "mkfs.refs.8 does not render"
+# mkfs -t refs finds it in sbin (spec 040 T071); the wrapper keeps -V for
+# itself, so the long form carries the version
+PATH="$tmp/opt/refs/sbin:$PATH" mkfs -t refs -- -n --fs-version 3.7 \
+	--size 2147483648 "$tmp/mkfs-probe.img" 2>&1 | grep -q "ReFS 3.7" ||
+	fail "mkfs -t refs does not find mkfs.refs"
+[[ ! -e "$tmp/mkfs-probe.img" ]] || fail "mkfs -n created the image"
 # an existing file next to them is left alone
 echo keep >"$tmp/opt/refs/bin/other-tool"
 make -s uninstall PREFIX=/opt/refs DESTDIR="$tmp" >"$tmp.log" 2>&1 ||

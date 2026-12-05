@@ -175,7 +175,7 @@ static const struct refs_dev_ops cnt_ops = { .read = cnt_read };
 static void volume_not_refs(struct kunit *test)
 {
 	struct counting c = {};
-	struct refs_dev cdev = { &cnt_ops, &c, 0 };
+	struct refs_dev cdev = { &cnt_ops, &c, 0, false };
 	struct refs_volume *vol = NULL;
 	/* 1 MiB each: refs_zalloc() (kvzalloc in the kernel), not kmalloc */
 	u8 *zeros = refs_zalloc(1 << 20);

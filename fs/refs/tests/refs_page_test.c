@@ -327,7 +327,7 @@ static void page_read(struct kunit *test)
 		struct refs_vbr v;
 		struct refs_supb sb;
 		struct refs_ckpt ck;
-		struct refs_pctx pc;
+		struct refs_pctx pc = {};
 		u64 vl[4] = {}, rl[4] = {};
 		u8 *page, refb[REFS_REF_SIZE_SMALL];
 		u32 j, cpp = rb_cpp(bp);
@@ -487,7 +487,7 @@ static void page_cache(struct kunit *test)
 		struct refs_vbr v;
 		struct refs_supb sb;
 		struct refs_ckpt ck;
-		struct refs_pctx pc;
+		struct refs_pctx pc = {};
 		u32 j;
 
 		KUNIT_ASSERT_NOT_NULL(test, c);

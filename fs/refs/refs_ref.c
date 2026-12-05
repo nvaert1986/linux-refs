@@ -2,7 +2,8 @@
 /*
  * refs_ref.c - page references (F-CSUM-001 to F-CSUM-008) and checksum
  * verification: referenced checksums of B+ tree pages (F-CSUM-014) and
- * self checksums of superblock and checkpoint (F-CSUM-013).
+ * self checksums of superblock and checkpoint (F-CSUM-013), and the writers
+ * of both (spec 030 block B) with the checksum policy of the writer.
  */
 #include "refs_crc.h"
 #include "refs_le.h"
@@ -179,4 +180,230 @@ int refs_self_csum_verify(const u8 *block, size_t len, u32 ref_off,
 	csum_add_zeros(&c, ref_len);
 	csum_add(&c, block + ref_off + ref_len, len - ref_off - ref_len);
 	return refs_csum_ok(csum_end(&c) == ref->digest) ? 0 : -REFS_EFSBADCRC;
+}
+
+/**
+ * refs_wr_page_csum_type() - checksum type of a B+ tree page reference
+ *
+ * B+ tree pages are always CRC-64, at both cluster sizes and on every
+ * version (F-CSUM-012, F-CSUM-014); never a choice of the caller.
+ *
+ * Return: REFS_CSUM_CRC64.
+ */
+u8 refs_wr_page_csum_type(void)
+{
+	return REFS_CSUM_CRC64;
+}
+
+/**
+ * refs_wr_self_csum_type() - checksum type of a superblock or checkpoint
+ * @cluster_size: bytes per cluster of the volume
+ *
+ * The self checksum is CRC-32C at 4 KiB clusters and CRC-64 at 64 KiB
+ * clusters, not by version (F-CSUM-011, F-CSUM-013). Other cluster sizes
+ * have no fact and are refused.
+ *
+ * Return: REFS_CSUM_CRC32C or REFS_CSUM_CRC64, or -EINVAL.
+ */
+int refs_wr_self_csum_type(u32 cluster_size)
+{
+	if (cluster_size == 4096)
+		return REFS_CSUM_CRC32C;
+	if (cluster_size == 65536)
+		return REFS_CSUM_CRC64;
+	return -EINVAL;
+}
+
+/**
+ * refs_wr_csum_check() - is a checksum type one the writer produces
+ * @type: type byte of a reference (F-CSUM-004)
+ *
+ * Only CRC-32C and CRC-64 are written. SHA-256 (type 4, F-CSUM-004) and
+ * the driver-only types are refused (F-WR-072); the code never writes a
+ * checksum it has no verified layout for.
+ *
+ * Return: 0, or -EOPNOTSUPP.
+ */
+int refs_wr_csum_check(u8 type)
+{
+	if (type == REFS_CSUM_CRC32C || type == REFS_CSUM_CRC64)
+		return 0;
+	return -EOPNOTSUPP;
+}
+
+/**
+ * refs_wr_vbr_csum_check() - refuse volumes with another metadata checksum
+ * @v: geometry of the volume
+ *
+ * The metadata checksum type of the volume (VBR +0x2A, F-VBR-012) must be
+ * CRC-64; a SHA-256 volume (type 4) is refused, as is any other value.
+ *
+ * Return: 0, or -EOPNOTSUPP.
+ */
+int refs_wr_vbr_csum_check(const struct refs_vbr *v)
+{
+	if (!v)
+		return -EINVAL;
+	if (v->csum_type != REFS_CSUM_CRC64)
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+/**
+ * refs_wr_ckpt_ref_size() - size of the root references of a checkpoint
+ * @minor: minor version of the volume
+ * @digest_len: digest length of the volume's metadata checksum
+ *
+ * 0x68 on 3.4 and 3.7, 0x30 on 3.14 (F-CSUM-008), the metadata checksum
+ * being CRC-64 (digest 8). Only these three observed sizes are accepted,
+ * not the 3.14 rule for other digest lengths (D, so refused); the size
+ * does not depend on the type of the self checksum. A reader takes the size
+ * from the structure; this is the size a writer produces.
+ *
+ * Return: 0x68 or 0x30, or -EOPNOTSUPP for any other minor version or
+ * digest length.
+ */
+int refs_wr_ckpt_ref_size(u8 minor, u32 digest_len)
+{
+	if (digest_len != 8)
+		return -EOPNOTSUPP;
+	if (minor == 4 || minor == 7)
+		return REFS_REF_SIZE_LARGE;
+	if (minor == 14)
+		return REFS_REF_SIZE_SMALL;
+	return -EOPNOTSUPP;
+}
+
+static u32 pageref_digest_len(u8 type)
+{
+	return type == REFS_CSUM_CRC32C ? 4 : 8;
+}
+
+/**
+ * refs_pageref_build() - make the reference of a page from its bytes
+ * @ref: result
+ * @type: REFS_CSUM_CRC32C or REFS_CSUM_CRC64
+ * @lcns: the clusters that hold the page, in order (F-CSUM-002)
+ * @n: how many, 1 to 4; the other slots of @ref stay zero
+ * @data: the whole page exactly as it will be written
+ * @len: page length
+ *
+ * The checksum covers the whole page as it is on disk (F-CSUM-014); the
+ * inverse of refs_pageref_parse() and refs_pageref_verify().
+ *
+ * Return: 0, -EINVAL for a missing argument, a zero length or a cluster
+ * count outside 1 to 4, or -EOPNOTSUPP for a type other than CRC-32C or
+ * CRC-64.
+ */
+int refs_pageref_build(struct refs_pageref *ref, u8 type, const u64 *lcns,
+		       unsigned int n, const void *data, size_t len)
+{
+	struct refs_csum c;
+	unsigned int i;
+	int ret;
+
+	if (!ref || !lcns || !data || !len || n < 1 || n > REFS_REF_LCNS)
+		return -EINVAL;
+	ret = refs_wr_csum_check(type);
+	if (ret)
+		return ret;
+	memset(ref, 0, sizeof(*ref));
+	for (i = 0; i < n; i++)
+		ref->lcn[i] = lcns[i];
+	csum_start(&c, type);
+	csum_add(&c, data, len);
+	ref->csum_type = type;
+	ref->digest_len = pageref_digest_len(type);
+	ref->digest = csum_end(&c);
+	return 0;
+}
+
+/**
+ * refs_pageref_put() - write a reference in its on-disk form
+ * @p: where the reference goes, @ref_size writable bytes
+ * @ref_size: size of the reference as the containing structure has it
+ *	(0x68 or 0x30 in a checkpoint, 0x30 in a row; F-CSUM-008)
+ * @ref: the reference
+ *
+ * The whole @ref_size bytes are written; the digest area after the digest
+ * is zero padded and the checksum flags are 0 (F-CSUM-003). The inverse of
+ * refs_pageref_parse().
+ *
+ * Return: 0, -EINVAL for a missing argument, a type and digest length that
+ * do not match (F-CSUM-006) or a size too small for the digest, or
+ * -EOPNOTSUPP for a type other than CRC-32C or CRC-64.
+ */
+int refs_pageref_put(u8 *p, u32 ref_size, const struct refs_pageref *ref)
+{
+	unsigned int i;
+	int ret;
+
+	if (!p || !ref)
+		return -EINVAL;
+	ret = refs_wr_csum_check(ref->csum_type);
+	if (ret)
+		return ret;
+	if (ref->digest_len != pageref_digest_len(ref->csum_type) ||
+	    ref_size < (u32)REFS_REF_DIGEST_OFF + ref->digest_len)
+		return -EINVAL;
+	if (ref->digest_len == 4 && (ref->digest >> 32))
+		return -EINVAL;
+	memset(p, 0, ref_size);
+	for (i = 0; i < REFS_REF_LCNS; i++)
+		refs_put_le64(p + REFS_REF_LCN_OFF + 8 * i, ref->lcn[i]);
+	p[REFS_REF_CSUM_TYPE_OFF] = ref->csum_type;
+	p[REFS_REF_DIGEST_POS_OFF] = REFS_REF_DIGEST_POS;
+	refs_put_le32(p + REFS_REF_DIGEST_LEN_OFF, ref->digest_len);
+	if (ref->digest_len == 4)
+		refs_put_le32(p + REFS_REF_DIGEST_OFF, (u32)ref->digest);
+	else
+		refs_put_le64(p + REFS_REF_DIGEST_OFF, ref->digest);
+	return 0;
+}
+
+/**
+ * refs_self_csum_seal() - write the self reference of a block
+ * @block: superblock or checkpoint, one cluster, changed in place
+ * @len: cluster size
+ * @ref_off: offset of the block's own page reference (from the block's own
+ *	field, which the caller has already set)
+ * @ref_len: length of that reference
+ * @lcn: real LCN where the block goes
+ * @type: REFS_CSUM_CRC32C or REFS_CSUM_CRC64, as refs_wr_self_csum_type()
+ *	gives for the cluster size
+ *
+ * Zeroes the reference area, computes the checksum over the whole block
+ * with that area zero and writes the reference with the digest (F-CSUM-013).
+ * It must be the last change to the block. The inverse of
+ * refs_self_csum_verify().
+ *
+ * Return: 0, -EINVAL for a missing block or a reference that is too small
+ * for the digest, -REFS_EFSCORRUPTED for a reference outside the block, or
+ * -EOPNOTSUPP for a type other than CRC-32C or CRC-64.
+ */
+int refs_self_csum_seal(u8 *block, size_t len, u32 ref_off, u32 ref_len,
+			u64 lcn, u8 type)
+{
+	struct refs_pageref ref;
+	struct refs_csum c;
+	int ret;
+
+	if (!block)
+		return -EINVAL;
+	ret = refs_wr_csum_check(type);
+	if (ret)
+		return ret;
+	if (!refs_in_bounds(len, ref_off, ref_len))
+		return -REFS_EFSCORRUPTED;
+	if (ref_len < REFS_REF_DIGEST_OFF + pageref_digest_len(type))
+		return -EINVAL;
+	memset(block + ref_off, 0, ref_len);
+	csum_start(&c, type);
+	csum_add(&c, block, len);
+	memset(&ref, 0, sizeof(ref));
+	ref.lcn[0] = lcn;
+	ref.csum_type = type;
+	ref.digest_len = pageref_digest_len(type);
+	ref.digest = csum_end(&c);
+	return refs_pageref_put(block + ref_off, ref_len, &ref);
 }

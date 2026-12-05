@@ -573,3 +573,44 @@ quality check and 15 minutes of fuzz_img):
   separate agent: 18 findings checked and fixed; every test above passed
   again after the fixes.
 
+## 16. New in 2.0 (in development)
+
+2.0 adds `mkfs.refs` (ReFS 3.4, 3.7 and 3.14), the read-only strict checker
+(`refs-info --check --strict`) and the shared write core they are built on.
+How to run the tests for them:
+
+| What | Command |
+|---|---|
+| Unit tests of the write core, the layout, the content and the tool, the exit codes of `mkfs.refs` | `make test` (builds the test build, runs `tests/mkfs/exit-codes.sh`) |
+| The image matrix: every version at 4 and 64 KiB clusters, 512- and 4096-byte sectors, the sizes of the format grid (and sizes between), each opened by `refs-info` and `refs-ls` and checked with `--check --strict`: zero findings; the same options with `--seed` and `--time` twice give the same bytes | `tests/mkfs/run-matrix.sh [build dir] [sizes in MiB]` |
+| Forced format over ext4, F2FS, swap, GPT and ReFS images leaves no old signature (`blkid -p`, `wipefs`); without `-f` the old signature is refused | `tests/mkfs/overwrite.sh [build dir]` |
+| The strict checker on the lab image sets: clean images give no error and no warning, every must-find image an error of its check | `tests/lab/strict-check.sh BUILD_DIR [CACHE_DIR]` |
+| Integration tests on the lab images | `make itest` (`tests/lab/itest.sh`) |
+| The Windows check of a volume (the version's own Windows mounts it, writes to it and checks it) | `tests/lab/w20/wincheck.sh IMAGE [--step FILE] [--out DIR]` |
+
+The two `tests/mkfs` scripts take the build directory that holds
+`mkfs.refs.test` (default `userspace/build`; `make test` builds it there and
+the other tools in `userspace/build/test`). They use image files in a
+temporary directory only, need no root and no lab, and skip a case whose
+helper tool is missing.
+
+**The test build.** `mkfs.refs.test` is the same tool linked with
+`userspace/tests/refs_mkfs_testvals.c`. Every format-time value now comes
+from the format facts, in the shipped tool as in the test build (Q-100); the
+test build adds only the test options `--seed`, `--time` and
+`--min-containers` (reproducible images, layout corners) and marks its
+volumes with `MKFSTEST` (the label without `-L`, and the end of row 0x520 of
+the volume information). It is built only by `make test` and
+`make -C userspace test`, is never installed and is in no package.
+`wincheck.sh` refuses any image that carries the marker: give Windows only
+volumes of the shipped `mkfs.refs`.
+
+**The Windows runner.** `wincheck.sh` is run by the lab track, not by
+`make test`. It takes a raw partition image, a raw GPT disk or a fixed VHD,
+attaches a copy (never the original) in the lab VM that matches the version
+(3.4: Server 2019, 3.7: Server 2022, 3.14: Server 2025), lets Windows mount,
+scan and optionally run a step file, and brings back `result.json` and the
+volume as Windows left it. Exit status 0 only when every stage passed and
+Windows reported no ReFS error. The lab and its images are not published.
+Windows acceptance of volumes made by the shipped tool is pending (spec 040
+part J); since Q-100 the shipped tool makes 3.4, 3.7 and 3.14 volumes.

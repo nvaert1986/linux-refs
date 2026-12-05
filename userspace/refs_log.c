@@ -26,10 +26,21 @@
 
 #define LOG_BLOCK		4096
 #define LOG_HDR_LEN		0x78	/* F-LOG-003 */
+#define LOG_VOLSIG		0x04	/* F-LOG-003: the volume signature */
 #define LOG_MAX_BLOCKS		16	/* blocks per entry we accept */
 #define LOG_REC_FIXED		0x38	/* F-LOG-004 */
 #define LOG_OBJ_INFO		0x09	/* F-LOG-001, copy 0x0A */
 #define LOG_TYPE_REDO		2
+
+/*
+ * The control area: where the control block record's payload starts
+ * (F-WR-036: block +0xB0 on 3.4 and 3.7, +0xB8 on 3.14), and its fields
+ */
+#define CTL_AREA_V34		0xB0
+#define CTL_AREA_V314		0xB8
+#define CTL_COUNTER		0x00	/* one higher in the newer copy (H) */
+#define CTL_LSN			0x18
+#define CTL_GUID		0x28
 
 static const char *const op_names[] = {
 	[0x00] = "open table", [0x01] = "insert row", [0x02] = "delete row",
@@ -93,6 +104,54 @@ static int info_row(void *ctx, const struct refs_row *row)
 	return REFS_ITER_STOP;
 }
 
+/*
+ * The control area of the newer control block (F-WR-036): its LSNs and the
+ * log's GUID. Entries with another GUID are not part of the log (stale
+ * entries of an older log, F-WR-036), so the GUID is taken from here and
+ * not from the first entry read. Without a readable area the old way
+ * stays (the first valid entry's GUID).
+ */
+static void read_control(struct refs_volume *vol, struct refs_log_info *li)
+{
+	u32 cs = vol->vbr.cluster_size;
+	u32 area = vol->vbr.minor >= 14 ? CTL_AREA_V314 : CTL_AREA_V34;
+	u32 best = 0;
+	u8 *buf;
+	int i, pick = -1;
+	static const u8 zero[16];
+
+	if (cs < area + CTL_GUID + 16)
+		return;
+	buf = malloc(2 * (size_t)cs);
+	if (!buf)
+		return;
+	for (i = 0; i < 2; i++) {
+		u8 *b = buf + i * cs;
+		u32 n;
+
+		if (li->control[i] >= vol->vbr.clusters ||
+		    refs_read_cluster(vol->dev, &vol->vbr, li->control[i], b))
+			continue;
+		if (!memcmp(b + area + CTL_GUID, zero, 16))
+			continue;
+		n = refs_le32(b + area + CTL_COUNTER);
+		if (pick < 0 || n > best) {
+			pick = i;
+			best = n;
+		}
+	}
+	if (pick >= 0) {
+		const u8 *a = buf + pick * cs + area;
+
+		li->ctl_lsn[0] = refs_le64(a + CTL_LSN);
+		li->ctl_lsn[1] = refs_le64(a + CTL_LSN + 8);
+		memcpy(li->guid, a + CTL_GUID, 16);
+		li->have_guid = true;
+		li->have_ctl = true;
+	}
+	free(buf);
+}
+
 /**
  * refs_log_find() - where the redo log is
  * @vol: the open volume (3.x)
@@ -129,6 +188,8 @@ int refs_log_find(struct refs_volume *vol, struct refs_log_info *li)
 	if (li->blocks < 2 || li->blocks > 0xFFFFFFFFULL)
 		return -REFS_EFSCORRUPTED;
 	li->ckpt_lsn = vol->ck.log_lsn;
+	li->volsig = vol->sb.volsig;
+	read_control(vol, li);
 	return 0;
 }
 
@@ -164,6 +225,13 @@ static int read_entry(struct refs_volume *vol, struct refs_log_info *li,
 		li->have_guid = true;
 	}
 	return 0;
+}
+
+/* An entry listed by the walk: +0x04 counted once per entry (F-LOG-003) */
+static void note_sig(struct refs_log_info *li, const u8 *buf)
+{
+	if (refs_le32(buf + LOG_VOLSIG) != li->volsig)
+		li->sig_bad++;
 }
 
 /**
@@ -282,9 +350,11 @@ int refs_log_walk(struct refs_volume *vol, struct refs_log_info *li,
 		}
 		while (nback && !ret) {
 			e = back[--nback];
-			if (!read_entry(vol, li, (u32)e, buf, &lsn, &prev, &nblk))
+			if (!read_entry(vol, li, (u32)e, buf, &lsn, &prev, &nblk)) {
+				note_sig(li, buf);
 				ret = refs_log_entry_records(buf, nblk, lsn,
 							     false, fn, ctx);
+			}
 		}
 		free(back);
 	}
@@ -302,6 +372,7 @@ int refs_log_walk(struct refs_volume *vol, struct refs_log_info *li,
 		if (read_entry(vol, li, nb, buf, &lsn, &prev, &nblk) ||
 		    lsn != (wrap << 32 | nb) || prev != cur)
 			break;
+		note_sig(li, buf);
 		ret = refs_log_entry_records(buf, nblk, lsn, true, fn, ctx);
 		cur = lsn;
 		nb += nblk;

@@ -5,8 +5,10 @@
  *
  * The core may use: the fixed-width types u8..u64 and s8..s64, bool, size_t,
  * the errno values, likely()/unlikely(), __printf(), __noreturn,
- * check_add_overflow(),
- * U16_MAX/U32_MAX/U64_MAX, ARRAY_SIZE() and memcpy()/memset()/memcmp().
+ * noinline_for_stack,
+ * check_add_overflow(), check_mul_overflow(),
+ * U16_MAX/U32_MAX/U64_MAX, SIZE_MAX, ARRAY_SIZE(), memzero_explicit() and
+ * memcpy()/memmove()/memset()/memcmp().
  * Everything else it needs goes through refs_shim.h.
  */
 #ifndef REFS_ENV_H
@@ -47,7 +49,10 @@ typedef int64_t s64;
 #define unlikely(x) __builtin_expect(!!(x), 0)
 #define __printf(a, b) __attribute__((format(printf, a, b)))
 #define __noreturn __attribute__((noreturn))
+/* a function that holds a big object stays a function of its own */
+#define noinline_for_stack __attribute__((noinline))
 #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
+#define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 /* the kernel's wipe that the compiler may not drop (glibc 2.25 and later) */
 #define memzero_explicit(p, n) explicit_bzero(p, n)

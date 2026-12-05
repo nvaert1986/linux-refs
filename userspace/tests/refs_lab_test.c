@@ -25,6 +25,7 @@
 #include "refs_obj.h"
 #include "refs_reparse.h"
 #include "refs_upcase.h"
+#include "refs_wpage.h"
 #include "refs_user.h"
 #include "refs_util.h"
 #include "tests/refs_build.h"
@@ -1109,6 +1110,433 @@ static void lab_damage_integrity(struct kunit *test)
 	free(buf);
 }
 
+/*
+ * Spec 030 T009: the self reference and the root references of both
+ * checkpoints of a Windows-made image, rebuilt from their fields with the
+ * writers of spec 030 block B and compared with the stored bytes: the whole
+ * checkpoint cluster sealed again, every root reference put again, and,
+ * for the roots addressed with real LCNs, the digest computed again from
+ * the page. 3.4, 3.7 and 3.14 only (the versions the facts of F-CSUM-008
+ * describe), at the cluster sizes of the images found.
+ */
+static void lab_ckpt_rebuild_refs(struct kunit *test)
+{
+	unsigned int checked = 0, copies = 0;
+	int i;
+
+	need_images(test);
+	for (i = 0; i < nimages; i++) {
+		const struct image *im = &images[i];
+		struct refs_volume *vol = NULL;
+		struct refs_dev *dev = NULL;
+		unsigned int c;
+
+		if (im->minor != 4 && im->minor != 7 && im->minor != 14)
+			continue;
+		KUNIT_ASSERT_EQ(test, image_dev(i, false, &dev), 0);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+		/* the volume's own checksum type is one the writer accepts */
+		KUNIT_EXPECT_EQ(test, refs_wr_vbr_csum_check(&vol->vbr), 0);
+
+		for (c = 0; c < REFS_SUPB_CKPT_COUNT; c++) {
+			u32 cs = vol->vbr.cluster_size, ref_off, ref_size, arr, r;
+			u64 lcn = vol->sb.ckpt_lcn[c];
+			struct refs_pageref self, root, built;
+			struct refs_ckpt ck;
+			u8 *orig = malloc(cs), *copy = malloc(cs);
+			u8 *page = malloc(vol->vbr.page_size);
+			u8 refbuf[REFS_REF_SIZE_LARGE];
+			int type;
+
+			KUNIT_ASSERT_NOT_NULL(test, orig);
+			KUNIT_ASSERT_NOT_NULL(test, copy);
+			KUNIT_ASSERT_NOT_NULL(test, page);
+			KUNIT_ASSERT_EQ(test, refs_read_cluster(dev, &vol->vbr, lcn,
+								orig), 0);
+			/* a copy that does not parse (a torn or old one) is skipped */
+			if (refs_ckpt_parse(orig, &vol->vbr, lcn, &ck))
+				goto next;
+			copies++;
+			ref_off = refs_le32(orig + REFS_CKPT_SELF_REF_OFF);
+			ref_size = refs_le32(orig + REFS_CKPT_REF_SIZE_OFF);
+
+			/* F-CSUM-008 and F-CSUM-011: size and type by the rules */
+			KUNIT_EXPECT_EQ(test, (int)ref_size,
+					refs_wr_ckpt_ref_size(im->minor, 8));
+			type = refs_wr_self_csum_type(cs);
+			KUNIT_ASSERT_EQ(test, refs_pageref_parse(orig + ref_off,
+								 cs - ref_off,
+								 ref_size, 1,
+								 &self), 0);
+			KUNIT_EXPECT_EQ(test, self.csum_type, type);
+			KUNIT_EXPECT_EQ(test, self.lcn[0], lcn);
+
+			/* the whole cluster, sealed again from its fields */
+			memcpy(copy, orig, cs);
+			memset(copy + ref_off, 0xa5, ref_size);
+			KUNIT_ASSERT_EQ(test, refs_self_csum_seal(copy, cs, ref_off,
+								  ref_size, lcn,
+								  type), 0);
+			KUNIT_EXPECT_MEMEQ(test, copy, orig, cs);
+
+			/* every root reference put again from its parsed fields */
+			arr = (ck.flags & REFS_CKPT_FLAG_INDIRECT) ?
+			      refs_le32(orig + REFS_CKPT_ROOT_LIST_OFF) :
+			      REFS_CKPT_ROOT_LIST_OFF;
+			for (r = 0; r < REFS_CKPT_ROOT_COUNT; r++) {
+				u32 off = refs_le32(orig + arr + 4 * r);
+				u32 n = vol->vbr.clusters_per_page, j;
+
+				KUNIT_ASSERT_EQ(test, refs_pageref_parse(orig + off,
+									 cs - off,
+									 ref_size, n,
+									 &root), 0);
+				KUNIT_ASSERT_EQ(test, refs_pageref_put(refbuf, ref_size,
+								       &root), 0);
+				KUNIT_EXPECT_MEMEQ(test, refbuf, orig + off,
+						   ref_size);
+				/* the digest again from the page, real roots only */
+				if (!ck.groots[r].real || root.csum_type !=
+				    refs_wr_page_csum_type())
+					continue;
+				for (j = 0; j < n; j++) {
+					int rr = refs_read_cluster(dev, &vol->vbr,
+								   root.lcn[j],
+								   page + j * cs);
+
+					KUNIT_ASSERT_EQ(test, rr, 0);
+				}
+				KUNIT_ASSERT_EQ(test,
+						refs_pageref_build(&built,
+								   root.csum_type,
+								   root.lcn, n, page,
+								   vol->vbr.page_size),
+						0);
+				KUNIT_EXPECT_TRUE(test, built.digest == root.digest);
+				checked++;
+			}
+next:
+			free(orig);
+			free(copy);
+			free(page);
+		}
+		refs_volume_close(vol);
+		refs_dev_put(dev);
+	}
+	printf("        # %u checkpoint copies rebuilt, %u root digests recomputed\n",
+	       copies, checked);
+	if (!checked)
+		kunit_skip(test, "no 3.4, 3.7 or 3.14 image in the list");
+}
+
+/*
+ * Spec 030 T015: every B+ tree page of the global tables and of every
+ * object's tree on the Windows-made images, rebuilt with the page builder
+ * from what the reader finds in it (rows, flags, counters, table-specific
+ * area, the header values passed in). A page laid out the way the builder
+ * lays out a page (rows tiling the row area in key order, key index at the
+ * end, no delta keys) is compared byte by byte, under a mask over what the
+ * facts leave to the writer: the pass count (F-BTREE-006, written as 0) and
+ * the free space (F-WR-023, written as zeros); node flags and the key index
+ * entries are compared as they are (F-WR-077, F-BTREE-038), except the
+ * handful of 3.14 entries whose high 16 bits are not 0xFFFF (left from an
+ * earlier delta-coded state, F-BTREE-038), which are counted. Any other
+ * page (dead rows, rows in insertion order, delta keys,
+ * a key index not at the end: Windows leaves those as they come) is
+ * rebuilt too and must read back with the same rows, flags and counters.
+ */
+struct rebuild {
+	struct kunit *test;
+	const struct refs_vbr *v;
+	u32 volsig;
+	u32 schema;		/* schema of the last root seen */
+	u8 *a, *b;		/* original and rebuilt, masked */
+	unsigned int pages, exact, masked, same_rows, skipped, differ;
+	unsigned int layout, stale, loose[4];
+	unsigned int shown;
+};
+
+/* why a page is not compared byte by byte */
+enum { LS_DELTA, LS_DEAD, LS_KIDX };
+
+static u32 rb_al8(u32 v)
+{
+	return (v + 7) & ~7U;
+}
+
+/* mask what the writer is free in (see the comment above) */
+static void rebuild_mask(u8 *d, u32 ihdr, u32 ks, u32 re)
+{
+	memset(d + 0x18, 0, 8);
+	memset(d + ihdr + re, 0, ks - re);
+}
+
+/* Entries of the original whose high 16 bits are not 0xFFFF: zero in both */
+static bool rebuild_stale_high(u8 *orig, u8 *built, u32 ihdr, u32 ks, u32 nrows)
+{
+	bool any = false;
+	u32 i;
+
+	for (i = 0; i < nrows; i++) {
+		u8 *e = orig + ihdr + ks + 4 * i;
+
+		if (e[2] == 0xff && e[3] == 0xff)
+			continue;
+		e[2] = 0;
+		e[3] = 0;
+		built[ihdr + ks + 4 * i + 2] = 0;
+		built[ihdr + ks + 4 * i + 3] = 0;
+		any = true;
+	}
+	return any;
+}
+
+/* The rebuilt page @w reads back with the rows and counters of @o */
+static bool rebuild_same_rows(const struct rebuild *r, const struct refs_page *o,
+			      const struct refs_wpage *w)
+{
+	struct refs_page p = {};
+	u32 i;
+
+	p.data = w->data;
+	p.size = w->size;
+	if (refs_page_parse(&p, w->self, r->volsig, o->table_id,
+			    o->root ? REFS_PAGE_ROOT : 0))
+		return false;
+	if (p.nrows != o->nrows || p.level != o->level || p.root != o->root ||
+	    (p.node_flags & 3) != (o->node_flags & 3))
+		return false;
+	if (o->root && (p.schema != o->schema || p.pages_below != o->pages_below ||
+			p.tree_rows != o->tree_rows))
+		return false;
+	for (i = 0; i < o->nrows; i++) {
+		struct refs_row x, y;
+
+		refs_page_row(o, i, &x);
+		refs_page_row(&p, i, &y);
+		if (x.key_len != y.key_len || x.val_len != y.val_len ||
+		    x.flags != y.flags || memcmp(x.key, y.key, x.key_len) ||
+		    memcmp(x.val, y.val, x.val_len))
+			return false;
+	}
+	return true;
+}
+
+static void rebuild_seen(void *ctx, const u64 *lcns, u32 nlcns,
+			 const struct refs_page *pg)
+{
+	struct rebuild *r = ctx;
+	struct refs_wpage_args a = {};
+	struct refs_wpage w;
+	const u8 *d = pg->data;
+	u32 space = pg->size - pg->ihdr, re, ks, ke, off = REFS_IHDR_SIZE, i, tsa;
+	bool layout_diff = false, bytewise = true;
+	u64 self[REFS_REF_LCNS];
+	int ret;
+
+	r->pages++;
+	if (pg->root)
+		r->schema = pg->schema;
+	if (pg->node_flags & 0x08) {
+		bytewise = false;
+		r->loose[LS_DELTA]++;
+	}
+	re = refs_le32(d + pg->ihdr + REFS_IHDR_ROWS_END_OFF);
+	ks = refs_le32(d + pg->ihdr + REFS_IHDR_KIDX_START_OFF);
+	ke = refs_le32(d + pg->ihdr + REFS_IHDR_KIDX_END_OFF);
+	if (ke != space || ks != space - 4 * pg->nrows) {
+		bytewise = false;
+		r->loose[LS_KIDX]++;
+	}
+	/* the rows tile the row area in key order: no dead rows */
+	for (i = 0; i < pg->nrows; i++) {
+		u32 e = refs_le32(d + pg->kidx + 4 * i) &
+			0xFFFF;
+		const u8 *row = d + pg->ihdr + e;
+
+		if (refs_le16(row + REFS_ROW_FLAGS_OFF) & REFS_ROW_FLAG_COMPACT) {
+			r->skipped++;	/* compact rows: stream tables, not built */
+			return;
+		}
+		if (e != off)
+			bytewise = false;
+		off += refs_le32(row + REFS_ROW_SIZE_OFF);
+	}
+	if (off != re)
+		bytewise = false;
+	if (!bytewise && !(pg->node_flags & 0x08))
+		r->loose[LS_DEAD]++;
+	a.v = r->v;
+	a.volsig = r->volsig;
+	a.table_id = pg->table_id;
+	a.schema = r->schema;
+	a.clock = refs_le64(d + REFS_HDR_CLOCK_OFF);
+	a.level = pg->level;
+	a.root = pg->root;
+	for (i = 0; i < REFS_REF_LCNS; i++)
+		self[i] = refs_le64(d + REFS_HDR_SELF_LCN_OFF + 8 * i);
+	a.lcns = self;
+	if (pg->root) {
+		tsa = refs_le32(d + REFS_PAGE_IHDR_PTR_OFF) - REFS_IROOT_MIN_FIXED;
+		a.tsa = d + REFS_HDR_SIZE + REFS_IROOT_MIN_FIXED;
+		a.tsa_len = tsa;
+		a.vol_value = refs_le16(d + REFS_HDR_SIZE + 0x14);
+		a.pages_below = pg->pages_below;
+		a.tree_rows = pg->tree_rows;
+	}
+	ret = refs_wpage_init(&w, &a);
+	if (ret) {
+		KUNIT_EXPECT_EQ(r->test, ret, 0);
+		r->differ++;
+		return;
+	}
+	for (i = 0; i < pg->nrows && !ret; i++) {
+		bool keyed = !pg->level && refs_wpage_schema_keyed(r->schema);
+		struct refs_row row;
+		const u8 *rr;
+
+		refs_page_row(pg, i, &row);
+		rr = d + pg->ihdr + (refs_le32(d + pg->kidx + 4 * i) & 0xFFFF);
+		if (refs_le16(rr + REFS_ROW_KEY_OFF_OFF) != REFS_ROW_HDR_SIZE ||
+		    refs_le16(rr + REFS_ROW_VAL_OFF_OFF) !=
+		    (keyed ? REFS_ROW_HDR_SIZE :
+		     rb_al8(REFS_ROW_HDR_SIZE + row.key_len)) ||
+		    refs_le32(rr + REFS_ROW_SIZE_OFF) !=
+		    (keyed ? refs_wpage_keyed_row_size(row.val_len) :
+		     refs_wpage_row_size(row.key_len, row.val_len)))
+			layout_diff = true;
+		ret = refs_wpage_add_row(&w, &row);
+	}
+	if (!ret)
+		ret = refs_wpage_seal(&w);
+	if (ret) {
+		if (r->shown++ < 8)
+			printf("        # page of table 0x%llx level %u: rebuild failed (%d)\n",
+			       (unsigned long long)pg->table_id, pg->level, ret);
+		r->differ++;
+		refs_wpage_free(&w);
+		return;
+	}
+	if (layout_diff)
+		r->layout++;
+	if (!bytewise) {
+		if (rebuild_same_rows(r, pg, &w)) {
+			r->same_rows++;
+		} else {
+			r->differ++;
+			if (r->shown++ < 8)
+				printf("        # table 0x%llx level %u: rows differ\n",
+				       (unsigned long long)pg->table_id, pg->level);
+		}
+	} else if (!memcmp(d, w.data, pg->size)) {
+		r->exact++;
+	} else {
+		u32 first = 0;
+
+		memcpy(r->a, d, pg->size);
+		memcpy(r->b, w.data, pg->size);
+		if (rebuild_stale_high(r->a, r->b, pg->ihdr, ks, pg->nrows))
+			r->stale++;
+		rebuild_mask(r->a, pg->ihdr, ks, re);
+		rebuild_mask(r->b, pg->ihdr, ks, re);
+		if (!memcmp(r->a, r->b, pg->size)) {
+			r->masked++;
+		} else {
+			while (r->a[first] == r->b[first])
+				first++;
+			r->differ++;
+			if (r->shown++ < 8)
+				printf("        # table 0x%llx level %u: +0x%x %02x vs %02x\n",
+				       (unsigned long long)pg->table_id, pg->level,
+				       first, r->a[first], r->b[first]);
+		}
+	}
+	refs_wpage_free(&w);
+}
+
+static void lab_wpage_rebuild(struct kunit *test)
+{
+	struct rebuild r = {};
+	struct objlist *l;
+	unsigned int images_done = 0;
+	int i, k;
+	u64 j;
+
+	need_images(test);
+	l = calloc(1, sizeof(*l));
+	KUNIT_ASSERT_NOT_NULL(test, l);
+	r.test = test;
+	for (i = 0; i < nimages; i++) {
+		struct refs_volume *vol = NULL;
+		struct refs_dev *dev = NULL;
+		unsigned int before[8] = { r.pages, r.exact, r.masked, r.skipped,
+					   r.differ, 0, r.layout, r.same_rows };
+
+		if (images[i].minor != 4 && images[i].minor != 7 &&
+		    images[i].minor != 14)
+			continue;
+		KUNIT_ASSERT_EQ(test, image_dev(i, false, &dev), 0);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+		r.v = &vol->vbr;
+		r.volsig = vol->sb.volsig;
+		r.a = malloc(vol->vbr.page_size);
+		r.b = malloc(vol->vbr.page_size);
+		KUNIT_ASSERT_NOT_NULL(test, r.a);
+		KUNIT_ASSERT_NOT_NULL(test, r.b);
+		vol->pc.seen = rebuild_seen;
+		vol->pc.seen_ctx = &r;
+		for (k = 0; k < REFS_CKPT_ROOT_COUNT; k++) {
+			const struct refs_global_root *g = &refs_global_roots[k];
+			struct refs_tree t = {
+				.pc = &vol->pc, .cmap = g->real ? NULL : &vol->cmap,
+				.root = &vol->ck.roots[k], .table_id = g->table_id,
+				.cmp = root_cmp(k) };
+
+			r.schema = g->schema;
+			KUNIT_EXPECT_EQ(test, refs_tree_iter(&t, hash_row,
+							     &(struct hash){ 0, ~0ULL },
+							     NULL), 0);
+		}
+		l->n = 0;
+		KUNIT_ASSERT_EQ(test, refs_obj_iter(vol, add_obj, l), 0);
+		for (j = 0; j < l->n; j++) {
+			struct refs_tree t = { .pc = &vol->pc, .cmap = &vol->cmap,
+					       .root = &l->root[j],
+					       .table_id = l->id[j] };
+
+			KUNIT_EXPECT_EQ(test, refs_tree_iter(&t, hash_row,
+							     &(struct hash){ 0, ~0ULL },
+							     NULL), 0);
+		}
+		printf("        # %s 3.%u: %u pages: %u identical, %u under the mask, ",
+		       images[i].dataset, images[i].minor, r.pages - before[0],
+		       r.exact - before[1], r.masked - before[2]);
+		printf("%u same rows, %u compact, %u differ (layout: %u)\n",
+		       r.same_rows - before[7], r.skipped - before[3],
+		       r.differ - before[4], r.layout - before[6]);
+		images_done++;
+		vol->pc.seen = NULL;
+		vol->pc.seen_ctx = NULL;
+		free(r.a);
+		free(r.b);
+		refs_volume_close(vol);
+		refs_dev_put(dev);
+	}
+	free(l);
+	printf("        # %u pages in %u images: %u byte-identical, %u under the mask, ",
+	       r.pages, images_done, r.exact, r.masked);
+	printf("%u rebuilt with the same rows (delta keys %u, ",
+	       r.same_rows, r.loose[LS_DELTA]);
+	printf("dead rows or other order %u, key index not at the end %u), ",
+	       r.loose[LS_DEAD], r.loose[LS_KIDX]);
+	printf("%u compact (not built), %u differ; %u pages with stale key index high bits\n",
+	       r.skipped, r.differ, r.stale);
+	if (!images_done)
+		kunit_skip(test, "no 3.4, 3.7 or 3.14 image in the list");
+	KUNIT_EXPECT_EQ(test, r.differ, 0);
+	KUNIT_EXPECT_GT(test, r.exact + r.masked + r.same_rows, 0);
+}
+
 static struct kunit_case refs_lab_test_cases[] = {
 	KUNIT_CASE(lab_open_values),
 	KUNIT_CASE(lab_full_walk),
@@ -1119,6 +1547,8 @@ static struct kunit_case refs_lab_test_cases[] = {
 	KUNIT_CASE(lab_attr_all_records),
 	KUNIT_CASE(lab_data_files),
 	KUNIT_CASE(lab_damage_integrity),
+	KUNIT_CASE(lab_ckpt_rebuild_refs),
+	KUNIT_CASE(lab_wpage_rebuild),
 	{}
 };
 

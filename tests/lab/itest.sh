@@ -581,6 +581,14 @@ for vhd in "$cache"/refs-3.4/base_*.vhd "$cache"/refs-3.7/base_*.vhd \
 	fi
 done
 
+# spec 029 FR-009: refs-info --strict on the image sets of SC-004
+# (tests/lab/strict-sets.conf; images not present are skipped)
+if ! tests/lab/strict-check.sh "$B" "$cache" >"$tmp/sc"; then
+	echo "itest: FAIL strict checks (strict-check):"
+	grep -v '^strict-check: [0-9]* as expected' "$tmp/sc" | sed 's/^/    /' | head -8
+	fails=$((fails + 1))
+fi
+
 if ((verify)); then
 	cut -d' ' -f1 "$tmp/images" |
 		nice -n 19 ionice -c3 xargs -P "$(nproc)" -n1 sha256sum >"$tmp/sums"

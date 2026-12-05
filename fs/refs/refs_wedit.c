@@ -1,0 +1,1104 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_wedit.c - insert, update and delete of one row in a B+ tree (spec
+ * 032 part C): the path to the leaf, the edit of the leaf's node, splits,
+ * new roots, merges, freeing of emptied pages and shrinking of the root,
+ * with the root counters kept exact.
+ *
+ * Shared core: compiled unchanged into the kernel module and the userspace
+ * library.
+ *
+ * How an edit runs: the nodes of the path are loaded (every page checked
+ * against the separators above it, as the reader's walk does), the leaf's
+ * node is changed in memory, and each level is then written bottom up as a
+ * copy-on-write page (struct refs_wtree_ops). A level hands an edit to its
+ * parent: the parent's rows [first, first + cnt) become k rows, one per
+ * page the level now consists of (k = 1 for a changed page, 2 or 3 for a
+ * split, 1 for two merged pages, 0 for an emptied page). The last of the
+ * replaced rows gives its key and its row flag 0x2 to the last of the new
+ * rows, so the rule for the last row of a node (F-BTREE-046, F-BTREE-061)
+ * holds without any other repair.
+ *
+ * Facts followed (docs/format/write-side.md F-WR-050, F-WR-073,
+ * docs/format/btree.md F-BTREE-023, F-BTREE-024, F-BTREE-046,
+ * F-BTREE-061, F-BTREE-062):
+ *  - D, the split share and formula (refs_wsplit_point(), policy table);
+ *  - V, separators between leaves (refs_wsep_key()), the last row of an
+ *    inner node, exact counters, a root over one leaf in an emptied table
+ *    (Q-095), 3.14 merges of leaves with more than 24 % free (D) when both
+ *    fit one page, no merges on 3.4 and 3.7.
+ *
+ * Writer choices, not format facts:
+ *  - every page the writer rewrites comes out without dead rows (FR-006),
+ *    because a node holds live rows only;
+ *  - the separator between two halves of an inner node is the key of the
+ *    left half's last row, which becomes that half's last row (flag 0x2)
+ *    with the same key: the tightest separator and no cut, as the facts
+ *    name no shortening of inner keys;
+ *  - the split of a root makes two plain nodes and a new root with the
+ *    same table-specific area and volume value; the share of the split is
+ *    that of the root's own space, which is smaller than a page's;
+ *  - a leaf that cannot be split in two pages (the new row is big and sits
+ *    between big rows) is split in three: the rows before the new row, the
+ *    new row alone, the rows after it; every page of the old tree held
+ *    the other rows together, and a row fits a page alone (-E2BIG at the
+ *    start otherwise);
+ *  - merges look at the neighbours under the same parent only, the right
+ *    one first, then the left one (the facts do not say); the free share
+ *    is measured against the capacity of an empty page;
+ *  - the last leaf of the root in an emptied table stays, with no rows,
+ *    when the policy keeps the root (REFS_WPOL_EMPTY_KEEP_ROOT): it is the
+ *    one empty leaf below a root, in a tree where every other level has
+ *    one page. A root over many levels keeps its levels. The policy
+ *    REFS_WPOL_EMPTY_COLLAPSE frees every page and leaves a root leaf
+ *    with no rows, and also shrinks a root over one child whose rows fit
+ *    the root page;
+ *  - an update that does not fit its page is a remove and an insert, the
+ *    stored key kept as it is (the caller's key may differ in case only);
+ *  - after a failed call that had already changed pages the handle refuses
+ *    further edits (-EIO): the transaction fails as a whole (spec 030);
+ *  - embedded roots and tables with compact rows are 2.1 work and refused.
+ */
+#include "refs_util.h"
+#include "refs_wsplit.h"
+#include "refs_wtree.h"
+
+/* Most pages a node is cut into: the new row may need a page of its own */
+#define WT_MAX_PARTS	3
+
+/* One level of the path from the root to a leaf */
+struct wt_level {
+	struct refs_wnode n;
+	struct refs_pageref ref;
+	u32 pos;		/* inner: the row taken; leaf: place of the key */
+	const u8 *lo;		/* separator below the node's range (borrowed) */
+	const u8 *hi;		/* separator above it (borrowed) */
+	u16 lolen;
+	u16 hilen;
+	bool has_lo;
+	bool has_hi;
+};
+
+/*
+ * @store: the pages a node is cut into; here and not on the stack of the
+ * functions that cut (a node is large, they are on the kernel stack); only
+ * one cut is in use at a time
+ */
+struct wt_path {
+	struct wt_level lv[REFS_MAX_DEPTH];
+	struct refs_wnode store[WT_MAX_PARTS];
+	u32 depth;
+};
+
+/* Where an overfull node is cut: @n cut points, rows before each */
+struct wt_cuts {
+	u32 n;
+	u32 at[WT_MAX_PARTS - 1];
+};
+
+/* What a level hands to its parent (see the head of this file) */
+struct wt_edit {
+	u32 first;
+	u32 cnt;
+	u32 k;
+	struct refs_pageref ref[WT_MAX_PARTS];
+	u8 *sep[WT_MAX_PARTS - 1];
+	u16 seplen[WT_MAX_PARTS - 1];
+};
+
+/* The state of one insert, update, delete or shrink */
+struct wt_op {
+	struct refs_wtree *wt;
+	struct wt_path *p;
+	u8 pct;			/* share that stays left in a split */
+	s64 pages;		/* change of the pages below the root */
+	s64 rows;		/* change of the leaf rows */
+	bool touched;		/* a page was put or freed */
+	bool keep_empty;	/* the leaf stays when it is emptied */
+	u32 leaf;		/* index of the leaf's level */
+	struct wt_edit e;
+};
+
+static int op_begin(struct wt_op *op, struct refs_wtree *wt, u8 pct)
+{
+	if (!wt || !wt->t || !wt->pol || !wt->ops || !wt->ops->put ||
+	    !wt->ops->free)
+		return -EINVAL;
+	if (wt->failed)
+		return -EIO;
+	if (wt->t->emb || wt->t->compact)
+		return -EOPNOTSUPP;
+	if (!wt->t->cmp)
+		return -EINVAL;
+	memset(op, 0, sizeof(*op));
+	op->wt = wt;
+	op->pct = pct;
+	op->p = refs_zalloc(sizeof(*op->p));
+	return op->p ? 0 : -ENOMEM;
+}
+
+static void edit_clear(struct wt_edit *e)
+{
+	u32 i;
+
+	for (i = 0; i < WT_MAX_PARTS - 1; i++) {
+		refs_free(e->sep[i]);
+		e->sep[i] = NULL;
+	}
+	memset(e, 0, sizeof(*e));
+}
+
+static int op_end(struct wt_op *op, int ret)
+{
+	u32 i;
+
+	for (i = 0; i < op->p->depth; i++)
+		refs_wnode_release(&op->p->lv[i].n);
+	edit_clear(&op->e);
+	refs_free(op->p);
+	if (ret && op->touched)
+		op->wt->failed = true;
+	return ret;
+}
+
+static int op_put(struct wt_op *op, const struct refs_wnode *n,
+		  const struct refs_pageref *old, struct refs_pageref *out)
+{
+	op->touched = true;
+	return op->wt->ops->put(op->wt->ops_ctx, n, old, out);
+}
+
+static int op_free(struct wt_op *op, const struct refs_pageref *ref)
+{
+	op->touched = true;
+	return op->wt->ops->free(op->wt->ops_ctx, ref);
+}
+
+/* Reads a page of the tree into a node: the rows, live ones only */
+static int load_node(struct refs_wtree *wt, const struct refs_pageref *ref,
+		     bool root, struct refs_wnode *n)
+{
+	const struct refs_tree *t = wt->t;
+	unsigned int fl = (root ? REFS_PAGE_ROOT : 0) | refs_tree_page_flags(t);
+	struct refs_page *pg = NULL;
+	int ret;
+
+	if (wt->ops->load)
+		ret = wt->ops->load(wt->ops_ctx, t, ref, fl, &pg);
+	else
+		ret = refs_page_read(t->pc, t->cmap, ref, t->table_id, fl, &pg);
+	if (ret)
+		return ret;
+	ret = refs_wnode_load(n, t->pc->v, pg, wt->schema, t->cmp, t->cmp_ctx);
+	refs_page_put(pg);
+	return ret;
+}
+
+/*
+ * The keys of a loaded node against the separators above it, as the
+ * reader checks them (F-BTREE-056): the first above @lo, the last at or
+ * below @hi; the last row of an inner node has an empty key or exactly
+ * @hi (F-BTREE-046, F-BTREE-061)
+ */
+static int check_bounds(const struct refs_wtree *wt,
+			const struct wt_level *lv)
+{
+	const struct refs_tree *t = wt->t;
+	const struct refs_wnode *n = &lv->n;
+	const struct refs_wrow *r;
+	u32 nb = n->nrows;
+	int c, ret;
+
+	if (n->level) {
+		if (!n->nrows)
+			return -REFS_EFSCORRUPTED;
+		nb--;
+		r = &n->rows[nb];
+		if (r->key_len &&
+		    (!lv->has_hi || lv->hilen != r->key_len ||
+		     memcmp(lv->hi, r->key, r->key_len)))
+			return -REFS_EFSCORRUPTED;
+	}
+	if (!nb)
+		return 0;
+	if (lv->has_lo) {
+		ret = t->cmp(t->cmp_ctx, n->rows[0].key, n->rows[0].key_len,
+			     lv->lo, lv->lolen, &c);
+		if (ret)
+			return ret;
+		if (c <= 0)
+			return -REFS_EFSCORRUPTED;
+	}
+	if (lv->has_hi) {
+		ret = t->cmp(t->cmp_ctx, n->rows[nb - 1].key,
+			     n->rows[nb - 1].key_len, lv->hi, lv->hilen, &c);
+		if (ret)
+			return ret;
+		if (c > 0)
+			return -REFS_EFSCORRUPTED;
+	}
+	return 0;
+}
+
+/* The separators around child @i of the node of @par (F-BTREE-056) */
+static void child_range(const struct wt_level *par, u32 i,
+			struct wt_level *c)
+{
+	const struct refs_wnode *n = &par->n;
+	bool last = i == n->nrows - 1;
+
+	c->has_lo = i > 0 || par->has_lo;
+	if (i > 0) {
+		c->lo = n->rows[i - 1].key;
+		c->lolen = n->rows[i - 1].key_len;
+	} else {
+		c->lo = par->lo;
+		c->lolen = par->lolen;
+	}
+	c->has_hi = !last || par->has_hi;
+	if (!last) {
+		c->hi = n->rows[i].key;
+		c->hilen = n->rows[i].key_len;
+	} else {
+		c->hi = par->hi;
+		c->hilen = par->hilen;
+	}
+}
+
+/* The page reference in row @i of an inner node */
+static int row_ref(const struct refs_wtree *wt, const struct refs_wnode *n,
+		   u32 i, struct refs_pageref *ref)
+{
+	return refs_pageref_parse(n->rows[i].val, n->rows[i].val_len,
+				  REFS_REF_ROW_SIZE,
+				  wt->t->pc->v->clusters_per_page, ref);
+}
+
+/*
+ * Loads the nodes from the root to the leaf the key belongs to, with the
+ * walk's own checks (levels, separators), and finds the key in the leaf
+ */
+static int descend(struct wt_op *op, const u8 *key, u16 klen, bool *found)
+{
+	struct refs_wtree *wt = op->wt;
+	struct wt_path *p = op->p;
+	struct refs_pageref ref = wt->root;
+	u32 d, pos;
+	int ret;
+
+	for (d = 0;; d++) {
+		struct wt_level *lv;
+
+		if (d >= REFS_MAX_DEPTH)
+			return -REFS_EFSCORRUPTED;
+		lv = &p->lv[d];
+		if (d)
+			child_range(&p->lv[d - 1], p->lv[d - 1].pos, lv);
+		ret = load_node(wt, &ref, !d, &lv->n);
+		if (ret)
+			return ret;
+		lv->ref = ref;
+		p->depth = d + 1;
+		if (d ? lv->n.level + 1 != p->lv[d - 1].n.level :
+			lv->n.level >= REFS_MAX_DEPTH)
+			return -REFS_EFSCORRUPTED;
+		ret = check_bounds(wt, lv);
+		if (ret)
+			return ret;
+		if (!lv->n.level) {
+			ret = refs_wnode_search(&lv->n, key, klen, &pos, found);
+			lv->pos = pos;
+			op->leaf = d;
+			return ret;
+		}
+		ret = refs_wnode_search(&lv->n, key, klen, &pos, NULL);
+		if (ret)
+			return ret;
+		lv->pos = pos;
+		ret = row_ref(wt, &lv->n, pos, &ref);
+		if (ret)
+			return ret;
+	}
+}
+
+/* Where an overfull node is cut when nobody said: the policy's share */
+static int default_cuts(const struct refs_wnode *n, u8 pct,
+			struct wt_cuts *c)
+{
+	u32 left;
+	int ret;
+
+	ret = refs_wsplit_point(n, 0, 0, pct, &left);
+	if (ret)
+		return ret;
+	c->n = 1;
+	c->at[0] = left;
+	return 0;
+}
+
+/*
+ * Cuts the rows of @n at @c: the parts are @part[0..c->n]. With @all_new
+ * (a root, which does not stay a root) every part is a new plain node in
+ * @store, else @part[0] is @n itself with the rows before the first cut
+ */
+static int cut_node(struct refs_wnode *n, const struct wt_cuts *c,
+		    bool all_new, struct refs_wnode *store,
+		    struct refs_wnode **part)
+{
+	u32 np = c->n + 1, first = all_new ? 0 : 1, i;
+	int ret;
+
+	for (i = np; i-- > first;) {
+		ret = refs_wnode_init(&store[i], n->v, n->table_id, n->schema,
+				      n->level, false, NULL, 0, n->cmp,
+				      n->cmp_ctx);
+		if (ret)
+			return ret;
+		ret = refs_wnode_move_rows(&store[i], n, i ? c->at[i - 1] : 0);
+		if (ret)
+			return ret;
+		part[i] = &store[i];
+	}
+	if (!all_new)
+		part[0] = n;
+	return 0;
+}
+
+static void release_parts(struct refs_wnode *store, u32 n)
+{
+	u32 i;
+
+	for (i = 0; i < n; i++)
+		refs_wnode_release(&store[i]);
+}
+
+/*
+ * The separators between the parts of a cut node, into @e: between two
+ * leaves by the table's rule (names cut, stream VCN, else the left key);
+ * between two inner halves the key of the left half's last row, which
+ * then becomes its row 0x2
+ */
+static int make_seps(struct wt_op *op, struct refs_wnode **part, u32 np,
+		     struct wt_edit *e)
+{
+	const struct refs_wtree *wt = op->wt;
+	enum refs_wsep_table kind = refs_wsep_table_of(wt->schema);
+	u32 i;
+	int ret;
+
+	for (i = 0; i + 1 < np; i++) {
+		struct refs_wnode *l = part[i];
+		const struct refs_wrow *lr = &l->rows[l->nrows - 1];
+		u16 max = lr->key_len > REFS_WSEP_VCN_KEY_LEN ? lr->key_len :
+			  REFS_WSEP_VCN_KEY_LEN;
+
+		e->sep[i] = refs_alloc(max);
+		if (!e->sep[i])
+			return -ENOMEM;
+		if (l->level) {
+			memcpy(e->sep[i], lr->key, lr->key_len);
+			e->seplen[i] = lr->key_len;
+			ret = refs_wnode_mark_last(l);
+		} else {
+			const struct refs_wrow *rr = &part[i + 1]->rows[0];
+
+			ret = refs_wsep_key(kind, wt->upcase, wt->t->cmp,
+					    wt->t->cmp_ctx, lr->key,
+					    lr->key_len, rr->key, rr->key_len,
+					    e->sep[i], max, &e->seplen[i]);
+		}
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/*
+ * Gives the last row of an inner node another key, and another page
+ * reference when @ref is given (the same reference otherwise)
+ */
+static int rekey_last(struct refs_wnode *n, const u8 *key, u16 klen,
+		      const struct refs_pageref *ref)
+{
+	u8 val[REFS_REF_ROW_SIZE];
+	const struct refs_wrow *r;
+
+	if (!n->nrows)
+		return -REFS_EFSCORRUPTED;
+	r = &n->rows[n->nrows - 1];
+	if (r->val_len != REFS_REF_ROW_SIZE)
+		return -REFS_EFSCORRUPTED;
+	memcpy(val, r->val, sizeof(val));
+	refs_wnode_remove_at(n, n->nrows - 1);
+	if (ref)
+		return refs_wnode_add_child(n, key, klen, ref, true);
+	return refs_wnode_add(n, key, klen, val, sizeof(val),
+			      REFS_ROW_FLAG_LAST);
+}
+
+/* Pages a rightmost chain is loaded into, see retarget() */
+struct wt_chain {
+	struct refs_wnode n[REFS_MAX_DEPTH];
+	struct refs_pageref ref[REFS_MAX_DEPTH];
+	u32 cnt;
+};
+
+/*
+ * The last row of an inner node carries the separator above the node
+ * (F-BTREE-061), and the same holds for the last row of its last child,
+ * down to the lowest inner level; a last row may also carry an empty key
+ * (F-BTREE-046: Windows' own pages and the builder's have them), which is
+ * rekeyed the same way. When the separator above the last child
+ * of @x changes from the key of @x's last row to @key (the child's right
+ * neighbour is gone), those rows change with it: the chain of last children
+ * is rewritten, bottom up. With *@changed set on return, @ref is the new
+ * reference of @x's last child, for @x's own row to name.
+ */
+static int retarget(struct wt_op *op, const struct refs_wnode *x,
+		    const u8 *key, u16 klen, struct refs_pageref *ref,
+		    bool *changed)
+{
+	const struct refs_wrow *xr = &x->rows[x->nrows - 1];
+	struct refs_wtree *wt = op->wt;
+	struct refs_pageref cur, nref;
+	const struct refs_wnode *par = x;
+	struct wt_chain *ch;
+	u32 i;
+	int ret;
+
+	*changed = false;
+	if (x->level < 2)
+		return 0;
+	ch = refs_zalloc(sizeof(*ch));
+	if (!ch)
+		return -ENOMEM;
+	ret = row_ref(wt, x, x->nrows - 1, &cur);
+	while (!ret && par->level > 1) {
+		struct refs_wnode *c = &ch->n[ch->cnt];
+		const struct refs_wrow *lr;
+
+		ch->ref[ch->cnt] = cur;
+		ret = load_node(wt, &cur, false, c);
+		if (ret)
+			break;
+		ch->cnt++;
+		lr = c->nrows ? &c->rows[c->nrows - 1] : NULL;
+		if (c->level + 1 != par->level || !lr ||
+		    !(lr->flags & REFS_ROW_FLAG_LAST) ||
+		    (lr->key_len && (lr->key_len != xr->key_len ||
+				     memcmp(lr->key, xr->key, xr->key_len)))) {
+			ret = -REFS_EFSCORRUPTED;
+			break;
+		}
+		ret = row_ref(wt, c, c->nrows - 1, &cur);
+		par = c;
+	}
+	for (i = ch->cnt; i-- > 0 && !ret;) {
+		ret = rekey_last(&ch->n[i], key, klen,
+				 i + 1 < ch->cnt ? &nref : NULL);
+		if (!ret)
+			ret = op_put(op, &ch->n[i], &ch->ref[i], &nref);
+	}
+	if (!ret) {
+		*ref = nref;
+		*changed = true;
+	}
+	for (i = 0; i < ch->cnt; i++)
+		refs_wnode_release(&ch->n[i]);
+	refs_free(ch);
+	return ret;
+}
+
+/*
+ * Removes the rows of the edit from an inner node and puts the new ones in
+ * their place, the last one taking the key and the 0x2 flag of the last
+ * removed row
+ */
+static int apply_edit(struct wt_op *op, struct refs_wnode *n,
+		      const struct wt_edit *e)
+{
+	struct refs_wrow *last = &n->rows[e->first + e->cnt - 1];
+	u16 klen = last->key_len, fend = last->flags;
+	u8 *kend;
+	u32 i;
+	int ret = 0;
+
+	kend = refs_alloc(klen ? klen : 1);
+	if (!kend)
+		return -ENOMEM;
+	memcpy(kend, last->key, klen);
+	for (i = 0; i < e->cnt; i++)
+		refs_wnode_remove_at(n, e->first);
+	if (!e->k) {
+		/*
+		 * the row before becomes the last row with the node's key,
+		 * and so does the last row of each last child below it
+		 */
+		if ((fend & REFS_ROW_FLAG_LAST) && n->nrows) {
+			struct refs_pageref nref;
+			bool changed;
+
+			ret = retarget(op, n, kend, klen, &nref, &changed);
+			if (!ret)
+				ret = rekey_last(n, kend, klen,
+						 changed ? &nref : NULL);
+		}
+		goto out;
+	}
+	for (i = 0; i + 1 < e->k && !ret; i++)
+		ret = refs_wnode_add_child(n, e->sep[i], e->seplen[i],
+					   &e->ref[i], false);
+	if (!ret)
+		ret = refs_wnode_add_child(n, kend, klen, &e->ref[e->k - 1],
+					   fend & REFS_ROW_FLAG_LAST);
+out:
+	refs_free(kend);
+	return ret;
+}
+
+/* The counters the root page gets; refuses a count below zero */
+static int root_counters(struct wt_op *op, struct refs_wnode *n)
+{
+	const struct refs_wtree *wt = op->wt;
+
+	if ((op->pages < 0 && (u64)-op->pages > wt->pages_below) ||
+	    (op->rows < 0 && (u64)-op->rows > wt->tree_rows))
+		return -EINVAL;
+	n->pages_below = wt->pages_below + op->pages;
+	n->tree_rows = wt->tree_rows + op->rows;
+	return 0;
+}
+
+/* A node of level @level in place of the root node, with its table-specific area */
+static int root_replace(struct refs_wnode *n, u8 level, struct refs_wnode *src)
+{
+	struct refs_wnode nr;
+	int ret;
+
+	ret = refs_wnode_init(&nr, n->v, n->table_id, n->schema, level, true,
+			      n->tsa, n->tsa_len, n->cmp, n->cmp_ctx);
+	if (ret)
+		return ret;
+	nr.vol_value = n->vol_value;
+	nr.root16 = n->root16;
+	if (src) {
+		ret = refs_wnode_move_rows(&nr, src, 0);
+		if (ret) {
+			refs_wnode_release(&nr);
+			return ret;
+		}
+	}
+	refs_wnode_release(n);
+	*n = nr;
+	return 0;
+}
+
+/*
+ * A root node over one child whose rows fit the root page takes the
+ * child's rows and the child is freed; repeated for as long as it applies
+ * (policy COLLAPSE only; the check is made by the caller)
+ */
+static int shrink_node(struct wt_op *op, struct refs_wnode *n)
+{
+	struct refs_wtree *wt = op->wt;
+
+	while (n->level && n->nrows == 1) {
+		struct wt_level cl = {};
+		struct refs_pageref ref;
+		int ret;
+
+		ret = row_ref(wt, n, 0, &ref);
+		if (ret)
+			return ret;
+		ret = load_node(wt, &ref, false, &cl.n);
+		if (ret)
+			return ret;
+		if (cl.n.level + 1 != n->level)
+			ret = -REFS_EFSCORRUPTED;
+		else
+			ret = check_bounds(wt, &cl);
+		if (ret || cl.n.used > refs_wnode_cap(n)) {
+			refs_wnode_release(&cl.n);
+			return ret;
+		}
+		ret = root_replace(n, cl.n.level, &cl.n);
+		refs_wnode_release(&cl.n);
+		if (ret)
+			return ret;
+		ret = op_free(op, &ref);
+		if (ret)
+			return ret;
+		op->pages--;
+	}
+	return 0;
+}
+
+/* Splits the overfull root: new plain nodes below a new root node */
+static int split_root(struct wt_op *op, const struct wt_cuts *hint,
+		      struct refs_pageref *ref)
+{
+	struct wt_level *lv = &op->p->lv[0];
+	struct refs_wnode *n = &lv->n;
+	struct refs_wnode *store = op->p->store, *part[WT_MAX_PARTS];
+	struct wt_edit *e = &op->e;
+	struct wt_cuts cuts = {};
+	u32 np, i, stored;
+	int ret;
+
+	if (n->level + 1 >= REFS_MAX_DEPTH)
+		return -E2BIG;
+	if (hint && hint->n) {
+		cuts = *hint;
+	} else {
+		ret = default_cuts(n, op->pct, &cuts);
+		if (ret)
+			return ret;
+	}
+	np = cuts.n + 1;
+	stored = np;
+	memset(store, 0, sizeof(op->p->store));
+	ret = cut_node(n, &cuts, true, store, part);
+	if (!ret)
+		ret = make_seps(op, part, np, e);
+	for (i = 0; i < np && !ret; i++)
+		ret = op_put(op, part[i], i ? NULL : &lv->ref, &e->ref[i]);
+	release_parts(store, stored);
+	if (ret)
+		return ret;
+	ret = root_replace(n, n->level + 1, NULL);
+	for (i = 0; i + 1 < np && !ret; i++)
+		ret = refs_wnode_add_child(n, e->sep[i], e->seplen[i],
+					   &e->ref[i], false);
+	if (!ret)
+		ret = refs_wnode_add_child(n, NULL, 0, &e->ref[np - 1], true);
+	if (!ret) {
+		/* the old root's page is now np pages, plus the new root */
+		op->pages += np;
+		ret = root_counters(op, n);
+	}
+	if (!ret)
+		ret = op_put(op, n, NULL, ref);
+	return ret;
+}
+
+/* Writes the root: shrunk, split into a new root, or as it is */
+static int finish_root(struct wt_op *op, const struct wt_cuts *hint)
+{
+	struct refs_wtree *wt = op->wt;
+	struct wt_level *lv = &op->p->lv[0];
+	struct refs_wnode *n = &lv->n;
+	struct refs_pageref ref;
+	int ret;
+
+	if (n->level && wt->pol->empty == REFS_WPOL_EMPTY_COLLAPSE) {
+		ret = shrink_node(op, n);
+		if (ret)
+			return ret;
+	}
+	/* an inner node with no rows is never written */
+	if (n->level && !n->nrows) {
+		ret = root_replace(n, 0, NULL);
+		if (ret)
+			return ret;
+	}
+	if (n->used <= refs_wnode_cap(n)) {
+		ret = root_counters(op, n);
+		if (!ret)
+			ret = op_put(op, n, &lv->ref, &ref);
+	} else {
+		ret = split_root(op, hint, &ref);
+	}
+	if (ret)
+		return ret;
+	wt->root = ref;
+	wt->root_changed = true;
+	wt->pages_below = n->pages_below;
+	wt->tree_rows = n->tree_rows;
+	return 0;
+}
+
+/*
+ * Writes a node below the root: freed when it is empty, as it is when it
+ * fits, else cut into two or three pages. Sets the edit for the parent.
+ */
+static int finish_node(struct wt_op *op, u32 d, const struct wt_cuts *hint)
+{
+	struct wt_level *lv = &op->p->lv[d];
+	struct refs_wnode *n = &lv->n;
+	struct refs_wnode *store = op->p->store, *part[WT_MAX_PARTS];
+	struct wt_edit *e = &op->e;
+	struct wt_cuts cuts = {};
+	u32 np, i;
+	int ret;
+
+	edit_clear(e);
+	e->first = op->p->lv[d - 1].pos;
+	e->cnt = 1;
+	if (!n->nrows && !(op->keep_empty && d == op->leaf)) {
+		ret = op_free(op, &lv->ref);
+		if (!ret)
+			op->pages--;
+		return ret;
+	}
+	memset(store, 0, sizeof(op->p->store));
+	if (n->used > refs_wnode_cap(n)) {
+		if (hint && hint->n) {
+			cuts = *hint;
+		} else {
+			ret = default_cuts(n, op->pct, &cuts);
+			if (ret)
+				return ret;
+		}
+	}
+	np = cuts.n + 1;
+	ret = cut_node(n, &cuts, false, store, part);
+	if (!ret && np > 1)
+		ret = make_seps(op, part, np, e);
+	for (i = 0; i < np && !ret; i++)
+		ret = op_put(op, part[i], i ? NULL : &lv->ref, &e->ref[i]);
+	release_parts(store, np);
+	if (ret)
+		return ret;
+	e->k = np;
+	op->pages += np - 1;
+	return 0;
+}
+
+/* Runs the edit up the path: write each level, hand the edit to its parent */
+static int run_up(struct wt_op *op, const struct wt_cuts *hint,
+		  bool edit_ready)
+{
+	u32 d = op->leaf;
+	int ret;
+
+	for (;;) {
+		if (!edit_ready) {
+			ret = d ? finish_node(op, d, hint) :
+				  finish_root(op, hint);
+			if (ret || !d)
+				return ret;
+		}
+		edit_ready = false;
+		hint = NULL;
+		d--;
+		ret = apply_edit(op, &op->p->lv[d].n, &op->e);
+		edit_clear(&op->e);
+		if (ret)
+			return ret;
+	}
+}
+
+/*
+ * Merges the leaf with the neighbour under the same parent, the right one
+ * first, when both fit one page (3.14, F-WR-050). On a merge the edit for
+ * the parent is set and *@merged is true.
+ */
+static noinline_for_stack int try_merge(struct wt_op *op, bool *merged)
+{
+	struct refs_wtree *wt = op->wt;
+	struct wt_level *par = &op->p->lv[op->leaf - 1];
+	struct wt_level *lv = &op->p->lv[op->leaf];
+	struct wt_edit *e = &op->e;
+	u32 pos = par->pos, side;
+
+	*merged = false;
+	for (side = 0; side < 2; side++) {
+		struct wt_level sl = {};
+		struct refs_pageref sref, ref;
+		u32 i;
+		int ret;
+
+		if (side == 0 ? pos + 1 >= par->n.nrows : !pos)
+			continue;
+		i = side == 0 ? pos + 1 : pos - 1;
+		ret = row_ref(wt, &par->n, i, &sref);
+		if (ret)
+			return ret;
+		child_range(par, i, &sl);
+		ret = load_node(wt, &sref, false, &sl.n);
+		if (ret)
+			return ret;
+		if (sl.n.level)
+			ret = -REFS_EFSCORRUPTED;
+		else
+			ret = check_bounds(wt, &sl);
+		if (ret || lv->n.used + sl.n.used > refs_wnode_cap(&lv->n)) {
+			refs_wnode_release(&sl.n);
+			if (ret)
+				return ret;
+			continue;
+		}
+		/* the page on the left keeps its place, the other is freed */
+		if (side == 0) {
+			ret = refs_wnode_move_rows(&lv->n, &sl.n, 0);
+			if (!ret)
+				ret = op_put(op, &lv->n, &lv->ref, &ref);
+			if (!ret)
+				ret = op_free(op, &sref);
+			e->first = pos;
+		} else {
+			ret = refs_wnode_move_rows(&sl.n, &lv->n, 0);
+			if (!ret)
+				ret = op_put(op, &sl.n, &sref, &ref);
+			if (!ret)
+				ret = op_free(op, &lv->ref);
+			e->first = pos - 1;
+		}
+		refs_wnode_release(&sl.n);
+		if (ret)
+			return ret;
+		e->cnt = 2;
+		e->k = 1;
+		e->ref[0] = ref;
+		op->pages--;
+		*merged = true;
+		return 0;
+	}
+	return 0;
+}
+
+/**
+ * refs_wtree_insert() - insert a row
+ * @wt: the tree, with its store set (struct refs_wtree_ops)
+ * @key: the key
+ * @klen: its length
+ * @val: the value; of a row of a keyed table it starts with the key
+ *	(F-BTREE-066)
+ * @vlen: its length
+ * @flags: row flags: 0, or 0x1 for a row whose value holds an embedded
+ *	tree
+ *
+ * The row goes into its leaf. When it does not fit, the leaf splits: the
+ * rows with the new one at its place stay left up to the policy's share of
+ * the page (F-WR-050, D), the rest go to a new page; the separator goes
+ * into the parent, which may split in turn, up to a new root. Every page
+ * on the path is written as a new copy; the counters are exact afterwards.
+ * Dead rows of a page that is rewritten are dropped (F-WR-073).
+ *
+ * Return: 0, -EEXIST when the key is in the tree, -E2BIG for a row no page
+ * holds, -EINVAL for a bad row or handle, -EOPNOTSUPP for an embedded root,
+ * a compact row or a page the writer does not write, -EIO after an earlier
+ * failure, -REFS_EFSCORRUPTED for a tree the reader would refuse, or the
+ * store's error. After an error from the store the handle is failed.
+ */
+int refs_wtree_insert(struct refs_wtree *wt, const u8 *key, u16 klen,
+		      const u8 *val, u32 vlen, u16 flags)
+{
+	struct wt_op op;
+	struct wt_cuts hint = {};
+	struct refs_wnode *n;
+	bool found = false;
+	u32 size, left;
+	int ret;
+
+	if (!wt || (klen && !key) || (vlen && !val))
+		return -EINVAL;
+	ret = op_begin(&op, wt, wt->pol ? wt->pol->insert_split_pct : 0);
+	if (ret)
+		return ret;
+	ret = descend(&op, key, klen, &found);
+	if (!ret && found)
+		ret = -EEXIST;
+	if (ret)
+		return op_end(&op, ret);
+	n = &op.p->lv[op.leaf].n;
+	ret = refs_wnode_new_size(n, key, klen, val, vlen, flags, &size);
+	if (!ret && n->used + size + REFS_WNODE_SLOT > refs_wnode_cap(n)) {
+		ret = refs_wsplit_point(n, op.p->lv[op.leaf].pos, size, op.pct,
+					&left);
+		if (!ret) {
+			hint.n = 1;
+			hint.at[0] = left;
+		} else if (ret == -ENOSPC) {
+			/* the new row on a page of its own */
+			hint.n = 2;
+			hint.at[0] = op.p->lv[op.leaf].pos;
+			hint.at[1] = hint.at[0] + 1;
+			ret = 0;
+		}
+	}
+	if (!ret)
+		ret = refs_wnode_add(n, key, klen, val, vlen, flags);
+	if (!ret) {
+		op.rows = 1;
+		ret = run_up(&op, &hint, false);
+	}
+	return op_end(&op, ret);
+}
+
+/**
+ * refs_wtree_update() - replace the value of a row
+ * @wt: the tree, with its store set
+ * @key: the key of an existing row; the stored key stays as it is
+ * @klen: its length
+ * @val: the new value
+ * @vlen: its length
+ * @flags: the new row flags
+ *
+ * A value of the same size is replaced in place (no dead row, F-WR-073),
+ * as is any value that still fits the page. A value that makes the page
+ * overfull is a remove and an insert and splits like one; the share is the
+ * insert share, or 50 % on 3.14 when REFS_WTREE_3_14_UPDATE_SPLIT is set in
+ * @wt->flags (D, off by default).
+ *
+ * Return: 0, -ENOENT when the key is not in the tree, otherwise as
+ * refs_wtree_insert().
+ */
+int refs_wtree_update(struct refs_wtree *wt, const u8 *key, u16 klen,
+		      const u8 *val, u32 vlen, u16 flags)
+{
+	struct wt_op op;
+	struct wt_cuts hint = {};
+	struct wt_level *lv;
+	struct refs_wnode *n;
+	u8 *skey = NULL;
+	u16 slen;
+	bool found = false, grow;
+	u32 size, left, pos;
+	int ret;
+
+	if (!wt || !wt->pol || (klen && !key) || (vlen && !val))
+		return -EINVAL;
+	grow = !!(wt->flags & REFS_WTREE_3_14_UPDATE_SPLIT);
+	ret = op_begin(&op, wt, refs_wpolicy_grow_pct(wt->pol, grow));
+	if (ret)
+		return ret;
+	ret = descend(&op, key, klen, &found);
+	if (!ret && !found)
+		ret = -ENOENT;
+	if (ret)
+		return op_end(&op, ret);
+	lv = &op.p->lv[op.leaf];
+	n = &lv->n;
+	pos = lv->pos;
+	/* the row's form and size follow the stored key, not the caller's */
+	ret = refs_wnode_new_size(n, n->rows[pos].key, n->rows[pos].key_len,
+				  val, vlen, flags, &size);
+	if (ret)
+		return op_end(&op, ret);
+	if (n->used - n->rows[pos].size + size <= refs_wnode_cap(n)) {
+		ret = refs_wnode_replace(n, key, klen, val, vlen, flags);
+	} else {
+		/* remove and insert, with the key as it is stored */
+		slen = n->rows[pos].key_len;
+		skey = refs_alloc(slen ? slen : 1);
+		if (!skey)
+			return op_end(&op, -ENOMEM);
+		memcpy(skey, n->rows[pos].key, slen);
+		refs_wnode_remove_at(n, pos);
+		ret = refs_wsplit_point(n, pos, size, op.pct, &left);
+		if (!ret) {
+			hint.n = 1;
+			hint.at[0] = left;
+		} else if (ret == -ENOSPC) {
+			hint.n = 2;
+			hint.at[0] = pos;
+			hint.at[1] = pos + 1;
+			ret = 0;
+		}
+		if (!ret)
+			ret = refs_wnode_add(n, skey, slen, val, vlen, flags);
+		refs_free(skey);
+	}
+	if (!ret)
+		ret = run_up(&op, &hint, false);
+	return op_end(&op, ret);
+}
+
+/**
+ * refs_wtree_delete() - delete a row
+ * @wt: the tree, with its store set
+ * @key: the key of an existing row
+ * @klen: its length
+ *
+ * The row leaves its leaf and the page is rewritten without dead rows. A
+ * leaf that is empty is freed and its row leaves the parent, which is
+ * freed in turn when it is empty (the last leaf of the root stays under
+ * the policy REFS_WPOL_EMPTY_KEEP_ROOT, see the head of refs_wedit.c). On
+ * 3.14 a leaf with more than the policy's free share is merged with a
+ * neighbour when both fit one page (F-WR-050); 3.4 and 3.7 never merge. The
+ * policy REFS_WPOL_EMPTY_COLLAPSE also shrinks the root.
+ *
+ * Return: 0, -ENOENT when the key is not in the tree, otherwise as
+ * refs_wtree_insert().
+ */
+int refs_wtree_delete(struct refs_wtree *wt, const u8 *key, u16 klen)
+{
+	struct wt_op op;
+	struct wt_level *lv;
+	struct refs_wnode *n;
+	bool found = false, merged = false;
+	u32 i;
+	int ret;
+
+	if (!wt || !wt->pol || (klen && !key))
+		return -EINVAL;
+	ret = op_begin(&op, wt, wt->pol->insert_split_pct);
+	if (ret)
+		return ret;
+	ret = descend(&op, key, klen, &found);
+	if (!ret && !found)
+		ret = -ENOENT;
+	if (ret)
+		return op_end(&op, ret);
+	lv = &op.p->lv[op.leaf];
+	n = &lv->n;
+	refs_wnode_remove_at(n, lv->pos);
+	op.rows = -1;
+	if (op.leaf) {
+		if (!n->nrows) {
+			/* the only leaf of a spine stays when the root stays */
+			op.keep_empty = wt->pol->empty ==
+					REFS_WPOL_EMPTY_KEEP_ROOT;
+			for (i = 0; i < op.leaf; i++)
+				if (op.p->lv[i].n.nrows != 1)
+					op.keep_empty = false;
+		} else if (wt->pol->merge &&
+			   (u64)refs_wnode_room(n) * 100 >
+			   (u64)wt->pol->merge_free_pct * refs_wnode_cap(n)) {
+			ret = try_merge(&op, &merged);
+		}
+	}
+	if (!ret)
+		ret = run_up(&op, NULL, merged);
+	return op_end(&op, ret);
+}
+
+/**
+ * refs_wtree_shrink() - collapse a root that has become needless
+ * @wt: the tree, with its store set
+ *
+ * With the policy REFS_WPOL_EMPTY_COLLAPSE a root node over one child
+ * whose rows fit the root page takes the child's rows and the child is
+ * freed. Edits that delete rows do this by themselves; this call is for a
+ * tree that was shrunk some other way. With the policy that keeps the root
+ * (the default of every version) it does nothing.
+ *
+ * Return: 0, or an error as for refs_wtree_insert().
+ */
+int refs_wtree_shrink(struct refs_wtree *wt)
+{
+	struct wt_op op;
+	struct refs_wnode *n;
+	int ret;
+
+	if (!wt || !wt->pol)
+		return -EINVAL;
+	ret = op_begin(&op, wt, wt->pol->insert_split_pct);
+	if (ret)
+		return ret;
+	if (wt->pol->empty != REFS_WPOL_EMPTY_COLLAPSE)
+		return op_end(&op, 0);
+	ret = load_node(wt, &wt->root, true, &op.p->lv[0].n);
+	if (ret)
+		return op_end(&op, ret);
+	op.p->lv[0].ref = wt->root;
+	op.p->depth = 1;
+	n = &op.p->lv[0].n;
+	if (n->level && n->nrows == 1) {
+		ret = shrink_node(&op, n);
+		if (!ret && op.pages)
+			ret = finish_root(&op, NULL);
+	}
+	return op_end(&op, ret);
+}

@@ -41,6 +41,7 @@ static int open_vol(const struct refs_bparams *bp, struct vol *vo)
 		ret = refs_supb_read(vo->ov, &vo->v, &vo->sb);
 	if (!ret)
 		ret = refs_ckpt_read(vo->ov, &vo->v, &vo->sb, &vo->ck);
+	memset(&vo->pc, 0, sizeof(vo->pc));
 	vo->pc.dev = vo->ov;
 	vo->pc.v = &vo->v;
 	vo->pc.volsig = vo->sb.volsig;

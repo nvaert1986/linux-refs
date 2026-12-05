@@ -71,6 +71,59 @@ int refs_obj_parse(const struct refs_row *row, unsigned int nlcns,
 	return 0;
 }
 
+/**
+ * refs_pc_parse() - parse a parent-child table row
+ * @row: a leaf row of table 0x03 (root 4)
+ * @pc: result
+ *
+ * Key and value are the same 32 bytes: u64 0, parent ID, u64 0, child ID
+ * (F-WR-025). A row whose key and value differ or whose zero words are not
+ * zero is refused.
+ *
+ * Return: 0 or -REFS_EFSCORRUPTED.
+ */
+int refs_pc_parse(const struct refs_row *row, struct refs_pc *pc)
+{
+	if (row->key_len != REFS_PC_KEY_LEN || row->val_len != REFS_PC_KEY_LEN ||
+	    memcmp(row->key, row->val, REFS_PC_KEY_LEN) ||
+	    refs_le64(row->key) || refs_le64(row->key + 0x10))
+		return obj_bad("parent-child row");
+	pc->parent = refs_le64(row->key + REFS_PC_PARENT_OFF);
+	pc->child = refs_le64(row->key + REFS_PC_CHILD_OFF);
+	return 0;
+}
+
+/**
+ * refs_cmp_pc_key() - compare parent-child keys as four little-endian u64,
+ *	the first word first (F-WR-025; the order matches the images' rows)
+ * @ctx: not used
+ * @a: first key
+ * @alen: its length (must be 32)
+ * @b: second key
+ * @blen: its length (must be 32)
+ * @res: result
+ *
+ * Return: 0 or -REFS_EFSCORRUPTED.
+ */
+int refs_cmp_pc_key(const void *ctx, const u8 *a, u16 alen, const u8 *b,
+		    u16 blen, int *res)
+{
+	int i;
+
+	if (alen != REFS_PC_KEY_LEN || blen != REFS_PC_KEY_LEN)
+		return -REFS_EFSCORRUPTED;
+	for (i = 0; i < 4; i++) {
+		u64 x = refs_le64(a + 8 * i), y = refs_le64(b + 8 * i);
+
+		if (x != y) {
+			*res = x < y ? -1 : 1;
+			return 0;
+		}
+	}
+	*res = 0;
+	return 0;
+}
+
 struct obj_ctx {
 	refs_obj_fn fn;
 	void *ctx;

@@ -36,6 +36,9 @@
  *	F-USN-004, F-USN-005): first USN, next USN, W, E; all zero without
  *	a journal
  * @have_usn: the payload was there (a clean dismount, F-CKPT-048)
+ * @pl_off: 3.x: payload offset as stored (F-CKPT-013)
+ * @pl_len: 3.x: payload length as stored (F-CKPT-014); the strict checker
+ *	tells offset 0 and length 0 from a stray offset (F-WR-006)
  *
  * On ReFS 1.x @lcn is a block number.
  */
@@ -58,6 +61,8 @@ struct refs_ckpt {
 	bool unclean;
 	u64 usn[4];
 	bool have_usn;
+	u32 pl_off;
+	u32 pl_len;
 };
 
 /**

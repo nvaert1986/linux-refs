@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 1.5.2
+VERSION ?= 2.0.0-beta1
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -40,9 +40,32 @@ CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_crc.c $(CORE)/refs_ref.c \
 	    $(CORE)/refs_upcase.c $(CORE)/refs_ns.c $(CORE)/refs_attr.c \
 	    $(CORE)/refs_stream.c $(CORE)/refs_reparse.c $(CORE)/refs_name.c \
 	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_ea.c \
-	    $(CORE)/refs_efs.c
+	    $(CORE)/refs_efs.c $(CORE)/refs_wpage.c \
+	    $(CORE)/refs_alloc_row.c $(CORE)/refs_alloc_map.c \
+	    $(CORE)/refs_alloc_txn.c $(CORE)/refs_alloc_chk.c
+# the B+ tree writer (spec 032)
+CORE_SRC += $(CORE)/refs_wpolicy.c $(CORE)/refs_wnode.c $(CORE)/refs_wsplit.c \
+	    $(CORE)/refs_wtree.c $(CORE)/refs_wedit.c
+CORE_SRC += $(CORE)/refs_wbulk.c
+# after refs_wtx.c: the edits on the transaction (spec 032 part E)
+CORE_SRC += $(CORE)/refs_wtree_tx.c
+CORE_SRC += $(CORE)/refs_alloc_cls.c $(CORE)/refs_alloc_hold.c \
+	    $(CORE)/refs_alloc_fixed.c $(CORE)/refs_alloc_load.c \
+	    $(CORE)/refs_alloc_sum.c $(CORE)/refs_alloc_fmt.c \
+	    $(CORE)/refs_alloc_settle.c
+# the write transaction, checkpoint builder and commit (spec 030 D to F)
+CORE_SRC += $(CORE)/refs_wckpt.c $(CORE)/refs_wtx.c $(CORE)/refs_wcommit.c
+# objects and IDs (spec 033)
+CORE_SRC += $(CORE)/refs_wpolicy_obj.c $(CORE)/refs_wids.c $(CORE)/refs_wobj.c \
+	    $(CORE)/refs_wpc.c $(CORE)/refs_wobjroot.c $(CORE)/refs_wfmt.c
+LIB_EXTRA_W := refs_wdev.c
+# mkfs.refs (spec 040): the format writer of the core and the tool's parts
+CORE_SRC += $(CORE)/refs_wformat.c
+LIB_EXTRA_W += refs_mkfs_opt.c refs_mkfs_dev.c refs_mkfs_layout.c \
+	       refs_mkfs_content.c refs_mkfs_rand.c refs_mkfs_build.c \
+	       refs_mkfs_rec.c refs_mkfs_tbl.c
 LIB_SRC  := $(CORE_SRC) refs_user.c refs_pcache.c refs_codec.c refs_sha256.c refs_part.c refs_tool.c \
-	    refs_img.c refs_vhdx.c refs_vhd.c refs_qcow2.c refs_recover.c refs_log.c refs_usn.c \
+	    refs_img.c refs_vhdx.c refs_vhd.c refs_qcow2.c refs_recover.c refs_log.c refs_usn.c refs_strict.c $(LIB_EXTRA_W) \
 	    $(if $(EFS_OK),efs/refs_efs_key.c)
 TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_util_test.c $(CORE)/tests/refs_crc_test.c \
@@ -57,10 +80,39 @@ TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_stream_test.c $(CORE)/tests/refs_reparse_test.c \
 	    $(CORE)/tests/refs_name_test.c $(CORE)/tests/refs_map_test.c \
 	    $(CORE)/tests/refs_ea_test.c $(CORE)/tests/refs_efs_test.c \
-	    $(CORE)/tests/refs_v1x_test.c \
+	    $(CORE)/tests/refs_v1x_test.c $(CORE)/tests/refs_wpage_test.c \
+	    $(CORE)/tests/refs_walloc_test.c $(CORE)/tests/refs_alloc_row_test.c \
+	    $(CORE)/tests/refs_alloc_map_test.c $(CORE)/tests/refs_alloc_tx_test.c \
 	    tests/refs_user_test.c tests/refs_part_test.c tests/refs_img_test.c tests/refs_lab_test.c \
-	    tests/refs_recover_test.c tests/refs_usn_test.c \
+	    tests/refs_recover_test.c tests/refs_usn_test.c tests/refs_strict_test.c \
+	    tests/refs_wdev_test.c tests/refs_wcommit_test.c tests/refs_wckpt_lab_test.c \
+	    tests/refs_alloc_grid_test.c tests/refs_alloc_fmt_grid_test.c \
+	    tests/refs_alloc_settle_lab_test.c \
 	    $(if $(EFS_OK),tests/refs_efs_key_test.c)
+TEST_SRC += $(CORE)/tests/refs_wchk.c $(CORE)/tests/refs_wnode_test.c \
+	    $(CORE)/tests/refs_wsplit_test.c $(CORE)/tests/refs_wtree_test.c \
+	    $(CORE)/tests/refs_wedit_test.c \
+	    tests/refs_wnode_grid_test.c
+TEST_SRC += $(CORE)/tests/refs_wbulk_test.c tests/refs_wtree_tx_test.c \
+	    tests/refs_wtree_lab_test.c tests/refs_wbulk_lab_test.c
+TEST_SRC += $(CORE)/tests/refs_wfix.c $(CORE)/tests/refs_wtx_test.c $(CORE)/tests/refs_wckpt_test.c
+# the model test of the tree writer (spec 032 T040, T041)
+TEST_SRC += tests/refs_wmodel.c tests/refs_wtree_model_test.c
+TEST_SRC += $(CORE)/tests/refs_wids_test.c $(CORE)/tests/refs_wobj_test.c \
+	    $(CORE)/tests/refs_wpc_test.c $(CORE)/tests/refs_wfmt_test.c \
+	    tests/refs_wobj_grid_test.c tests/refs_wobj_model_test.c
+TEST_SRC += $(CORE)/tests/refs_alloc_cls_test.c $(CORE)/tests/refs_alloc_hold_test.c \
+	    $(CORE)/tests/refs_alloc_fixed_test.c $(CORE)/tests/refs_alloc_load_test.c \
+	    $(CORE)/tests/refs_alloc_sum_test.c $(CORE)/tests/refs_alloc_fmt_test.c
+
+# mkfs.refs tests (spec 040); refs_mkfs_testvals.c is for tests only and is
+# never in LIB_SRC, so no shipped binary has the test options or the marker
+TEST_SRC += tests/refs_mkfs_testvals.c tests/refs_mkfs_opts_test.c \
+	    tests/refs_mkfs_dev_test.c tests/refs_mkfs_layout_test.c \
+	    tests/refs_mkfs_content_test.c tests/refs_mkfs_rand_test.c \
+	    tests/refs_mkfs_layout_grid_test.c $(CORE)/tests/refs_wformat_test.c \
+	    tests/refs_mkfs_rec_test.c tests/refs_mkfs_rec_lab_test.c \
+	    tests/refs_mkfs_build_test.c tests/refs_mkfs_cmp_lab_test.c
 
 LIB_OBJ  := $(patsubst %.c,$(B)/obj/%.o,$(notdir $(LIB_SRC)))
 TEST_OBJ := $(patsubst %.c,$(B)/obj/%.o,$(notdir $(TEST_SRC)))
@@ -77,6 +129,7 @@ FUSE_LIBS   := $(shell pkg-config --libs fuse3 2>/dev/null)
 
 tools: $(B)/refs-info $(B)/refs-ls $(B)/refs-cat $(B)/refs-extract $(B)/refs-recover \
 	$(B)/refs-log $(B)/refs-usn \
+	$(B)/mkfs.refs \
 	$(B)/rb-write \
 	$(B)/rb-imgcat \
 	$(B)/fuzz-image \
@@ -90,6 +143,17 @@ $(B)/refs-fuse: fuse/refs-fuse.c $(B)/librefs.a $(wildcard $(CORE)/*.h) \
 		refs_user.h refs_utf.h refs_tool.h
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) $(FUSE_CFLAGS) -o $@ fuse/refs-fuse.c $(B)/librefs.a \
 		$(FUSE_LIBS) -lpthread $(CODEC_LIBS)
+
+# mkfs.refs (spec 040): the shipped tool, and a test build that links
+# tests/refs_mkfs_testvals.c: the test options and the MKFSTEST marker (never
+# installed; the Windows runner rejects its images)
+$(B)/mkfs.refs: tools/mkfs-refs.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_mkfs.h
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tools/mkfs-refs.c $(B)/librefs.a $(CODEC_LIBS)
+
+$(B)/mkfs.refs.test: tools/mkfs-refs.c tests/refs_mkfs_testvals.c $(B)/librefs.a \
+		$(wildcard $(CORE)/*.h) refs_mkfs.h
+	$(CC) $(ALLCFLAGS) -DREFS_MKFS_TEST_VALUES $(LDFLAGS) -o $@ tools/mkfs-refs.c \
+		tests/refs_mkfs_testvals.c $(B)/librefs.a $(CODEC_LIBS)
 
 $(B)/refs-info: tools/refs-info.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_user.h
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tools/refs-info.c $(B)/librefs.a $(CODEC_LIBS)
@@ -147,12 +211,14 @@ $(B)/rb-write: tests/rb-write.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_bu
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tests/rb-write.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c \
 		$(B)/librefs.a $(CODEC_LIBS)
 
+# the table operations of the allocator run its self check after every call
+$(B)/obj/refs_alloc_map.o: ALLCFLAGS += -DREFS_ALLOC_DEBUG
 # the version string is compiled into refs_tool.o: rebuild it when VERSION
 # changes (an incremental build kept 1.5.0 after the 1.5.1 bump)
 $(B)/obj/refs_tool.o: Makefile
 
 $(B)/obj/%.o: %.c $(wildcard $(CORE)/*.h $(CORE)/tests/*.h) $(wildcard *.h) \
-		kunit/test.h
+		$(wildcard tests/*.h) kunit/test.h
 	@mkdir -p $(dir $@)
 	$(CC) $(ALLCFLAGS) -c -o $@ $<
 
@@ -162,8 +228,10 @@ $(B)/librefs.a: $(LIB_OBJ)
 $(B)/refs-kunit: $(TEST_OBJ) $(B)/librefs.a
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ $(TEST_OBJ) $(B)/librefs.a $(CODEC_LIBS)
 
-test: $(B)/refs-kunit
+test: $(B)/refs-kunit $(B)/mkfs.refs.test $(B)/refs-info $(B)/refs-ls
 	TMPDIR="$${TMPDIR:-/tmp}" ./$(B)/refs-kunit
+	../tests/mkfs/run-matrix.sh $(B)
+	../tests/mkfs/overwrite.sh $(B)
 
 # Fuzzing: clang with libFuzzer, ASan and UBSan; separate objects. The
 # core is compiled with REFS_FUZZING: checksums never reject (refs_util.h).
@@ -171,8 +239,15 @@ FUZZFLAGS := -std=gnu11 -D_GNU_SOURCE -DREFS_FUZZING -g -O1 -I$(CORE) -I. $(CODE
 	     -I../fuzz -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_TIME ?= 10
 FUZZERS := fuzz_img fuzz_recover fuzz_log fuzz_usn fuzz_dev fuzz_vbr fuzz_supb fuzz_ckpt fuzz_page fuzz_btree fuzz_open fuzz_ns fuzz_data \
-	   fuzz_part fuzz_compress fuzz_ea fuzz_efs
+	   fuzz_part fuzz_compress fuzz_ea fuzz_efs fuzz_strict fuzz_mkfs_opts
+FUZZERS += fuzz_wobj
+FUZZERS += fuzz_alloc
 FUZZ_EXTRA := $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/tests/refs_overlay.c
+# the tree writer (spec 032 T042): the model harness and the checker of the
+# writer tests come along
+FUZZERS += fuzz_wtree
+$(B)/fuzz_wtree: FUZZ_EXTRA += tests/refs_wmodel.c $(CORE)/tests/refs_wchk.c
+$(B)/fuzz_wtree: tests/refs_wmodel.c tests/refs_wmodel.h $(CORE)/tests/refs_wchk.c
 
 $(B)/fuzz_%: ../fuzz/fuzz_%.c $(LIB_SRC) $(FUZZ_EXTRA) $(wildcard $(CORE)/*.h) \
 		$(wildcard $(CORE)/tests/*.h) ../fuzz/fuzz_common.h

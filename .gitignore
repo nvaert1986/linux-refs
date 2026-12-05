@@ -26,6 +26,7 @@ __pycache__/
 /fs/refs/.tmp*
 # Userspace build output
 /userspace/build/
+/userspace/build-*/
 
 # KUnit result written by scripts/kunit-host.sh
 ktest-results.ktap

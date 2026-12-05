@@ -160,11 +160,15 @@
 
 /* Global table roots: index in the root list (F-CKPT-029 to F-CKPT-041) */
 #define REFS_ROOT_OBJECT		0	/* F-CKPT-029 */
+#define REFS_ROOT_ALLOC_MEDIUM		1	/* F-CKPT-030, F-WR-016 */
+#define REFS_ROOT_ALLOC_CONTAINER	2	/* F-CKPT-031, F-WR-016 */
 #define REFS_ROOT_SCHEMA		3	/* F-CKPT-032 */
+#define REFS_ROOT_PARENT_CHILD		4	/* F-CKPT-033, F-WR-025 */
 #define REFS_ROOT_OBJECT2		5	/* F-CKPT-034 */
 #define REFS_ROOT_CONTAINER		7	/* F-CKPT-036 */
 #define REFS_ROOT_CONTAINER2		8	/* F-CKPT-037 */
 #define REFS_ROOT_SCHEMA2		9	/* F-CKPT-038 */
+#define REFS_ROOT_ALLOC_SMALL		12	/* F-CKPT-041, F-WR-016 */
 
 /* Table IDs of the global tables this core reads (F-BTREE-008) */
 #define REFS_TID_OBJECT			0x02	/* F-CKPT-029 */
@@ -304,6 +308,35 @@
 #define REFS_OBJ_ROOT_FROM_A		8	/* F-OBJ-005, F-OBJ-010 */
 #define REFS_OBJ_PAYLOAD_OFF		0x10	/* F-OBJ-007, u32 */
 #define REFS_OBJ_PAYLOAD_LEN		0x14	/* F-OBJ-008, u32 */
+#define REFS_OBJ_LSN_OFF		0x18	/* F-OBJ-009, u64 */
+#define REFS_OBJ_VAL_UNKNOWN		0x0C	/* F-OBJ-006, u32 0x30 */
+#define REFS_OBJ_PAYLOAD_SIZE		8	/* F-OBJ-008, F-OBJ-011 */
+
+/*
+ * Fields of the root page of the object table and of its copy (spec 033
+ * T003, F-WR-039). The index root starts at page +0x50 (F-BTREE-014): +0x70
+ * is index root +0x20, the row count of the tree (F-BTREE-024); the
+ * table-specific area starts at index root +0x28 (F-BTREE-025, F-BTREE-017),
+ * page +0x78, and holds u64 1 (3.7, 3.14) or 0 (3.4) at its start and the
+ * last object ID given (3.7, 3.14; 0 on 3.4) at area +0x10 = page +0x88.
+ */
+#define REFS_OBJROOT_COUNT_OFF		0x70	/* F-WR-039 (H), F-BTREE-024 */
+/*
+ * T005: +0x70 is the exact leaf row count of the tree: it equals the count
+ * on every 3.4, 3.7 and 3.14 image of the lab (the 20 format captures and
+ * the base and feature images), so the tree writer's own count is written
+ */
+#define REFS_OBJROOT_70_IS_ROWCOUNT	1
+#define REFS_OBJROOT_ONE_OFF		0x78	/* F-WR-039 */
+#define REFS_OBJROOT_LASTID_OFF		0x88	/* F-WR-039 */
+#define REFS_OBJROOT_TSA_ONE		0x00	/* the same, from the area */
+#define REFS_OBJROOT_TSA_LASTID		0x10
+#define REFS_OBJROOT_TSA_MIN		0x18	/* area bytes the fields need */
+
+/* Parent-child table rows (F-WR-025): key = value, four u64 */
+#define REFS_PC_KEY_LEN			32
+#define REFS_PC_PARENT_OFF		0x08
+#define REFS_PC_CHILD_OFF		0x18
 
 /*
  * File and directory records (docs/format/records.md): an embedded table

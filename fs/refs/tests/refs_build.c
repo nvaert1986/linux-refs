@@ -2884,6 +2884,9 @@ static u32 rb_ns_dir_rows(const struct refs_bparams *bp, const u16 *map,
 	for (i = 0; i < nf; i++) {
 		const struct rb_nsent *e = files[i];
 
+		if (dir == 0x600 && fault == RB_NS_NUM_KEPT_NOID &&
+		    e->file_number == 4)
+			continue;
 		k = keys + n * RB_NS_KEY_MAX;
 		v = vals + n * RB_NS_VAL_MAX;
 		memset(k, 0, 24);
@@ -2913,6 +2916,14 @@ static u32 rb_ns_dir_rows(const struct refs_bparams *bp, const u16 *map,
 			vlen = ns_dir_ref(v, bp, e);
 		} else {
 			rb_ns_record_info(e, &r);
+			/*
+			 * a record moved on 3.4 and upgraded keeps its first
+			 * number at +0x58, here the number of another file of
+			 * the directory (F-REC-023, F-NS-036)
+			 */
+			if (dir == 0x600 && e->file_number == 4 &&
+			    (fault == RB_NS_NUM_KEPT || fault == RB_NS_NUM_KEPT_NOID))
+				r.file_number = 3;
 			rb_record(v, bp, false, &r);
 			vlen = RB_REC_LEN;
 			/* the first file of the fault directory */

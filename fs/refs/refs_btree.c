@@ -879,6 +879,143 @@ int refs_tree_next(const struct refs_tree *t, const u8 *key, u16 klen,
 	return ret;
 }
 
+static int tree_path_frames(const struct refs_tree *t, const u8 *key,
+			    u16 klen, struct refs_tree_step *steps, u32 max,
+			    u32 *depth, bool *found, struct walk_frame *path)
+{
+	struct refs_tree_info ti = {};
+	struct refs_pageref ref;
+	int ret, d = 0;
+	u32 pos;
+
+	if (!t->cmp)
+		return -EINVAL;
+	memset(path, 0, REFS_MAX_DEPTH * sizeof(*path));
+	memset(&ref, 0, sizeof(ref));
+	ret = read_root(t, &path[0].pg);
+	if (ret)
+		return ret;
+	if (!t->emb)
+		ref = *t->root;
+	ret = check_page_order(t, path[0].pg);
+
+	while (!ret) {
+		struct walk_frame *f = &path[d];
+		struct refs_page *pg = f->pg;
+		struct refs_row r;
+		int c;
+
+		if ((u32)d >= max) {
+			ret = -ENOSPC;
+			break;
+		}
+		steps[d].ref = ref;
+		steps[d].level = pg->level;
+		steps[d].nrows = pg->nrows;
+		if (!pg->level) {
+			ret = lower_bound(t, pg, pg->nrows, key, klen, &pos);
+			if (ret)
+				break;
+			steps[d].pos = pos;
+			*found = false;
+			if (pos < pg->nrows) {
+				refs_page_row(pg, pos, &r);
+				ret = t->cmp(t->cmp_ctx, r.key, r.key_len, key,
+					     klen, &c);
+				if (ret)
+					break;
+				*found = !c;
+			}
+			*depth = d + 1;
+			break;
+		}
+		if (!pg->nrows) {
+			ret = tree_bad(t, "empty inner node");
+			break;
+		}
+		ret = lower_bound(t, pg, pg->nrows - 1, key, klen, &pos);
+		if (ret)
+			break;
+		steps[d].pos = pos;
+		refs_page_row(pg, pos, &r);
+		ret = inner_child(t, pg, pos, &r, f->has_hi ? &f->hi : NULL,
+				  &ref);
+		if (!ret)
+			ret = descend(t, path, &d, pos, &ti);
+	}
+	for (; d >= 0; d--)
+		refs_page_put(path[d].pg);
+	return ret;
+}
+
+/**
+ * refs_tree_path() - the path from the root to the leaf a key belongs to
+ * @t: the tree; needs a comparator
+ * @key: the key
+ * @klen: its length
+ * @steps: one entry per level, root first, set by the call; at least
+ *	REFS_MAX_DEPTH entries unless the caller knows the tree is shallower
+ * @max: entries in @steps
+ * @depth: set to the number of levels (entries set)
+ * @found: set to whether the leaf holds a row with exactly this key
+ *
+ * The walk of refs_tree_lookup() with all its checks, but it returns where
+ * it went instead of a row: for every level the page's reference (all zero
+ * for an embedded root), its level and row count, and the row it took
+ * (inner node, as in F-BTREE-056) or the first row of the leaf whose key is
+ * not below @key (the place an insert goes to, the row an update or delete
+ * edits when @found). The walkers themselves are not changed (spec 032
+ * T006).
+ *
+ * Return: 0, -ENOSPC when @max entries are too few, or a negative errno
+ * for the tree.
+ */
+int refs_tree_path(const struct refs_tree *t, const u8 *key, u16 klen,
+		   struct refs_tree_step *steps, u32 max, u32 *depth,
+		   bool *found)
+{
+	struct walk_frame *path;
+	int ret;
+
+	if (!steps || !depth || !found)
+		return -EINVAL;
+	/* the per-level state off the stack (spec 010 T006) */
+	path = refs_zalloc(REFS_MAX_DEPTH * sizeof(*path));
+	if (!path)
+		return -ENOMEM;
+	ret = tree_path_frames(t, key, klen, steps, max, depth, found, path);
+	refs_free(path);
+	return ret;
+}
+
+/**
+ * refs_tree_root() - read and check the root of a tree
+ * @t: the tree
+ * @pg: set to the root page, released with refs_page_put()
+ *
+ * The root as every walk reads it: a page or the embedded root of a row
+ * value, with the checks on its depth and its counters against the volume
+ * (spec 032 uses it to count a tree again).
+ *
+ * Return: 0, or the reader's error.
+ */
+int refs_tree_root(const struct refs_tree *t, struct refs_page **pg)
+{
+	return read_root(t, pg);
+}
+
+/**
+ * refs_tree_page_flags() - the page flags the reader reads this tree's pages
+ *	with
+ * @t: the tree
+ *
+ * Return: REFS_PAGE_COMPACT for a stream table, REFS_PAGE_V1X on 1.x.
+ */
+unsigned int refs_tree_page_flags(const struct refs_tree *t)
+{
+	return page_flags(t);
+}
+
 /* Row callback wrapper for the second-copy logic */
 struct pair_ctx {
 	refs_row_fn fn;

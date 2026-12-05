@@ -18,8 +18,16 @@
  * @blocks: its size in 4 KiB blocks (F-LOG-002)
  * @control: the clusters of the two control blocks
  * @ckpt_lsn: the newest checkpoint's log position (F-CKPT-010)
- * @guid: the log's GUID (F-LOG-003), from the first valid entry
+ * @guid: the log's GUID (F-LOG-003): the control area's (F-WR-036), or
+ *	without one the first valid entry's
  * @have_guid: @guid is set
+ * @have_ctl: the control area was read (F-WR-036)
+ * @ctl_lsn: its two LSNs (from the newer control block)
+ * @volsig: the volume signature (F-BTREE-004), +0x04 of every log block
+ *	(F-LOG-003)
+ * @sig_bad: entries refs_log_walk() listed with another value at +0x04,
+ *	each counted once (not refused: the reader's rules stay those of
+ *	F-LOG-010)
  */
 struct refs_log_info {
 	u64 start;
@@ -30,6 +38,10 @@ struct refs_log_info {
 	u64 ckpt_lsn;
 	u8 guid[16];
 	bool have_guid;
+	bool have_ctl;
+	u64 ctl_lsn[2];
+	u32 volsig;
+	u64 sig_bad;
 };
 
 /**

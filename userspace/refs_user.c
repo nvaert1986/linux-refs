@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * refs_user.c - userspace back end of the shim: memory, logging and
- * read-only file devices (image files, partition views or block devices).
+ * refs_user.c - userspace back end of the shim: memory, logging and file
+ * devices (image files, partition views or block devices), read-only or,
+ * for refs_filedev_open_rw(), writable.
  */
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -235,6 +237,19 @@ struct filedev {
 	int fd;
 };
 
+static refs_user_pwrite_fn pwrite_fn;
+
+/**
+ * refs_user_set_pwrite() - replace pwrite() in file device writes (tests only)
+ * @fn: the replacement, or NULL for the real pwrite()
+ *
+ * Lets a test make writes short or failing without a special file.
+ */
+void refs_user_set_pwrite(refs_user_pwrite_fn fn)
+{
+	pwrite_fn = fn;
+}
+
 static int filedev_read(struct refs_dev *dev, u64 off, void *buf, size_t len)
 {
 	struct filedev *f = (struct filedev *)dev;
@@ -257,6 +272,43 @@ static int filedev_read(struct refs_dev *dev, u64 off, void *buf, size_t len)
 	return 0;
 }
 
+/* Write all @len bytes: a short write is continued, never reported as done */
+static int filedev_write(struct refs_dev *dev, u64 off, const void *buf,
+			 size_t len)
+{
+	struct filedev *f = (struct filedev *)dev;
+	const u8 *p = buf;
+
+	while (len) {
+		ssize_t n = pwrite_fn ? pwrite_fn(f->fd, p, len, (off_t)off) :
+					pwrite(f->fd, p, len, (off_t)off);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -errno;
+		}
+		if (n == 0)
+			return -EIO;	/* no progress: do not loop forever */
+		p += n;
+		off += (u64)n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+/* A full cache flush of the data (F-WR-040): fdatasync, also on block devices */
+static int filedev_flush(struct refs_dev *dev)
+{
+	struct filedev *f = (struct filedev *)dev;
+
+	while (fdatasync(f->fd) < 0) {
+		if (errno != EINTR)
+			return -errno;
+	}
+	return 0;
+}
+
 static void filedev_release(struct refs_dev *dev)
 {
 	struct filedev *f = (struct filedev *)dev;
@@ -267,6 +319,13 @@ static void filedev_release(struct refs_dev *dev)
 
 static const struct refs_dev_ops filedev_ops = {
 	.read = filedev_read,
+	.release = filedev_release,
+};
+
+static const struct refs_dev_ops filedev_rw_ops = {
+	.read = filedev_read,
+	.write = filedev_write,
+	.flush = filedev_flush,
 	.release = filedev_release,
 };
 
@@ -291,16 +350,7 @@ int refs_filedev_open(const char *path, struct refs_dev **out)
 	return refs_filedev_from_fd(fd, out);
 }
 
-/**
- * refs_filedev_from_fd() - a device over a file already open (the image
- *	layer opens a parent once and checks that file, review N10)
- * @fd: open for reading; owned from now on, also on failure
- * @out: the device
- *
- * Return: 0, -EINVAL for anything but a regular file or block device, or
- * a negative errno.
- */
-int refs_filedev_from_fd(int fd, struct refs_dev **out)
+static int filedev_from_fd(int fd, bool rw, struct refs_dev **out)
 {
 	struct filedev *f;
 	struct stat st;
@@ -327,9 +377,10 @@ int refs_filedev_from_fd(int fd, struct refs_dev **out)
 		close(fd);
 		return -ENOMEM;
 	}
-	f->dev.ops = &filedev_ops;
+	f->dev.ops = rw ? &filedev_rw_ops : &filedev_ops;
 	f->dev.priv = NULL;
 	f->dev.size = size;
+	f->dev.writable = rw;
 	f->fd = fd;
 	*out = &f->dev;
 	return 0;
@@ -338,6 +389,86 @@ fail_errno:
 	err = -errno;
 	close(fd);
 	return err;
+}
+
+/**
+ * refs_filedev_from_fd() - a device over a file already open (the image
+ *	layer opens a parent once and checks that file, review N10)
+ * @fd: open for reading; owned from now on, also on failure
+ * @out: the device
+ *
+ * Return: 0, -EINVAL for anything but a regular file or block device, or
+ * a negative errno.
+ */
+int refs_filedev_from_fd(int fd, struct refs_dev **out)
+{
+	return filedev_from_fd(fd, false, out);
+}
+
+/**
+ * refs_filedev_rw_from_fd() - a writable device over a file the caller
+ *	opened, checked and locked itself (mkfs.refs)
+ * @fd: open for reading and writing; owned from now on, also on failure
+ * @out: the device
+ *
+ * Return: 0, -EINVAL for anything but a regular file or block device, or
+ * a negative errno.
+ */
+int refs_filedev_rw_from_fd(int fd, struct refs_dev **out)
+{
+	return filedev_from_fd(fd, true, out);
+}
+
+/**
+ * refs_filedev_open_rw() - open an image or block device for writing
+ * @path: image file or block device
+ * @out: receives the device; release it with refs_dev_put()
+ *
+ * The device must not be in use (FR-002 of spec 030). A block device is
+ * opened with O_EXCL, which fails while it is mounted or held by another
+ * exclusive opener. O_EXCL does nothing on a regular file, so an image file
+ * is locked with flock(LOCK_EX | LOCK_NB) for as long as the device is open;
+ * a second writable open of the same file is refused. Naming the file is
+ * the caller's statement that it is not in use by anything else. Writes
+ * use pwrite() until every byte is written; the flush is fdatasync().
+ *
+ * Return: 0, -EINVAL for a missing argument or anything but a regular file
+ * or block device, -EBUSY when the device or the file is in use, or a
+ * negative errno.
+ */
+int refs_filedev_open_rw(const char *path, struct refs_dev **out)
+{
+	int flags = O_RDWR | O_CLOEXEC | O_NONBLOCK;
+	struct stat st;
+	bool blk;
+	int fd;
+
+	if (!path || !out)
+		return -EINVAL;
+	*out = NULL;
+	if (stat(path, &st) < 0)
+		return -errno;
+	blk = S_ISBLK(st.st_mode);
+	if (!blk && !S_ISREG(st.st_mode))
+		return -EINVAL;
+	if (blk)
+		flags |= O_EXCL;
+	fd = open(path, flags);
+	if (fd < 0)
+		return -errno;
+	/* the path may have been replaced between stat() and open() */
+	if (fstat(fd, &st) < 0 || S_ISBLK(st.st_mode) != blk ||
+	    (!blk && !S_ISREG(st.st_mode))) {
+		close(fd);
+		return -EINVAL;
+	}
+	if (!blk && flock(fd, LOCK_EX | LOCK_NB) < 0) {
+		int err = errno == EWOULDBLOCK ? -EBUSY : -errno;
+
+		close(fd);
+		return err;
+	}
+	return filedev_from_fd(fd, true, out);
 }
 
 struct slice {

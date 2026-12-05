@@ -5,10 +5,14 @@
 #ifndef REFS_USER_H
 #define REFS_USER_H
 
+#include <sys/types.h>
+
 #include "refs_shim.h"
 
 int refs_filedev_open(const char *path, struct refs_dev **out);
 int refs_filedev_from_fd(int fd, struct refs_dev **out);
+int refs_filedev_open_rw(const char *path, struct refs_dev **out);
+int refs_filedev_rw_from_fd(int fd, struct refs_dev **out);
 int refs_slicedev_create(struct refs_dev *base, u64 off, struct refs_dev **out);
 int refs_slicedev_range(struct refs_dev *base, u64 off, u64 len,
 			struct refs_dev **out);
@@ -19,6 +23,20 @@ int refs_slicedev_range(struct refs_dev *base, u64 off, u64 len,
  *	the injected failure
  */
 void refs_user_fail_alloc_after(int n);
+
+/**
+ * typedef refs_user_pwrite_fn - stand-in for pwrite() in tests
+ * @fd: the file descriptor
+ * @buf: the bytes
+ * @len: how many
+ * @off: file offset
+ *
+ * Returns what pwrite() returns: the bytes written (possibly fewer than
+ * @len) or -1 with errno set.
+ */
+typedef ssize_t (*refs_user_pwrite_fn)(int fd, const void *buf, size_t len,
+				       off_t off);
+void refs_user_set_pwrite(refs_user_pwrite_fn fn);
 
 /**
  * refs_user_set_log_quiet() - suppress log output (tests only)

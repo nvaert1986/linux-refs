@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Offline tests of the Windows check runner (spec 029 part C).
+
+Never touches VirtualBox. Run: cd tests/lab/w20 && python3 -I -m unittest discover -s . -p test_wincheck.py
+"""
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+import importlib.util
+
+_spec = importlib.util.spec_from_file_location("wrapdisk", os.path.join(HERE, "wrapdisk.py"))
+wrapdisk = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(wrapdisk)
+
+WINCHECK = os.path.join(HERE, "wincheck.sh")
+PS1 = os.path.join(HERE, "..", "generator", "Test-RefsWrittenVolume.ps1")
+REFSLAB_CS = os.path.join(HERE, "..", "generator", "RefsLab.cs")
+
+
+def make_volume(path, mib=3):
+    """Random data with a hole in the middle (so the sparse copy has work to do)."""
+    size = mib * 1024 * 1024
+    with open(path, "wb") as f:
+        f.write(os.urandom(size // 3))
+        f.seek(size // 3 * 2)
+        f.write(os.urandom(size - size // 3 * 2))
+    return size
+
+
+class WrapDiskTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="wincheck-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_round_trip(self):
+        part = os.path.join(self.tmp, "part.raw")
+        disk = os.path.join(self.tmp, "disk.raw")
+        back = os.path.join(self.tmp, "back.raw")
+        size = make_volume(part)
+        total = wrapdisk.wrap(part, disk)
+        self.assertEqual(total, os.path.getsize(disk))
+        self.assertEqual(total % 512, 0)
+        wrapdisk.unwrap(disk, back)
+        with open(part, "rb") as a, open(back, "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        self.assertEqual(os.path.getsize(back), size)
+        # the output is sparse: the hole is not allocated
+        self.assertLess(os.stat(disk).st_blocks * 512, total)
+
+    def test_gpt_layout_and_crcs(self):
+        part = os.path.join(self.tmp, "part.raw")
+        disk = os.path.join(self.tmp, "disk.raw")
+        size = make_volume(part)
+        total = wrapdisk.wrap(part, disk)
+        with open(disk, "rb") as f:
+            mbr = f.read(512)
+            self.assertEqual(mbr[510:512], b"\x55\xaa")
+            self.assertEqual(mbr[450], 0xEE)
+            hdr, parts = wrapdisk.parse_gpt(f)
+            self.assertEqual(len(parts), 1)
+            p = parts[0]
+            self.assertEqual(p["type"], wrapdisk.BASIC_DATA)
+            self.assertEqual(p["first"] * 512, 1024 * 1024)
+            self.assertEqual((p["last"] - p["first"] + 1) * 512, size)
+            # the backup header: valid CRC, points back at LBA 1, same array CRC
+            last_lba = total // 512 - 1
+            self.assertEqual(hdr["alt_lba"], last_lba)
+            f.seek(last_lba * 512)
+            b = f.read(512)
+            self.assertEqual(b[0:8], b"EFI PART")
+            raw = bytearray(b[:92])
+            crc = struct.unpack_from("<I", raw, 16)[0]
+            raw[16:20] = bytes(4)
+            self.assertEqual(zlib.crc32(bytes(raw)) & 0xFFFFFFFF, crc)
+            my, alt = struct.unpack_from("<QQ", b, 24)
+            self.assertEqual((my, alt), (last_lba, 1))
+            arr_lba, n, esz, acrc = struct.unpack_from("<QIII", b, 72)
+            f.seek(arr_lba * 512)
+            self.assertEqual(zlib.crc32(f.read(n * esz)) & 0xFFFFFFFF, acrc)
+            self.assertLess(arr_lba + n * esz // 512, last_lba + 1)
+
+    def test_corrupt_crc_is_detected(self):
+        part = os.path.join(self.tmp, "part.raw")
+        disk = os.path.join(self.tmp, "disk.raw")
+        make_volume(part, 2)
+        wrapdisk.wrap(part, disk)
+        with open(disk, "r+b") as f:
+            f.seek(1024 + 40)  # inside the entry array region of the primary
+            f.seek(2 * 512 + 3)
+            f.write(b"\xff")
+        with open(disk, "rb") as f, self.assertRaises(ValueError):
+            wrapdisk.parse_gpt(f)
+
+    def test_vhd_detection(self):
+        raw = os.path.join(self.tmp, "x.vhd")
+        with open(raw, "wb") as f:
+            f.write(bytes(4096))
+            foot = bytearray(512)
+            foot[0:8] = b"conectix"
+            struct.pack_into(">I", foot, 60, 2)
+            f.write(foot)
+        self.assertTrue(wrapdisk.is_fixed_vhd(raw))
+        plain = os.path.join(self.tmp, "p.raw")
+        make_volume(plain, 1)
+        self.assertFalse(wrapdisk.is_fixed_vhd(plain))
+
+    def test_cli(self):
+        part = os.path.join(self.tmp, "part.raw")
+        disk = os.path.join(self.tmp, "disk.raw")
+        back = os.path.join(self.tmp, "back.raw")
+        make_volume(part, 1)
+        for args in (["wrap", part, disk], ["unwrap", disk, back]):
+            r = subprocess.run(["python3", "-I", os.path.join(HERE, "wrapdisk.py")] + args,
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(open(part, "rb").read(), open(back, "rb").read())
+
+
+class ScriptTest(unittest.TestCase):
+    def test_help(self):
+        r = subprocess.run(["bash", WINCHECK, "--help"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("usage: wincheck.sh", r.stderr)
+
+    def test_bash_syntax(self):
+        r = subprocess.run(["bash", "-n", WINCHECK], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck not installed")
+    def test_shellcheck(self):
+        r = subprocess.run(["shellcheck", "-x", WINCHECK], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_unreadable_image_refused(self):
+        with tempfile.NamedTemporaryFile() as t:
+            t.write(os.urandom(4096))
+            t.flush()
+            r = subprocess.run(["bash", WINCHECK, t.name], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertRegex(r.stderr, r"cannot read the ReFS version|refs-info not built")
+
+    @unittest.skipUnless(shutil.which("pwsh"), "pwsh not installed")
+    def test_powershell_parses(self):
+        cmd = ("$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseFile("
+               "'%s',[ref]$t,[ref]$e); if($e.Count){$e|%%{$_.Message};exit 1}" % os.path.abspath(PS1))
+        r = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_exit_status_filter(self):
+        """complete=true alone is not a pass: errors or a failed stage fail it."""
+        with open(WINCHECK) as f:
+            m = re.search(r"^PASS_FILTER='(.*)'$", f.read(), re.M)
+        self.assertIsNotNone(m)
+
+        def passes(result):
+            r = subprocess.run(["jq", "-e", m.group(1)], input=json.dumps(result),
+                               capture_output=True, text=True)
+            return r.returncode == 0
+
+        good = {"complete": True, "errors": [], "stages": {"mount-ro": {"ok": True}}}
+        self.assertTrue(passes(good))
+        self.assertFalse(passes(dict(good, complete=False)))
+        self.assertFalse(passes(dict(good, errors=[{"step": "mount-ro", "message": "x"}])))
+        self.assertFalse(passes(dict(good, stages={"mount-ro": {"ok": False}})))
+        self.assertFalse(passes({"errors": [], "stages": {}}))
+
+    def test_guest_script_reports_failures(self):
+        """The guest script counts errors and failed stages and logs to stdout."""
+        with open(PS1) as f:
+            src = f.read()
+        for needle in ("failed_stages", "passed", "guest-script.log", "Assert-VolumeAnswers",
+                       "error_events"):
+            self.assertIn(needle, src)
+        with open(WINCHECK) as f:
+            self.assertIn("guest-script.log", f.read())
+
+
+@unittest.skipUnless(shutil.which("pwsh"), "pwsh not installed")
+class ScannerHelpersTest(unittest.TestCase):
+    """Pure helpers of RefsLab.cs (compiled by Add-Type under pwsh on Linux)."""
+
+    def ps(self, expr):
+        cmd = "Add-Type -Path '%s'; %s" % (os.path.abspath(REFSLAB_CS), expr)
+        r = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout.strip().splitlines()
+
+    def test_list_pattern_of_a_drive_root(self):
+        out = self.ps("foreach ($d in 'D:', 'D:\\', 'D:\\sub', 'D:\\sub\\') "
+                      "{ [LinuxRefsLab.Scanner]::ListPattern($d) }")
+        self.assertEqual(out, ["\\\\?\\D:\\*", "\\\\?\\D:\\*",
+                               "\\\\?\\D:\\sub\\*", "\\\\?\\D:\\sub\\*"])
+
+    def test_empty_directory_is_not_an_error(self):
+        out = self.ps("[LinuxRefsLab.Scanner]::IsEmptyDirectory(2, $true); "
+                      "[LinuxRefsLab.Scanner]::IsEmptyDirectory(18, $true); "
+                      "[LinuxRefsLab.Scanner]::IsEmptyDirectory(2, $false); "
+                      "[LinuxRefsLab.Scanner]::IsEmptyDirectory(3, $true); "
+                      "[LinuxRefsLab.Scanner]::IsEmptyDirectory(5, $true)")
+        self.assertEqual(out, ["True", "True", "False", "False", "False"])
+
+    def test_error_text_keeps_the_native_code(self):
+        out = self.ps("[LinuxRefsLab.Fs]::NativeError(5)")
+        self.assertTrue(out[0].startswith("5, "), out)
+
+
+if __name__ == "__main__":
+    unittest.main()

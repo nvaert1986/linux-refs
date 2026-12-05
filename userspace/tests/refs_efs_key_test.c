@@ -26,14 +26,17 @@
 #define PASSWORD	"invented-test-password"
 #define KEYLEN		256	/* RSA-2048 */
 
+/* Room for any TMPDIR (make test may run with a long one) */
+#define FIXTURE_PATH	4096
+
 struct fixture {
 	EVP_PKEY *pkey;
 	X509 *cert;
 	u8 thumb[REFS_EFS_THUMB_LEN];
-	char dir[64];
-	char pfx[96];
-	char pass[96];
-	char wrong[96];
+	char dir[FIXTURE_PATH];
+	char pfx[FIXTURE_PATH + 16];
+	char pass[FIXTURE_PATH + 16];
+	char wrong[FIXTURE_PATH + 16];
 };
 
 static int write_file(const char *path, const void *p, size_t n)
@@ -59,9 +62,9 @@ static int fixture_make(struct fixture *fx)
 	int ret = -1;
 
 	memset(fx, 0, sizeof(*fx));
-	snprintf(fx->dir, sizeof(fx->dir), "%s/refs-efs-XXXXXX",
-		 getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
-	if (!mkdtemp(fx->dir))
+	if ((size_t)snprintf(fx->dir, sizeof(fx->dir), "%s/refs-efs-XXXXXX",
+			     getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") >=
+	    sizeof(fx->dir) || !mkdtemp(fx->dir))
 		return -1;
 	snprintf(fx->pfx, sizeof(fx->pfx), "%s/key.pfx", fx->dir);
 	snprintf(fx->pass, sizeof(fx->pass), "%s/pass", fx->dir);

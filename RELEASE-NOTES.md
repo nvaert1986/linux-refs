@@ -1,3 +1,83 @@
+# linux-refs 2.0.0-beta1 release notes (pre-release)
+
+Release date: 2026-12-05. Release gate: passed, in parts on several
+commits of the 2.0 development branch, with this documented exception:
+the checks (every kernel built, quality, unit and lab tests, every lab
+pass including KASAN, the format facts check, perf) passed on 1628999;
+the Storage Spaces part and fuzzing segments 1 and 3 on 387d363; fuzzing
+segment 4 on 2cab059; fuzzing segment 2 on e42c297, except its
+fuzz_strict harness, which ran its full 15 minutes on 2d43cdc after the
+fix noted below. The commits after 1628999 change only test scripts (a longer VM timeout for
+the KASAN kernel tests), the format facts documents, the allocator
+fuzzer's model (it now models an abort after a durable checkpoint
+correctly; the allocator itself was right), one unit test (a GCC 16
+warning) and the strict checker's handling of empty lists (no sort, copy or compare
+call with an empty, unallocated buffer; found by its fuzzer). Fuzzing: the write-path harnesses 33 minutes
+each, the read-path harnesses 15 minutes each, 20,000 mutated volumes
+per kernel campaign. The first release of the 2.x line, published as a
+pre-release.
+
+**Which version to use:** the 1.5.x series stays the recommended,
+read-only version and keeps getting bug and security fixes. 2.0.x is the
+first release of the 2.x line and may still have bugs; `mkfs.refs` (and
+the write support of later 2.x releases) is experimental: use it only on
+disks and images you can afford to lose.
+
+## New in 2.0.0
+
+- **`mkfs.refs`** makes an empty ReFS 3.4, 3.7 or 3.14 volume on an image
+  file, a partition or a block device, as the Windows of that version formats
+  it. `-V` is required (there is no default version): 3.4 needs Windows
+  Server 2019 or newer (a newer Windows may upgrade it on mount), 3.7 Server
+  2022 or newer, 3.14 Server 2025 or Windows 11 24H2. Options: label (`-L`),
+  cluster size 4096 (default) or 65536 (`-c`), integrity streams (`-I`), Dev
+  Drive (`--dev-drive`, 3.14), dry run (`-n`), `-f`. `mkfs -t refs --
+  --fs-version 3.7 ...` finds it. See
+  [docs/USAGE.md](docs/USAGE.md#mkfsrefs-20-experimental).
+- **The strict checker**, `refs-info --check --strict` (ReFS 3.4, 3.7, 3.14):
+  checks Windows does not make (sizes, link counts, table copies, allocation
+  counts). Read-only; never repairs.
+- **A shared write core** (pages, checksums, allocator, tree writer, object
+  IDs, checkpoints), proven on the volumes `mkfs.refs` makes. It is only used
+  by `mkfs.refs`; the readers, `refs-fuse` and the kernel driver still never
+  write.
+
+## Not in 2.0
+
+- Writing to existing volumes (2.1), plain `rw` and log replay (2.2),
+  ReFS 3.1 to 3.3 (2.3), `fsck.refs` (2.5), 1.x volumes and Storage Spaces.
+- SHA-256 checksum volumes, and volumes above 3.75 TiB.
+
+## Safety
+
+- Nothing is written before every check passed. A mounted or held target is
+  always refused, also with `-f`.
+- A target with a recognised file system or partition table is refused
+  without `-f`; the message names what is overwritten, also with `-q`.
+- After writing, the result is checked with the strict checker (skip with
+  `--no-check`).
+
+## Windows acceptance
+
+Every `mkfs.refs` volume kind was checked on Windows (test lab, December
+2026): Windows Server 2019 (3.4), 2022 (3.7) and 2025 (3.14) mount it with
+no ReFS events, `refsutil salvage` finds nothing, `refsutil leak` reports 0
+and 0, Windows writes files and folders on it, and this release reads them
+back as Windows wrote them. Checked: 2, 3, 10 and 40 GiB with 4 KiB
+clusters, 2 GiB with 64 KiB clusters, 4096-byte sectors, a label, integrity
+streams (`-I`), and Server 2025 mounting 3.4 and 3.7 volumes (it upgrades
+them as it does Windows' own).
+
+## Known limitations
+
+- `--dev-drive` and the Windows 11 checkpoint form (`--oracle win11`) are
+  refused with `not supported yet` (the Windows 11 24H2 layout is not
+  documented yet); 3.14 volumes are made as Server 2025 makes them.
+- `-I` with 64 KiB clusters is refused (`not supported yet`).
+- Minimum volume 18 containers (1,152 MiB) on every version; maximum
+  3.75 TiB.
+
+---
 # linux-refs 1.5.2 release notes
 
 Release date: 2026-12-04. Release gate: passed on 54963c2 in the night of

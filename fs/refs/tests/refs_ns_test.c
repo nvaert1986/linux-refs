@@ -361,6 +361,89 @@ static int look(struct nsvol *v, u64 dir, const char *name,
 	return refs_ns_lookup(v->ns, dir, buf, u16s(buf, name), e, nb);
 }
 
+/*
+ * F-NS-020, F-REC-023: refs_entry_id() from a single row. A file moved to
+ * another directory on 3.4 keeps the pair of its first directory (also
+ * after an upgrade to 3.14) and is identified by it, as moved; the entry's
+ * own (number, directory) pair, the location of the record, does not
+ * change.
+ */
+static void ns_file_id(struct kunit *test)
+{
+	struct refs_record src = { .link_count = 1, .file_number = 3,
+				   .orig_number = 1, .orig_dir = 0x702 };
+	u8 key[8], val[RB_REC_LEN];
+	struct refs_row row = { key, 6, val, RB_REC_LEN, 0 };
+	struct refs_entry e;
+	struct refs_file_id id;
+
+	memset(key, 0, sizeof(key));
+	rb_put16(key, 0x30);
+	rb_put16(key + 2, 1);
+	rb_put16(key + 4, 'f');
+
+	/* 3.4: the record's pair */
+	rb_record(val, &rb_layouts[0], false, &src);
+	KUNIT_ASSERT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
+	KUNIT_ASSERT_EQ(test, e.rec_err, 0);
+	KUNIT_EXPECT_EQ(test, e.file_number, 3);
+	KUNIT_EXPECT_EQ(test, e.dir_id, 0x600);
+	refs_entry_id(&e, &id);
+	KUNIT_EXPECT_EQ(test, id.number, 1);
+	KUNIT_EXPECT_EQ(test, id.dir, 0x702);
+	KUNIT_EXPECT_TRUE(test, id.moved);
+	/* a file that never moved */
+	src.orig_number = 0;
+	src.orig_dir = 0;
+	rb_record(val, &rb_layouts[0], false, &src);
+	KUNIT_ASSERT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
+	refs_entry_id(&e, &id);
+	KUNIT_EXPECT_EQ(test, id.number, 3);
+	KUNIT_EXPECT_EQ(test, id.dir, 0x600);
+	KUNIT_EXPECT_FALSE(test, id.moved);
+	/*
+	 * 3.7 and 3.14 records: taken too whenever both halves are nonzero
+	 * (a 3.4 volume Server 2025 upgraded keeps them, F-REC-023)
+	 */
+	src.orig_number = 1;
+	src.orig_dir = 0x702;
+	rb_record(val, &rb_layouts[1], false, &src);
+	KUNIT_ASSERT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
+	refs_entry_id(&e, &id);
+	KUNIT_EXPECT_EQ(test, id.number, 1);
+	KUNIT_EXPECT_EQ(test, id.dir, 0x702);
+	KUNIT_EXPECT_TRUE(test, id.moved);
+	rb_record(val, &rb_layouts[2], false, &src);
+	KUNIT_ASSERT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
+	refs_entry_id(&e, &id);
+	KUNIT_EXPECT_EQ(test, id.number, 1);
+	KUNIT_EXPECT_EQ(test, id.dir, 0x702);
+	KUNIT_EXPECT_TRUE(test, id.moved);
+	/* only one half set: the entry's own pair */
+	src.orig_dir = 0;
+	rb_record(val, &rb_layouts[2], false, &src);
+	KUNIT_ASSERT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
+	refs_entry_id(&e, &id);
+	KUNIT_EXPECT_EQ(test, id.number, 3);
+	KUNIT_EXPECT_EQ(test, id.dir, 0x600);
+	KUNIT_EXPECT_FALSE(test, id.moved);
+	/* a directory (reference row): its own ID */
+	{
+		u8 rval[72];
+
+		memset(rval, 0, sizeof(rval));
+		rb_put16(key + 2, 2);
+		rb_put64(rval + 0x08, 0x701);
+		row.val = rval;
+		row.val_len = sizeof(rval);
+		KUNIT_ASSERT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
+		refs_entry_id(&e, &id);
+		KUNIT_EXPECT_EQ(test, id.number, 0);
+		KUNIT_EXPECT_EQ(test, id.dir, 0x701);
+		KUNIT_EXPECT_FALSE(test, id.moved);
+	}
+}
+
 /* Lookup with the case rules (FR-031, FR-033) */
 static void ns_lookup(struct kunit *test)
 {
@@ -884,6 +967,7 @@ static struct kunit_case refs_ns_test_cases[] = {
 	KUNIT_CASE(ns_stat_dir),
 	KUNIT_CASE(ns_faults),
 	KUNIT_CASE(ns_row_parser),
+	KUNIT_CASE(ns_file_id),
 	KUNIT_CASE(ns_lookup),
 	KUNIT_CASE(ns_key_order),
 	KUNIT_CASE(ns_order_faults),

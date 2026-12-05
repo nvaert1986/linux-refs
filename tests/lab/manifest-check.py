@@ -9,7 +9,11 @@
 # The manifest's excluded top-level folders are skipped on both sides.
 # Test tooling only (reads our own lab manifests and tool output).
 #
-# Usage: manifest-check.py MANIFEST.json LISTING.json
+# Usage: manifest-check.py [--dir-time-slack SECONDS] MANIFEST.json LISTING.json
+# --dir-time-slack: a directory's last write, change or last access time on
+# disk may be up to SECONDS later than the manifest's (an online scan taken
+# before Windows wrote the directory's last time update, F-WR-113); used by
+# the Windows check runner only, never for the lab images' manifests.
 # Exit status: 0 equal, 1 differences (printed), 2 usage.
 
 import json
@@ -27,11 +31,21 @@ TIME_KEYS = (("creation", "creation"), ("last_write", "last_write"),
 
 
 def main():
-    if len(sys.argv) != 3:
-        print(__doc__ or "usage: manifest-check.py MANIFEST LISTING")
+    args = sys.argv[1:]
+    slack = 0
+    if len(args) == 4 and args[0] == "--dir-time-slack":
+        try:
+            slack = int(float(args[1]) * 10_000_000)  # FILETIME units
+        except ValueError:
+            slack = -1
+        args = args[2:]
+    if len(args) != 2 or slack < 0:
+        print("usage: manifest-check.py [--dir-time-slack SECONDS] "
+              "MANIFEST LISTING")
         return 2
-    man = json.load(open(sys.argv[1], encoding="utf-8"))
-    got = json.load(open(sys.argv[2], encoding="utf-8"))
+    man = json.load(open(args[0], encoding="utf-8"))
+    got = json.load(open(args[1], encoding="utf-8"))
+    late = []
     excl = set(man.get("excluded", []))
 
     def kept(path):
@@ -103,9 +117,18 @@ def main():
             diff("streams", path, want_s, got_s)
         for mk, hk in TIME_KEYS:
             if h["times"][hk] != w["times"][mk]:
+                ahead = h["times"][hk] - w["times"][mk]
+                if is_dir and mk != "creation" and 0 < ahead <= slack:
+                    late.append(f"{path}: {mk} +{ahead / 1e7:.3f} s")
+                    continue
                 diff("time " + mk, path, w["times"][mk], h["times"][hk])
 
     n = len(want)
+    if late:
+        print(f"manifest-check: {len(late)} directory times later on disk "
+              "than the scan, within the slack (F-WR-113)")
+        for line in late[:5]:
+            print(f"    {line}")
     if not diffs:
         print(f"manifest-check: {n} entries equal")
         return 0

@@ -99,10 +99,24 @@ else
 	echo "clean (${#allsrc[@]} files)"
 fi
 
+echo "== mkfs test build"
+# spec 040: the test build of mkfs.refs (userspace/tests/refs_mkfs_testvals.c:
+# test options and the MKFSTEST marker) is never in the library a shipped
+# tool links, and the test tool is never installed
+tv_out=$(grep -nE '^(LIB_SRC|LIB_EXTRA_W|CORE_SRC)[^#]*testvals' userspace/Makefile || true)
+tv_out+=$(grep -nE 'mkfs\.refs\.test|testvals' Makefile packaging -r 2>/dev/null || true)
+if [[ -n "$tv_out" ]]; then
+	echo "the mkfs test build reaches a shipped build:"
+	echo "$tv_out"
+	fail=1
+else
+	echo "clean"
+fi
+
 echo "== manual pages"
 # man --warnings (groff) and mandoc's lint on every page (spec 006 FR-041)
 man_out=""
-for f in man/*.1; do
+for f in man/*.1 man/*.8; do
 	man_out+=$(LC_ALL=C.UTF-8 MANWIDTH=80 man --warnings=all -l "$f" 2>&1 >/dev/null)
 	if command -v mandoc >/dev/null; then
 		man_out+=$(mandoc -T lint -W warning "$f" 2>&1)
@@ -112,7 +126,7 @@ if [[ -n "$man_out" ]]; then
 	echo "$man_out"
 	fail=1
 else
-	echo "clean ($(ls man/*.1 | wc -l) pages)"
+	echo "clean ($(ls man/*.1 man/*.8 | wc -l) pages)"
 fi
 
 echo "== sparse"

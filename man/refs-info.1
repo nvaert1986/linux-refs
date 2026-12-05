@@ -1,11 +1,12 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-INFO 1 2026-12-03 "linux-refs 1.5.2" "User Commands"
+.TH REFS-INFO 1 2026-12-04 "linux-refs 2.0.0-beta1" "User Commands"
 .nh
 .SH NAME
 refs-info \- show what a ReFS volume holds and check its metadata
 .SH SYNOPSIS
 .B refs-info
 .RB [ \-\-check ]
+.RB [ \-\-strict ]
 .RB [ \-\-json ]
 .RB [ \-\-force\-version ]
 .RB [ \-\-offset
@@ -49,6 +50,28 @@ Walk and verify all metadata.
 Failures (damage that a reader must refuse) make the exit status 1;
 warnings (a damaged copy where another copy is good) are reported but do
 not.
+.TP
+.B \-\-strict
+Run
+.B \-\-check
+and then the checks Windows itself does not make (ReFS 3.4, 3.7 and 3.14
+only; other versions are refused with exit status 2): file sizes and
+allocated sizes in each file's record against its data, link counts
+against the names, both object table copies equal, the free counts of
+the allocation tables against their bitmaps and summaries, the form of
+the clean-dismount mark, the log position against the log control area
+(3.4, 3.7), the two log control blocks in the form Windows accepts and
+the volume signature in every log entry (check S15; without it Windows
+mounts the volume without its log), the highest container ID in the
+data block of the container table roots (check S16; Windows' refsutil
+sizes its cluster map from it), and page clocks above the checkpoint's.
+Windows mounts a volume with most of these wrong and reports nothing, so
+this is the check to run on a volume another program wrote.
+Each finding names its check and the format fact it rests on; errors
+make the exit status 1, warnings and notes do not.
+The allocation of every cluster is not checked yet.
+.B \-\-strict
+never repairs anything.
 .TP
 .B \-\-json
 Print one JSON object instead of text.

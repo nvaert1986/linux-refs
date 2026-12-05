@@ -1,0 +1,5 @@
+cpu: 13th Gen Intel(R) Core(TM) i7-13700H
+vm: cpus 0,2,4,6, 2048 MiB
+test-kernel: 6.18.64
+host-kernel: 6.18.64-gentoo-r1
+memory: 65483708 kB

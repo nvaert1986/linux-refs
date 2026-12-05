@@ -62,6 +62,7 @@ static int tv_open(struct tv *tv, const struct refs_bparams *bp, u8 *vol)
 		ret = refs_memdev_create(vol, rb_bytes(bp), &dev);
 	if (!ret)
 		ret = refs_overlay_create(dev, &tv->ov);
+	memset(&tv->pc, 0, sizeof(tv->pc));
 	tv->pc.dev = tv->ov;
 	tv->pc.v = &tv->v;
 	tv->pc.volsig = RB_VOLSIG;

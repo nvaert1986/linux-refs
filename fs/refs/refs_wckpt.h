@@ -1,0 +1,143 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * refs_wckpt.h - the checkpoint builder of the write core (spec 030 block
+ * E): the new checkpoint of a commit, made from the newest one and written
+ * into the slot of the older one (F-WR-022, F-WR-002).
+ */
+#ifndef REFS_WCKPT_H
+#define REFS_WCKPT_H
+
+#include "refs_ckpt.h"
+
+/* Allocator clock of a checkpoint (F-CKPT-009), u64 */
+#define REFS_WCKPT_ALLOC_CLOCK_OFF	0x68
+/* Bytes of a clean payload: four USN values (F-CKPT-048, F-USN-004) */
+#define REFS_WCKPT_PAYLOAD_LEN		0x20
+/* Checkpoint flag 0x2000: the 0x48-byte extra area (F-CKPT-017, F-CKPT-028) */
+#define REFS_WCKPT_FLAG_EXTRA		0x2000
+/* Dev Drive, 3.14 only (F-WR-072) */
+#define REFS_WCKPT_FLAG_DEV_DRIVE	0x0040
+#define REFS_WCKPT_EXTRA_LEN		0x48
+#define REFS_WCKPT_EXTRA_OFF_OFF	0xA4
+#define REFS_WCKPT_EXTRA_LEN_OFF	0xA8
+/* The most a log position may lie past the control area's LSN (F-WR-003) */
+#define REFS_WCKPT_LOG_SLACK		0x100
+
+/* Bit of root index @i in a root mask */
+#define REFS_WCKPT_ROOT(i)		(1U << (i))
+/* All 13 roots */
+#define REFS_WCKPT_ROOTS_ALL		((1U << REFS_CKPT_ROOT_COUNT) - 1)
+
+/**
+ * enum refs_wckpt_payload - what the new checkpoint carries as payload
+ * @REFS_WCKPT_PL_KEEP: as found: offset, length and bytes of the checkpoint
+ *	the new one is made from (F-WR-002: accepted unchanged)
+ * @REFS_WCKPT_PL_CLEAN: the clean-dismount payload: offset = self offset +
+ *	14 x reference size, length 0x20, four zero USN values, and the extra
+ *	area where flag 0x2000 is set (F-CKPT-048, F-CKPT-052, F-WR-010); for
+ *	a new volume and a clean unmount
+ * @REFS_WCKPT_PL_NONE: no payload, offset and length both 0 (F-WR-006,
+ *	F-WR-007): the volume reads as not shut down cleanly
+ */
+enum refs_wckpt_payload {
+	REFS_WCKPT_PL_KEEP,
+	REFS_WCKPT_PL_CLEAN,
+	REFS_WCKPT_PL_NONE,
+};
+
+/**
+ * struct refs_wckpt_ver - what the checkpoint writer knows of one version
+ * @minor: minor version of the volume (4, 7 or 14)
+ * @ref_size: size of every page reference of the checkpoint (F-CSUM-008)
+ * @flags: checkpoint flags of a checkpoint a new volume gets (F-WR-022);
+ *	an existing checkpoint keeps its own
+ * @self_off: self reference offset of a new volume's checkpoint
+ *	(F-CKPT-052, written by the driver of the version's own Windows)
+ * @payload_off: payload offset of a new volume's checkpoint: @self_off +
+ *	14 x @ref_size (F-CKPT-052)
+ * @always: roots that change in every step (F-WR-022)
+ * @optional: roots that may change (F-WR-022: root 4 when a directory is
+ *	made)
+ *
+ * Every other root never changes (F-WR-022).
+ */
+struct refs_wckpt_ver {
+	u8 minor;
+	u32 ref_size;
+	u32 flags;
+	u32 self_off;
+	u32 payload_off;
+	u32 always;
+	u32 optional;
+};
+
+/**
+ * struct refs_wckpt_in - what refs_wckpt_build() needs
+ * @base: the cluster the new checkpoint is made from (the newest valid one)
+ * @base_lcn: its real LCN
+ * @slots: the two checkpoint LCNs of the superblock (F-SUPB-014)
+ * @target_lcn: where the new checkpoint goes: one of @slots, not @base_lcn
+ * @clock: the new clock (+0x60 and +0x10); above the base's
+ * @alloc_clock: the allocator clock (+0x68)
+ * @changed: bit per root index that is replaced (REFS_WCKPT_ROOT())
+ * @roots: the new references where @changed has the bit; the digest must
+ *	be final
+ * @payload: the payload to write
+ * @log_floor: the log control area's LSN, one past the newest log entry
+ *	(F-WR-009), or 0 when the caller has not read the log; with it the
+ *	log position must lie in [@log_floor, @log_floor + 0x100] (F-WR-003)
+ * @flags: REFS_WCKPT_F_*
+ */
+struct refs_wckpt_in {
+	const u8 *base;
+	u64 base_lcn;
+	u64 slots[REFS_SUPB_CKPT_COUNT];
+	u64 target_lcn;
+	u64 clock;
+	u64 alloc_clock;
+	u32 changed;
+	const struct refs_pageref *roots;
+	enum refs_wckpt_payload payload;
+	u64 log_floor;
+	unsigned int flags;
+};
+
+/* Do not demand that the roots F-WR-022 lists as changing every step did */
+#define REFS_WCKPT_F_NO_REQUIRED	0x1
+
+/**
+ * struct refs_wckpt_fmt - what refs_wckpt_format() needs (a new volume has no
+ *	base checkpoint)
+ * @lcn: the cluster the checkpoint goes to (one of the superblock's two)
+ * @clock: +0x60 and +0x10
+ * @alloc_clock: +0x68
+ * @log_lsn: +0x70, the log position (never 0, F-WR-003)
+ * @flags: +0x78 (F-CKPT-024 to F-CKPT-028, F-WR-072)
+ * @volsig: the volume's per-page value (+0x0C)
+ * @fmt_major: +0x50 (0 on 3.4 and 3.7, 3 on 3.14, F-CKPT-004)
+ * @fmt_minor: +0x52 (0, 0, 14)
+ * @roots: the 13 root references, final digests
+ */
+struct refs_wckpt_fmt {
+	u64 lcn;
+	u64 clock;
+	u64 alloc_clock;
+	u64 log_lsn;
+	u32 flags;
+	u32 volsig;
+	u16 fmt_major;
+	u16 fmt_minor;
+	const struct refs_pageref *roots;
+};
+
+const struct refs_wckpt_ver *refs_wckpt_ver_get(u8 minor);
+int refs_wckpt_format(const struct refs_vbr *v, const struct refs_wckpt_fmt *in,
+		      u8 *out);
+bool refs_wckpt_root_allowed(u8 minor, unsigned int idx);
+u32 refs_wckpt_required(u8 minor);
+int refs_wckpt_check_changed(u8 minor, u32 changed, unsigned int flags);
+int refs_wckpt_log_ok(u64 pos, u64 floor);
+int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
+		     u8 *out);
+
+#endif /* REFS_WCKPT_H */

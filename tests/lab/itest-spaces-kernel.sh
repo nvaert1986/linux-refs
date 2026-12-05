@@ -64,7 +64,9 @@ echo "itest-spaces-kernel: ${#args[@]} spaces exported"
 # 2. every kernel variant, 18 images per VM
 for v in "${variants[@]}"; do
 	bz=$kernels/$v/arch/x86/boot/bzImage
-	env=()
+	# 900 s per VM as tests/kernel/lab-pass.sh: the KASAN kernel runs the
+	# KUnit suites (about 280 s in 2.0) before the 18 images
+	env=(VM_TIMEOUT=900)
 	[[ $v == *-module ]] && env+=(REFS_MODULE="$kernels/$v/fs/refs/refs.ko")
 	[[ $v == *-kasan ]] && env+=(REFS_APPEND="panic_on_warn=1")
 	for ((i = 0; i < ${#args[@]}; i += 18)); do

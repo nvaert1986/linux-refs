@@ -18,10 +18,23 @@ struct refs_object {
 	struct refs_pageref root;
 };
 
+/**
+ * struct refs_pc - a parent-child table row (F-WR-025)
+ * @parent: object ID of the parent directory
+ * @child: object ID of the child directory
+ */
+struct refs_pc {
+	u64 parent;
+	u64 child;
+};
+
 typedef int (*refs_obj_fn)(void *ctx, const struct refs_object *o);
 
 int refs_obj_parse(const struct refs_row *row, unsigned int nlcns,
 		   struct refs_object *o);
+int refs_pc_parse(const struct refs_row *row, struct refs_pc *pc);
+int refs_cmp_pc_key(const void *ctx, const u8 *a, u16 alen, const u8 *b,
+		    u16 blen, int *res);
 int refs_obj_lookup(struct refs_volume *vol, u64 id, struct refs_object *o);
 int refs_obj_iter(struct refs_volume *vol, refs_obj_fn fn, void *ctx);
 int refs_obj_schema(struct refs_volume *vol, const struct refs_object *o,

@@ -90,6 +90,27 @@ int refs_tree_next(const struct refs_tree *t, const u8 *key, u16 klen,
 		   refs_row_fn fn, void *ctx, struct refs_tree_info *info);
 
 /**
+ * struct refs_tree_step - one level of the path refs_tree_path() returns
+ * @ref: reference of the page; all zero for an embedded root
+ * @pos: an inner node: the row taken; a leaf: the first row whose key is
+ *	not below the key searched, @nrows when all are
+ * @nrows: rows in the page
+ * @level: level of the page
+ */
+struct refs_tree_step {
+	struct refs_pageref ref;
+	u32 pos;
+	u32 nrows;
+	u8 level;
+};
+
+int refs_tree_root(const struct refs_tree *t, struct refs_page **pg);
+unsigned int refs_tree_page_flags(const struct refs_tree *t);
+int refs_tree_path(const struct refs_tree *t, const u8 *key, u16 klen,
+		   struct refs_tree_step *steps, u32 max, u32 *depth,
+		   bool *found);
+
+/**
  * struct refs_tree_pair - a table with a second copy (F-CKPT-043)
  * @t: the first and the second copy
  * @first_bad: the first copy failed once; the second is used from then on

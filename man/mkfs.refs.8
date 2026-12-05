@@ -1,0 +1,133 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH MKFS.REFS 8 2026-12-04 "linux-refs 2.0.0-beta1" "System Administration"
+.nh
+.SH NAME
+mkfs.refs \- make an empty ReFS 3.4, 3.7 or 3.14 volume
+.SH SYNOPSIS
+.B mkfs.refs
+.BR \-V " 3.4|3.7|3.14"
+.RB [ \-L
+.IR LABEL ]
+.RB [ \-c
+.IR 4096 | 65536 ]
+.RB [ \-I ]
+.RB [ \-\-dev\-drive ]
+.RB [ \-\-oracle
+.IR 2025 | win11 ]
+.RB [ \-f ]
+.RB [ \-n ]
+.RB [ \-q ]
+.RB [ \-\-size
+.IR BYTES ]
+.RB [ \-\-sector\-size
+.IR 512 | 4096 ]
+.RB [ \-\-no\-check ]
+.I TARGET
+.SH DESCRIPTION
+.B mkfs.refs
+makes an empty ReFS volume on a block device, a partition or an image
+file, as the Windows of the chosen version formats it, so that Windows
+mounts it, finds it healthy and reads back what Windows wrote to it.
+.PP
+.B mkfs.refs
+is experimental in 2.0: use it only on disks and images whose contents
+you can afford to lose. For reading ReFS volumes the read-only 1.5.x
+series stays the recommended version.
+.B mkfs \-t refs
+finds it.
+.PP
+The volume is the target rounded down to whole 64 MiB containers.
+The smallest volume is 18 containers (1,152 MiB) on every version, so
+that every volume made is one each version's Windows would also make.
+The largest one the layout rules are verified for is 61,439 containers
+(3,932,096 MiB, just under 3.75 TiB); a larger target is refused.
+Everything Windows leaves free (the volume GUID, the serial number, the
+log GUID, the creation times, the places of some pages) is chosen by the
+tool; two volumes of the same size are never byte for byte equal.
+.PP
+Nothing is written before every check passed: the target is not mounted
+or held by another device, holds no recognised file system or partition
+table (unless
+.B \-f
+is given), is large enough, and has a sector size of 512 or 4096 bytes.
+Every value of a 3.4, 3.7 or 3.14 volume as Windows Server 2019, 2022 and
+2025 format it is known. Not yet known is the 3.14 format of Windows 11
+24H2
+.RB ( "\-\-oracle win11" ,
+and so
+.BR \-\-dev\-drive ):
+the tool refuses it before it writes anything, with
+.BR "not supported yet: <what>" .
+.SS Versions
+There is no default version.
+.TP
+.B 3.4
+Windows Server 2019 and newer; a newer Windows may upgrade the volume
+when it mounts it.
+.TP
+.B 3.7
+Windows Server 2022 and newer.
+.TP
+.B 3.14
+Windows Server 2025 or Windows 11 24H2.
+.SH OPTIONS
+.TP
+.BI \-V " VERSION" "\fR, \fB\-\-fs\-version\fI " VERSION
+3.4, 3.7 or 3.14. Required. Use the long form with \fBmkfs \-t refs\fR:
+the \fBmkfs\fR wrapper takes \fB\-V\fR for itself.
+.TP
+.BI \-L " LABEL"
+The volume label, at most 32 UTF-16 code units.
+.TP
+.BI \-c " BYTES"
+Cluster size: 4096 (default) or 65536.
+.TP
+.B \-I
+Integrity streams on the root directory; new files inherit them.
+Only with 4 KiB clusters: with
+.B "\-c 65536"
+the tool refuses (not supported yet).
+.TP
+.B \-\-dev\-drive
+Make a Dev Drive (3.14 only; implies
+.BR "\-\-oracle win11" ).
+.TP
+.BI \-\-oracle " WHICH"
+The Windows whose 3.14 format is imitated: 2025 (default; checkpoint
+flags 0x2682) or win11 (Windows 11 24H2; 0x682, 0x6C2 with a Dev Drive).
+.TP
+.B \-f
+Overwrite a recognised file system or partition table, or any target whose
+first or last 64 KiB is not zero (the probe knows ext, XFS, btrfs, F2FS,
+bcachefs, NTFS, exFAT, FAT, BitLocker, LUKS, LVM, md RAID, swap, GPT, MBR
+and ReFS; anything else that is not zero is "data").
+The first and the last MiB of the target are then zeroed (only the parts that
+are not zero), the two VBR sectors first, so that no old signature is left.
+The message still names what is overwritten, also with
+.BR \-q .
+.B \-f
+never overrides the check for a mounted or held device.
+.TP
+.B \-n
+Dry run: print the layout and write nothing.
+.TP
+.B \-q
+Quiet.
+.TP
+.BI \-\-size " BYTES"
+Create an image file of this size, or extend it (sparse); K, M, G and T
+are powers of 1024; numbers are decimal (no 0x, a leading 0 is not octal). Only for image files.
+.TP
+.BI \-\-sector\-size " N"
+The sector size of an image file, 512 (default) or 4096. A block device
+tells its own.
+.TP
+.B \-\-no\-check
+Skip the check of the result by the strict checker.
+.TP
+.B \-\-help
+Print the usage.
+.SH EXIT STATUS
+0 done, 1 refused by a check, 2 usage error, 3 I/O error.
+.SH SEE ALSO
+.BR refs\-info (1)

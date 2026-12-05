@@ -12,7 +12,7 @@ without root:
 
 | Tool | What it does |
 |---|---|
-| `refs-info` | Version, geometry, checkpoints and table roots; `--check` walks and verifies all metadata |
+| `refs-info` | Version, geometry, checkpoints and table roots; `--check` walks and verifies all metadata; `--strict` (ReFS 3.4, 3.7, 3.14) also checks what Windows does not: sizes, link counts, table copies, allocation counts |
 | `refs-ls` | Lists directories, with `-l` attributes, link targets and named streams, `-R`, `--json` |
 | `refs-cat` | Writes a file, named stream or snapshot to stdout, or its SHA-256 |
 | `refs-extract` | Copies files or whole trees out of a volume: data, holes, times, hard links, links, named streams |
@@ -434,3 +434,95 @@ Attributes as letters (R H S A T O I X P U F L E, see the manual page), `s`
 for named streams or snapshots, the link count, the file ID, and for links
 the target as Windows stores it.
 
+
+## mkfs.refs (2.0, experimental)
+
+**Experimental:** use `mkfs.refs` only on disks and images whose contents
+you can afford to lose. For reading, the read-only 1.5.x series stays the
+recommended version.
+
+`mkfs.refs` makes an empty ReFS volume on an image file, a partition or a
+block device, as the Windows of the chosen version formats it, so that
+Windows mounts it and finds it healthy. It is the first linux-refs tool that
+writes. Root is only needed for a block device. See `mkfs.refs(8)`.
+
+```
+mkfs.refs -V 3.4|3.7|3.14 [-L LABEL] [-c 4096|65536] [-I] [-f] [-n] [-q]
+          [--size BYTES] [--sector-size 512|4096] [--no-check] TARGET
+```
+
+**The version has no default; `-V` is required.** Without it the tool
+refuses (exit status 2) and lists the choices:
+
+| `-V` | Windows that needs it |
+|---|---|
+| 3.4 | Server 2019 and newer; a newer Windows may upgrade the volume when it mounts it |
+| 3.7 | Server 2022 and newer |
+| 3.14 | Server 2025, Windows 11 24H2 |
+
+Options:
+
+- `-c 4096` (default) or `-c 65536`: the cluster size.
+- `-L LABEL`: the volume label, at most 32 UTF-16 code units.
+- `-I`: integrity streams on the root folder; new files inherit them. Only
+  with 4 KiB clusters for now: `-I -c 65536` is refused ("not supported
+  yet").
+- `-n`: dry run. Prints the layout (version, size after rounding, cluster and
+  sector size, label) and writes nothing.
+- `-f`: overwrite a target that holds a recognised file system or partition
+  table, or whose first or last 64 KiB is not zero. The message still names
+  what is overwritten. The first and the last MiB of the target are zeroed
+  (the two boot sectors first), so that no old signature is left; the rest
+  of the target is not touched. `-f` never overrides the check for a mounted
+  or held device.
+- `--size BYTES` (image files only): create the image, or extend it (sparse).
+  K, M, G and T are powers of 1024; numbers are decimal only. `--sector-size 512|4096` sets the sector
+  size of an image file; a block device tells its own.
+- `-q`: quiet. `--no-check`: skip the check of the result.
+
+The volume is the target rounded down to whole 64 MiB containers. The
+smallest volume is 18 containers (1,152 MiB) on every version; a larger target
+than 61,439 containers (just under 3.75 TiB) is refused. Two volumes of the
+same size are never byte for byte equal: the volume GUID, serial number and
+times are chosen at random, as Windows does.
+
+Nothing is written before every check passed: the target is not mounted or
+held by another device, holds no recognised file system or partition table
+(unless `-f` is given), is large enough and has a sector size of 512 or 4096
+bytes. After writing, the tool opens the result read-only and runs the strict
+checker on it (see below); it fails if the checker finds anything.
+
+Exit status: 0 done, 1 refused by a check (or the strict check failed),
+2 usage error (for example no `-V`), 3 I/O error.
+
+`mkfs -t refs` finds the tool, but the `mkfs` wrapper keeps `-V` for itself,
+so pass the options after `--` and use the long form:
+
+```
+mkfs.refs -V 3.7 -L DATA --size 10737418240 volume.img
+mkfs -t refs -- --fs-version 3.7 -L DATA /dev/sdX1
+```
+
+**Current limitation.** Every format-time value of 3.4, 3.7 and 3.14 as
+Windows Server 2019, 2022 and 2025 write it is documented, so these volumes
+are made. Not yet documented is the 3.14 format of Windows 11 24H2
+(`--oracle win11`, and so `--dev-drive`): the tool refuses it with
+`not supported yet: <what>` and writes nothing. The test build
+`mkfs.refs.test` (never installed) has extra options for reproducible test
+images and marks its volumes with `MKFSTEST` (as the label without `-L`, and
+inside the volume information); never use those on a real system, the
+Windows test runner refuses them.
+
+### The strict check
+
+`refs-info --check --strict` runs the normal check and then the checks that
+Windows does not make (ReFS 3.4, 3.7 and 3.14; other versions are refused with
+exit status 2): sizes and link counts against the data, both object table
+copies equal, free counts against the bitmaps, the clean-dismount mark, the log
+position, the log control blocks, page clocks. Errors give exit status 1; it never repairs anything.
+Use it on any volume another program wrote:
+
+```
+refs-info --check --strict volume.img
+refs-info --check --strict --json volume.img
+```

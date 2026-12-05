@@ -620,8 +620,9 @@ static int check_set(struct refs_stream *s)
 }
 
 static int open_data(struct refs_stream *s, const struct refs_recval *rv,
-		     bool journal)
+		     enum refs_stream_kind kind)
 {
+	bool nosizes = kind != REFS_S_DATA;
 	int ret;
 
 	ret = refs_attr_iter(s->vol, rv, data_attr, s);
@@ -635,12 +636,15 @@ static int open_data(struct refs_stream *s, const struct refs_recval *rv,
 		/* never resident (F-FEAT-040) */
 		if (s->efs)
 			return st_unsup(s, "resident data of an encrypted file");
-		return check_sizes(s, &rv->rec);
+		return nosizes ? 0 : check_sizes(s, &rv->rec);
 	}
+	/* the strict checker tells this case apart (spec 029) */
+	if (kind == REFS_S_DATA_RAW && !s->nlay && !s->have_hdr)
+		return -ENODATA;
 	ret = check_set(s);
 	if (!ret)
 		ret = finish_set(s, ELEM_LIVE);
-	return ret || journal ? ret : check_sizes(s, &rv->rec);
+	return ret || nosizes ? ret : check_sizes(s, &rv->rec);
 }
 
 /* The 0xB0 row of a named stream or snapshot (FR-040 to FR-043) */
@@ -785,6 +789,9 @@ static int efs_check(struct refs_stream *s, const struct refs_recval *rv,
 		ret = refs_attr_iter(s->vol, rv, find_efs, &found);
 	if (ret || !found)
 		return ret;
+	/* the strict checker reads extents and sizes only, never the data */
+	if (kind == REFS_S_DATA_RAW)
+		return 0;
 	if (s->vol->efs && kind == REFS_S_DATA)
 		return efs_key(s, rv);
 	refs_err_ratelimited("record in table 0x%llx: EFS-encrypted, its data cannot be read",
@@ -817,7 +824,8 @@ int refs_stream_open_rec(struct refs_volume *vol,
 	int ret;
 
 	*out = NULL;
-	if ((kind == REFS_S_DATA || kind == REFS_S_JOURNAL) && rv->rec.is_dir)
+	if ((kind == REFS_S_DATA || kind == REFS_S_JOURNAL ||
+	     kind == REFS_S_DATA_RAW) && rv->rec.is_dir)
 		return -EISDIR;
 	s = refs_zalloc(sizeof(*s));
 	if (!s)
@@ -850,8 +858,9 @@ int refs_stream_open_rec(struct refs_volume *vol,
 		s->dsize = s->cs == 4096 ? 4 : 8;
 	}
 	s->simple = refs_attr_simple_keys(rv->rec.schema);
-	ret = kind == REFS_S_DATA || kind == REFS_S_JOURNAL ?
-	      open_data(s, rv, kind == REFS_S_JOURNAL) :
+	ret = kind == REFS_S_DATA || kind == REFS_S_JOURNAL ||
+	      kind == REFS_S_DATA_RAW ?
+	      open_data(s, rv, kind) :
 	      open_named(s, rv, kind == REFS_S_SNAPSHOT, name, name_len);
 	if (!ret && s->checksummed) {
 		s->dbuf = refs_zalloc(U16_MAX);
@@ -932,6 +941,7 @@ void refs_stream_stat(const struct refs_stream *s,
 	info->vdl = s->vdl;
 	info->resident = s->resident;
 	info->sparse = s->sparse;
+	info->bytes = s->bytes;
 	info->checksummed = s->checksummed;
 	info->layers = s->resident ? 0 : s->nchain;
 }
@@ -1311,6 +1321,64 @@ int refs_stream_map_lcn(struct refs_stream *s, u64 off, u64 *len,
 	if (got < clusters)
 		*len = got * s->cs - off % s->cs;
 	*lcn = first;
+	return 0;
+}
+
+struct exts_ctx {
+	refs_extent_fn fn;
+	void *ctx;
+	u32 layer;
+	bool stop;
+};
+
+static int each_ext(void *ctx, const struct refs_row *row)
+{
+	struct exts_ctx *x = ctx;
+	struct refs_ext e;
+	int ret;
+
+	if (!(row->flags & REFS_ROW_FLAG_COMPACT))
+		return -REFS_EFSCORRUPTED;
+	get_ext(row, &e);
+	ret = x->fn(x->ctx, x->layer, e.vcn, e.count, e.lcn, e.flags);
+	if (ret == REFS_ITER_STOP)
+		x->stop = true;
+	return ret;
+}
+
+/**
+ * refs_stream_extents() - every extent row of every layer of a stream, in
+ *	key order per layer (the strict checker, spec 029)
+ * @s: the stream (3.x)
+ * @fn: called per row; returns 0, REFS_ITER_STOP or a negative errno
+ * @ctx: passed to @fn
+ *
+ * Unlike reading, every layer of the set is walked, not only the chain of
+ * the opened view, and every row whatever its flags: which rows own
+ * clusters is the caller's decision.
+ *
+ * Return: 0 (also for a resident stream: no rows), -EOPNOTSUPP for ReFS
+ * 1.x, or the first error.
+ */
+int refs_stream_extents(struct refs_stream *s, refs_extent_fn fn, void *ctx)
+{
+	struct exts_ctx x = { .fn = fn, .ctx = ctx };
+	u32 i;
+	int ret;
+
+	if (s->v1x)
+		return -EOPNOTSUPP;
+	if (s->resident)
+		return 0;
+	for (i = 0; i < s->nlay; i++) {
+		struct refs_tree t;
+
+		layer_tree(s, &s->lay[i], &t);
+		x.layer = i;
+		ret = refs_tree_iter(&t, each_ext, &x, NULL);
+		if (ret || x.stop)
+			return ret;
+	}
 	return 0;
 }
 

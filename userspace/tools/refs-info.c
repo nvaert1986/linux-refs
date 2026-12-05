@@ -5,10 +5,15 @@
  * FR-080, FR-081, FR-014). Read-only: the image or device is opened for
  * reading only.
  *
- * Usage: refs-info [--check] [--json] [--force-version] [--offset BYTES |
- *                  --partition N] IMAGE
- * Exit status: 0 success (with --check: no failures), 1 --check found
- * failures, 2 the volume cannot be opened or the arguments are wrong.
+ * Usage: refs-info [--check] [--strict] [--json] [--force-version]
+ *                  [--offset BYTES | --partition N] IMAGE
+ * Exit status: 0 success (with --check: no failures; with --strict: no
+ * errors), 1 --check found failures or --strict errors, 2 the volume
+ * cannot be opened, the arguments are wrong, or --strict does not know
+ * the version.
+ *
+ * --strict (spec 029 FR-009): the checks of refs_strict.c after --check,
+ * on ReFS 3.4, 3.7 and 3.14.
  */
 #include <getopt.h>
 #include <inttypes.h>
@@ -19,6 +24,7 @@
 #include "refs_crc.h"
 #include "refs_le.h"
 #include "refs_obj.h"
+#include "refs_strict.h"
 #include "refs_tool.h"
 #include "refs_user.h"
 #include "refs_util.h"
@@ -428,8 +434,64 @@ static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 	       c->warnings);
 }
 
+static const char *const sev_name[] = { "info", "warning", "error" };
+
+#define STRICT_TEXT_MAX	50
+
+static void print_strict_text(const struct refs_strict_report *r)
+{
+	u32 i;
+
+	printf("\nStrict checks (spec 029; ReFS 3.4, 3.7, 3.14)\n");
+	printf("  Clean payload:      %s\n", r->clean ? "yes" : "no");
+	printf("  Read:               %llu directories, %llu files, %llu names, %llu page reads\n",
+	       (unsigned long long)r->dirs, (unsigned long long)r->files,
+	       (unsigned long long)r->names, (unsigned long long)r->pages);
+	printf("  Allocator rows:     %llu (table 0x21: %llu clusters free)\n",
+	       (unsigned long long)r->alloc_rows,
+	       (unsigned long long)r->alloc_free);
+	for (i = 0; i < r->n && i < STRICT_TEXT_MAX; i++)
+		printf("  %-7s %-3s %-11s %s\n", sev_name[r->f[i].sev],
+		       r->f[i].check, r->f[i].fact, r->f[i].text);
+	if (r->n > STRICT_TEXT_MAX)
+		printf("  ... %u more (--json lists all)\n",
+		       r->n - STRICT_TEXT_MAX);
+	printf("  Result:             %u errors, %u warnings\n", r->errors,
+	       r->warnings);
+}
+
+static void print_strict_json(const struct refs_strict_report *r)
+{
+	u32 i;
+
+	jopen("strict", '{');
+	jbool("clean_payload", r->clean);
+	jnum("directories", r->dirs);
+	jnum("files", r->files);
+	jnum("names", r->names);
+	jnum("page_reads", r->pages);
+	jnum("allocator_rows", r->alloc_rows);
+	jnum("allocator_free", r->alloc_free);
+	jnum("directory_counters", r->counters);
+	jnum("last_object_id", r->last_id);
+	jopen("findings", '[');
+	for (i = 0; i < r->n; i++) {
+		jopen(NULL, '{');
+		jstr("severity", "%s", sev_name[r->f[i].sev]);
+		jstr("check", "%s", r->f[i].check);
+		jstr("fact", "%s", r->f[i].fact);
+		jstr("text", "%s", r->f[i].text);
+		jclose('}');
+	}
+	jclose(']');
+	jnum("errors", r->errors);
+	jnum("warnings", r->warnings);
+	jclose('}');
+}
+
 static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
-		       const struct check *c)
+		       const struct check *c,
+		       const struct refs_strict_report *sr)
 {
 	const struct refs_vbr *v = &vol->vbr;
 	const struct refs_ckpt *ck = &vol->ck;
@@ -509,6 +571,8 @@ static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
 		jint("warnings", c->warnings);
 		jclose('}');
 	}
+	if (sr)
+		print_strict_json(sr);
 	jclose('}');
 	putchar('\n');
 }
@@ -517,12 +581,15 @@ static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
 
 static struct refs_tool tool = {
 	.name = "refs-info",
-	.usage = "refs-info [--check] [--json] [--force-version]\n"
+	.usage = "refs-info [--check] [--strict] [--json] [--force-version]\n"
 		 "                 [--offset BYTES | --partition N] IMAGE\n"
 		 "       refs-info --partitions IMAGE",
 	.help = "Show what a ReFS volume holds: boot record, superblock,\n"
 		"checkpoints, tables. Read-only.\n\n"
 		"  --check            walk every table and report damage (exit 1)\n"
+		"  --strict           --check, then what Windows does not check:\n"
+		"                     sizes, link counts, table copies, allocator\n"
+		"                     counts (ReFS 3.4, 3.7, 3.14; exit 1 on errors)\n"
 		"  --json             machine-readable output\n"
 		"  --force-version    accept a 3.x version outside 3.1 to 3.14\n",
 };
@@ -531,6 +598,7 @@ int main(int argc, char **argv)
 {
 	static const struct option lopts[] = {
 		{ "check", no_argument, NULL, 'c' },
+		{ "strict", no_argument, NULL, 's' },
 		{ "json", no_argument, NULL, 'j' },
 		{ "force-version", no_argument, NULL, 'f' },
 		{}
@@ -539,7 +607,8 @@ int main(int argc, char **argv)
 	struct refs_dev *dev = NULL;
 	struct refs_volume *vol = NULL;
 	struct check *c = NULL;
-	bool check = false;
+	struct refs_strict_report sr = {};
+	bool check = false, strict = false;
 	u64 objects = 0;
 	int opt, ret, obj_err;
 
@@ -547,6 +616,10 @@ int main(int argc, char **argv)
 		switch (opt) {
 		case 'c':
 			check = true;
+			break;
+		case 's':
+			check = true;
+			strict = true;
 			break;
 		case 'j':
 			json = true;
@@ -559,6 +632,10 @@ int main(int argc, char **argv)
 		}
 	}
 	refs_tool_args(&tool, argc, argv, 1, 1);
+	if (strict && tool.older_ckpt) {
+		fprintf(stderr, "refs-info: --strict checks the newest checkpoint only\n");
+		return REFS_EXIT_START;
+	}
 
 	if (refs_tool_open(&tool, argv[optind], &dev))
 		return REFS_EXIT_START;
@@ -584,12 +661,36 @@ int main(int argc, char **argv)
 		c->warnings += (vol->sb.copy != 0) + !vol->ck.other_valid +
 			       vol->cont_copy + vol->objtab.first_bad;
 	}
-	if (json)
-		print_json(vol, objects, obj_err, c);
-	else
+	if (strict) {
+		if (!refs_strict_supported(vol)) {
+			fprintf(stderr, "refs-info: --strict: ReFS %u.%u %s\n",
+				vol->vbr.major, vol->vbr.minor,
+				"is not supported yet (3.4, 3.7, 3.14 are)");
+			free(c);
+			refs_volume_close(vol);
+			refs_dev_put(dev);
+			return REFS_EXIT_START;
+		}
+		ret = refs_strict_run(vol, &sr);
+		if (ret) {
+			fprintf(stderr, "refs-info: strict checks failed to run (%d)\n",
+				ret);
+			free(c);
+			refs_volume_close(vol);
+			refs_dev_put(dev);
+			return REFS_EXIT_START;
+		}
+	}
+	if (json) {
+		print_json(vol, objects, obj_err, c, strict ? &sr : NULL);
+	} else {
 		print_text(vol, objects, obj_err, c);
+		if (strict)
+			print_strict_text(&sr);
+	}
 
-	ret = c && c->failures ? 1 : 0;
+	ret = (c && c->failures) || sr.errors ? 1 : 0;
+	refs_strict_free(&sr);
 	free(c);
 	refs_volume_close(vol);
 	refs_dev_put(dev);

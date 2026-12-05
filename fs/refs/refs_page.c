@@ -550,6 +550,9 @@ parse:
 	ret = refs_page_parse(pg, ref->lcn, pc->volsig, table_id, flags);
 	if (ret)
 		goto fail;
+	if (pc->seen)
+		pc->seen(pc->seen_ctx, key.lcn, v->v1x ? 1 : v->clusters_per_page,
+			 pg);
 	*out = pg;
 	return 0;
 fail:

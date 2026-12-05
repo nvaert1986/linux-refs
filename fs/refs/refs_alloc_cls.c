@@ -1,0 +1,977 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_alloc_cls.c - version rules, container classes, placement and the
+ * calls of the write interface (spec 031 T013 to T019, T021, T022): which
+ * container a request may use, first fit inside it, and take and free with
+ * the guards and the hold list of F-WR-021.
+ *
+ * Shared core: compiled unchanged into the kernel module and the userspace
+ * library.
+ *
+ * Choices that are not format facts (the facts leave them open; change one
+ * only with a fact that says otherwise):
+ *  - a container is classed from its state word (F-WR-042) and the key
+ *    ranges of the tables together; a state the table does not list, or one
+ *    that contradicts the key ranges, is UNKNOWN and never used; any state
+ *    with bit 0x40 or 0x400 is RESERVED (H);
+ *  - the last container, which holds the backup superblocks, has its own
+ *    class TAIL and is never allocated from;
+ *  - pages go to the first metadata container (F-WR-041 (1)); when it has
+ *    no room the search stops with -EOPNOTSUPP and REFS_AQ_NEXT_META unless
+ *    al->next_meta says Windows' rule for the next container is known
+ *    (Q-097 (1) is H); with it set the next metadata container in key
+ *    order is tried, then -ENOSPC;
+ *  - 3.7 and 3.14 containers in state 0x2000 (empty now, F-WR-100) are not
+ *    offered for data: Windows rewrites the container row when it uses one,
+ *    this allocator never changes container rows on these versions
+ *    (-EOPNOTSUPP with REFS_AQ_EMPTY_CONT); data is never put into a
+ *    metadata container, although Windows does so in the format-time one
+ *    on 3.7 and 3.14 (F-WR-100);
+ *  - a free of data is allowed in a metadata container (a Windows volume
+ *    can hold data there), a free of a page only in a metadata container,
+ *    of a page of tables 0x20/0x21 only in a 0x20 range and of a container
+ *    table page only in a 0x22 range, except the live pages in the 0x22
+ *    row at 0x24 (3.7), which clear in table 0x22 only;
+ *  - take and free open the transaction when none is open; it stays open
+ *    until refs_alloc_checkpointed() (the commit's checkpoint is written),
+ *    refs_alloc_durable() when no checkpointed call came, or
+ *    refs_alloc_abort(); so it never spans two checkpoints;
+ *  - a free puts the run on the hold list with the sequence of the
+ *    transaction in progress (seq + 1, the checkpoint that will hold the
+ *    free), except clusters the transaction itself took; refs_alloc_durable()
+ *    of checkpoint M releases the runs with sequence M - 1 or less, so
+ *    clusters freed by checkpoint N are available once checkpoint N + 1 is
+ *    durable (stricter than Windows, F-WR-051), also when checkpoint N + 1
+ *    was written before checkpoint N was flushed;
+ *  - after refs_alloc_poison() (a commit failed after its checkpoint
+ *    write) every change refuses with -EIO: the volume is reopened;
+ *  - the free space figure counts the free clusters of data containers
+ *    less the held ones (F-WR-042, FR-008);
+ *  - the reserve guard counts net growth (see the list in refs_alloc_row.c),
+ *    a long all-free row is found and split (refs_alloc_map.c), a volume
+ *    without a log table takes and frees nothing.
+ */
+#include "refs_alloc.h"
+#include "refs_format.h"
+#include "refs_le.h"
+#include "refs_shim.h"
+#include "refs_util.h"
+
+#define VER34	0x1
+#define VER37	0x2
+#define VER314	0x4
+
+static const struct refs_ver_rules refs_vrules[] = {
+	{
+		.minor = 4,
+		.fmt = { [REFS_AT_CONTAINER] = 1, [REFS_AT_MEDIUM] = 1,
+			 [REFS_AT_SMALL] = 1 },
+		.nc = REFS_NC_AS_FOUND,
+		.whole_rows = false,
+		.cmode = REFS_CM_LIVE,
+		.roots = (1U << REFS_ROOT_ALLOC_MEDIUM) |
+			 (1U << REFS_ROOT_ALLOC_CONTAINER) |
+			 (1U << REFS_ROOT_CONTAINER) |
+			 (1U << REFS_ROOT_CONTAINER2) |
+			 (1U << REFS_ROOT_ALLOC_SMALL),
+		.start_run = 0x34,
+	},
+	{
+		.minor = 7,
+		.fmt = { [REFS_AT_CONTAINER] = 1, [REFS_AT_MEDIUM] = 2,
+			 [REFS_AT_SMALL] = 1 },
+		.nc = REFS_NC_META,
+		.whole_rows = true,
+		.cmode = REFS_CM_ONES,
+		.ones_2c = true,
+		.roots = (1U << REFS_ROOT_ALLOC_MEDIUM) |
+			 (1U << REFS_ROOT_ALLOC_CONTAINER),
+		.start_run = 0x24,
+	},
+	{
+		.minor = 14,
+		.fmt = { [REFS_AT_CONTAINER] = 1, [REFS_AT_MEDIUM] = 2,
+			 [REFS_AT_SMALL] = 1 },
+		.nc = REFS_NC_META,
+		.whole_rows = true,
+		.cmode = REFS_CM_ONES,
+		.ones_2c = false,
+		.roots = (1U << REFS_ROOT_ALLOC_MEDIUM) |
+			 (1U << REFS_ROOT_ALLOC_CONTAINER),
+		.start_run = 0x30,
+	},
+};
+
+/**
+ * refs_ver_rules() - what the allocator does on a version
+ * @minor: minor version
+ *
+ * Return: the rules for 3.4, 3.7 and 3.14; NULL for every other version
+ * (3.5, 3.6, 3.8 and the rest are refused).
+ */
+const struct refs_ver_rules *refs_ver_rules(unsigned int minor)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(refs_vrules); i++)
+		if (refs_vrules[i].minor == minor)
+			return &refs_vrules[i];
+	return NULL;
+}
+
+static const struct {
+	u32 flags;
+	enum refs_acls cls;
+	u8 vers;
+} refs_cflags[] = {
+	{ REFS_CF_DATA, REFS_ACLS_DATA, VER34 | VER37 | VER314 },
+	{ REFS_CF_EMPTY, REFS_ACLS_DATA, VER37 | VER314 },
+	{ REFS_CF_FULL, REFS_ACLS_DATA, VER37 | VER314 },
+	{ REFS_CF_META, REFS_ACLS_META, VER34 | VER37 | VER314 },
+	{ REFS_CF_FULL | REFS_CF_META, REFS_ACLS_META, VER37 | VER314 },
+	{ REFS_CF_OWN20, REFS_ACLS_OWN20, VER34 | VER37 | VER314 },
+	{ REFS_CF_FULL | REFS_CF_OWN20, REFS_ACLS_OWN20, VER37 | VER314 },
+};
+
+static const char * const refs_acls_names[REFS_ACLS_COUNT] = {
+	[REFS_ACLS_UNKNOWN] = "unknown",
+	[REFS_ACLS_META] = "metadata",
+	[REFS_ACLS_OWN20] = "table 0x20 range",
+	[REFS_ACLS_OWN22] = "table 0x22 range",
+	[REFS_ACLS_LOG] = "log",
+	[REFS_ACLS_TAIL] = "last container",
+	[REFS_ACLS_DATA] = "data",
+	[REFS_ACLS_RESERVED] = "reserved",
+};
+
+/**
+ * refs_acls_name() - the name of a class, for messages
+ * @cls: the class
+ *
+ * Return: a short text.
+ */
+const char *refs_acls_name(enum refs_acls cls)
+{
+	if ((unsigned int)cls >= REFS_ACLS_COUNT)
+		return refs_acls_names[REFS_ACLS_UNKNOWN];
+	return refs_acls_names[cls];
+}
+
+enum refs_orel {
+	REFS_OREL_NONE,
+	REFS_OREL_IN,		/* the container lies inside a row's range */
+	REFS_OREL_PARTIAL	/* a row overlaps without containing it */
+};
+
+/*
+ * How the rows of table 0x20 or 0x22 relate to a container: the rows that
+ * cover it together own it (table 0x20's 64 MiB range is in two rows,
+ * F-WR-017); a small row inside the container (the 12 cluster row of table
+ * 0x22 at 0x24, less than a quarter container, H) does not matter; any
+ * other overlap is odd
+ */
+static enum refs_orel owner_rel(const struct refs_alloc *al, enum refs_atab tbl,
+				const struct refs_acont *c)
+{
+	const struct refs_atable *t = &al->t[tbl];
+	u64 cend = c->start + c->len, cur = c->start;
+	u64 small = al->cont_clusters / 4;
+	bool broken = false, other = false;
+	u32 i;
+
+	for (i = refs_atable_lower(t, c->start);
+	     i < t->n && t->rows[i].start < cend; i++) {
+		u64 rend = t->rows[i].start + t->rows[i].len;
+
+		if (!broken && t->rows[i].start <= cur)
+			cur = rend > cur ? rend : cur;
+		else
+			broken = true;
+		if (!(t->rows[i].start >= c->start && rend <= cend &&
+		      t->rows[i].len < small))
+			other = true;
+	}
+	if (!broken && cur >= cend)
+		return REFS_OREL_IN;
+	return other ? REFS_OREL_PARTIAL : REFS_OREL_NONE;
+}
+
+/**
+ * refs_alloc_class() - what a container may be used for
+ * @al: the allocator (tables, log area, volume size)
+ * @c: the container
+ *
+ * F-WR-042 and F-WR-041: the state word and the key ranges decide together.
+ * The word alone cannot tell a metadata container from the range of table
+ * 0x22, the log or the last container, which all carry 0x0001.
+ *
+ * Return: the class; REFS_ACLS_UNKNOWN for anything the facts do not
+ * describe.
+ */
+enum refs_acls refs_alloc_class(const struct refs_alloc *al,
+				const struct refs_acont *c)
+{
+	u8 ver = al->minor == 4 ? VER34 : al->minor == 7 ? VER37 : VER314;
+	enum refs_acls cls = REFS_ACLS_UNKNOWN;
+	enum refs_orel r20, r22;
+	bool log, tail;
+	u32 i;
+
+	if (al->minor != 4 && al->minor != 7 && al->minor != 14)
+		return REFS_ACLS_UNKNOWN;
+	if (c->flags & (REFS_CF_RESERVE40 | REFS_CF_RESERVE400))
+		return REFS_ACLS_RESERVED;
+	for (i = 0; i < ARRAY_SIZE(refs_cflags); i++)
+		if (refs_cflags[i].flags == c->flags && (refs_cflags[i].vers & ver))
+			cls = refs_cflags[i].cls;
+	if (cls == REFS_ACLS_UNKNOWN)
+		return cls;
+	r20 = owner_rel(al, REFS_AT_CONTAINER, c);
+	r22 = owner_rel(al, REFS_AT_SMALL, c);
+	log = al->fixed.have_log && c->start < al->fixed.log_end &&
+	      al->fixed.log_start < c->start + c->len;
+	tail = al->clusters && c->start <= al->clusters - 1 &&
+	       al->clusters - 1 < c->start + c->len;
+	if (cls == REFS_ACLS_OWN20)
+		return r20 == REFS_OREL_IN && r22 == REFS_OREL_NONE && !log &&
+		       !tail ? REFS_ACLS_OWN20 : REFS_ACLS_UNKNOWN;
+	if (r20 != REFS_OREL_NONE)
+		return REFS_ACLS_UNKNOWN;
+	if (cls == REFS_ACLS_DATA)
+		return r22 == REFS_OREL_NONE && !log && !tail ?
+		       REFS_ACLS_DATA : REFS_ACLS_UNKNOWN;
+	/* the state 0x0001 and 0x4001 */
+	if (r22 == REFS_OREL_PARTIAL)
+		return REFS_ACLS_UNKNOWN;
+	if (log)
+		return r22 == REFS_OREL_NONE ? REFS_ACLS_LOG :
+		       REFS_ACLS_UNKNOWN;
+	if (r22 == REFS_OREL_IN)
+		return tail ? REFS_ACLS_UNKNOWN : REFS_ACLS_OWN22;
+	return tail ? REFS_ACLS_TAIL : REFS_ACLS_META;
+}
+
+static enum refs_acls kind_class(enum refs_walloc_kind k)
+{
+	switch (k) {
+	case REFS_WA_PAGE:
+		return REFS_ACLS_META;
+	case REFS_WA_PAGE_ALLOC:
+		return REFS_ACLS_OWN20;
+	case REFS_WA_PAGE_CONT:
+		return REFS_ACLS_OWN22;
+	default:
+		return REFS_ACLS_DATA;
+	}
+}
+
+static enum refs_atab kind_table(enum refs_walloc_kind k)
+{
+	switch (k) {
+	case REFS_WA_PAGE_ALLOC:
+		return REFS_AT_CONTAINER;
+	case REFS_WA_PAGE_CONT:
+		return REFS_AT_SMALL;
+	default:
+		return REFS_AT_MEDIUM;
+	}
+}
+
+/* The container that holds a whole run; NULL when none does */
+static const struct refs_acont *cont_of(const struct refs_alloc *al, u64 lcn,
+					u64 n)
+{
+	u32 lo = 0, hi = al->ncont;
+
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+		const struct refs_acont *c = &al->cont[mid];
+
+		if (c->start + c->len <= lcn)
+			lo = mid + 1;
+		else if (c->start > lcn)
+			hi = mid;
+		else
+			return lcn + n <= c->start + c->len ? c : NULL;
+	}
+	return NULL;
+}
+
+/*
+ * First fit in one row from @from. A long all-free row without bitmap (the
+ * rest of the volume, F-WR-034) offers its container-sized pieces: the
+ * allocation splits it (refs_atable_set()); a run never crosses a piece.
+ */
+static int row_run(struct refs_alloc *al, const struct refs_arow *r, u32 n,
+		   u64 from, u64 *at)
+{
+	u64 bmax = refs_arow_bmax(r);
+
+	if (r->bm || !r->free || r->len <= bmax)
+		return refs_arow_find_run(r, n, from, at);
+	if (r->pinned)
+		return -EPERM;
+	if (r->start % bmax || r->len % bmax) {
+		al->why = REFS_AQ_LONG_ROW;
+		return -EOPNOTSUPP;
+	}
+	if (from < r->start)
+		from = r->start;
+	if (from / bmax != (from + n - 1) / bmax)
+		from = (from / bmax + 1) * bmax;
+	if (from + n > r->start + r->len)
+		return -ENOSPC;
+	*at = from;
+	return 0;
+}
+
+/* First fit of @n clusters inside one container, table @tbl */
+static int find_in(struct refs_alloc *al, const struct refs_acont *c,
+		   enum refs_atab tbl, u32 n, u64 *lcn)
+{
+	const struct refs_atable *t = &al->t[tbl];
+	u64 cend = c->start + c->len;
+	u32 i;
+
+	for (i = refs_atable_lower(t, c->start);
+	     i < t->n && t->rows[i].start < cend; i++) {
+		const struct refs_arow *r = &t->rows[i];
+		u64 from = r->start > c->start ? r->start : c->start;
+
+		while (from < cend) {
+			u64 at, e1 = 0, e2 = 0;
+			bool h, x;
+			int ret = row_run(al, r, n, from, &at);
+
+			if (ret == -ENOSPC || ret == -EPERM)
+				break;
+			if (ret)
+				return ret;
+			if (at + n > cend)
+				break;
+			h = refs_hold_overlaps(&al->hold, at, n, &e1);
+			x = refs_fixed_overlaps(&al->fixed, at, n, &e2);
+			if (h || x) {
+				from = e1 > e2 ? e1 : e2;
+				continue;
+			}
+			*lcn = at;
+			return 0;
+		}
+	}
+	return -ENOSPC;
+}
+
+/**
+ * refs_alloc_find() - first fit for a place, without taking it
+ * @al: the allocator
+ * @k: what the place is for; decides the class and the table
+ * @n: clusters, consecutive
+ * @lcn: the real start found
+ *
+ * The lowest run of @n free clusters in the first container of the class
+ * that has one, never across a container end, never on the hold list or in
+ * the fixed set, never in a pinned row (F-WR-041, F-WR-042). Pages: see the
+ * file comment for what happens when the first metadata container is full.
+ *
+ * Return: 0; -ENOSPC when none is left; -EOPNOTSUPP with al->why for the
+ * two open questions; -EINVAL for @n of 0 or a bad kind.
+ */
+int refs_alloc_find(struct refs_alloc *al, enum refs_walloc_kind k, u32 n,
+		    u64 *lcn)
+{
+	enum refs_acls want;
+	enum refs_atab tbl;
+	bool skipped_empty = false;
+	u32 i;
+	int ret;
+
+	al->why = REFS_AQ_NONE;
+	if (!n || !refs_walloc_kind_valid(k))
+		return -EINVAL;
+	want = kind_class(k);
+	tbl = kind_table(k);
+	for (i = 0; i < al->ncont; i++) {
+		const struct refs_acont *c = &al->cont[i];
+
+		if (refs_alloc_class(al, c) != want)
+			continue;
+		if (k == REFS_WA_DATA && c->flags == REFS_CF_EMPTY) {
+			skipped_empty = true;
+			continue;
+		}
+		ret = find_in(al, c, tbl, n, lcn);
+		if (!ret)
+			return 0;
+		if (ret != -ENOSPC)
+			return ret;
+		if (k == REFS_WA_PAGE && !al->next_meta) {
+			/* the first metadata container is full (Q-097 (1)) */
+			al->why = REFS_AQ_NEXT_META;
+			return -EOPNOTSUPP;
+		}
+	}
+	if (skipped_empty) {
+		al->why = REFS_AQ_EMPTY_CONT;
+		return -EOPNOTSUPP;
+	}
+	return -ENOSPC;
+}
+
+/**
+ * refs_alloc_virt() - the virtual start of a real run
+ * @al: the allocator, with its container rows
+ * @k: the kind of place; a real-addressed kind keeps the number
+ * @lcn: real first cluster
+ * @n: clusters
+ * @vlcn: the virtual start (F-CONT-011: container ID * 2n + offset)
+ *
+ * Return: 0; -ENOENT when no container holds the whole run (a run that
+ * crosses a container end is refused too).
+ */
+int refs_alloc_virt(const struct refs_alloc *al, enum refs_walloc_kind k,
+		    u64 lcn, u32 n, u64 *vlcn)
+{
+	const struct refs_acont *c;
+	u64 v;
+
+	if (!n || !refs_walloc_kind_valid(k))
+		return -EINVAL;
+	if (refs_walloc_kind_real(k)) {
+		*vlcn = lcn;
+		return 0;
+	}
+	c = cont_of(al, lcn, n);
+	if (!c || !al->cont_clusters)
+		return -ENOENT;
+	if (check_mul_overflow(c->id, 2 * al->cont_clusters, &v) ||
+	    check_add_overflow(v, lcn - c->start, &v))
+		return -ENOENT;
+	*vlcn = v;
+	return 0;
+}
+
+/* Open the transaction when none is; @mine tells that this call did */
+static int txn_enter(struct refs_alloc *al, bool *mine)
+{
+	int ret;
+
+	*mine = false;
+	if (al->txn.active)
+		return 0;
+	ret = refs_atxn_open(al, true);
+	if (!ret)
+		*mine = true;
+	return ret;
+}
+
+/*
+ * The reserve is untouchable for data and pages alike (F-WR-042, F-WR-096):
+ * a take from table 0x21 needs n <= free count - Total Reserved - held.
+ * A page take is credited with the clusters this transaction freed (held,
+ * so not in the free count): only net growth of pages is refused, a
+ * delete's copy-on-write pages on a full volume are not. A data take gets
+ * no credit: the freed clusters stay held, so data that replaced them would
+ * come out of the reserve.
+ * Without a summary area the reserve is not known and not enforced (only
+ * synthetic volumes have none).
+ */
+static int reserve_guard(struct refs_alloc *al, enum refs_walloc_kind k, u32 n)
+{
+	u64 res;
+	s64 avail;
+	int ret;
+
+	if (k != REFS_WA_PAGE && k != REFS_WA_DATA)
+		return 0;
+	ret = refs_alloc_reserve(al, &res);
+	if (ret == -ENODATA)
+		return 0;
+	if (ret) {
+		al->why = REFS_AQ_RESERVE;
+		return ret;
+	}
+	/*
+	 * net growth of pages only: the clusters this transaction freed
+	 * credit a page take; the figure is signed, earlier takes of this
+	 * transaction may have used more than the budget the credit made room
+	 * for
+	 */
+	avail = (s64)(al->sum[REFS_AT_MEDIUM].free - res -
+		      refs_hold_clusters(&al->hold));
+	if (k == REFS_WA_PAGE)
+		avail += (s64)al->txn.freed;
+	return (s64)n > avail ? -ENOSPC : 0;
+}
+
+/**
+ * refs_alloc_take_at() - take a given run
+ * @al: the allocator
+ * @k: what the place is for
+ * @lcn: real first cluster
+ * @n: clusters
+ * @out: the place, with its virtual start
+ *
+ * For callers that choose the run themselves and for refs_alloc_take().
+ * Guards: the run lies in one container of the class the kind allows
+ * (FR-007), not in the fixed set, not on the hold list, not in a pinned
+ * row, and every cluster is free. A failed call changes nothing.
+ *
+ * Return: 0; -EROFS while the hold is not known; -EINVAL for a wrong class,
+ * the fixed set or a cluster already allocated; -EBUSY for a held cluster;
+ * -EPERM for a pinned row; -ENOENT when no container holds the run;
+ * -EOPNOTSUPP (REFS_AQ_EMPTY_CONT) for a data run in a container flagged
+ * 0x2000; -ENOSPC when the take would dig into the reserve (pages and data,
+ * F-WR-042); the errors of refs_atable_set().
+ */
+int refs_alloc_take_at(struct refs_alloc *al, enum refs_walloc_kind k,
+		       u64 lcn, u32 n, struct refs_walloc_place *out)
+{
+	const struct refs_acont *c;
+	struct refs_walloc_place pl;
+	enum refs_acls cls;
+	bool mine;
+	int ret;
+
+	al->why = REFS_AQ_NONE;
+	if (!n || !refs_walloc_kind_valid(k))
+		return -EINVAL;
+	if (al->poisoned)
+		return -EIO;
+	if (al->hold_unknown || al->no_log)
+		return -EROFS;
+	if (al->clusters && (lcn >= al->clusters || n > al->clusters - lcn))
+		return -ERANGE;
+	c = cont_of(al, lcn, n);
+	if (!c)
+		return -ENOENT;
+	cls = refs_alloc_class(al, c);
+	if (cls != kind_class(k))
+		return -EINVAL;
+	if (k == REFS_WA_DATA && c->flags == REFS_CF_EMPTY) {
+		al->why = REFS_AQ_EMPTY_CONT;
+		return -EOPNOTSUPP;
+	}
+	if (refs_fixed_overlaps(&al->fixed, lcn, n, NULL))
+		return -EINVAL;
+	if (refs_hold_overlaps(&al->hold, lcn, n, NULL))
+		return -EBUSY;
+	ret = reserve_guard(al, k, n);
+	if (ret)
+		return ret;
+	ret = refs_alloc_virt(al, k, lcn, n, &pl.vlcn);
+	if (ret)
+		return ret;
+	pl.lcn = lcn;
+	pl.n = n;
+	ret = txn_enter(al, &mine);
+	if (ret)
+		return ret;
+	ret = refs_atable_set(al, kind_table(k), lcn, n, k != REFS_WA_DATA);
+	if (ret) {
+		if (mine)
+			refs_alloc_abort(al);
+		return ret;
+	}
+	if (out)
+		*out = pl;
+	return 0;
+}
+
+/**
+ * refs_alloc_take() - find and take a place (the take op of 030)
+ * @al: the allocator
+ * @k: what the place is for
+ * @n: clusters, consecutive
+ * @out: the place
+ *
+ * Return: as refs_alloc_find() and refs_alloc_take_at(); -EROFS while the
+ * allocator cannot protect the fallback checkpoint.
+ */
+int refs_alloc_take(struct refs_alloc *al, enum refs_walloc_kind k, u32 n,
+		    struct refs_walloc_place *out)
+{
+	u64 lcn;
+	int ret;
+
+	if (al->poisoned)
+		return -EIO;
+	if (al->hold_unknown || al->no_log)
+		return -EROFS;
+	ret = refs_alloc_find(al, k, n, &lcn);
+	if (ret)
+		return ret;
+	return refs_alloc_take_at(al, k, lcn, n, out);
+}
+
+/* May a run of kind @k be freed in a container of class @cls */
+static bool free_class_ok(enum refs_walloc_kind k, enum refs_acls cls)
+{
+	if (k == REFS_WA_DATA)
+		return cls == REFS_ACLS_DATA || cls == REFS_ACLS_META;
+	return cls == kind_class(k);
+}
+
+/**
+ * refs_alloc_free_at() - give a place back (the free_at op of 030)
+ * @al: the allocator
+ * @k: what the place was for: it must equal the kind the run was taken
+ *	with (+0x16 of a table 0x21 row on 3.7 and 3.14 follows the kind, and
+ *	the allocator cannot detect a mismatch)
+ * @lcn: real first cluster
+ * @n: clusters
+ *
+ * The bits clear at once; the run goes on the hold list with the sequence
+ * of the transaction in progress unless this transaction took it itself.
+ * Guards: not the fixed set (the live container table pages at 0x24 on
+ * 3.7 clear in table 0x22 only), the class the kind allows, every cluster
+ * allocated. A failed call changes nothing.
+ *
+ * Return: 0; -EINVAL for a double free, the fixed set or a wrong class;
+ * -EPERM for a pinned row; -ENOENT when no container holds the run;
+ * -EOPNOTSUPP (REFS_AQ_FREE_USED, REFS_AQ_FREE_ROWLESS) when the row cannot
+ * be turned back into a bitmap row; -ENOMEM.
+ */
+int refs_alloc_free_at(struct refs_alloc *al, enum refs_walloc_kind k,
+		       u64 lcn, u32 n)
+{
+	const struct refs_acont *c;
+	bool mine, took = false, area24 = false;
+	enum refs_atab tbl;
+	u32 mark;
+	int ret;
+
+	al->why = REFS_AQ_NONE;
+	if (!n || !refs_walloc_kind_valid(k))
+		return -EINVAL;
+	if (al->poisoned)
+		return -EIO;
+	if (al->no_log)
+		return -EROFS;
+	if (al->clusters && (lcn >= al->clusters || n > al->clusters - lcn))
+		return -ERANGE;
+	if (k == REFS_WA_PAGE_CONT && al->fixed.dual) {
+		const struct refs_arun *a = &al->fixed.part[REFS_FP_AREA24];
+
+		area24 = lcn >= a->start && lcn + n <= a->start + a->len;
+	}
+	if (!area24) {
+		if (refs_fixed_overlaps(&al->fixed, lcn, n, NULL))
+			return -EINVAL;
+		c = cont_of(al, lcn, n);
+		if (!c)
+			return -ENOENT;
+		if (!free_class_ok(k, refs_alloc_class(al, c)))
+			return -EINVAL;
+	}
+	/* a held cluster has its bit clear: freeing it again is a double free */
+	if (refs_hold_overlaps(&al->hold, lcn, n, NULL))
+		return -EINVAL;
+	tbl = kind_table(k);
+	took = refs_atxn_took(al, tbl, lcn, n);
+	ret = txn_enter(al, &mine);
+	if (ret)
+		return ret;
+	mark = refs_atxn_mark(al);
+	/*
+	 * The hold entry first, with room for it: the log and the list cannot
+	 * overflow later, and a failed clear rolls it back to the mark
+	 */
+	ret = refs_hold_reserve(&al->hold, 2);
+	if (!ret && !took) {
+		ret = refs_atxn_push_hold(&al->txn, lcn, n);
+		if (!ret)
+			ret = refs_hold_insert(&al->hold, lcn, n, al->seq + 1);
+	}
+	if (!ret)
+		ret = refs_atable_clear(al, tbl, lcn, n, k != REFS_WA_DATA);
+	if (ret) {
+		refs_atxn_rollback(al, mark);
+		if (mine)
+			refs_alloc_abort(al);
+		return ret;
+	}
+	if (!took && tbl == REFS_AT_MEDIUM)
+		al->txn.freed += n;
+	return 0;
+}
+
+/**
+ * refs_alloc_can_reuse() - is a cluster off the hold list
+ * @al: the allocator
+ * @lcn: a cluster
+ *
+ * Return: false while the hold covers @lcn (F-WR-021).
+ */
+bool refs_alloc_can_reuse(const struct refs_alloc *al, u64 lcn)
+{
+	return !refs_hold_overlaps(&al->hold, lcn, 1, NULL);
+}
+
+/**
+ * refs_alloc_checkpointed() - the commit's checkpoint is written
+ * @al: the allocator
+ *
+ * Called after the checkpoint write succeeded and before the flush that
+ * makes it durable. Keeps the open transaction's changes (abort no longer
+ * undoes them; a later free of a run this transaction took is held) and
+ * counts the checkpoint; the hold is not touched, refs_alloc_durable()
+ * releases it once the checkpoint is durable.
+ */
+void refs_alloc_checkpointed(struct refs_alloc *al)
+{
+	if (al->poisoned)
+		return;
+	if (al->txn.active)
+		refs_alloc_commit(al);
+	al->seq++;
+}
+
+/**
+ * refs_alloc_durable() - a checkpoint of this session is durable
+ * @al: the allocator
+ *
+ * Called after the flush that follows the checkpoint write, once per
+ * checkpoint and in order. Releases the runs freed by the checkpoint
+ * before it or earlier: clusters freed by checkpoint N are available once
+ * N + 1 is durable (F-WR-021, F-WR-051). When refs_alloc_checkpointed() did
+ * not report the checkpoint (a caller that flushes every checkpoint at
+ * once), the open transaction's changes are kept and the checkpoint
+ * counted here; otherwise the transaction in progress (the next commit's)
+ * stays open. The hold is known again, also after a failed seed at open.
+ * The checkpoint clock plays no part: it can jump at a clean dismount
+ * (F-WR-022).
+ */
+void refs_alloc_durable(struct refs_alloc *al)
+{
+	if (al->poisoned)
+		return;
+	if (al->dseq == al->seq) {
+		if (al->txn.active)
+			refs_alloc_commit(al);
+		al->seq++;
+	}
+	al->dseq++;
+	al->hold_unknown = false;
+	refs_hold_release(&al->hold, al->dseq - 1);
+}
+
+/**
+ * refs_alloc_poison() - the allocator no longer matches the volume
+ * @al: the allocator
+ *
+ * A commit failed after its checkpoint write (or a flush failed with a
+ * checkpoint pending): the volume holds that checkpoint or the one before,
+ * and the in-memory state may be ahead of it. The open transaction is
+ * dropped as it is (not rolled back: the checkpoint may be on disk) and
+ * every later take, free, begin and settle refuses with -EIO; the volume is
+ * opened again to go on.
+ */
+void refs_alloc_poison(struct refs_alloc *al)
+{
+	al->poisoned = true;
+	if (al->txn.active)
+		refs_alloc_commit(al);
+}
+
+static int op_take(void *ctx, enum refs_walloc_kind k, u32 n,
+		   struct refs_walloc_place *out)
+{
+	return refs_alloc_take(ctx, k, n, out);
+}
+
+static int op_free_at(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n)
+{
+	return refs_alloc_free_at(ctx, k, lcn, n);
+}
+
+static bool op_can_reuse(void *ctx, u64 lcn)
+{
+	return refs_alloc_can_reuse(ctx, lcn);
+}
+
+/* The rows of the three tables become page rewrites: spec 031 Part H */
+static int op_settle(void *ctx, struct refs_wtx *tx)
+{
+	struct refs_alloc *al = ctx;
+
+	if (al->poisoned)
+		return -EIO;
+	return refs_alloc_settle(al, tx);
+}
+
+static void op_durable(void *ctx, u64 clock_flushed)
+{
+	refs_alloc_durable(ctx);
+}
+
+static void op_abort(void *ctx)
+{
+	refs_alloc_abort(ctx);
+}
+
+static void op_checkpointed(void *ctx)
+{
+	refs_alloc_checkpointed(ctx);
+}
+
+static void op_poison(void *ctx)
+{
+	refs_alloc_poison(ctx);
+}
+
+static int op_status(void *ctx)
+{
+	const struct refs_alloc *al = ctx;
+
+	return al->poisoned ? -EIO : 0;
+}
+
+/**
+ * refs_alloc_walloc_ops() - the allocator as the operations of 030
+ * @ops: filled; the context pointer of every call is the struct refs_alloc
+ */
+void refs_alloc_walloc_ops(struct refs_walloc_ops *ops)
+{
+	ops->take = op_take;
+	ops->free_at = op_free_at;
+	ops->can_reuse = op_can_reuse;
+	ops->settle = op_settle;
+	ops->durable = op_durable;
+	ops->abort = op_abort;
+	ops->checkpointed = op_checkpointed;
+	ops->poison = op_poison;
+	ops->status = op_status;
+}
+
+/**
+ * refs_alloc_free_data() - the free space as reported (F-WR-042)
+ * @al: the allocator
+ *
+ * The free clusters of the data containers less the clusters on the hold
+ * list inside them; everything else is the reserve. Freed data stays out
+ * of the figure until the hold releases it (FR-011).
+ *
+ * Return: free clusters.
+ */
+u64 refs_alloc_free_data(const struct refs_alloc *al)
+{
+	u64 free = 0;
+	u32 i;
+
+	for (i = 0; i < al->ncont; i++) {
+		const struct refs_acont *c = &al->cont[i];
+		u64 f, held;
+
+		if (refs_alloc_class(al, c) != REFS_ACLS_DATA)
+			continue;
+		/* the rows' free counts, the hold by binary search */
+		f = refs_alloc_free_in(al, c->start, c->len);
+		held = refs_hold_count(&al->hold, c->start, c->len);
+		free += f > held ? f - held : 0;
+	}
+	return free;
+}
+
+/* The row of table @tbl that holds @lcn, or NULL */
+static const struct refs_arow *row_of(const struct refs_alloc *al,
+				      enum refs_atab tbl, u64 lcn)
+{
+	int i = refs_atable_lookup(&al->t[tbl], lcn);
+
+	return i < 0 ? NULL : &al->t[tbl].rows[i];
+}
+
+static bool row_bit(const struct refs_arow *r, u64 lcn)
+{
+	u64 b = lcn - r->start;
+
+	return r->bm[b >> 3] & (1u << (b & 7));
+}
+
+/**
+ * refs_alloc_is_free() - is a cluster free in the tables
+ * @al: the allocator
+ * @lcn: a cluster
+ *
+ * F-WR-034: a bit of a table 0x21 bitmap row, or an all-free row, decides.
+ * A cluster in a range table 0x21 marks used as a whole (a row without
+ * bitmap and free 0, and on 3.4 no row at all) belongs to another owner:
+ * the bitmap row of table 0x20 or 0x22 over it decides, and without one the
+ * cluster is allocated. The hold list is not looked at (a held cluster is
+ * free here).
+ *
+ * Return: true when free.
+ */
+bool refs_alloc_is_free(const struct refs_alloc *al, u64 lcn)
+{
+	static const enum refs_atab own[2] = { REFS_AT_CONTAINER,
+					       REFS_AT_SMALL };
+	const struct refs_arow *r = row_of(al, REFS_AT_MEDIUM, lcn);
+	u32 i;
+
+	if (r && r->bm)
+		return !row_bit(r, lcn);
+	if (r && r->free)
+		return true;
+	for (i = 0; i < 2; i++) {
+		r = row_of(al, own[i], lcn);
+		if (r)
+			return r->bm ? !row_bit(r, lcn) : r->free != 0;
+	}
+	return false;
+}
+
+/**
+ * refs_alloc_reserve() - Total Reserved (F-WR-096)
+ * @al: the allocator
+ * @reserve: the clusters
+ *
+ * R5 + R6 (table 0x21's summary words +0x28 and +0x30) + the containers
+ * with bit 0x40 or 0x400 (summed when the container rows are set; Q-093: the
+ * bit 0x400 counts on every version) + 0x20 clusters (4 KiB) or 8 clusters (64 KiB): the figure
+ * fsutil shows right after format, measured at every size.
+ *
+ * Return: 0; -ENODATA without the summary area or the free count;
+ * -EOPNOTSUPP at a cluster size the facts do not cover.
+ */
+int refs_alloc_reserve(const struct refs_alloc *al, u64 *reserve)
+{
+	const struct refs_aarea *ar = &al->area[REFS_AT_MEDIUM];
+	u64 res, k;
+
+	if (ar->len < REFS_AAREA_ZONES || !al->sum[REFS_AT_MEDIUM].have)
+		return -ENODATA;
+	if (al->cont_clusters == 0x4000)
+		k = 0x20;
+	else if (al->cont_clusters == 0x400)
+		k = 8;
+	else
+		return -EOPNOTSUPP;
+	res = refs_le64(ar->b + REFS_AAREA_R5) + refs_le64(ar->b + REFS_AAREA_R6) +
+	      k + al->reserved;
+	*reserve = res;
+	return 0;
+}
+
+/**
+ * refs_alloc_budget() - the clusters pages and data may still take
+ * @al: the allocator
+ *
+ * The free count less Total Reserved and less the clusters on the hold
+ * list (F-WR-042, F-WR-051: freed clusters are not free space until
+ * released). 0 when the reserve is not known or is not left.
+ *
+ * Return: clusters.
+ */
+u64 refs_alloc_budget(const struct refs_alloc *al)
+{
+	u64 res, held = refs_hold_clusters(&al->hold);
+	u64 free = al->sum[REFS_AT_MEDIUM].free;
+
+	if (refs_alloc_reserve(al, &res))
+		return 0;
+	if (free < res + held)
+		return 0;
+	return free - res - held;
+}

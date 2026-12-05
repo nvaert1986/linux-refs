@@ -7,6 +7,8 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -70,6 +72,130 @@ static void filedev_open_errors(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_filedev_open(NULL, &dev), -EINVAL);
 }
 
+/* Spec 030 T004: writable file devices */
+static void filedev_rw_write_flush(struct kunit *test)
+{
+	struct refs_dev *dev = NULL, *ro = NULL;
+	static const u8 patch[8] = "PATCHED";
+	char path[512];
+	u8 buf[32];
+
+	KUNIT_ASSERT_EQ(test, make_file(path, sizeof(path)), 0);
+	KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(path, &dev), 0);
+	KUNIT_EXPECT_TRUE(test, dev->writable);
+	KUNIT_EXPECT_EQ(test, dev->size, sizeof(content));
+	KUNIT_EXPECT_EQ(test, refs_dev_write(dev, 4, patch, sizeof(patch)), 0);
+	KUNIT_EXPECT_EQ(test, refs_dev_flush(dev), 0);
+	KUNIT_EXPECT_EQ(test, refs_dev_read(dev, 0, buf, sizeof(buf)), 0);
+	KUNIT_EXPECT_MEMEQ(test, buf, content, 4);
+	KUNIT_EXPECT_MEMEQ(test, buf + 4, patch, sizeof(patch));
+	KUNIT_EXPECT_MEMEQ(test, buf + 12, content + 12, 20);
+	/* the file is as long as before: no write past the end */
+	KUNIT_EXPECT_EQ(test, refs_dev_write(dev, 28, patch, sizeof(patch)), -ERANGE);
+	KUNIT_EXPECT_EQ(test, refs_dev_write(dev, 24, patch, sizeof(patch)), 0);
+
+	/* readers are not locked out, and see the data after the flush */
+	KUNIT_ASSERT_EQ(test, refs_filedev_open(path, &ro), 0);
+	KUNIT_EXPECT_FALSE(test, ro->writable);
+	KUNIT_EXPECT_EQ(test, refs_dev_write(ro, 0, patch, sizeof(patch)), -EROFS);
+	KUNIT_EXPECT_EQ(test, refs_dev_read(ro, 24, buf, sizeof(patch)), 0);
+	KUNIT_EXPECT_MEMEQ(test, buf, patch, sizeof(patch));
+	refs_dev_put(ro);
+	refs_dev_put(dev);
+	unlink(path);
+}
+
+static void filedev_rw_exclusive(struct kunit *test)
+{
+	struct refs_dev *a = NULL, *b = NULL;
+	char path[512];
+
+	KUNIT_ASSERT_EQ(test, make_file(path, sizeof(path)), 0);
+	KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(path, &a), 0);
+	KUNIT_EXPECT_EQ(test, refs_filedev_open_rw(path, &b), -EBUSY);
+	KUNIT_EXPECT_NULL(test, b);
+	refs_dev_put(a);
+	/* the lock goes with the device */
+	KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(path, &b), 0);
+	refs_dev_put(b);
+	unlink(path);
+}
+
+static void filedev_rw_open_errors(struct kunit *test)
+{
+	struct refs_dev *dev = NULL;
+	char path[512];
+
+	KUNIT_EXPECT_EQ(test, refs_filedev_open_rw("/nonexistent/refs-test", &dev),
+			-ENOENT);
+	KUNIT_EXPECT_EQ(test, refs_filedev_open_rw("/", &dev), -EINVAL);
+	KUNIT_EXPECT_EQ(test, refs_filedev_open_rw(NULL, &dev), -EINVAL);
+	KUNIT_EXPECT_EQ(test, refs_filedev_open_rw("/dev/null", &dev), -EINVAL);
+	KUNIT_ASSERT_EQ(test, make_file(path, sizeof(path)), 0);
+	KUNIT_EXPECT_EQ(test, refs_filedev_open_rw(path, NULL), -EINVAL);
+	refs_user_fail_alloc_after(0);
+	KUNIT_EXPECT_EQ(test, refs_filedev_open_rw(path, &dev), -ENOMEM);
+	refs_user_fail_alloc_after(-1);
+	/* the failed open did not keep the lock */
+	KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(path, &dev), 0);
+	refs_dev_put(dev);
+	unlink(path);
+}
+
+/* A fake pwrite: at most 3 bytes per call, an interrupted call now and then */
+static unsigned int fake_calls;
+static int fake_mode;
+
+static ssize_t fake_pwrite(int fd, const void *buf, size_t len, off_t off)
+{
+	fake_calls++;
+	if (fake_mode == 1)		/* fail after a few calls */
+		return fake_calls > 2 ? (errno = ENOSPC, -1) : (ssize_t)1;
+	if (fake_mode == 2)		/* no progress */
+		return 0;
+	if (fake_calls % 4 == 0) {
+		errno = EINTR;
+		return -1;
+	}
+	return pwrite(fd, buf, len < 3 ? len : 3, off);
+}
+
+static void filedev_rw_short_writes(struct kunit *test)
+{
+	struct refs_dev *dev = NULL;
+	u8 data[20], buf[20];
+	char path[512];
+	unsigned int i;
+
+	refs_user_set_pwrite(NULL);	/* a failed earlier test may have left it */
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = (u8)(0x40 + i);
+	KUNIT_ASSERT_EQ(test, make_file(path, sizeof(path)), 0);
+	KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(path, &dev), 0);
+
+	/* a short write is continued until every byte is written */
+	fake_calls = 0;
+	fake_mode = 0;
+	refs_user_set_pwrite(fake_pwrite);
+	KUNIT_EXPECT_EQ(test, refs_dev_write(dev, 5, data, sizeof(data)), 0);
+	KUNIT_EXPECT_EQ(test, fake_calls, 9);	/* 7 pieces of 3, 2 of them EINTR */
+	KUNIT_EXPECT_EQ(test, refs_dev_read(dev, 5, buf, sizeof(buf)), 0);
+	KUNIT_EXPECT_MEMEQ(test, buf, data, sizeof(data));
+
+	/* an error in the middle is the error of the write */
+	fake_calls = 0;
+	fake_mode = 1;
+	KUNIT_EXPECT_EQ(test, refs_dev_write(dev, 0, data, sizeof(data)), -ENOSPC);
+	/* a call that makes no progress ends the loop with -EIO */
+	fake_calls = 0;
+	fake_mode = 2;
+	KUNIT_EXPECT_EQ(test, refs_dev_write(dev, 0, data, sizeof(data)), -EIO);
+	KUNIT_EXPECT_EQ(test, fake_calls, 1);
+	refs_user_set_pwrite(NULL);
+	refs_dev_put(dev);
+	unlink(path);
+}
+
 static void allocation_failure(struct kunit *test)
 {
 	struct refs_dev *dev = NULL;
@@ -104,7 +230,7 @@ static void btree_allocation_failure(struct kunit *test)
 	static const struct refs_bparams bp = { 14, 4096, 128 };
 	struct refs_dev *dev = NULL;
 	struct refs_pageref root;
-	struct refs_pctx pc;
+	struct refs_pctx pc = {};
 	struct refs_tree t = {};
 	struct refs_vbr v;
 	u8 sec[512], ref[48], key[16];
@@ -469,6 +595,10 @@ static struct kunit_case refs_user_test_cases[] = {
 	KUNIT_CASE(tool_text_cat_cuts_between_escapes),
 	KUNIT_CASE(filedev_reads),
 	KUNIT_CASE(filedev_open_errors),
+	KUNIT_CASE(filedev_rw_write_flush),
+	KUNIT_CASE(filedev_rw_exclusive),
+	KUNIT_CASE(filedev_rw_open_errors),
+	KUNIT_CASE(filedev_rw_short_writes),
 	KUNIT_CASE(allocation_failure),
 	KUNIT_CASE(btree_allocation_failure),
 	KUNIT_CASE(ns_resolve_allocation_failure),

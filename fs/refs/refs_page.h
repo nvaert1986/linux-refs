@@ -11,6 +11,15 @@
 #include "refs_vbr.h"
 
 struct refs_cmap;
+struct refs_page;
+
+/*
+ * Called for every page refs_page_read() delivers (checked), with the
+ * page's real LCNs (one per cluster of the page); userspace only (the
+ * strict checker, spec 029), the kernel never sets it
+ */
+typedef void (*refs_page_seen_fn)(void *ctx, const u64 *lcns, u32 nlcns,
+				  const struct refs_page *pg);
 
 /**
  * struct refs_pctx - what page reading needs from the volume
@@ -19,6 +28,8 @@ struct refs_cmap;
  * @volsig: volume signature from the superblock (F-SUPB-007)
  * @cops: the verified-page cache's operations, or NULL (spec 012)
  * @cache: the volume's cache from @cops->create()
+ * @seen: page observer, or NULL (spec 029)
+ * @seen_ctx: its context
  */
 struct refs_pctx {
 	struct refs_dev *dev;
@@ -26,6 +37,8 @@ struct refs_pctx {
 	u32 volsig;
 	const struct refs_pcache_ops *cops;
 	void *cache;
+	refs_page_seen_fn seen;
+	void *seen_ctx;
 };
 
 /**

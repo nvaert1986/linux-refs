@@ -30,6 +30,9 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 BINDIR := $(PREFIX)/bin
 MANDIR := $(PREFIX)/share/man/man1
+# mkfs.refs (spec 040) is a system tool: sbin and man8, so mkfs -t refs finds it
+SBINDIR := $(PREFIX)/sbin
+MAN8DIR := $(PREFIX)/share/man/man8
 ALL_TOOLS := refs-info refs-ls refs-cat refs-extract refs-recover refs-log refs-usn refs-fuse
 # refs-fuse only where libfuse 3.10 or later is found (spec 007)
 FUSE_OK := $(shell pkg-config --atleast-version=3.10 fuse3 2>/dev/null && echo y)
@@ -59,6 +62,7 @@ test:
 	tests/tools/refs-extract-test.sh $(TESTB)
 	tests/tools/refs-fuse-test.sh $(TESTB)
 	tests/tools/install-test.sh
+	tests/mkfs/exit-codes.sh $(TESTB)
 	@# the review findings' own tests (exit 77: skipped, e.g. no lab cache)
 	@for t in tests/review/*.sh; do \
 		out=$$("$$t" $(TESTB) 2>&1); rc=$$?; \
@@ -72,10 +76,14 @@ install: tools
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(MANDIR)"
 	install -m 0755 $(addprefix userspace/build/,$(TOOLS)) "$(DESTDIR)$(BINDIR)/"
 	install -m 0644 $(addprefix man/,$(addsuffix .1,$(TOOLS))) "$(DESTDIR)$(MANDIR)/"
+	install -d "$(DESTDIR)$(SBINDIR)" "$(DESTDIR)$(MAN8DIR)"
+	install -m 0755 userspace/build/mkfs.refs "$(DESTDIR)$(SBINDIR)/"
+	install -m 0644 man/mkfs.refs.8 "$(DESTDIR)$(MAN8DIR)/"
 
 uninstall:
 	rm -f $(addprefix "$(DESTDIR)$(BINDIR)"/,$(ALL_TOOLS)) \
 		$(addprefix "$(DESTDIR)$(MANDIR)"/,$(addsuffix .1,$(ALL_TOOLS)))
+	rm -f "$(DESTDIR)$(SBINDIR)/mkfs.refs" "$(DESTDIR)$(MAN8DIR)/mkfs.refs.8"
 
 itest: test
 	tests/lab/itest.sh $(ITEST_ARGS)

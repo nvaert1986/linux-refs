@@ -16,7 +16,7 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 	struct refs_tree_info info;
 	struct refs_pageref root = {};
 	struct refs_dev *dev = NULL;
-	struct refs_pctx pc;
+	struct refs_pctx pc = {};
 	struct refs_tree t = {};
 	struct refs_vbr v;
 	u8 hdr[REFS_HDR_SIZE] = {};

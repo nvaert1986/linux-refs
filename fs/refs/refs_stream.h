@@ -18,6 +18,12 @@ enum refs_stream_kind {
 	 * are not compared
 	 */
 	REFS_S_JOURNAL,
+	/*
+	 * The unnamed data stream without comparing the standard
+	 * information's sizes (userspace, the strict checker of spec 029
+	 * compares them itself and reports each difference)
+	 */
+	REFS_S_DATA_RAW,
 };
 
 /**
@@ -27,6 +33,7 @@ enum refs_stream_kind {
  * @vdl: valid data length
  * @resident: the data is held in the record
  * @sparse: the summary's sparse flag (F-REC-057)
+ * @bytes: the bytes actually allocated (F-REC-062)
  * @checksummed: some extent carries data checksums (F-FEAT-003)
  * @layers: delta layers read for it (1 without snapshots)
  */
@@ -36,6 +43,7 @@ struct refs_stream_info {
 	u64 vdl;
 	bool resident;
 	bool sparse;
+	u64 bytes;
 	bool checksummed;
 	u32 layers;
 };
@@ -62,6 +70,13 @@ struct refs_stream_ent {
 
 typedef int (*refs_stream_fn)(void *ctx, const struct refs_stream_ent *se);
 
+/*
+ * One extent row of a stream table (spec 029): @layer is the index in the
+ * stream's layer set, @vlcn the row's (virtual) LCN, @flags its flags
+ */
+typedef int (*refs_extent_fn)(void *ctx, u32 layer, u64 vcn, u32 count,
+			      u64 vlcn, u16 flags);
+
 struct refs_stream;
 
 int refs_stream_open_rec(struct refs_volume *vol,
@@ -82,6 +97,7 @@ int refs_stream_map(struct refs_stream *s, u64 off, u64 *start, u64 *len,
 		    bool *mapped);
 int refs_stream_map_lcn(struct refs_stream *s, u64 off, u64 *len,
 			bool *mapped, u64 *lcn, bool *csum);
+int refs_stream_extents(struct refs_stream *s, refs_extent_fn fn, void *ctx);
 int refs_stream_list_rec(struct refs_volume *vol, const struct refs_recval *rv,
 			 refs_stream_fn fn, void *ctx);
 int refs_stream_list(struct refs_ns *ns, const struct refs_entry *e,

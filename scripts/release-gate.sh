@@ -43,7 +43,10 @@
 # Results: /mnt/vm/linux-refs-gate/<commit>/ (one .md report per part).
 #
 # Options (before the part): --quick (small sizes, for a dry run),
-# --utime SEC (each harness, default 1980 = 33 min), --count N (mutated
+# --utime SEC (each harness, default 1980 = 33 min), --wtime SEC (each
+# write-path harness of 2.0: fuzz_mkfs_opts, fuzz_wobj, fuzz_alloc,
+# fuzz_wtree; default: --utime; owner 2026-12-03: 33 min for these, 15 for
+# the rest), --count N (mutated
 # volumes per kernel, default 40000: about as long as the harnesses with
 # 3 VMs per kernel on 6 cores), --vms N (campaign VMs per kernel, default
 # 3), --labvms N (lab-pass VMs at a time in checks, default 3), --bjobs N
@@ -56,12 +59,13 @@ set -uo pipefail
 opts=("$@")	# for "all": the options again, without the part
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo" || exit 2
-quick=0 utime=1980 count=40000 vms=3 workers=8 ucpus=12-19 labvms=3 bjobs=6
+quick=0 utime=1980 wtime='' count=40000 vms=3 workers=8 ucpus=12-19 labvms=3 bjobs=6
 fuzz_from=
 while [[ ${1:-} == --* ]]; do
 	case $1 in
-	--quick) quick=1 utime=60 count=96 ;;
+	--quick) quick=1 utime=60 wtime=60 count=96 ;;
 	--utime) utime=$2; shift ;;
+	--wtime) wtime=$2; shift ;;
 	--count) count=$2; shift ;;
 	--vms) vms=$2; shift ;;
 	--labvms) labvms=$2; shift ;;
@@ -86,8 +90,12 @@ K=/mnt/vm/linux-refs-kernels/build
 C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
 mkdir -p "$G"
 SEGMENTS=4
-HARNESSES=("fuzz_btree fuzz_ckpt fuzz_data" "fuzz_dev fuzz_ns fuzz_open"
-	   "fuzz_page fuzz_part fuzz_compress fuzz_img fuzz_log" "fuzz_supb fuzz_vbr fuzz_ea fuzz_efs fuzz_recover fuzz_usn")
+# one write-path harness of 2.0 per segment (spec 040 T084, 031 T053,
+# 032 T042, 033), first in its segment
+HARNESSES=("fuzz_wtree fuzz_btree fuzz_ckpt fuzz_data" "fuzz_alloc fuzz_dev fuzz_ns fuzz_open fuzz_strict"
+	   "fuzz_wobj fuzz_page fuzz_part fuzz_compress fuzz_img fuzz_log"
+	   "fuzz_mkfs_opts fuzz_supb fuzz_vbr fuzz_ea fuzz_efs fuzz_recover fuzz_usn")
+WRITE_HARNESSES=" fuzz_mkfs_opts fuzz_wobj fuzz_alloc fuzz_wtree "
 
 report='' fail=0
 step() {	# step NAME COMMAND...: runs, logs, one report line
@@ -281,11 +289,12 @@ freeze_corpus() {	# the fuzz_open corpus of this commit, copied once
 	echo "- kernel campaign corpus frozen: $(find "$G/corpus-fuzz_open" -type f | wc -l) fuzz_open inputs" >>"$report"
 }
 
-uharness() {	# one userspace harness for utime seconds on the E-cores
-	local h=$1 d=$G/userspace/$1 corp=/mnt/vm/linux-refs-fuzz/$1/corpus
+uharness() {	# one userspace harness for utime (wtime) seconds on the E-cores
+	local h=$1 d=$G/userspace/$1 corp=/mnt/vm/linux-refs-fuzz/$1/corpus t=$utime
+	[[ -n $wtime && $WRITE_HARNESSES == *" $h "* ]] && t=$wtime
 	mkdir -p "$d" "$corp"
 	(cd "$d" && nice -n 19 ionice -c3 taskset -c "$ucpus" \
-		"$repo/userspace/build/$h" -max_total_time="$utime" \
+		"$repo/userspace/build/$h" -max_total_time="$t" \
 		-jobs="$workers" -workers="$workers" -print_final_stats=1 \
 		"$corp" "$repo/fuzz/corpus/$h" >run.log 2>&1)
 	if compgen -G "$d/crash-*" >/dev/null || compgen -G "$d/leak-*" >/dev/null ||

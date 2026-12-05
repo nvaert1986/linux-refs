@@ -415,6 +415,13 @@ enum rb_ns_fault {
 	RB_NS_MOVED_BACK,
 	RB_NS_ORIG_HALF,
 	RB_NS_ORIG_DIR_ONLY,
+	/*
+	 * 2.0 strict checker (S5, F-NS-036): root file 4's record keeps
+	 * number 3 at +0x58 with no original ID set; NOID: the same, and file
+	 * 4 has no 0x20 row
+	 */
+	RB_NS_NUM_KEPT,
+	RB_NS_NUM_KEPT_NOID,
 };
 
 /* The moved file of RB_NS_MOVED to RB_NS_ORIG_DIR_ONLY: its number in Docs */

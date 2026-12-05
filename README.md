@@ -15,15 +15,30 @@ files off them, without Windows. It comes as:
 
 All three share the same core code, so they see a volume the same way.
 
-**Status:** release 1.5.2 (fixes to 1.5.1): forensics tools, disk images and more read
-support; the completed read-only version. 1.5 is the long-term-support
-series (security fixes for 1.5.x, [SECURITY.md](SECURITY.md)). Release
-gate: passed ([docs/TESTING.md](docs/TESTING.md), sections 14 and 15).
+## Which version should I use?
+
+**Use the 1.5.x series.** 1.5 is the read-only driver and the
+recommended version for everyone who reads ReFS volumes (backups,
+recovery, migrations). It is the long-term-support series: it keeps
+getting bug and security fixes ([SECURITY.md](SECURITY.md)).
+
+**2.0.x is the first release of the 2.x line and may still have bugs.**
+It reads volumes exactly as 1.5 does and adds `mkfs.refs`, which makes a
+new ReFS volume. `mkfs.refs`, and the write support that follows in later
+2.x releases, are **experimental** for now: use them on disks and images
+you can afford to lose, never on data you need, and keep backups. Choose
+2.0.x only if you want to try `mkfs.refs`; for reading, stay on 1.5.x.
+
+**Status:** 2.0 adds `mkfs.refs` and `refs-info --check --strict` (see
+[RELEASE-NOTES.md](RELEASE-NOTES.md)); the drivers and the other tools
+still never write. Release gate: [docs/TESTING.md](docs/TESTING.md).
 
 ## Safe by design
 
-- **It never writes.** Every mount is read-only and nothing is ever
-  written to your disk or image.
+- **The readers never write.** Every mount is read-only and the tools
+  never write to your disk or image. The only tool that writes is
+  `mkfs.refs` (2.0, experimental), which formats a target you name and
+  refuses a mounted one.
 - **It never guesses.** If a file cannot be read with certainty (for
   example an encrypted file), you get an error for that one
   file instead of wrong data. The rest of the volume stays readable.
@@ -69,8 +84,13 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it does not do (yet)
 
-It cannot read BitLocker volumes (unlock those first, for example with
-dislocker), and it never writes. EFS-encrypted files (Windows
+`mkfs.refs` (2.0, in development) makes empty ReFS 3.4, 3.7 and 3.14 volumes
+on image files; a shipped build still refuses until the last format facts
+are stated (see [docs/USAGE.md](docs/USAGE.md)). Windows may upgrade a 3.4
+volume when it mounts it.
+
+It cannot read BitLocker volumes (unlock those first, for
+example with dislocker), and apart from `mkfs.refs` it never writes. EFS-encrypted files (Windows
 Server 2025 and later) are refused, unless you give the tools or
 `refs-fuse` your own key, exported from Windows as a PFX file (new in 1.3,
 see [docs/USAGE.md](docs/USAGE.md)); the kernel driver never decrypts.
@@ -130,7 +150,7 @@ redo log and the change journal; VHDX, VHD and qcow2 images in the tools;
 linux-refs is free software under the GNU General Public License version 2
 only ([COPYING](COPYING)). **Use it at your own risk:** it comes with no
 warranty of any kind (sections 11 and 12 of the licence), and the authors
-are not liable for any damage or loss of data. It never writes to a
+are not liable for any damage or loss of data. The readers never write to a
 volume, but keep your own copy of data that matters.
 
 linux-refs is an independent project. It is not affiliated with, endorsed

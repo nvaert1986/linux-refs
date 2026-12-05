@@ -1,0 +1,225 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * refs_wtx.h - the write transaction (spec 030 block D): the pages a change
+ * rewrites, kept in memory until the commit (refs_wcommit.c), the new root
+ * references, the places taken and freed, and the state of the handle.
+ *
+ * How a caller (the tree writer of spec 032, the object code of 033, the
+ * allocator's settle of 031) uses it:
+ *  - a changed page is a refs_wnode handed to refs_wtx_put() with the
+ *    reference of the page it replaces (NULL for a new page); the call
+ *    takes a place from the allocator and returns a provisional reference:
+ *    the new LCNs with a zero digest, which goes into the parent's row (or
+ *    refs_wtx_set_root(), or an object table row) like a real one;
+ *  - the digests are filled in at the commit, bottom up, when the pages are
+ *    sealed: every inner row, every registered row slot and every root that
+ *    names a page of the transaction gets the final reference;
+ *  - a page put twice (key: the old reference) is one entry, one place and
+ *    one write (FR-007);
+ *  - an error that is more than a refused argument (no space, no memory, a
+ *    device error) makes the handle TX_FAILED, which is final: a half-made
+ *    change must never commit; only refs_wtx_abort() and refs_wtx_release()
+ *    work after it.
+ */
+#ifndef REFS_WTX_H
+#define REFS_WTX_H
+
+#include "refs_cont.h"
+#include "refs_wckpt.h"
+#include "refs_wnode.h"
+#include "refs_walloc.h"
+
+/* The caller formats a new volume (mkfs): 64 KiB on 3.4 and 3.7 is allowed */
+#define REFS_WTX_FORMAT		0x1
+
+/**
+ * enum refs_wtx_state - state of a transaction handle
+ * @REFS_WTX_NONE: not begun, begin failed, or released: no call but
+ *	refs_wtx_begin() and refs_wtx_release() works (the zero value, so a
+ *	zeroed handle is never open)
+ * @REFS_WTX_OPEN: changes may be put; the commit may run
+ * @REFS_WTX_COMMITTED: the checkpoint was written; refs_wtx_next() starts
+ *	the next transaction
+ * @REFS_WTX_FAILED: final (see above)
+ * @REFS_WTX_ABORTED: the dirty set was dropped and the allocator told
+ */
+enum refs_wtx_state {
+	REFS_WTX_NONE,
+	REFS_WTX_OPEN,
+	REFS_WTX_COMMITTED,
+	REFS_WTX_FAILED,
+	REFS_WTX_ABORTED,
+};
+
+/**
+ * struct refs_wtx_tbl - a table as the transaction needs to know it
+ * @table_id: table ID (F-BTREE-008)
+ * @schema: schema ID (F-BTREE-020)
+ * @cmp: key order, NULL when no row is searched by key
+ * @cmp_ctx: its context
+ */
+struct refs_wtx_tbl {
+	u64 table_id;
+	u32 schema;
+	refs_key_cmp cmp;
+	const void *cmp_ctx;
+};
+
+/**
+ * struct refs_wtx_opts - what the caller chooses
+ * @flags: REFS_WTX_*
+ * @payload: payload of the checkpoints this handle writes
+ * @log_floor: the log control area's LSN, 0 when not read (F-WR-003)
+ * @ctl: called between the flush and the checkpoint write, with the
+ *	previous checkpoint's log position: the slot for the log control
+ *	block of the interval (F-WR-040 rule 2); NULL in 2.0 on existing
+ *	volumes; an error fails the commit before the checkpoint is written
+ * @ctl_ctx: its context
+ */
+struct refs_wtx_opts {
+	unsigned int flags;
+	enum refs_wckpt_payload payload;
+	u64 log_floor;
+	int (*ctl)(void *ctx, u64 lsn);
+	void *ctl_ctx;
+};
+
+/**
+ * struct refs_wfreed - an old place the transaction handed to the allocator
+ * @kind: what it was for
+ * @lcn: real start cluster
+ * @n: clusters
+ */
+struct refs_wfreed {
+	enum refs_walloc_kind kind;
+	u64 lcn;
+	u32 n;
+};
+
+struct refs_wdirty;
+struct refs_wfix;
+
+/**
+ * struct refs_wtx - a write transaction
+ * @pc: readers' context: device, geometry, volume value, cache; not owned
+ * @cmap: container map, virtual to real; not owned
+ * @sb: the chosen superblock (checkpoint slots)
+ * @al: the allocator (031) and its context
+ * @al_ctx: context of @al
+ * @opts: the caller's choices
+ * @base: the newest valid checkpoint as read
+ * @base_buf: its cluster, kept to make the next checkpoint from
+ * @target_lcn: the slot of the older checkpoint
+ * @new_clock: @base clock + 1
+ * @roots: the new root references (provisional until the commit)
+ * @changed: bit per root set (REFS_WCKPT_ROOT())
+ * @dirty: the entries
+ * @ndirty: their number
+ * @dirty_cap: room in @dirty
+ * @fix: registered row slots
+ * @nfix: their number
+ * @fix_cap: room in @fix
+ * @freed: places given back to the allocator in this transaction
+ * @nfreed: their number
+ * @freed_cap: room in @freed
+ * @state: see enum refs_wtx_state
+ * @err: the error that failed the handle
+ * @ckpt_unflushed: a checkpoint was written and no flush followed yet
+ * @pending_clock: the clock of that checkpoint, for the allocator's
+ *	durable() call after the flush
+ * @flushes: flushes the handle issued (counts rule 5 of F-WR-040)
+ * @ctl_calls: times @opts.ctl ran (recorded for the tests)
+ * @page_writes: pages written by the last commit
+ */
+struct refs_wtx {
+	struct refs_pctx *pc;
+	const struct refs_cmap *cmap;
+	struct refs_supb sb;
+	const struct refs_walloc_ops *al;
+	void *al_ctx;
+	struct refs_wtx_opts opts;
+	struct refs_ckpt base;
+	u8 *base_buf;
+	u64 target_lcn;
+	u64 new_clock;
+	struct refs_pageref roots[REFS_CKPT_ROOT_COUNT];
+	u32 changed;
+	struct refs_wdirty **dirty;
+	u32 ndirty;
+	u32 dirty_cap;
+	struct refs_wfix *fix;
+	u32 nfix;
+	u32 fix_cap;
+	struct refs_wfreed *freed;
+	u32 nfreed;
+	u32 freed_cap;
+	enum refs_wtx_state state;
+	int err;
+	bool ckpt_unflushed;
+	u64 pending_clock;
+	u32 flushes;
+	u32 ctl_calls;
+	u32 page_writes;
+};
+
+int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
+		   const struct refs_cmap *cmap, const struct refs_supb *sb,
+		   const struct refs_walloc_ops *al, void *al_ctx,
+		   const struct refs_wtx_opts *opts);
+int refs_wtx_next(struct refs_wtx *tx);
+void refs_wtx_abort(struct refs_wtx *tx);
+void refs_wtx_release(struct refs_wtx *tx);
+
+/* Tables */
+int refs_wtx_global_tbl(unsigned int idx, struct refs_wtx_tbl *tbl);
+enum refs_walloc_kind refs_wtx_kind(u64 table_id);
+
+/* Pages */
+int refs_wtx_put(struct refs_wtx *tx, struct refs_wnode *node,
+		 const struct refs_pageref *old, struct refs_pageref *out);
+int refs_wtx_drop(struct refs_wtx *tx, u64 table_id,
+		  const struct refs_pageref *old);
+const struct refs_wnode *refs_wtx_peek(const struct refs_wtx *tx, u64 table_id,
+				       const struct refs_pageref *ref);
+struct refs_wnode *refs_wtx_dirty_node(struct refs_wtx *tx, u64 table_id,
+				       const struct refs_pageref *ref);
+int refs_wtx_path(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
+		  const struct refs_pageref *root, const u8 *key, u16 klen,
+		  struct refs_tree_step *steps, u32 max, u32 *depth, bool *found);
+int refs_wtx_load(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
+		  const struct refs_pageref *ref, bool root,
+		  struct refs_wnode *out);
+int refs_wtx_cow(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
+		 const struct refs_tree_step *steps, u32 depth,
+		 struct refs_wnode *leaf, struct refs_pageref *root_out);
+
+/* Roots */
+int refs_wtx_set_root(struct refs_wtx *tx, unsigned int idx,
+		      const struct refs_pageref *ref);
+const struct refs_pageref *refs_wtx_root(const struct refs_wtx *tx,
+					 unsigned int idx);
+int refs_wtx_slot(struct refs_wtx *tx, u64 table_id,
+		  const struct refs_pageref *page, const u8 *key, u16 klen, u32 voff,
+		  const struct refs_pageref *target, bool target_real);
+int refs_wtx_obj_root(struct refs_wtx *tx, u64 obj_id,
+		      const struct refs_pageref *root);
+
+/* The commit (refs_wcommit.c) */
+int refs_wtx_commit(struct refs_wtx *tx, bool sync);
+int refs_wtx_flush(struct refs_wtx *tx);
+u32 refs_wtx_data_written(const struct refs_wtx *tx);
+u16 refs_wtx_data_flags(const struct refs_wtx *tx, u32 token, u16 written);
+
+/* Introspection */
+static inline enum refs_wtx_state refs_wtx_state(const struct refs_wtx *tx)
+{
+	return tx->state;
+}
+
+/* The base checkpoint's references, until a root is set */
+static inline const struct refs_ckpt *refs_wtx_base(const struct refs_wtx *tx)
+{
+	return &tx->base;
+}
+
+#endif /* REFS_WTX_H */

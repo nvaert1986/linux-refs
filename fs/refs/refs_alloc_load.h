@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * refs_alloc_load.h - opening the allocator on a volume (spec 031 T023,
+ * T028, T029). Separate from refs_alloc.h because it needs the open volume.
+ */
+#ifndef REFS_ALLOC_LOAD_H
+#define REFS_ALLOC_LOAD_H
+
+#include "refs_alloc.h"
+#include "refs_volume.h"
+
+/*
+ * Rows one table may hold beyond the volume's containers; more is -EFBIG.
+ * Table 0x21 has at most one row per container (a long all-free row only
+ * lowers the count, its split gives one row per container, F-WR-034,
+ * F-WR-100); the largest volumes measured have 61439 containers (F-WR-111
+ * table) and a larger volume has more: the bound is the container count
+ * plus this slack, which covers tables 0x20 and 0x22, whose rows are finer
+ * but lie in the few containers those tables own. A corrupt table cannot
+ * make the walk hold more rows than that.
+ */
+#define REFS_AOPEN_MAX_ROWS	65536
+
+/*
+ * A volume without a Logfile Information table (synthetic test images):
+ * the log parts of the fixed set and the log class are left out. The
+ * caller must not write to such a volume.
+ */
+#define REFS_AOPEN_NO_LOG	0x1
+
+/**
+ * struct refs_aopen_opts - options of refs_alloc_open()
+ * @flags: REFS_AOPEN_*
+ * @max_rows: rows one table may hold before -EFBIG; 0 for the volume's
+ *	container count plus REFS_AOPEN_MAX_ROWS (a lower value is for tests)
+ */
+struct refs_aopen_opts {
+	unsigned int flags;
+	u32 max_rows;
+};
+
+int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
+		    struct refs_alloc *al);
+
+#endif /* REFS_ALLOC_LOAD_H */

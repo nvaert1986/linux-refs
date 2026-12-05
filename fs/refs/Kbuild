@@ -19,7 +19,15 @@ refs-y := refs_dev.o refs_crc.o refs_ref.o refs_vbr.o refs_supb.o \
 	refs_volume.o refs_record.o refs_upcase.o refs_ns.o refs_attr.o refs_stream.o \
 	refs_reparse.o refs_ea.o refs_efs.o refs_name.o refs_kshim.o refs_super.o refs_inode.o \
 	refs_dir.o refs_file.o refs_map.o refs_sdir.o refs_xattr.o refs_kpcache.o \
+	refs_wpage.o refs_alloc_row.o refs_alloc_map.o refs_alloc_txn.o refs_alloc_chk.o \
 	refs_module.o
+refs-y += refs_wpolicy.o refs_wnode.o refs_wsplit.o refs_wtree.o refs_wedit.o
+refs-y += refs_wbulk.o refs_wtree_tx.o
+refs-y += refs_wckpt.o refs_wtx.o refs_wcommit.o
+refs-y += refs_wpolicy_obj.o refs_wids.o refs_wobj.o refs_wpc.o refs_wobjroot.o refs_wfmt.o
+refs-y += refs_alloc_cls.o refs_alloc_hold.o refs_alloc_fixed.o refs_alloc_load.o
+refs-y += refs_alloc_sum.o refs_alloc_fmt.o refs_alloc_settle.o
+refs-y += refs_wformat.o
 refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
 	tests/refs_dev_test.o tests/refs_util_test.o tests/refs_crc_test.o \
 	tests/refs_build.o tests/refs_build_v1x.o tests/refs_ref_test.o tests/refs_vbr_test.o \
@@ -30,7 +38,26 @@ refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT
 	tests/refs_ns_test.o tests/refs_attr_test.o tests/refs_stream_test.o \
 	tests/refs_reparse_test.o tests/refs_name_test.o tests/refs_ino_test.o \
 	tests/refs_kpcache_test.o tests/refs_ea_test.o tests/refs_efs_test.o \
-	tests/refs_v1x_test.o
+	tests/refs_v1x_test.o tests/refs_wpage_test.o tests/refs_walloc_test.o \
+	tests/refs_alloc_row_test.o tests/refs_alloc_map_test.o tests/refs_alloc_tx_test.o
+refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
+	tests/refs_wchk.o tests/refs_wnode_test.o tests/refs_wsplit_test.o \
+	tests/refs_wtree_test.o tests/refs_wedit_test.o
+refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
+	tests/refs_wbulk_test.o
+refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
+	tests/refs_alloc_cls_test.o tests/refs_alloc_hold_test.o \
+	tests/refs_alloc_fixed_test.o tests/refs_alloc_load_test.o \
+	tests/refs_alloc_sum_test.o tests/refs_alloc_fmt_test.o
+refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
+	tests/refs_wfix.o tests/refs_wtx_test.o tests/refs_wckpt_test.o
+refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
+	tests/refs_wids_test.o tests/refs_wobj_test.o tests/refs_wpc_test.o \
+	tests/refs_wfmt_test.o
+
+# the allocator's table operations run its self check after every call in
+# the KUnit builds (spec 031 T012)
+CFLAGS_refs_alloc_map.o += $(if $(CONFIG_REFS_FS_KUNIT_TEST)$(REFS_KUNIT),-DREFS_ALLOC_DEBUG)
 
 # the driver's own functions stay below 1024 bytes of stack (spec 010
 # T006); the KUnit test code and KASAN builds (redzones) are not held to it

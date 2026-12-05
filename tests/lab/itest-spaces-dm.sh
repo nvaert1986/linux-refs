@@ -62,7 +62,9 @@ echo "itest-spaces-dm: $(cat "$work"/spaces-*.txt | wc -l) spaces in $batches VM
 # 2. every kernel variant
 for v in "${variants[@]}"; do
 	kb=$kernels/$v-dm
-	env=()
+	# 900 s per VM as tests/kernel/lab-pass.sh and itest-spaces-kernel.sh:
+	# the KASAN kernel runs the KUnit suites (about 280 s in 2.0) first
+	env=(VM_TIMEOUT=900)
 	[[ $v == *-module ]] && env+=(REFS_MODULE="$kb/fs/refs/refs.ko")
 	[[ $v == *-kasan ]] && env+=(REFS_APPEND="panic_on_warn=1")
 	for ((b = 1; b <= batches; b++)); do

@@ -236,6 +236,8 @@ int refs_ckpt_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,
 	pl_len = refs_le32(buf + REFS_CKPT_PAYLOAD_LEN);
 	if (pl_len && (pl_off < list_end || !refs_in_bounds(size, pl_off, pl_len)))
 		return -REFS_EFSCORRUPTED;
+	ck->pl_off = pl_off;
+	ck->pl_len = pl_len;
 	/* no payload: the volume was not dismounted cleanly (F-CKPT-048) */
 	ck->unclean = !pl_len;
 	/* the change journal state, four u64 (F-USN-004, F-USN-005) */
