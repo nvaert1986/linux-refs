@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-CAT 1 2026-12-03 "linux-refs 1.5.2" "User Commands"
+.TH REFS-CAT 1 2026-12-10 "linux-refs 1.5.3" "User Commands"
 .nh
 .SH NAME
 refs-cat \- write a file, named stream or snapshot of a ReFS volume to
@@ -31,11 +31,13 @@ stdout
 writes the data of the file
 .I PATH
 to standard output: resident data, extents, sparse ranges (as zeros),
-block-cloned and deduplicated data, and the live data of files with
-stream snapshots.
+block-cloned and deduplicated data, the live data of files with
+stream snapshots, and compressed data (LZ4 and ZSTD, read with liblz4
+and libzstd when the tools were built with them).
 Data of integrity-stream files is checked against its checksums before
 it is written; a mismatch stops the output before the damaged range.
-Compressed data is refused per file, never returned wrong.
+Compressed data in a form this release does not read is refused per
+file, never returned wrong.
 EFS-encrypted files are refused unless a key is given with
 .BR \-\-pfx ,
 see

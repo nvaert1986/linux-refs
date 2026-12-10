@@ -7,6 +7,7 @@
 #include <kunit/test.h>
 
 #include "../refs_efs.h"
+#include "../refs_format.h"
 #include "../refs_le.h"
 #include "../refs_map.h"
 #include "../refs_stream.h"
@@ -438,6 +439,7 @@ static void stream_multilevel(struct kunit *test)
 		struct refs_stream *s;
 		bool simple;
 		u32 cs, tlen = 0;
+		int ret;
 
 		KUNIT_ASSERT_NOT_NULL(test, d);
 		KUNIT_ASSERT_NOT_NULL(test, f);
@@ -465,11 +467,21 @@ static void stream_multilevel(struct kunit *test)
 							   &s), 0);
 		check_reads(test, &d->bp, s, e, ML_EXTENTS, sum.size);
 		refs_stream_close(s);
-		/* the child pages carry the holder's ID (F-REC-008) */
+		/*
+		 * the child pages carry the holder's ID (F-REC-008); with
+		 * boot sector flag 0x20 clear any folder's ID is accepted
+		 * (F-REC-008 exception)
+		 */
 		f->rv.holder = HOLDER + 1;
-		KUNIT_EXPECT_EQ(test, refs_stream_open_rec(d->vol, &f->rv,
-							   REFS_S_DATA, NULL, 0,
-							   &s), -REFS_EFSCORRUPTED);
+		ret = refs_stream_open_rec(d->vol, &f->rv, REFS_S_DATA, NULL,
+					   0, &s);
+		if (d->vol->vbr.flags & REFS_VBR_FLAG_LINKS) {
+			KUNIT_EXPECT_EQ(test, ret, -REFS_EFSCORRUPTED);
+		} else {
+			KUNIT_EXPECT_EQ(test, ret, 0);
+			if (!ret)
+				refs_stream_close(s);
+		}
 		dvol_close(d);
 	}
 }

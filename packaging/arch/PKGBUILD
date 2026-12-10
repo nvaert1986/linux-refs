@@ -3,7 +3,7 @@
 
 pkgbase=linux-refs
 pkgname=(linux-refs-dkms linux-refs-tools linux-refs-fuse)
-pkgver=1.5.2
+pkgver=1.5.3
 pkgrel=1
 pkgdesc='Read-only ReFS driver for Linux'
 arch=('x86_64')

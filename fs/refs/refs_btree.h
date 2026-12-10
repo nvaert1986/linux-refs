@@ -72,14 +72,17 @@ struct refs_tree {
  * @root_level: level of the root page
  * @pages: pages visited
  * @rows: leaf rows delivered
+ * @root_rows: the root's row count (F-BTREE-024), not a bound; 0 on 1.x
  */
 struct refs_tree_info {
 	u32 schema;
 	u8 root_level;
 	u64 pages;
 	u64 rows;
+	u64 root_rows;
 };
 
+unsigned int refs_tree_page_flags(const struct refs_tree *t);
 int refs_tree_iter(const struct refs_tree *t, refs_row_fn fn, void *ctx,
 		   struct refs_tree_info *info);
 int refs_tree_lookup(const struct refs_tree *t, const u8 *key, u16 klen,

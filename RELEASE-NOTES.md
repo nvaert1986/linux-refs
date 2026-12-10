@@ -1,3 +1,41 @@
+# linux-refs 1.5.3 release notes
+
+Release date: 2026-12-10. Release gate: passed on 8b63aae on
+2026-12-10 (checks, the Storage Spaces part and fuzzing segments 1 to 4
+at the 1.1 budget: 15 minutes per harness, 20,000 volumes per kernel
+campaign); the later commits change only these notes and the packaging
+versions.
+tests/lab/compare-release.sh --data: 1,856 outputs on 464 lab volumes
+identical to 1.5.2 (17 of them a refusal on both sides).
+A fix release of the 1.5 long-term series: no new features. Both fixes
+were found while developing writing for the 2.x line; neither ever
+returned wrong data, the files and folders concerned were refused.
+
+Fixed:
+- **Big files moved between folders on ReFS 3.4 volumes could not be
+  read.** On every volume made as ReFS 3.4 or older (Windows Server 2019,
+  Windows 10, and such volumes that a newer Windows upgraded to 3.7 or
+  3.14), a file moved to another folder in a later Windows session keeps
+  parts of its file record marked with its old folder. 1.5.2 took that as
+  damage and refused the file ("table ID"), in the tools, refs-fuse and
+  the kernel driver alike. It hit files with many fragments or with named
+  streams. Those parts may now carry any folder's mark on such volumes
+  (F-REC-008); volumes made as 3.7 or newer keep the exact check.
+- **Some folders on 3.4 volumes upgraded by Windows Server 2025 could not
+  be opened** ("more rows than counted"). After Windows' own failed
+  renames or moves there, a folder's stored entry count can be lower than
+  its real entries, and Windows itself never corrects or checks it. 1.5.2
+  refused such a folder; it is now read with all its entries (F-BTREE-024).
+- Documentation: the refs-cat manual page said compressed data is
+  refused; compressed files (LZ4, ZSTD) have been read since 1.1.
+
+Tests: new KUnit cases for both rules, and a lab test that reads every
+file and folder of 33 test volumes with moved files, changed by Windows
+Server 2019, 2022 and 2025 and Windows 10 and 11 (plain and upgraded
+3.4, and 3.1 volumes Windows upgraded; some first written by the 2.x
+writer in the lab), and compares the upgraded volumes' files with their
+3.4 source. 1.5.2 fails on 28 of those 33 volumes; 1.5.3 reads them all.
+
 # linux-refs 1.5.2 release notes
 
 Release date: 2026-12-04. Release gate: passed on 54963c2 in the night of

@@ -328,11 +328,13 @@ static void cont_load_refusals(struct kunit *test)
 					     &vo.ck.roots[REFS_ROOT_CONTAINER],
 					     REFS_TID_CONTAINER),
 			-REFS_EFSCORRUPTED);
+	/* a count below the rows is read too (F-BTREE-024, Q-111) */
 	KUNIT_ASSERT_EQ(test, replace_cont_page(&vo, bp, &ir_count, 0), 0);
 	KUNIT_EXPECT_EQ(test, refs_cmap_load(&m, &vo.pc,
 					     &vo.ck.roots[REFS_ROOT_CONTAINER],
-					     REFS_TID_CONTAINER),
-			-REFS_EFSCORRUPTED);
+					     REFS_TID_CONTAINER), 0);
+	KUNIT_EXPECT_EQ(test, m.count, 1);
+	m.count = 0;
 	/* a leaf root that claims pages below it (the cursor refuses it) */
 	KUNIT_ASSERT_EQ(test, replace_cont_page(&vo, bp, &ir_deep, 0), 0);
 	KUNIT_EXPECT_EQ(test, refs_cmap_load(&m, &vo.pc,

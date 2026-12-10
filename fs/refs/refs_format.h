@@ -38,6 +38,8 @@
 /* the container size of 3.1, whose field is 0 (F-V31-004) */
 #define REFS_CONT_SIZE_31		0x4000000ULL
 #define REFS_VBR_FLAG_OLD_OK		0x04	/* F-VBR-021 */
+/* clear on 3.4 and older, kept clear by an upgrade (F-VBR-022) */
+#define REFS_VBR_FLAG_LINKS		0x20
 #define REFS_VBR_SECTOR_SIZE		512	/* F-VBR-008, the verified value */
 #define REFS_VBR_SPC_4K			8	/* F-VBR-009 */
 #define REFS_VBR_SPC_64K		128	/* F-VBR-009 */

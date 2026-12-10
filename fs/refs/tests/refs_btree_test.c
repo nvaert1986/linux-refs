@@ -228,7 +228,8 @@ static const struct {
 } faults[] = {
 	{ RB_FAULT_LEAF_FLAG, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
 	{ RB_FAULT_LEAF_ORDER, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
-	{ RB_FAULT_ROWS, -REFS_EFSCORRUPTED, 0 },
+	/* a count below the rows: read (F-BTREE-024, Q-111) */
+	{ RB_FAULT_ROWS, 0, 0 },
 	{ RB_FAULT_PAGES, -REFS_EFSCORRUPTED, 0 },
 	{ RB_FAULT_LAST_FLAG, -REFS_EFSCORRUPTED, 0 },
 	{ RB_FAULT_EARLY_LAST, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
@@ -510,6 +511,7 @@ static void btree_embedded(struct kunit *test)
 			KUNIT_EXPECT_TRUE(test, col_is_all(&c, n));
 			KUNIT_EXPECT_EQ(test, info.pages, shape_pages[s]);
 			KUNIT_EXPECT_EQ(test, info.root_level, s);
+			KUNIT_EXPECT_EQ(test, info.root_rows, n);
 			for (i = 0; i < n; i++) {
 				c.n = 0;
 				KUNIT_EXPECT_EQ(test, lookup(&t, ids[i], &c), 0);
@@ -520,16 +522,16 @@ static void btree_embedded(struct kunit *test)
 			KUNIT_EXPECT_FALSE(test, c.bad_val);
 
 			/*
-			 * the row count is an upper bound (F-BTREE-024): above
-			 * the rows is fine, below them is corrupt
+			 * the row count is no bound (F-BTREE-024,
+			 * Q-111): above or below the rows, they are read
 			 */
 			rb_put64(emb + REFS_IROOT_ROW_COUNT_OFF, n + 1);
 			KUNIT_EXPECT_EQ(test, iter_fresh(&t, &c), 0);
 			rb_put64(emb + REFS_IROOT_ROW_COUNT_OFF, n + 7);
 			KUNIT_EXPECT_EQ(test, iter_fresh(&t, &c), 0);
 			rb_put64(emb + REFS_IROOT_ROW_COUNT_OFF, n - 1);
-			KUNIT_EXPECT_EQ(test, iter_fresh(&t, &c),
-					-REFS_EFSCORRUPTED);
+			KUNIT_EXPECT_EQ(test, iter_fresh(&t, &c), 0);
+			KUNIT_EXPECT_TRUE(test, col_is_all(&c, n));
 			rb_put64(emb + REFS_IROOT_ROW_COUNT_OFF, n);
 
 			/* children of another table; pages below miscounted */
@@ -683,6 +685,46 @@ static void btree_extent_key(struct kunit *test)
 			-REFS_EFSCORRUPTED);
 }
 
+/*
+ * Pages below a record accept any folder's table ID on every 3.x volume
+ * whose boot sector flag 0x20 is clear, plain 3.4 included, and only in
+ * an embedded table (F-REC-008 exception, widened by Q-108)
+ */
+static void btree_any_dir_ids(struct kunit *test)
+{
+	static const struct {
+		u8 minor;
+		u32 flags;
+		bool v1x, emb, any;
+	} c[] = {
+		{ 4, 0x06, false, true, true },		/* plain 3.4 */
+		{ 4, 0x0A, false, true, true },		/* 3.1 upgraded to 3.4 */
+		{ 1, 0x0A, false, true, true },		/* plain 3.1 */
+		{ 7, 0x06, false, true, true },		/* 3.4 upgraded to 3.7 */
+		{ 14, 0x06, false, true, true },	/* 3.4 upgraded to 3.14 */
+		{ 14, 0x0A, false, true, true },	/* 3.1 upgraded to 3.14 */
+		{ 7, 0x26, false, true, false },	/* native 3.7 */
+		{ 14, 0x66, false, true, false },	/* native 3.14 */
+		{ 14, 0x26, false, true, false },	/* 3.7 upgraded to 3.14 */
+		{ 4, 0x06, false, false, false },	/* a table of its own */
+		{ 2, 0x00, true, true, false },		/* ReFS 1.x */
+	};
+	static const u8 emb[8];
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		struct refs_vbr v = { .major = c[i].v1x ? 1 : 3,
+				      .minor = c[i].minor, .flags = c[i].flags,
+				      .v1x = c[i].v1x };
+		struct refs_pctx pc = { .v = &v };
+		struct refs_tree t = { .pc = &pc, .emb = c[i].emb ? emb : NULL };
+
+		KUNIT_EXPECT_EQ_MSG(test,
+				    !!(refs_tree_page_flags(&t) & REFS_PAGE_ANY_DIR),
+				    c[i].any, "case %u", i);
+	}
+}
+
 static struct kunit_case refs_btree_test_cases[] = {
 	KUNIT_CASE(btree_shapes_iter_and_lookup),
 	KUNIT_CASE(btree_faults),
@@ -692,6 +734,7 @@ static struct kunit_case refs_btree_test_cases[] = {
 	KUNIT_CASE(btree_floor),
 	KUNIT_CASE(btree_next),
 	KUNIT_CASE(btree_extent_key),
+	KUNIT_CASE(btree_any_dir_ids),
 	{}
 };
 
