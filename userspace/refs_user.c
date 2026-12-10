@@ -19,6 +19,10 @@
 #include "refs_user.h"
 #include "refs_crc.h"
 #include "refs_vbr.h"
+#ifdef REFS_TEST_WRITE_LOG
+#include <pthread.h>
+#include "refs_wlog.h"
+#endif
 
 static int fail_alloc_after = -1;
 static bool log_quiet;
@@ -235,6 +239,10 @@ void refs_log_ratelimited(enum refs_log_level level, const char *fmt, ...)
 struct filedev {
 	struct refs_dev dev;
 	int fd;
+#ifdef REFS_TEST_WRITE_LOG
+	struct refs_wlog *wlog;
+	pthread_mutex_t wlock;
+#endif
 };
 
 static refs_user_pwrite_fn pwrite_fn;
@@ -273,10 +281,9 @@ static int filedev_read(struct refs_dev *dev, u64 off, void *buf, size_t len)
 }
 
 /* Write all @len bytes: a short write is continued, never reported as done */
-static int filedev_write(struct refs_dev *dev, u64 off, const void *buf,
-			 size_t len)
+static int filedev_pwrite_all(struct filedev *f, u64 off, const void *buf,
+			      size_t len)
 {
-	struct filedev *f = (struct filedev *)dev;
 	const u8 *p = buf;
 
 	while (len) {
@@ -298,10 +305,8 @@ static int filedev_write(struct refs_dev *dev, u64 off, const void *buf,
 }
 
 /* A full cache flush of the data (F-WR-040): fdatasync, also on block devices */
-static int filedev_flush(struct refs_dev *dev)
+static int filedev_fdatasync(struct filedev *f)
 {
-	struct filedev *f = (struct filedev *)dev;
-
 	while (fdatasync(f->fd) < 0) {
 		if (errno != EINTR)
 			return -errno;
@@ -309,10 +314,93 @@ static int filedev_flush(struct refs_dev *dev)
 	return 0;
 }
 
+#ifdef REFS_TEST_WRITE_LOG
+/*
+ * The crashlog build (spec 029 T024): every write and flush of a writable
+ * file device is also appended to the write log named by REFS_WRITE_LOG
+ * (REFS_WRITE_LOG_SECTOR: its sector size, default 512). The log order is
+ * the order the writes reached the file, so the two calls run under a lock.
+ * A failing log write is a failing device write: a test run must never go
+ * on with an incomplete log.
+ */
+static int filedev_write(struct refs_dev *dev, u64 off, const void *buf,
+			 size_t len)
+{
+	struct filedev *f = (struct filedev *)dev;
+	int ret;
+
+	if (len > REFS_WLOG_MAX_DATA)
+		return -EINVAL;
+	pthread_mutex_lock(&f->wlock);
+	ret = filedev_pwrite_all(f, off, buf, len);
+	if (!ret)
+		ret = refs_wlog_write(f->wlog, off, buf, (u32)len, 0);
+	pthread_mutex_unlock(&f->wlock);
+	return ret;
+}
+
+static int filedev_flush(struct refs_dev *dev)
+{
+	struct filedev *f = (struct filedev *)dev;
+	int ret;
+
+	pthread_mutex_lock(&f->wlock);
+	ret = filedev_fdatasync(f);
+	if (!ret)
+		ret = refs_wlog_flush(f->wlog);
+	pthread_mutex_unlock(&f->wlock);
+	return ret;
+}
+
+static int filedev_log_open(struct filedev *f, u64 size)
+{
+	const char *path = getenv("REFS_WRITE_LOG");
+	const char *sec = getenv("REFS_WRITE_LOG_SECTOR");
+	long sector = sec ? strtol(sec, NULL, 10) : 512;
+	int ret;
+
+	if (!path || !*path) {
+		fprintf(stderr,
+			"crashlog build: REFS_WRITE_LOG must name the write log (a new file)\n");
+		return -EINVAL;
+	}
+	if (sector != 512 && sector != 4096)
+		return -EINVAL;
+	ret = refs_wlog_open(path, size, (u32)sector, &f->wlog);
+	if (ret)
+		fprintf(stderr, "crashlog build: %s: %s\n", path, strerror(-ret));
+	else
+		pthread_mutex_init(&f->wlock, NULL);
+	return ret;
+}
+
+static void filedev_log_close(struct filedev *f)
+{
+	if (f->wlog) {
+		refs_wlog_close(f->wlog);
+		pthread_mutex_destroy(&f->wlock);
+	}
+}
+#else
+static int filedev_write(struct refs_dev *dev, u64 off, const void *buf,
+			 size_t len)
+{
+	return filedev_pwrite_all((struct filedev *)dev, off, buf, len);
+}
+
+static int filedev_flush(struct refs_dev *dev)
+{
+	return filedev_fdatasync((struct filedev *)dev);
+}
+#endif
+
 static void filedev_release(struct refs_dev *dev)
 {
 	struct filedev *f = (struct filedev *)dev;
 
+#ifdef REFS_TEST_WRITE_LOG
+	filedev_log_close(f);
+#endif
 	close(f->fd);
 	refs_free(f);
 }
@@ -382,6 +470,16 @@ static int filedev_from_fd(int fd, bool rw, struct refs_dev **out)
 	f->dev.size = size;
 	f->dev.writable = rw;
 	f->fd = fd;
+#ifdef REFS_TEST_WRITE_LOG
+	if (rw) {
+		err = filedev_log_open(f, size);
+		if (err) {
+			close(fd);
+			refs_free(f);
+			return err;
+		}
+	}
+#endif
 	*out = &f->dev;
 	return 0;
 
@@ -492,8 +590,33 @@ static void slicedev_release(struct refs_dev *dev)
 	refs_free(dev);
 }
 
+/* A slice of a writable device writes through (refs-fuse rw, spec 037) */
+static int slicedev_write(struct refs_dev *dev, u64 off, const void *buf,
+			  size_t len)
+{
+	struct slice *sl = dev->priv;
+
+	if (off > dev->size || len > dev->size - off)
+		return -EINVAL;
+	return sl->base->ops->write(sl->base, sl->off + off, buf, len);
+}
+
+static int slicedev_flush(struct refs_dev *dev)
+{
+	struct slice *sl = dev->priv;
+
+	return sl->base->ops->flush(sl->base);
+}
+
 static const struct refs_dev_ops slicedev_ops = {
 	.read = slicedev_read,
+	.release = slicedev_release,
+};
+
+static const struct refs_dev_ops slicedev_rw_ops = {
+	.read = slicedev_read,
+	.write = slicedev_write,
+	.flush = slicedev_flush,
 	.release = slicedev_release,
 };
 
@@ -536,7 +659,9 @@ int refs_slicedev_range(struct refs_dev *base, u64 off, u64 len,
 	}
 	sl->base = base;
 	sl->off = off;
-	dev->ops = &slicedev_ops;
+	dev->ops = base->writable && base->ops->write && base->ops->flush ?
+		   &slicedev_rw_ops : &slicedev_ops;
+	dev->writable = dev->ops == &slicedev_rw_ops;
 	dev->priv = sl;
 	dev->size = len;
 	*out = dev;

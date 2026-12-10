@@ -505,6 +505,8 @@ int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
 	if (!ret)
 		ret = refs_fixed_build(&al->fixed, &in);
 	al->no_log = !in.have_log;
+	/* the next metadata container is known (F-WR-117) */
+	al->next_meta = true;
 	if (!ret)
 		ret = seed_hold(vol, al);
 	if (!ret)

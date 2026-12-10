@@ -24,7 +24,10 @@
  *    H);
  *  - a counter of 0 is refused by refs_wids_next_file() on every version (a
  *    directory never has it: on 3.4 the first file gets 1, on 3.7 and 3.14
- *    the counter starts at 1 and the first file gets 2, F-WR-026).
+ *    the counter starts at 1 and the first file gets 2, F-WR-026);
+ *  - a number is never one a 0x20 row of the directory holds (F-WR-125,
+ *    Q-109): the caller looks the counter's number up and takes
+ *    refs_wids_above() when a row has it.
  */
 #include "refs_format.h"
 #include "refs_util.h"
@@ -169,5 +172,31 @@ int refs_wids_next_file(const struct refs_wobj_policy *pol, u64 counter_in,
 		*counter_out = counter_in + 1;
 		*number = *counter_out;
 	}
+	return 0;
+}
+
+/**
+ * refs_wids_above() - a file number above every 0x20 key of a directory
+ * @pol: the version's rules
+ * @max_key: the highest key of the directory's 0x20 rows
+ * @number: set to the number the new file gets
+ * @counter_out: set to the counter to store, as refs_wids_next_file()
+ *	gives it for @number
+ *
+ * For a directory whose counter value is already the key of a 0x20 row,
+ * a form-1 row included (F-WR-125, Q-109: Server 2022 steps the counter
+ * back when the newest number leaves the folder): the new file takes the
+ * next number above every key, never one a row holds.
+ *
+ * Return: 0, -ENOSPC on overflow.
+ */
+int refs_wids_above(const struct refs_wobj_policy *pol, u64 max_key,
+		    u64 *number, u64 *counter_out)
+{
+	if (max_key == U64_MAX ||
+	    (pol->ctr_rule == REFS_WCTR_NEXT && max_key == U64_MAX - 1))
+		return -ENOSPC;
+	*number = max_key + 1;
+	*counter_out = pol->ctr_rule == REFS_WCTR_NEXT ? *number + 1 : *number;
 	return 0;
 }

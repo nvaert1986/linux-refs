@@ -146,6 +146,11 @@ class GenTests(unittest.TestCase):
             m.apply_step({"seed": 1, "ops": base})
             with self.assertRaises(steplib.ModelError, msg=op["op"]):
                 m.apply(op)
+        # F-WR-120: a read-only file may be renamed, the attribute kept
+        m = steplib.Model(steplib.RULES["3.7"]())
+        m.apply_step({"seed": 1, "ops": base})
+        m.apply({"op": "rename", "path": "/f6", "dst": "/f7"})
+        self.assertTrue(m.lookup("/f7").readonly)
         for dst in ("/f6", "/f1"):
             m = steplib.Model(steplib.RULES["3.7"]())
             m.apply_step({"seed": 1, "ops": base + [refused[-1]]})
@@ -161,7 +166,8 @@ class GenTests(unittest.TestCase):
         model expects to succeed touches a read-only file in a way Windows
         refuses (write, append, trunc, stream, sparse, delete, settime,
         being replaced by a rename)."""
-        refused = ("write", "append", "trunc", "stream", "sparse", "delete", "settime")
+        refused = ("write", "append", "trunc", "overwrite", "stream", "sparse",
+                   "delete", "settime")
         for version in steplib.VERSIONS:
             step = steplib.gen_step(1203, 40, version, 30000)
             model = steplib.Model(steplib.RULES[version]())
@@ -297,6 +303,31 @@ class WindowsRulesTests(unittest.TestCase):
         self.assertEqual(reasons[3], [["FILE_DELETE", "CLOSE"]])
         self.assertEqual(reasons[4], [["FILE_DELETE", "CLOSE"]])
 
+    def test_overwrite(self):
+        """Open with O_TRUNC and write: the new content only, through a
+        link too; Windows' rewrite records (F-WR-032)."""
+        model, _ = self.run_model(
+            "step v1 seed=1\ncreate /f size=5000\nlink /f /l\n"
+            "overwrite /l size=7 seed=9\ncreate /e size=0\n"
+            "overwrite /e size=0\n", "3.14")
+        want = steplib.stream_bytes(9, "/l", 0, 7)
+        for path in ("/f", "/l"):
+            self.assertEqual(bytes(model.lookup(path).blob.buf), want)
+        self.assertEqual([r["reasons"] for r in model.usn[2]],
+                         [["DATA_TRUNCATION"],
+                          ["DATA_EXTEND", "DATA_TRUNCATION"],
+                          ["DATA_EXTEND", "DATA_TRUNCATION", "CLOSE"]])
+        self.assertIsNone(model.usn[4])     # an empty file: not seen
+        self.assertEqual(model.lookup("/e").times["write"], "new")
+
+    def test_overwrite_in_generated_steps(self):
+        """The generator emits overwrites; --no-overwrite keeps a seed's
+        step as before the operation was added (the fuzz corpus)."""
+        ops = steplib.gen_step(1005, 120, "3.14")["ops"]
+        self.assertTrue(any(op["op"] == "overwrite" for op in ops))
+        ops = steplib.gen_step(1005, 120, "3.14", overwrite=False)["ops"]
+        self.assertFalse(any(op["op"] == "overwrite" for op in ops))
+
     def test_posix_rules_have_no_times(self):
         model = steplib.Model()
         model.apply_step(steplib.parse_text("step v1 seed=1\nmkdir /a\n"))
@@ -411,6 +442,35 @@ class ExecutorEdgeTests(ExecutorCase):
         ent = self.entries(man)["s"]
         self.assertEqual(ent["size"], 1048576)
 
+    def test_sparse_refused_after_first_call_names_partial(self):
+        """fuzz seed 81007: the size changed, the first zero range was
+        written, the second refused; the record names what took effect"""
+        import errno
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "run_step", os.path.join(HERE, "run-step.py"))
+        rs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rs)
+        vol = tempfile.mkdtemp(prefix="vol-", dir=self.tmp)
+        with open(os.path.join(vol, "f"), "wb") as f:
+            f.write(b"x" * 10)
+        real = rs.write_all
+
+        def write_all(fd, data, off=None):
+            if off is not None and off >= 50000:
+                raise OSError(errno.EOPNOTSUPP, "refused")
+            real(fd, data, off)
+        rs.write_all = write_all
+        rs.punch = lambda fd, off, length: False
+        step = steplib.parse_text(
+            "step v1 seed=1\nsparse /f size=100000 zero=0,10;50000,4096 "
+            "seed=3\n")
+        recs = rs.run(step, vol)
+        self.assertEqual(recs[0]["return"], "ENOTSUP")
+        self.assertEqual(recs[0]["partial"],
+                         ["sparse  /f size=100000 zero=0,10 seed=3"])
+        self.assertEqual(os.path.getsize(os.path.join(vol, "f")), 100000)
+
     def test_readonly_fsync_sync_settime_on_dir(self):
         _, man = self.check_text(
             "step v1 seed=1\nmkdir /d\ncreate /d/f size=10 seed=2\n"
@@ -457,6 +517,52 @@ class ExecutorEdgeTests(ExecutorCase):
         self.assertEqual(res.returncode, 1)
         recs = self.load(ops)
         self.assertEqual([r["return"] for r in recs], ["ENOENT", "ok"])
+
+
+class ScanStreamTests(TempDirCase):
+    """scan.py --streams xattr: the named streams a seed file already has
+    (refs-fuse shows a stream "s" as the xattr user.s) reach before.json
+    and, through the model, expected.json (the step-run sets' A/fs:ads)."""
+
+    def setUp(self):
+        super().setUp()
+        os.mkdir(self.path("A"))
+        self.f = self.path("A/fs")
+        with open(self.f, "wb") as f:
+            f.write(b"x" * 10)
+        self.data = bytes(range(100))
+        try:
+            os.setxattr(self.f, "user.ads", self.data)
+        except OSError as e:
+            self.skipTest("no user xattrs in TMPDIR: %s" % e)
+
+    def entry(self, man, path):
+        return [e for e in man["entries"] if e["path"] == path][0]
+
+    def test_streams_scanned(self):
+        import hashlib
+        man = steplib.build_manifest(scanlib.scan_entries(self.tmp, True), "t")
+        got = self.entry(man, "A/fs")["streams"]
+        self.assertEqual(got, [{"name": "ads", "type": "$DATA", "size": 100,
+                                "sha256": hashlib.sha256(self.data).hexdigest()}])
+        # without the option: no streams (the old shape)
+        man = steplib.build_manifest(scanlib.scan_entries(self.tmp), "t")
+        self.assertEqual(self.entry(man, "A/fs")["streams"], [])
+
+    def test_cli_and_model_keep_stream(self):
+        r = tool("scan.py", "--streams", "xattr", self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        before = self.path("before.json")
+        with open(before, "w") as f:
+            f.write(r.stdout)
+        m = steplib.load_manifest(before, steplib.RULES["3.7"]())
+        want = m.manifest()
+        self.assertEqual([s["name"] for s in self.entry(want, "A/fs")["streams"]],
+                         ["ads"])
+        # the model then equals a scan with streams, also when compared
+        # with the streams
+        scan = json.loads(r.stdout)
+        self.assertEqual(steplib.compare_manifests(want, scan), [])
 
 
 class GeneratedRunTests(ExecutorCase):

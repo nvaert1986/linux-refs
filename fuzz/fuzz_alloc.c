@@ -8,7 +8,8 @@
  * flushed yet), durable and abort on an invented volume
  * of ten containers (3.4, 3.7 or 3.14, containers of 0x100 or 0x400
  * clusters, with or without a summary area that switches the reserve guard
- * on, with a long all-free row or bitmap rows in the data containers). A
+ * on, with a long all-free row or bitmap rows in the data containers, the
+ * data containers in state 0x0000 or, on 3.7 and 3.14, 0x2000). A
  * model of one byte per cluster (allocated, held until which commit
  * sequence, taken by the open transaction) follows every call as the spec
  * states it: a free clears the bits at once and holds the run until the
@@ -23,11 +24,17 @@
  * allows, outside the fixed set. The per-row metadata count (+0x16 of the
  * format 2 rows of table 0x21, FR-001) follows the metadata takes and frees,
  * and the free figure of table 0x21's summary follows the takes and frees of
- * pages and data. Calls must succeed where the model says nothing stands in
+ * pages and data. The rows of 3.7/3.14 data containers take the forms of
+ * F-WR-100 (full: used without bitmap, +0x16 0xFFFF; partly used: a bitmap
+ * row, +0x16 0; empty: +0x16 0, either form, an untouched row keeps its)
+ * and the state word the settle would write (refs_alloc_data_state(),
+ * F-WR-078) follows the model's clusters.
+ * Calls must succeed where the model says nothing stands in
  * the way: a take_at of a free, unheld run of the right class outside the
  * fixed set (unless the reserve guard refuses it: the model works out
  * F-WR-096, free count - R5 - R6 - 8 clusters - reserved containers - held,
- * plus, for a page, the clusters this transaction freed), a take that finds
+ * plus, for a page, the clusters this transaction freed, minus the writer's
+ * margin unless a delete may use it, 037 FR-015), a take that finds
  * a run exists
  * only when it fails, and a free of a fully allocated, unheld place of the
  * kind it was taken with. Every cluster is compared every step. Any
@@ -83,6 +90,8 @@ struct model {
 	u64 tfreed;		/* pages and data the transaction freed (held) */
 	bool guard;		/* the reserve guard is on (a summary area) */
 	u64 res;		/* Total Reserved, F-WR-096 */
+	u64 margin;		/* the writer's margin (037 FR-015) */
+	bool mopen;		/* a delete, rename or truncate may use it */
 };
 
 static struct refs_alloc al;
@@ -174,7 +183,8 @@ static void fx_sums(void)
  * more data containers (one long all-free row, or two bitmap rows) and the
  * last container.
  */
-static int build_volume(unsigned int minor, u64 cs, bool long_row, u32 *err)
+static int build_volume(unsigned int minor, u64 cs, bool long_row, bool empty,
+			u32 *err)
 {
 	static const u32 flags[NCONT] = { 0x0001, 0x0001, 0x0001, 0x0000,
 					  0x0001, 0x0040, 0x0200, 0x0000,
@@ -237,6 +247,9 @@ static int build_volume(unsigned int minor, u64 cs, bool long_row, u32 *err)
 		c[i].live = minor == 4;
 		if (minor != 4 && i == C_RESV)
 			c[i].flags = 0x2040;
+		/* empty data containers on 3.7 and 3.14 (F-WR-100) */
+		if (minor != 4 && empty && !flags[i] && i != C_TAIL)
+			c[i].flags = REFS_CF_EMPTY;
 		if (minor == 4)
 			c[i].alloc = refs_alloc_cont_alloc(&al, c[i].start,
 							   c[i].len);
@@ -260,11 +273,24 @@ static enum refs_acls kind_class(enum refs_walloc_kind k)
 	}
 }
 
+/*
+ * May a take of kind @k land in a container of class @cls: the class of the
+ * kind, and for a page with al.next_meta also a data container (F-WR-117:
+ * pages go on into the next table 0x21 row with room, data containers
+ * included)
+ */
+static bool take_class_ok(enum refs_walloc_kind k, enum refs_acls cls)
+{
+	if (k == REFS_WA_PAGE && al.next_meta && cls == REFS_ACLS_DATA)
+		return true;
+	return cls == kind_class(k);
+}
+
 static bool free_class_ok(enum refs_walloc_kind k, enum refs_acls cls)
 {
 	if (k == REFS_WA_DATA)
 		return cls == REFS_ACLS_DATA || cls == REFS_ACLS_META;
-	return cls == kind_class(k);
+	return take_class_ok(k, cls);
 }
 
 static void txn_begin(struct model *m)
@@ -334,7 +360,7 @@ static void take_verify(const struct model *m, enum refs_walloc_kind k,
 		MISMATCH("take: run %#llx+%u in the fixed set",
 			 (unsigned long long)p->lcn, n);
 	c = &al.cont[ci];
-	if (refs_alloc_class(&al, c) != kind_class(k))
+	if (!take_class_ok(k, refs_alloc_class(&al, c)))
 		MISMATCH("take: kind %d in a container of class %s", k,
 			 refs_acls_name(refs_alloc_class(&al, c)));
 	vl = refs_walloc_kind_real(k) ? p->lcn :
@@ -378,6 +404,8 @@ static bool guard_hits(const struct model *m, enum refs_walloc_kind k, u32 n)
 	if (!m->guard || !guarded_kind(k))
 		return false;
 	avail = (s64)(m->free_med - m->res - held_clusters(m));
+	if (!m->mopen)
+		avail -= (s64)m->margin;
 	return (s64)n > avail + guard_credit(m, k);
 }
 
@@ -395,6 +423,8 @@ static u32 edge_n(const struct model *m, enum refs_walloc_kind k, u8 sel)
 		return 0;
 	avail = (s64)(m->free_med - m->res - held_clusters(m)) +
 		guard_credit(m, k);
+	if (!m->mopen)
+		avail -= (s64)m->margin;
 	if (avail < 1 || avail > (s64)m->cs)
 		return 0;
 	avail += (s64)(sel & 3) - 1;
@@ -422,14 +452,17 @@ static bool take_possible(const struct model *m, enum refs_walloc_kind k,
 {
 	int ci = cont_idx(m, lcn, n);
 
-	if (ci < 0 || refs_alloc_class(&al, &al.cont[ci]) != kind_class(k))
+	if (ci < 0 || !take_class_ok(k, refs_alloc_class(&al, &al.cont[ci])))
 		return false;
 	if (refs_fixed_overlaps(&al.fixed, lcn, n, NULL))
 		return false;
 	return run_free(m, lcn, n);
 }
 
-/* Is there a run of @n free, unheld clusters in a container of the class */
+/*
+ * Is there a run of @n free, unheld clusters in a container the kind may
+ * take from; @first_only: in the first such container only
+ */
 static bool class_has_run(const struct model *m, enum refs_walloc_kind k,
 			  u32 n, bool first_only)
 {
@@ -439,7 +472,7 @@ static bool class_has_run(const struct model *m, enum refs_walloc_kind k,
 		const struct refs_acont *c = &al.cont[j];
 		u64 i, run = 0;
 
-		if (refs_alloc_class(&al, c) != kind_class(k))
+		if (!take_class_ok(k, refs_alloc_class(&al, c)))
 			continue;
 		for (i = c->start; i < c->start + c->len; i++) {
 			run = run_free(m, i, 1) ? run + 1 : 0;
@@ -710,8 +743,43 @@ static void compare(struct model *m, unsigned int step)
 	 */
 	for (k = 0; k < al.t[REFS_AT_MEDIUM].n; k++) {
 		const struct refs_arow *r = &al.t[REFS_AT_MEDIUM].rows[k];
-		u64 want = m->nc0[r->start / m->cs];
+		u64 want = m->nc0[r->start / m->cs], used = 0;
+		int ci = cont_idx(m, r->start, r->len);
 
+		/*
+		 * F-WR-100: the row of a 3.7/3.14 data container is a used row
+		 * without bitmap when full (+0x16 0xFFFF), a bitmap row when
+		 * partly used (+0x16 its page clusters, 0 for data only); an
+		 * empty one has +0x16 0. A row that holds pages (F-WR-117)
+		 * keeps its bitmap when full, so +0x16 keeps their count.
+		 */
+		if (al.minor != 4 && ci >= 0 && r->len == m->cs &&
+		    refs_alloc_class(&al, &al.cont[ci]) == REFS_ACLS_DATA) {
+			u64 pages = 0;
+			bool used_row;
+			u32 st = 1;
+
+			for (i = r->start; i < r->start + r->len; i++) {
+				used += m->alloc[i] != 0;
+				pages += m->kind[i] == REFS_WA_PAGE + 1;
+			}
+			used_row = used == r->len && !pages;
+			/* an untouched empty row keeps the bitmap it had */
+			if ((used_row && r->bm) ||
+			    (used && !used_row && !r->bm) ||
+			    r->nc != (used_row ? REFS_AROW_NC_USED : pages))
+				MISMATCH("step %u: data %#llx: bm %d nc %u, model %llu/%llu/%llu",
+					 step, (unsigned long long)r->start,
+					 !!r->bm, r->nc, (unsigned long long)used,
+					 (unsigned long long)r->len,
+					 (unsigned long long)pages);
+			if (!refs_alloc_data_state(&al, ci, &st) ||
+			    st != (!used ? REFS_CF_EMPTY : used == r->len ?
+				   REFS_CF_FULL : REFS_CF_DATA))
+				MISMATCH("step %u: data container %d: state %#x, model %llu used",
+					 step, ci, st, (unsigned long long)used);
+			continue;
+		}
 		if (r->fmt != 2)
 			continue;
 		if (want != REFS_AROW_NC_USED)
@@ -784,7 +852,7 @@ static void fuzz_ops(void)
 	memset(m, 0, sizeof(*m));
 	m->cs = cs;
 	m->ncl = NCONT * cs;
-	FUZZ_ASSERT(!build_volume(minor, cs, opt & 8, &err));
+	FUZZ_ASSERT(!build_volume(minor, cs, opt & 8, opt & 0x10, &err));
 	al.next_meta = opt & 4;
 	if ((opt & 2) && cs == 0x400) {
 		/* a summary area: the reserve guard is on (F-WR-096) */
@@ -819,9 +887,9 @@ static void fuzz_ops(void)
 	for (step = 1; step <= MAXSTEPS && in_left; step++) {
 		u8 op = get8(), b1 = get8(), b2 = get8(), b3 = get8();
 
-		TRACE("step %u: op %u\n", step, op % 10);
+		TRACE("step %u: op %u\n", step, op % 12);
 
-		switch (op % 10) {
+		switch (op % 12) {
 		case 0:
 		case 1:
 		case 2:
@@ -849,6 +917,16 @@ static void fuzz_ops(void)
 			break;
 		case 8:
 			do_abort(m);
+			break;
+		case 10:
+			/* the writer's margin, 0 to 1020 clusters (037 FR-015) */
+			m->margin = (u64)b1 * 4;
+			refs_alloc_set_margin(&al, m->margin);
+			break;
+		case 11:
+			/* a delete, rename or truncate starts or ends */
+			m->mopen = b1 & 1;
+			refs_alloc_margin_use(&al, m->mopen);
 			break;
 		default:
 			if (m->active) {

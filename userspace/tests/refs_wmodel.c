@@ -168,6 +168,10 @@ void wm_commit(struct wm *h)
 		h->freel[h->nfree++] = h->pend[--h->npend];
 	memset(h->fresh, 0, h->nslots);
 	h->croot = h->wt.root;
+	if (h->emb && h->wt.emb) {
+		memcpy(h->cemb, h->wt.emb, h->wt.emb_len);
+		h->cemb_len = h->wt.emb_len;
+	}
 	memcpy(h->cm, h->m, h->nm * sizeof(*h->m));
 	h->ncm = h->nm;
 }
@@ -176,7 +180,14 @@ static int wm_handle(struct wm *h)
 {
 	int ret;
 
-	h->t.root = &h->croot;
+	refs_wtree_close(&h->wt);
+	if (h->emb) {
+		h->t.root = NULL;
+		h->t.emb = h->cemb;
+		h->t.emb_len = h->cemb_len;
+	} else {
+		h->t.root = &h->croot;
+	}
 	ret = refs_wtree_open(&h->wt, &h->t, &h->pol);
 	if (ret)
 		return ret;
@@ -363,6 +374,13 @@ static void wm_note(struct wm *h, int ret, int want, bool was_failed)
 		return;
 	}
 	if (ret == want || h->lax)
+		return;
+	/*
+	 * a 3.14 embedded root grows in place only (spec 032 T035): an edit
+	 * past its room is refused, nothing changed, the handle usable
+	 */
+	if (h->emb && h->v.minor == 14 && ret == -EOPNOTSUPP &&
+	    !h->wt.failed && !h->store_err)
 		return;
 	/* a handle that had failed refuses every edit */
 	if (was_failed && ret == -EIO)
@@ -640,6 +658,60 @@ int wm_open_kind(struct wm *h, const struct refs_bparams *bp,
 }
 
 /**
+ * wm_open_emb() - an empty stream table whose root is embedded in a row
+ * @h: the harness; overwritten
+ * @bp: the volume (version, cluster size, clusters)
+ * @dev: a writable device, or NULL for a new one, as for wm_open()
+ * @capm: most rows the model holds
+ *
+ * The table of a new file's data (schema 0x1A0 on 3.4 and 3.7, 0x200 on
+ * 3.14) as refs_wbulk_embedded() builds it with no rows (F-WR-095); its
+ * edits grow it into pages below (spec 032 T035, F-WR-054). No page cache.
+ *
+ * Return: 0, or a negative error (@h is then zeroed).
+ */
+int wm_open_emb(struct wm *h, const struct refs_bparams *bp,
+		struct refs_dev *dev, u32 capm)
+{
+	struct refs_wbulk a = {};
+	u8 *val;
+	int ret;
+
+	ret = wm_open_body(h, bp, dev, WM_KIND_STREAM, 0, capm, false, 0);
+	if (ret)
+		goto fail;
+	val = refs_zalloc(REFS_WBULK_EMB_MAX);
+	if (!val) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	h->cemb = val;
+	if (bp->minor == 14)
+		h->schema = 0x200;
+	a.v = &h->v;
+	a.table_id = WM_TID;
+	a.schema = h->schema;
+	ret = refs_wbulk_embedded(&a, NULL, 0, h->cemb, REFS_WBULK_EMB_MAX,
+				  &h->cemb_len);
+	if (ret)
+		goto fail;
+	/* the empty root page of wm_open_body() is not part of this tree */
+	ret = wm_free(h, &h->croot);
+	if (ret)
+		goto fail;
+	h->emb = true;
+	h->t.compact = true;
+	ret = wm_handle(h);
+	if (ret)
+		goto fail;
+	wm_commit(h);
+	return 0;
+fail:
+	wm_close(h);
+	return ret;
+}
+
+/**
  * wm_close() - release the harness
  * @h: the harness
  */
@@ -647,6 +719,8 @@ void wm_close(struct wm *h)
 {
 	if (h->pc.cache)
 		h->pc.cops->destroy(h->pc.cache);
+	refs_wtree_close(&h->wt);
+	refs_free(h->cemb);
 	if (h->own_dev && h->dev)
 		refs_dev_put(h->dev);
 	refs_free(h->used);
@@ -815,6 +889,13 @@ static int wm_tree(struct wm *h, const struct refs_pageref *root,
 	u64 rpages, rrows;
 
 	t.root = root;
+	if (h->emb) {
+		/* @root unused: the current value, or the committed one */
+		t.root = NULL;
+		t.emb = root == &h->croot || !h->wt.emb ? h->cemb : h->wt.emb;
+		t.emb_len = root == &h->croot || !h->wt.emb ? h->cemb_len :
+			    h->wt.emb_len;
+	}
 	if (walk) {
 		memset(h->seen, 0, h->nslots);
 		h->walk_pages = 0;
@@ -834,6 +915,7 @@ static int wm_tree(struct wm *h, const struct refs_pageref *root,
 		*why = cwhy ? cwhy : "F-BTREE-062 check";
 		return -1;
 	}
+	/* the reader counts an embedded root as a page, as the checker does */
 	if (info.pages != *pages)
 		return wm_fail(why, "checker and reader count other pages");
 	if (refs_wtree_recount(&t, &rpages, &rrows))
@@ -890,14 +972,15 @@ int wm_check(struct wm *h, const char **why)
 		h->max_pages = h->walk_pages;
 	if (h->walk_bad || h->walk_dup)
 		return wm_fail(why, "a page reached twice or not in use");
-	if (h->walk_pages != pages || h->inuse != pages)
+	/* an embedded root is part of a row, not a place of the store */
+	if (h->walk_pages + h->emb != pages || h->inuse + h->emb != pages)
 		return wm_fail(why, "leaked page: places in use differ from the tree");
 	for (i = 0; i < h->npend; i++)
 		if (h->seen[h->pend[i]])
 			return wm_fail(why, "a freed page is still in the tree");
 	if (refs_wtree_check(&h->wt))
 		return wm_fail(why, "counters differ from a recount");
-	if (wm_root16_of(h, &h->wt.root) != h->root16)
+	if (!h->emb && wm_root16_of(h, &h->wt.root) != h->root16)
 		return wm_fail(why, "index root +0x16 of the root changed");
 	if (h->wt.tree_rows != h->nm || h->wt.pages_below + 1 != pages)
 		return wm_fail(why, "handle counters differ from the model");
@@ -908,6 +991,11 @@ int wm_check(struct wm *h, const char **why)
 		return wm_fail(why, "more than one empty leaf");
 	}
 	t.root = &h->wt.root;
+	if (h->emb) {
+		t.root = NULL;
+		t.emb = h->wt.emb ? h->wt.emb : h->cemb;
+		t.emb_len = h->wt.emb ? h->wt.emb_len : h->cemb_len;
+	}
 	step = h->nm / 12 + 1;
 	for (i = 0; i < h->nm; i += step) {
 		struct wm_fnd f = { h, &h->m[i], false };

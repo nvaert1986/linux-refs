@@ -19,15 +19,27 @@ refs-y := refs_dev.o refs_crc.o refs_ref.o refs_vbr.o refs_supb.o \
 	refs_volume.o refs_record.o refs_upcase.o refs_ns.o refs_attr.o refs_stream.o \
 	refs_reparse.o refs_ea.o refs_efs.o refs_name.o refs_kshim.o refs_super.o refs_inode.o \
 	refs_dir.o refs_file.o refs_map.o refs_sdir.o refs_xattr.o refs_kpcache.o \
-	refs_wpage.o refs_alloc_row.o refs_alloc_map.o refs_alloc_txn.o refs_alloc_chk.o \
 	refs_module.o
-refs-y += refs_wpolicy.o refs_wnode.o refs_wsplit.o refs_wtree.o refs_wedit.o
-refs-y += refs_wbulk.o refs_wtree_tx.o
-refs-y += refs_wckpt.o refs_wtx.o refs_wcommit.o
-refs-y += refs_wpolicy_obj.o refs_wids.o refs_wobj.o refs_wpc.o refs_wobjroot.o refs_wfmt.o
-refs-y += refs_alloc_cls.o refs_alloc_hold.o refs_alloc_fixed.o refs_alloc_load.o
-refs-y += refs_alloc_sum.o refs_alloc_fmt.o refs_alloc_settle.o
-refs-y += refs_wformat.o
+# The writer (release 2.1): CONFIG_REFS_FS_WRITE in a kernel tree; out of
+# tree it is built unless REFS_WRITE=n. Without it the module is the
+# read-only driver of 1.x and refuses -o experimental_write.
+REFS_W := $(if $(CONFIG_REFS_FS),$(CONFIG_REFS_FS_WRITE),$(if $(filter n,$(REFS_WRITE)),,y))
+ccflags-$(REFS_W) += -DREFS_FS_WRITE
+refs-$(REFS_W) += refs_wpage.o refs_alloc_row.o refs_alloc_map.o refs_alloc_txn.o refs_alloc_chk.o
+refs-$(REFS_W) += refs_alloc_hold.o
+refs-$(REFS_W) += refs_wpolicy.o refs_wnode.o refs_wsplit.o refs_wtree.o refs_wedit.o
+refs-$(REFS_W) += refs_wbulk.o refs_wtree_tx.o
+refs-$(REFS_W) += refs_wckpt.o refs_wtx.o refs_wcommit.o
+refs-$(REFS_W) += refs_wpolicy_obj.o refs_wids.o refs_wobj.o refs_wpc.o refs_wobjroot.o refs_wfmt.o
+refs-$(REFS_W) += refs_alloc_cls.o refs_alloc_fixed.o refs_alloc_load.o
+refs-$(REFS_W) += refs_alloc_sum.o refs_alloc_fmt.o refs_alloc_settle.o
+refs-$(REFS_W) += refs_wformat.o
+refs-$(REFS_W) += refs_wpolicy_ns.o refs_wpolicy_allow.o refs_wgate.o refs_wname.o refs_wrec.o refs_wdirrow.o refs_wpend.o refs_wns.o refs_wsd.o
+refs-$(REFS_W) += refs_wpolicy_data.o refs_wext.o refs_wintg.o refs_wdata.o refs_wres.o
+refs-$(REFS_W) += refs_wusn.o refs_wsess.o refs_kwr.o refs_kns.o
+# the KUnit suites, and those of the writer only with the writer
+REFS_KT := $(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT))
+REFS_KTW := $(if $(REFS_W),$(REFS_KT))
 refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
 	tests/refs_dev_test.o tests/refs_util_test.o tests/refs_crc_test.o \
 	tests/refs_build.o tests/refs_build_v1x.o tests/refs_ref_test.o tests/refs_vbr_test.o \
@@ -38,22 +50,26 @@ refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT
 	tests/refs_ns_test.o tests/refs_attr_test.o tests/refs_stream_test.o \
 	tests/refs_reparse_test.o tests/refs_name_test.o tests/refs_ino_test.o \
 	tests/refs_kpcache_test.o tests/refs_ea_test.o tests/refs_efs_test.o \
-	tests/refs_v1x_test.o tests/refs_wpage_test.o tests/refs_walloc_test.o \
+	tests/refs_v1x_test.o
+refs-$(REFS_KTW) += \
+	tests/refs_wpage_test.o tests/refs_walloc_test.o \
 	tests/refs_alloc_row_test.o tests/refs_alloc_map_test.o tests/refs_alloc_tx_test.o
-refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
+refs-$(REFS_KTW) += \
 	tests/refs_wchk.o tests/refs_wnode_test.o tests/refs_wsplit_test.o \
 	tests/refs_wtree_test.o tests/refs_wedit_test.o
-refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
-	tests/refs_wbulk_test.o
-refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
+refs-$(REFS_KTW) += \
+	tests/refs_wbulk_test.o tests/refs_wemb_test.o
+refs-$(REFS_KTW) += \
 	tests/refs_alloc_cls_test.o tests/refs_alloc_hold_test.o \
 	tests/refs_alloc_fixed_test.o tests/refs_alloc_load_test.o \
 	tests/refs_alloc_sum_test.o tests/refs_alloc_fmt_test.o
-refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
+refs-$(REFS_KTW) += \
 	tests/refs_wfix.o tests/refs_wtx_test.o tests/refs_wckpt_test.o
-refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
+refs-$(REFS_KTW) += \
 	tests/refs_wids_test.o tests/refs_wobj_test.o tests/refs_wpc_test.o \
 	tests/refs_wfmt_test.o
+refs-$(REFS_KTW) += tests/refs_wgate_test.o tests/refs_wdata_test.o tests/refs_wname_test.o tests/refs_wrec_test.o tests/refs_wpend_test.o tests/refs_wsd_test.o
+refs-$(REFS_KTW) += tests/refs_wusn_test.o tests/refs_kresv_test.o
 
 # the allocator's table operations run its self check after every call in
 # the KUnit builds (spec 031 T012)

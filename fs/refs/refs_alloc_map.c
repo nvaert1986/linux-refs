@@ -7,13 +7,22 @@
  * library.
  *
  * Writer choices, not format facts:
- *  - a bitmap row is never collapsed back to a row without bitmap, also not
- *    when every bit is set or clear (F-WR-100 shows Windows doing it on
- *    3.7 and 3.14; how it chooses is not stated);
- *  - a free into a row without bitmap that is marked used, or into a 3.4
- *    range with no 0x21 row, is refused with -EOPNOTSUPP and the question
- *    named in refs_alloc.why (F-WR-100 says a partial free makes a bitmap
- *    row again at once, but not how the bits and +0x16 are set up);
+ *  - the rows of a data container on 3.7 and 3.14 (one row that covers
+ *    exactly one container of class DATA, table 0x21) take the forms of
+ *    F-WR-100: a row that becomes full turns into a row without bitmap
+ *    (flags 0x2, +0x14 0, free 0, +0x16 0xFFFF as on every used row without
+ *    bitmap, F-WR-016); a free into such a used row first makes it a bitmap
+ *    row again with every bit set (flags 0x1, +0x14 0x18, +0x16 0: a full
+ *    data container holds data only, state 0x4000 "data, full", F-WR-042,
+ *    and data clusters are compactible, F-WR-016); a bitmap row whose last
+ *    bit clears turns into an all-free row without bitmap (free the length,
+ *    +0x16 0, F-WR-016: 0 on every row without set bits). Rows of other
+ *    containers and other versions stay bitmap rows once they have one;
+ *  - a free into any other row without bitmap that is marked used (a 3.14
+ *    row merged over several containers, a metadata container), or into a
+ *    3.4 range with no 0x21 row, is refused with -EOPNOTSUPP and the
+ *    question named in refs_alloc.why (+0x16 of the bitmap row it would
+ *    become is not stated for those);
  *  - the first allocation in an all-free row turns it into a bitmap row
  *    with flags 0x1, +0x14 0x18 and a zeroed bitmap (F-WR-016, F-WR-100);
  *    +0x16 stays as found, the take path of the allocator keeps it
@@ -889,6 +898,102 @@ static int split_long_row(struct refs_alloc *al, enum refs_atab tbl, int i,
 	return 0;
 }
 
+/*
+ * Does row @r of table @tbl take the forms of a data container (F-WR-100):
+ * 3.7 or 3.14, table 0x21, the row covers exactly one container and that
+ * container is of class DATA
+ */
+static bool data_row(const struct refs_alloc *al, enum refs_atab tbl,
+		     const struct refs_arow *r)
+{
+	u32 k;
+
+	if (al->minor == 4 || tbl != REFS_AT_MEDIUM || r->pinned)
+		return false;
+	k = refs_acont_lower(al, r->start);
+	return k < al->ncont && al->cont[k].start == r->start &&
+	       al->cont[k].len == r->len &&
+	       refs_alloc_class(al, &al->cont[k]) == REFS_ACLS_DATA;
+}
+
+/* Replace row @r by @nr with an undo entry; the log takes over r->bm */
+static int row_replace(struct refs_alloc *al, enum refs_atab tbl,
+		       struct refs_arow *r, const struct refs_arow *nr)
+{
+	int ret = refs_atxn_reserve(&al->txn, 1);
+
+	if (ret)
+		return ret;
+	ret = refs_alloc_sum_row(al, tbl, r, false);
+	if (ret)
+		return ret;
+	refs_atxn_push_row(&al->txn, REFS_AU_REPLACE, r);
+	*r = *nr;
+	return refs_alloc_sum_row(al, tbl, r, true);
+}
+
+/*
+ * F-WR-100: a used row without bitmap of a data container becomes a bitmap
+ * row with every bit set before a free; +0x16 0 (data only, F-WR-042)
+ */
+static int data_row_expand(struct refs_alloc *al, enum refs_atab tbl,
+			   struct refs_arow *r)
+{
+	struct refs_arow nr = *r;
+	int ret;
+
+	nr.bm = NULL;
+	nr.bm_len = 0;
+	ret = refs_arow_make_bitmap(&nr);
+	if (ret)
+		return ret;
+	fill_bits(nr.bm, 0, nr.len, true);
+	nr.flags = (r->flags & ~(REFS_AF_BITMAP | REFS_AF_WHOLE)) |
+		   REFS_AF_BITMAP;
+	nr.bmoff = REFS_AROW_BMOFF_BITMAP;
+	nr.free = 0;
+	nr.nc = 0;
+	ret = row_replace(al, tbl, r, &nr);
+	if (ret)
+		refs_free(nr.bm);
+	return ret;
+}
+
+/*
+ * F-WR-100: a full bitmap row of a data container becomes a used row
+ * without bitmap (+0x16 0xFFFF, F-WR-016), an all-free one an all-free row
+ * without bitmap (+0x16 0); any other row stays as it is. A full row that
+ * holds pages (F-WR-117: pages go on into data containers) keeps its
+ * bitmap: +0x16 0xFFFF would lose their count (F-WR-016 writer rule: keep
+ * it equal to the row's metadata clusters), so a later free could neither
+ * clear a page (no bitmap) nor count it down (+0x16 0 after the
+ * expansion). What +0x16 Windows writes when it expands such a row is not
+ * known.
+ */
+static int data_row_settle(struct refs_alloc *al, enum refs_atab tbl,
+			   struct refs_arow *r)
+{
+	struct refs_arow nr;
+	bool full, empty;
+
+	if (!r->bm || !data_row(al, tbl, r))
+		return 0;
+	full = r->free == 0;
+	empty = r->free < REFS_AROW_FREE_MAX && r->free == r->len;
+	if ((!full && !empty) || (full && r->nc))
+		return 0;
+	nr = *r;
+	nr.bm = NULL;
+	nr.bm_len = 0;
+	nr.flags = (r->flags & ~(REFS_AF_BITMAP | REFS_AF_WHOLE)) |
+		   REFS_AF_WHOLE;
+	nr.bmoff = 0;
+	nr.free = refs_arow_free_of(r->len, full ? r->len : 0, false, full);
+	if (nr.fmt == 2)
+		nr.nc = full ? REFS_AROW_NC_USED : 0;
+	return row_replace(al, tbl, r, &nr);
+}
+
 static int table_bits(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 		      u32 n, bool set, bool meta)
 {
@@ -943,6 +1048,12 @@ static int table_bits(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 		}
 		piece = (u64)n < r->start + r->len - lcn ?
 			n : (u32)(r->start + r->len - lcn);
+		if (!set && !meta && refs_arow_is_used(r) &&
+		    data_row(al, tbl, r)) {
+			ret = data_row_expand(al, tbl, r);
+			if (ret)
+				break;
+		}
 		if (set)
 			ret = refs_arow_set(r, lcn, piece, meta, &al->txn);
 		else
@@ -954,6 +1065,14 @@ static int table_bits(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 		ret = sum_adjust(al, tbl, piece, set, meta);
 		if (ret)
 			break;
+		if (!meta) {
+			ret = data_row_settle(al, tbl, r);
+			if (ret) {
+				/* the bits of this piece are logged: undo them */
+				delta += piece;
+				break;
+			}
+		}
 		delta += piece;
 		lcn += piece;
 		n -= piece;

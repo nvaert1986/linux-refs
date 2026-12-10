@@ -107,6 +107,10 @@ struct wm_row {
  * @max_levels: most levels a walk has seen since wm_open()
  * @max_pages: most pages a walk has seen since wm_open()
  * @nops: operations so far
+ * @emb: the root of the tree is embedded in a row value (wm_open_emb()):
+ *	@croot is not used, the committed value is @cemb
+ * @cemb: the committed embedded value (REFS_WBULK_EMB_MAX bytes of room)
+ * @cemb_len: its length
  */
 struct wm {
 	struct refs_vbr v;
@@ -162,6 +166,9 @@ struct wm {
 	u32 max_levels;
 	u32 max_pages;
 	u64 nops;
+	bool emb;
+	u8 *cemb;
+	u32 cemb_len;
 };
 
 int wm_open(struct wm *h, const struct refs_bparams *bp, struct refs_dev *dev,
@@ -169,6 +176,8 @@ int wm_open(struct wm *h, const struct refs_bparams *bp, struct refs_dev *dev,
 int wm_open_kind(struct wm *h, const struct refs_bparams *bp,
 		 struct refs_dev *dev, enum wm_kind kind, u32 namelen, u32 capm,
 		 bool cache, u16 root16);
+int wm_open_emb(struct wm *h, const struct refs_bparams *bp,
+		struct refs_dev *dev, u32 capm);
 void wm_close(struct wm *h);
 int wm_bulk(struct wm *h, const u64 *ids, u32 n, u32 plen, u8 fill_pct);
 u32 wm_plen_max(const struct wm *h);

@@ -17,8 +17,12 @@
  *    after the first position where it differs from the right page's first
  *    key, that last character raised by one ("f00017/" between f00017.txt
  *    and f00018.txt, "f0000:" between f00009.txt and f00010.txt);
- *  - V, separators of stream tables: the right page's first VCN minus 1,
- *    as a 16-byte key (u64 VCN, then 1).
+ *  - V, separators of stream tables: the last VCN the left page covers
+ *    (start VCN + cluster count - 1 of its last extent, F-BTREE-063),
+ *    which for extents of one cluster is the left page's last key exactly
+ *    (F-WR-118: VCN 0xF70, 1 after 248 rows at a stride of 16), as a
+ *    16-byte key (u64 VCN, then 1, F-WR-054). F-WR-054's "right page's
+ *    first VCN minus 1" is the same number in tables without holes.
  *
  * Writer choices, not format facts:
  *  - the share is an argument, not fixed here (the policy table,
@@ -43,8 +47,11 @@
  *    fallback), for stream tables at or above it;
  *  - tables without a rule in the facts (every table but directories and
  *    stream tables) take the left page's last key unchanged;
- *  - the second u64 of a VCN separator is 1 as in F-WR-054; a right VCN of
- *    0 or a result below the left key falls back to the left key.
+ *  - the second u64 of a VCN separator is 1 as in F-WR-054; the cluster
+ *    count is read from a 12-byte extent key only (any other key covers
+ *    its first VCN); a separator that is not at or above the left key and
+ *    below the right one falls back to the right page's first VCN minus 1,
+ *    and that to the left key.
  */
 #include "refs_le.h"
 #include "refs_util.h"
@@ -261,7 +268,34 @@ static int sep_last(const u8 *left, u16 llen, u8 *out, u16 outmax, u16 *outlen)
 	return 0;
 }
 
-/* Stream tables: the right page's first VCN minus 1, then 1 (F-WR-054) */
+/**
+ * refs_wsep_vcn_last() - the last VCN a stream table key covers
+ * @key: a key of a stream table, at least 8 bytes
+ * @klen: its length
+ *
+ * Of an extent row's 12-byte key the start VCN plus the cluster count less
+ * 1 (F-REC-066, F-REC-067, F-BTREE-063); of any other key (a separator, a
+ * test's own keys) its first u64.
+ *
+ * Return: the VCN.
+ */
+u64 refs_wsep_vcn_last(const u8 *key, u16 klen)
+{
+	u64 vcn = refs_le64(key);
+	u32 n;
+
+	if (klen != REFS_WSEP_EXT_KEY_LEN)
+		return vcn;
+	n = refs_le32(key + 8);
+	if (n && vcn + (n - 1) >= vcn)
+		vcn += n - 1;
+	return vcn;
+}
+
+/*
+ * Stream tables: the last VCN the left page covers, then 1 (F-WR-118,
+ * F-BTREE-063); else the right page's first VCN minus 1 (F-WR-054)
+ */
 static int sep_vcn(refs_key_cmp cmp, const void *cmp_ctx, const u8 *left,
 		   u16 llen, const u8 *right, u16 rlen, u8 *out, u16 outmax,
 		   u16 *outlen)
@@ -272,6 +306,13 @@ static int sep_vcn(refs_key_cmp cmp, const void *cmp_ctx, const u8 *left,
 		return -ENOSPC;
 	if (rlen < 8 || llen < 8)
 		return -EINVAL;
+	refs_put_le64(out, refs_wsep_vcn_last(left, llen));
+	refs_put_le64(out + 8, 1);
+	if (sep_between(cmp, cmp_ctx, left, llen, out, REFS_WSEP_VCN_KEY_LEN,
+			right, rlen, true)) {
+		*outlen = REFS_WSEP_VCN_KEY_LEN;
+		return 0;
+	}
 	vcn = refs_le64(right);
 	if (vcn > 0) {
 		refs_put_le64(out, vcn - 1);
@@ -301,7 +342,7 @@ static int sep_vcn(refs_key_cmp cmp, const void *cmp_ctx, const u8 *left,
  * @outlen: set to its length
  *
  * Names of a directory table (key type 0x30) are cut by refs_wsep_name();
- * a stream table's separator is the right page's first VCN minus 1; every
+ * a stream table's separator is the last VCN the left page covers; every
  * other key is the left page's last key unchanged (no rule in the facts,
  * and a separator only has to order the children, F-BTREE-056).
  *

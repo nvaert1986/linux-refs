@@ -38,6 +38,11 @@
 /* the container size of 3.1, whose field is 0 (F-V31-004) */
 #define REFS_CONT_SIZE_31		0x4000000ULL
 #define REFS_VBR_FLAG_OLD_OK		0x04	/* F-VBR-021 */
+/*
+ * F-VBR-022: set on 3.7 and 3.14, clear on 3.4 and on a 3.4 volume
+ * upgraded to 3.7 or 3.14, which keeps 3.4's namespace rules (F-WR-125)
+ */
+#define REFS_VBR_FLAG_LINKS		0x20
 #define REFS_VBR_SECTOR_SIZE		512	/* F-VBR-008, the verified value */
 #define REFS_VBR_SPC_4K			8	/* F-VBR-009 */
 #define REFS_VBR_SPC_64K		128	/* F-VBR-009 */
@@ -220,10 +225,12 @@
 #define REFS_IHDR_NODE_FLAGS_OFF	0x0D	/* F-BTREE-030, u8 */
 #define REFS_IHDR_KIDX_START_OFF	0x10	/* F-BTREE-032, u32 */
 #define REFS_IHDR_ROW_COUNT_OFF		0x14	/* F-BTREE-033, u32 */
+#define REFS_IHDR_BASE_KEY_OFF		0x18	/* F-BTREE-034, u64 */
 #define REFS_IHDR_KIDX_END_OFF		0x20	/* F-BTREE-035, u32 */
 #define REFS_IHDR_SIZE			0x28	/* F-BTREE-026 */
 #define REFS_NODE_INNER			0x01	/* F-BTREE-030 */
 #define REFS_NODE_ROOT			0x02	/* F-BTREE-030 */
+#define REFS_NODE_DELTA			0x08	/* F-BTREE-060, delta keys */
 #define REFS_KIDX_ENTRY_SIZE		4	/* F-BTREE-038 */
 #define REFS_KIDX_OFF_MASK		0xFFFF	/* F-BTREE-038 */
 

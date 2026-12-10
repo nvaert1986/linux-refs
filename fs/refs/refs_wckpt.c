@@ -21,8 +21,13 @@
  *    F-WR-003), and, when the caller knows the control area's LSN, so is
  *    one outside [LSN, LSN + 0x100] (V up to 0x100 past; the rest is
  *    refused although 3.14 would reset the log, F-WR-003 and F-WR-012 H);
- *  - the payload of PL_CLEAN carries four zero USN values (the volumes of
- *    mkfs have no USN journal, F-CKPT-048);
+ *  - the payload of PL_CLEAN carries the four USN values the caller hands
+ *    in (the change journal's state, F-USN-004, F-USN-005), or four zeros
+ *    without them (the volumes of mkfs have no USN journal, F-CKPT-048);
+ *  - a checkpoint of the clean dismount sequence (flag DISMOUNT) changes no
+ *    root and carries the clean payload, as both copies of a clean
+ *    dismount do (V, F-WR-010); the roots F-WR-022 requires in every step
+ *    are not required of it;
  *  - the result is parsed with refs_ckpt_parse() before it is returned, so
  *    a builder bug never reaches the device;
  *  - the superblocks and the VBR are not reachable: the target must be one
@@ -33,7 +38,13 @@
 #include "refs_util.h"
 #include "refs_wckpt.h"
 
-/* Roots 7, 8 and 12 change in every step on 3.4 only (F-WR-022) */
+/*
+ * Roots 7, 8 and 12 change in every step on 3.4 only (F-WR-022); on 3.7 and
+ * 3.14 they change when a data container's state word does (F-WR-100: 0x2000,
+ * 0x0000 and 0x4000 follow the data in the same checkpoint; F-WR-078: both
+ * copies alike; the container table's pages lie in table 0x22's range,
+ * F-WR-017)
+ */
 #define V34_CONT	(REFS_WCKPT_ROOT(REFS_ROOT_CONTAINER) | \
 			 REFS_WCKPT_ROOT(REFS_ROOT_CONTAINER2) | \
 			 REFS_WCKPT_ROOT(REFS_ROOT_ALLOC_SMALL))
@@ -53,9 +64,9 @@ static const struct refs_wckpt_ver wckpt_vers[] = {
 	{ 4, REFS_REF_SIZE_LARGE, 0x2, 0xD0, 0xD0 + 14 * REFS_REF_SIZE_LARGE,
 	  ALWAYS_ALL | V34_CONT, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) },
 	{ 7, REFS_REF_SIZE_LARGE, 0x2, 0xD0, 0xD0 + 14 * REFS_REF_SIZE_LARGE,
-	  ALWAYS_ALL, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) },
+	  ALWAYS_ALL, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) | V34_CONT },
 	{ 14, REFS_REF_SIZE_SMALL, 0x2682, 0xE8, 0xE8 + 14 * REFS_REF_SIZE_SMALL,
-	  ALWAYS_ALL, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) },
+	  ALWAYS_ALL, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) | V34_CONT },
 };
 
 /**
@@ -80,7 +91,8 @@ const struct refs_wckpt_ver *refs_wckpt_ver_get(u8 minor)
  * @idx: root index, 0 to 12
  *
  * The roots that change in a step or may change (F-WR-022); roots 3, 6, 9,
- * 10 and 11 never do, and roots 7, 8 and 12 only on 3.4.
+ * 10 and 11 never do; roots 7, 8 and 12 always on 3.4 and on 3.7 and 3.14
+ * only with a data container's state word (F-WR-100).
  *
  * Return: true when the root may be set.
  */
@@ -142,7 +154,8 @@ static u32 root_array(const u8 *buf, u32 flags)
  *
  * Only the roots of the table of F-WR-022 (refs_wckpt_root_allowed()), the
  * pairs 0/5 and 7/8 together (F-CKPT-043), and every root that changes in
- * every step (unless REFS_WCKPT_F_NO_REQUIRED).
+ * every step (unless REFS_WCKPT_F_NO_REQUIRED or REFS_WCKPT_F_DISMOUNT:
+ * the checkpoints of a clean dismount change no root, F-WR-010).
  *
  * Return: 0, -EINVAL, -EOPNOTSUPP for an unknown version.
  */
@@ -164,7 +177,7 @@ int refs_wckpt_check_changed(u8 minor, u32 changed, unsigned int flags)
 	if (!(changed & REFS_WCKPT_ROOT(REFS_ROOT_CONTAINER)) !=
 	    !(changed & REFS_WCKPT_ROOT(REFS_ROOT_CONTAINER2)))
 		return -EINVAL;
-	if (!(flags & REFS_WCKPT_F_NO_REQUIRED) &&
+	if (!(flags & (REFS_WCKPT_F_NO_REQUIRED | REFS_WCKPT_F_DISMOUNT)) &&
 	    (changed & ver->always) != ver->always)
 		return -EINVAL;
 	return 0;
@@ -295,6 +308,13 @@ static int put_payload(const struct refs_wckpt_in *in, u8 *out, u32 size,
 	if (!refs_in_bounds(size, off, REFS_WCKPT_PAYLOAD_LEN))
 		return -EINVAL;
 	memset(out + off, 0, REFS_WCKPT_PAYLOAD_LEN);
+	/* First USN, Next USN, W, E (F-CKPT-048, F-USN-004, F-USN-005) */
+	if (in->usn) {
+		u32 i;
+
+		for (i = 0; i < REFS_WCKPT_USN_COUNT; i++)
+			refs_put_le64(out + off + 8 * i, in->usn[i]);
+	}
 	refs_put_le32(out + REFS_CKPT_PAYLOAD_OFF, off);
 	refs_put_le32(out + REFS_CKPT_PAYLOAD_LEN, REFS_WCKPT_PAYLOAD_LEN);
 	if (flags & REFS_WCKPT_FLAG_EXTRA) {
@@ -331,7 +351,8 @@ static int put_payload(const struct refs_wckpt_in *in, u8 *out, u32 size,
  * target that is not the other slot, a clock that does not rise, a
  * reference size that is not the version's, a base whose self reference,
  * root references and payload overlap or leave the cluster, a clean
- * payload asked for a base whose self offset is not the version's),
+ * payload asked for a base whose self offset is not the version's, a
+ * dismount checkpoint with a changed root or without the clean payload),
  * -EOPNOTSUPP for a version or
  * checksum the writer does not produce, -ENOMEM, or the reader's error for
  * a base that does not parse.
@@ -374,6 +395,10 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 	if (in->clock <= ck->clock || in->alloc_clock < refs_le64(in->base +
 				REFS_WCKPT_ALLOC_CLOCK_OFF) ||
 	    refs_wckpt_log_ok(ck->log_lsn, in->log_floor))
+		goto out;
+	/* the dismount pair: no root change, the clean payload (F-WR-010) */
+	if ((in->flags & REFS_WCKPT_F_DISMOUNT) &&
+	    (in->changed || in->payload != REFS_WCKPT_PL_CLEAN))
 		goto out;
 	if (check_roots(v, in))
 		goto out;

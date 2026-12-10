@@ -176,11 +176,11 @@ static void wtx_begin_refusals(struct kunit *test)
 		wfx_free(w);
 	}
 
-	/* 3.4 and 3.7 at 64 KiB are refused on an existing volume, 3.14 is not */
+	/* every version starts on an existing volume at 64 KiB (F-WR-115) */
 	for (l = 3; l < 6; l++) {
 		w = mk(test, l);
 		w->opts.flags = 0;
-		KUNIT_EXPECT_EQ(test, wfx_begin(w), l == 5 ? 0 : -EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, wfx_begin(w), 0);
 		wfx_free(w);
 		w = mk(test, l);
 		KUNIT_EXPECT_EQ(test, wfx_begin(w), 0);
@@ -513,9 +513,9 @@ static void wtx_roots(struct kunit *test)
 	static const u32 expect[3] = {
 		/* 3.4: 0, 1, 2, 4, 5, 7, 8, 12 */
 		0x1 | 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x100 | 0x1000,
-		/* 3.7 and 3.14: 0, 1, 2, 4, 5 */
-		0x1 | 0x2 | 0x4 | 0x10 | 0x20,
-		0x1 | 0x2 | 0x4 | 0x10 | 0x20,
+		/* 3.7 and 3.14 the same: 7, 8, 12 with data states (F-WR-100) */
+		0x1 | 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x100 | 0x1000,
+		0x1 | 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x100 | 0x1000,
 	};
 	int l;
 
@@ -978,6 +978,51 @@ static void wtx_pair_content(struct kunit *test)
 	}
 }
 
+/*
+ * The container table copies may differ in the status bits 0x2000 and
+ * 0x4000 of a row Windows converted in root 7 alone (F-CONT-015, upgraded
+ * 3.4 volumes): the commit takes a leaf with such a row; any other bit of
+ * the word still differing refuses
+ */
+static void wtx_pair_status(struct kunit *test)
+{
+	static const u32 bits[] = { 0x4000, 0x2000, 0x1 };
+	int l;
+	u32 k;
+
+	for (l = 0; l < NLAYOUT; l++) {
+		for (k = 0; k < ARRAY_SIZE(bits); k++) {
+			struct wfx *w = mk(test, l);
+			struct refs_wtx_tbl tbl;
+			struct refs_wnode n;
+			struct refs_pageref old, nr;
+			u8 *v;
+
+			if (w->bp.minor != 4) {
+				wfx_free(w);
+				continue;
+			}
+			KUNIT_ASSERT_EQ(test, wfx_begin(w), 0);
+			KUNIT_ASSERT_EQ(test,
+					refs_wtx_global_tbl(REFS_ROOT_CONTAINER, &tbl), 0);
+			old = *refs_wtx_root(&w->tx, REFS_ROOT_CONTAINER);
+			KUNIT_ASSERT_EQ(test, refs_wtx_load(&w->tx, &tbl, &old, true, &n), 0);
+			KUNIT_ASSERT_TRUE(test, n.nrows > 0);
+			KUNIT_ASSERT_TRUE(test, n.rows[0].val_len >= REFS_CONT_FLAGS_OFF + 4);
+			v = n.rows[0].val + REFS_CONT_FLAGS_OFF;
+			refs_put_le32(v, refs_le32(v) ^ bits[k]);
+			KUNIT_ASSERT_EQ(test, refs_wtx_put(&w->tx, &n, &old, &nr), 0);
+			KUNIT_ASSERT_EQ(test, refs_wtx_set_root(&w->tx, REFS_ROOT_CONTAINER,
+								&nr), 0);
+			wfx_touch_root(w, REFS_ROOT_CONTAINER2);
+			wfx_touch_required(w);
+			KUNIT_EXPECT_EQ(test, refs_wtx_commit(&w->tx, true),
+					bits[k] == 0x1 ? -EINVAL : 0);
+			wfx_free(w);
+		}
+	}
+}
+
 /* T016: the interface with the bump allocator of the tests, through a commit */
 static void wtx_bump_allocator(struct kunit *test)
 {
@@ -1026,6 +1071,7 @@ static struct kunit_case refs_wtx_test_cases[] = {
 	KUNIT_CASE(wtx_obj_under_set_root),
 	KUNIT_CASE(wtx_dropped_refs),
 	KUNIT_CASE(wtx_pair_content),
+	KUNIT_CASE(wtx_pair_status),
 	KUNIT_CASE(wtx_bump_allocator),
 	{}
 };

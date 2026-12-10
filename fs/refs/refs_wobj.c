@@ -704,8 +704,8 @@ int refs_wobj_remove(struct refs_wtx *tx, u64 id)
 	for (i = 0; i < tx->nfix; i++)
 		if (tx->fix[i].klen == sizeof(key) &&
 		    !memcmp(tx->fix[i].key, key, sizeof(key)) &&
-		    (tx->fix[i].e->node.table_id == REFS_TID_OBJECT ||
-		     tx->fix[i].e->node.table_id == REFS_TID_OBJECT2))
+		    (tx->fix[i].table_id == REFS_TID_OBJECT ||
+		     tx->fix[i].table_id == REFS_TID_OBJECT2))
 			return -EBUSY;
 	o = refs_zalloc(sizeof(*o));
 	if (!o)

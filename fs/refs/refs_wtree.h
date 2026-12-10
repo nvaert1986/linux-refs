@@ -22,6 +22,30 @@ struct refs_wtx;
 
 /* Flag of struct refs_wtree: 3.14 updates that grow a row split at 50 % (D) */
 #define REFS_WTREE_3_14_UPDATE_SPLIT	0x1
+/*
+ * Flag of struct refs_wtree: a trial edit before any change; a 3.14
+ * embedded root that would move its rows to a page answers -EFBIG instead
+ * (nothing is put)
+ */
+#define REFS_WTREE_EMB_TRY		0x2
+/*
+ * 3.14: the largest embedded value the writer grows in place (stream
+ * tables: REFS_WTREE_EMB_314_STREAM_MAX): 3,344 bytes,
+ * the largest single-level record observed. Past it the rows move to one
+ * page below a one-row root, as on 3.4 and 3.7: 3.14 records and stream
+ * tables do turn multi-level (F-WR-118, F-WR-122); the exact size at which
+ * Windows moves them is H (F-WR-118: about 4,040 bytes for a stream
+ * table), and a reader takes any split point (F-WR-050)
+ */
+#define REFS_WTREE_EMB_314_MAX		3344
+/*
+ * 3.14: the largest stream table root, at level 0 (138 extent rows in 4,040
+ * bytes; the 139th row moves all rows to one leaf) and with children (46
+ * children in 4,024 bytes; the 47th moves them to an inner page), F-WR-118.
+ * The bulk builder and the tree writer use the same limit, so a one-level
+ * table the bulk builder wrote is a root the tree writer can edit.
+ */
+#define REFS_WTREE_EMB_314_STREAM_MAX	4040
 
 /**
  * struct refs_wtree_ops - how the edits reach the pages
@@ -61,7 +85,8 @@ struct refs_wtree_ops {
  * @ops_ctx: passed to @ops
  * @upcase: the volume's upcase table, for the separators of the names of a
  *	directory table (refs_wsep_name()); NULL compares raw units
- * @flags: REFS_WTREE_3_14_UPDATE_SPLIT, set by the caller, default off
+ * @flags: REFS_WTREE_3_14_UPDATE_SPLIT, REFS_WTREE_EMB_TRY, set by the
+ *	caller, default off
  * @schema: schema ID of the table, from the root
  * @failed: an edit stopped half done after it had changed pages; every
  *	further edit returns -EIO
@@ -76,6 +101,16 @@ struct refs_wtree_ops {
  * @pages_below: pages in the tree minus one (F-BTREE-023); for an embedded
  *	root the pages below it
  * @tree_rows: leaf rows in the whole tree (F-BTREE-024)
+ * @emb_cap: for a tree whose root is embedded in a row value (@t->emb,
+ *	F-REC-002): the most bytes the value may take, a multiple of 8;
+ *	refs_wtree_open() sets the version's rule (the fixed size on 3.4 and
+ *	3.7, F-WR-095; REFS_WTREE_EMB_314_MAX on 3.14), the caller may lower
+ *	it to the room its record has; 0 when the schema has no size rule
+ *	(edits are then refused)
+ * @emb: the embedded value the last edit made (owned, freed by
+ *	refs_wtree_close()); NULL until an edit; the next edit starts from it;
+ *	the caller puts it into its row when @root_changed is set
+ * @emb_len: its length
  */
 struct refs_wtree {
 	struct refs_wtx *tx;
@@ -91,10 +126,14 @@ struct refs_wtree {
 	bool root_changed;
 	u64 pages_below;
 	u64 tree_rows;
+	u32 emb_cap;
+	u8 *emb;
+	u32 emb_len;
 };
 
 int refs_wtree_open(struct refs_wtree *wt, const struct refs_tree *t,
 		    const struct refs_wpolicy *pol);
+void refs_wtree_close(struct refs_wtree *wt);
 int refs_wtree_pages(struct refs_wtree *wt, s64 delta);
 int refs_wtree_rows(struct refs_wtree *wt, s64 delta);
 int refs_wtree_recount(const struct refs_tree *t, u64 *pages_below,

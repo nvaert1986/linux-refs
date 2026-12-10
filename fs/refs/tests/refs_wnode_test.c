@@ -1258,8 +1258,8 @@ static void wnode_root16(struct kunit *test)
 	}
 }
 
-/* An embedded root is not loaded: the page builder writes none */
-static void wnode_embedded_refused(struct kunit *test)
+/* An embedded root loads as a root node with the room of its value (2.1) */
+static void wnode_embedded_load(struct kunit *test)
 {
 	static struct wvol w;
 	static struct refs_wnode n, back;
@@ -1289,10 +1289,16 @@ static void wnode_embedded_refused(struct kunit *test)
 	emb = refs_zalloc(sizeof(*emb));
 	KUNIT_ASSERT_NOT_NULL(test, emb);
 	KUNIT_ASSERT_EQ(test, refs_node_embedded(emb, buf, len, TID, 0), 0);
-	KUNIT_EXPECT_EQ(test, refs_wnode_load(&back, &w.v, emb, 0xE030,
-					      refs_cmp_obj_key, NULL),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_NULL(test, back.rows);
+	/* 2.1: it loads, with the value's own room instead of a page's */
+	KUNIT_ASSERT_EQ(test, refs_wnode_load(&back, &w.v, emb, 0xE030,
+					      refs_cmp_obj_key, NULL), 0);
+	KUNIT_EXPECT_EQ(test, back.nrows, 3);
+	KUNIT_EXPECT_TRUE(test, back.root);
+	KUNIT_EXPECT_EQ(test, back.tsa_len, 0x40);
+	KUNIT_EXPECT_EQ(test, back.space, len - emb->ihdr);
+	KUNIT_EXPECT_EQ(test, back.tree_rows, 3);
+	KUNIT_EXPECT_EQ(test, back.used, n.used);
+	refs_wnode_release(&back);
 	refs_page_put(emb);
 	refs_page_put(rd);
 	refs_wnode_release(&n);
@@ -1481,7 +1487,7 @@ static struct kunit_case refs_wnode_test_cases[] = {
 	KUNIT_CASE(wnode_inkey_rows),
 	KUNIT_CASE(wnode_too_big),
 	KUNIT_CASE(wnode_root16),
-	KUNIT_CASE(wnode_embedded_refused),
+	KUNIT_CASE(wnode_embedded_load),
 	KUNIT_CASE(wnode_row_rules),
 	KUNIT_CASE(wnode_replace_stored_key),
 	{}

@@ -5,7 +5,8 @@
  * attributes as ntfs3 offers them (FR-010, clarification 6: not listed)
  * and system.refs_reparse for reparse points other than links (FR-011);
  * the extended attributes as system.refs_ea.<NAME> (spec 015 T003). Only
- * the volume's own entries have them; all are read-only.
+ * the volume's own entries have them. A read-write mount (spec 038 T009)
+ * writes user.<stream> and the attribute xattrs, as refs-fuse.
  */
 #include <linux/fs.h>
 #include <linux/slab.h>
@@ -43,6 +44,9 @@ static int refs_xattr_user_get(const struct xattr_handler *handler,
 	if (!name16)
 		return -ENOMEM;
 	mutex_lock(&sbi->lock);
+#ifdef REFS_FS_WRITE
+	refs_kns_prepare_read(inode);
+#endif
 	ret = refs_find_stream(sbi, &ri->e, name, strlen(name), name16, &units,
 			       &len);
 	if (ret == -ENOENT || (!ret && len > REFS_MAP_XATTR_MAX))
@@ -134,6 +138,13 @@ static int refs_xattr_system_get(const struct xattr_handler *handler,
 	a = refs_map_attrib_of(full);
 	if (a < 0)
 		return -ENODATA;
+#ifdef REFS_FS_WRITE
+	if (sbi->kwr) {
+		mutex_lock(&sbi->lock);
+		refs_kns_prepare_read(inode);
+		mutex_unlock(&sbi->lock);
+	}
+#endif
 	len = refs_map_attrib(ri->e.rec.attributes, a, val);
 	if (buffer) {
 		if (size < len)
@@ -143,14 +154,47 @@ static int refs_xattr_system_get(const struct xattr_handler *handler,
 	return len;
 }
 
+#ifdef REFS_FS_WRITE
+/* user.<stream>: the whole content, or the stream deleted (spec 038 T009) */
+static int refs_xattr_user_set(const struct xattr_handler *handler,
+			       struct mnt_idmap *idmap, struct dentry *unused,
+			       struct inode *inode, const char *name,
+			       const void *value, size_t size, int flags)
+{
+	return refs_kns_stream_set(inode, name, value, size, flags);
+}
+
+/* the attribute xattrs; the others of system. are read-only */
+static int refs_xattr_system_set(const struct xattr_handler *handler,
+				 struct mnt_idmap *idmap, struct dentry *unused,
+				 struct inode *inode, const char *name,
+				 const void *value, size_t size, int flags)
+{
+	char full[64];
+	int a;
+
+	snprintf(full, sizeof(full), "%s%s", XATTR_SYSTEM_PREFIX, name);
+	a = refs_map_attrib_of(full);
+	if (a < 0)
+		return -EOPNOTSUPP;
+	return refs_kns_attrib_set(inode, a, value, size);
+}
+#endif
+
 static const struct xattr_handler refs_xattr_user = {
 	.prefix = XATTR_USER_PREFIX,
 	.get = refs_xattr_user_get,
+#ifdef REFS_FS_WRITE
+	.set = refs_xattr_user_set,
+#endif
 };
 
 static const struct xattr_handler refs_xattr_system = {
 	.prefix = XATTR_SYSTEM_PREFIX,
 	.get = refs_xattr_system_get,
+#ifdef REFS_FS_WRITE
+	.set = refs_xattr_system_set,
+#endif
 };
 
 const struct xattr_handler * const refs_xattr_handlers[] = {
@@ -240,6 +284,9 @@ ssize_t refs_listxattr(struct dentry *dentry, char *buf, size_t size)
 	if (ri->kind != REFS_K_REAL)
 		return 0;
 	mutex_lock(&sbi->lock);
+#ifdef REFS_FS_WRITE
+	refs_kns_prepare_read(inode);
+#endif
 	if (sbi->opts.mode != REFS_MAP_NONE) {
 		ret = refs_map_streams(sbi->ns, &ri->e, refs_xlist_stream, &x);
 		if (ret == REFS_ITER_STOP)

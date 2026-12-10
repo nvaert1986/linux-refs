@@ -258,9 +258,6 @@ struct wfx *wfx_make(struct kunit *test, int layout)
 		rb_put64(ck + REFS_CKPT_LOG_LSN_OFF, WFX_LOG_POS);
 		rb_ckpt_fix_csum(ck, cs);
 	}
-	/* 3.4 and 3.7 at 64 KiB: only a volume of mkfs may be written */
-	if (cs == 65536 && w->bp.minor != 14)
-		w->opts.flags = REFS_WTX_FORMAT;
 	wfx_alloc_init(w);
 	return w;
 }

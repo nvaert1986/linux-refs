@@ -224,7 +224,7 @@ static void alloc_cls_find(struct kunit *test)
 			struct refs_alloc *alp = fx_new(test);
 			struct refs_walloc_place pl;
 			u32 n = sizes[s], taken;
-			u64 lcn;
+			u64 lcn, free;
 
 			KUNIT_ASSERT_EQ(test, cv_volume(alp, minors[m]), 0);
 			/* first fit: the lowest free run of the first container */
@@ -249,13 +249,19 @@ static void alloc_cls_find(struct kunit *test)
 			KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_PAGE, n, &pl), 0);
 			KUNIT_EXPECT_GE(test, pl.lcn, cv_start(CV_META1));
 			KUNIT_EXPECT_LT(test, pl.lcn, cv_start(CV_META1) + CV_CONT);
-			/* a run never crosses a container end */
+			/*
+			 * a run never crosses a container end; then the data
+			 * container in key order (F-WR-117), never the reserved
+			 * one or the last
+			 */
 			KUNIT_EXPECT_EQ(test, fill_pages(alp, n, &taken), -ENOSPC);
 			KUNIT_EXPECT_EQ(test, alp->why, REFS_AQ_NONE);
-			/*
-			 * empty data and reserved containers are never chosen
-			 * for pages, also with every metadata container full
-			 */
+			free = refs_alloc_free_in(alp, cv_start(CV_DATA),
+						  CV_CONT);
+			KUNIT_EXPECT_LT(test, free, (u64)n);
+			free = refs_alloc_free_in(alp, cv_start(CV_RESV),
+						  CV_CONT);
+			KUNIT_EXPECT_EQ(test, free, (u64)CV_CONT);
 			KUNIT_EXPECT_EQ(test, refs_alloc_find(alp, REFS_WA_PAGE, n, &lcn),
 					-ENOSPC);
 			refs_alloc_abort(alp);
@@ -565,6 +571,67 @@ static void alloc_cls_reserve(struct kunit *test)
 	}
 }
 
+/*
+ * The writer's margin (037 FR-015): creates and data writes leave it free,
+ * deletes, renames and truncates may use it; Total Reserved stays untouched
+ * either way (F-WR-042, F-WR-096)
+ */
+static void alloc_cls_margin(struct kunit *test)
+{
+	static const u8 depths[] = { 1, 2, 2, 1, 1, 1, 1 };
+	int m;
+
+	/* the formula: 16 x sum(depth + 1), at least 64 pages */
+	KUNIT_EXPECT_EQ(test, refs_wmargin_pages(depths, ARRAY_SIZE(depths)),
+			16 * (2 + 3 + 3 + 2 + 2 + 2 + 2));
+	KUNIT_EXPECT_EQ(test, refs_wmargin_pages(depths, 1), 64);
+	KUNIT_EXPECT_EQ(test, refs_wmargin_pages(NULL, 0), 64);
+	for (m = 0; m < 3; m++) {
+		struct refs_alloc *alp = fx_new(test);
+		struct refs_walloc_place pl;
+		u64 res, budget, avail, fd;
+
+		KUNIT_ASSERT_EQ(test, cv_volume(alp, minors[m]), 0);
+		alp->area[REFS_AT_MEDIUM].len = REFS_AAREA_ZONES + 8;
+		KUNIT_ASSERT_EQ(test, refs_alloc_reserve(alp, &res), 0);
+		budget = refs_alloc_budget(alp);
+		/* room for 20 clusters beyond a margin of 64 pages of 4 clusters */
+		refs_put_le64(alp->area[REFS_AT_MEDIUM].b + REFS_AAREA_R5,
+			      budget - 20 - 256);
+		KUNIT_ASSERT_EQ(test, refs_alloc_reserve(alp, &res), 0);
+		fd = refs_alloc_free_data(alp);
+		refs_alloc_set_margin(alp, 256);
+		KUNIT_EXPECT_EQ(test, refs_alloc_budget(alp), 20);
+		avail = refs_alloc_free_avail(alp);
+		KUNIT_EXPECT_EQ(test, avail, fd > 256 ? fd - 256 : 0);
+		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_PAGE, 4, &pl), 0);
+		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_DATA, 16, &pl), 0);
+		/* a create or a data write may not cut into the margin */
+		KUNIT_EXPECT_EQ(test, refs_alloc_take(alp, REFS_WA_PAGE, 4, &pl),
+				-ENOSPC);
+		KUNIT_EXPECT_EQ(test, refs_alloc_take(alp, REFS_WA_DATA, 1, &pl),
+				-ENOSPC);
+		KUNIT_EXPECT_EQ(test, refs_alloc_budget(alp), 0);
+		/* a delete, rename or truncate may */
+		refs_alloc_margin_use(alp, true);
+		KUNIT_EXPECT_EQ(test, refs_alloc_budget(alp), 256);
+		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_PAGE, 4, &pl), 0);
+		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_PAGE, 252, &pl),
+				0);
+		/* never beyond it: Total Reserved stays */
+		KUNIT_EXPECT_EQ(test, refs_alloc_take(alp, REFS_WA_PAGE, 4, &pl),
+				-ENOSPC);
+		KUNIT_ASSERT_EQ(test, refs_alloc_reserve(alp, &res), 0);
+		KUNIT_EXPECT_EQ(test, refs_alloc_budget(alp), 0);
+		refs_alloc_margin_use(alp, false);
+		refs_alloc_abort(alp);
+		/* the margin is all there is: statfs shows 0, not less */
+		refs_alloc_set_margin(alp, fd + 8);
+		KUNIT_EXPECT_EQ(test, refs_alloc_free_avail(alp), 0);
+		refs_alloc_release(alp);
+	}
+}
+
 /* Free of the allocator's own pages, data in a metadata container, 0x24 */
 static void alloc_cls_free_kinds(struct kunit *test)
 {
@@ -646,7 +713,7 @@ static void alloc_cls_free_kinds(struct kunit *test)
 	}
 }
 
-/* Data into a container in state 0x2000 (3.7, 3.14): not offered */
+/* Data into a container in state 0x2000 (3.7, 3.14): written directly (F-WR-100) */
 static void alloc_cls_data_empty(struct kunit *test)
 {
 	int m;
@@ -654,25 +721,26 @@ static void alloc_cls_data_empty(struct kunit *test)
 	for (m = 1; m < 3; m++) {
 		struct refs_alloc *alp = fx_new(test);
 		struct refs_walloc_place pl;
+		u32 st = 1;
 
 		KUNIT_ASSERT_EQ(test, cv_volume(alp, minors[m]), 0);
 		KUNIT_ASSERT_EQ(test, cv_setflags(alp, CV_DATA, 0x2000), 0);
 		KUNIT_EXPECT_EQ(test, refs_alloc_class(alp, &alp->cont[CV_DATA]),
 				REFS_ACLS_DATA);
-		/* the only data container is empty: the question, not ENOSPC */
-		KUNIT_EXPECT_EQ(test, refs_alloc_take(alp, REFS_WA_DATA, 4, &pl), -EOPNOTSUPP);
-		KUNIT_EXPECT_EQ(test, alp->why, REFS_AQ_EMPTY_CONT);
+		KUNIT_EXPECT_TRUE(test, refs_alloc_data_state(alp, CV_DATA, &st));
+		KUNIT_EXPECT_EQ(test, st, (u32)REFS_CF_EMPTY);
+		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_DATA, 4, &pl), 0);
+		KUNIT_EXPECT_EQ(test, pl.lcn, cv_start(CV_DATA));
+		/* the state the settle writes follows the bitmap (F-WR-078) */
+		KUNIT_EXPECT_TRUE(test, refs_alloc_data_state(alp, CV_DATA, &st));
+		KUNIT_EXPECT_EQ(test, st, (u32)REFS_CF_DATA);
+		KUNIT_EXPECT_FALSE(test, refs_alloc_data_state(alp, CV_META0, &st));
+		refs_alloc_abort(alp);
 		KUNIT_EXPECT_EQ(test, refs_alloc_take_at(alp, REFS_WA_DATA,
 							 cv_start(CV_DATA), 4, &pl),
-				-EOPNOTSUPP);
-		KUNIT_EXPECT_EQ(test, alp->why, REFS_AQ_EMPTY_CONT);
-		KUNIT_EXPECT_FALSE(test, alp->txn.active);
-		/* a second data container: used, the empty one never touched */
-		KUNIT_ASSERT_EQ(test, cv_setflags(alp, CV_RESV, 0x0000), 0);
-		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_DATA, 4, &pl), 0);
-		KUNIT_EXPECT_EQ(test, pl.lcn, cv_start(CV_RESV));
-		/* full (0x4000) containers are data too */
+				0);
 		refs_alloc_abort(alp);
+		/* full (0x4000) containers are data too */
 		KUNIT_ASSERT_EQ(test, cv_setflags(alp, CV_DATA, 0x4000), 0);
 		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_DATA, 4, &pl), 0);
 		KUNIT_EXPECT_EQ(test, pl.lcn, cv_start(CV_DATA));
@@ -689,6 +757,138 @@ static void alloc_cls_data_empty(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, refs_alloc_class(alp, &alp->cont[CV_DATA]),
 				REFS_ACLS_UNKNOWN);
 		KUNIT_EXPECT_EQ(test, refs_alloc_take(alp, REFS_WA_DATA, 4, &pl), -ENOSPC);
+		refs_alloc_release(alp);
+	}
+}
+
+/* The row forms of a data container on 3.7 and 3.14 (F-WR-100) */
+static void alloc_cls_data_forms(struct kunit *test)
+{
+	int m;
+
+	for (m = 0; m < 3; m++) {
+		struct refs_alloc *alp = fx_new(test);
+		struct refs_atable *t = &alp->t[REFS_AT_MEDIUM];
+		u64 s0 = cv_start(CV_DATA), free0;
+		struct refs_arow *r;
+		int i;
+
+		KUNIT_ASSERT_EQ(test, cv_volume(alp, minors[m]), 0);
+		/* the whole container in one transaction */
+		free0 = alp->sum[REFS_AT_MEDIUM].free;
+		KUNIT_ASSERT_EQ(test, refs_alloc_begin(alp), 0);
+		KUNIT_ASSERT_EQ(test, refs_alloc_take_at(alp, REFS_WA_DATA, s0,
+							 CV_CONT, NULL), 0);
+		i = refs_atable_lookup(t, s0);
+		KUNIT_ASSERT_TRUE(test, i >= 0);
+		r = &t->rows[i];
+		if (minors[m] == 4) {
+			/* 3.4 keeps its bitmap row */
+			KUNIT_EXPECT_NOT_NULL(test, r->bm);
+			KUNIT_EXPECT_EQ(test, r->free, 0);
+			refs_alloc_abort(alp);
+			refs_alloc_release(alp);
+			continue;
+		}
+		/* full: a used row without bitmap, +0x16 0xFFFF */
+		KUNIT_EXPECT_NULL(test, r->bm);
+		KUNIT_EXPECT_EQ(test, r->flags, REFS_AF_WHOLE);
+		KUNIT_EXPECT_EQ(test, r->bmoff, 0);
+		KUNIT_EXPECT_EQ(test, r->free, 0);
+		KUNIT_EXPECT_EQ(test, r->nc, REFS_AROW_NC_USED);
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+		refs_alloc_checkpointed(alp);
+		refs_alloc_durable(alp);
+		/* a partial free: a bitmap row again, every other bit set */
+		KUNIT_ASSERT_EQ(test, refs_alloc_free_at(alp, REFS_WA_DATA,
+							 s0 + 8, 16), 0);
+		r = &t->rows[refs_atable_lookup(t, s0)];
+		KUNIT_ASSERT_NOT_NULL(test, r->bm);
+		KUNIT_EXPECT_EQ(test, r->flags, REFS_AF_BITMAP);
+		KUNIT_EXPECT_EQ(test, r->bmoff, REFS_AROW_BMOFF_BITMAP);
+		KUNIT_EXPECT_EQ(test, r->free, 16);
+		KUNIT_EXPECT_EQ(test, r->nc, 0);
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+		/* abort: the used row without bitmap is back */
+		refs_alloc_abort(alp);
+		r = &t->rows[refs_atable_lookup(t, s0)];
+		KUNIT_EXPECT_NULL(test, r->bm);
+		KUNIT_EXPECT_EQ(test, r->nc, REFS_AROW_NC_USED);
+		/* every cluster freed: an all-free row without bitmap, +0x16 0 */
+		KUNIT_ASSERT_EQ(test, refs_alloc_free_at(alp, REFS_WA_DATA, s0,
+							 CV_CONT / 2), 0);
+		KUNIT_ASSERT_EQ(test, refs_alloc_free_at(alp, REFS_WA_DATA,
+							 s0 + CV_CONT / 2,
+							 CV_CONT / 2), 0);
+		r = &t->rows[refs_atable_lookup(t, s0)];
+		KUNIT_EXPECT_NULL(test, r->bm);
+		KUNIT_EXPECT_EQ(test, r->flags, REFS_AF_WHOLE);
+		KUNIT_EXPECT_EQ(test, r->free, CV_CONT);
+		KUNIT_EXPECT_EQ(test, r->nc, 0);
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+		KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].free, free0);
+		refs_alloc_abort(alp);
+		refs_alloc_release(alp);
+	}
+}
+
+/*
+ * A data container that holds pages (F-WR-117) keeps its bitmap when it
+ * turns full, so +0x16 keeps counting the pages and both a data free and a
+ * page free of the full row work (3.7, 3.14)
+ */
+static void alloc_cls_data_pages(struct kunit *test)
+{
+	int m;
+
+	for (m = 1; m < 3; m++) {
+		struct refs_alloc *alp = fx_new(test);
+		struct refs_atable *t = &alp->t[REFS_AT_MEDIUM];
+		u64 s0 = cv_start(CV_DATA);
+		struct refs_arow *r;
+		u32 st = 0;
+
+		KUNIT_ASSERT_EQ(test, cv_volume(alp, minors[m]), 0);
+		alp->next_meta = true;
+		KUNIT_ASSERT_EQ(test, refs_alloc_take_at(alp, REFS_WA_PAGE,
+							 s0 + 4, 4, NULL), 0);
+		KUNIT_ASSERT_EQ(test, refs_alloc_take_at(alp, REFS_WA_DATA, s0,
+							 4, NULL), 0);
+		KUNIT_ASSERT_EQ(test, refs_alloc_take_at(alp, REFS_WA_DATA,
+							 s0 + 8, CV_CONT - 8,
+							 NULL), 0);
+		r = &t->rows[refs_atable_lookup(t, s0)];
+		/* full, but a bitmap row: +0x16 holds the four page clusters */
+		KUNIT_EXPECT_NOT_NULL(test, r->bm);
+		KUNIT_EXPECT_EQ(test, r->free, 0);
+		KUNIT_EXPECT_EQ(test, r->nc, 4);
+		KUNIT_EXPECT_TRUE(test, refs_alloc_data_state(alp, CV_DATA, &st));
+		KUNIT_EXPECT_EQ(test, st, (u32)REFS_CF_FULL);
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+		refs_alloc_checkpointed(alp);
+		refs_alloc_durable(alp);
+		/* a data free leaves the page count alone */
+		KUNIT_ASSERT_EQ(test, refs_alloc_free_at(alp, REFS_WA_DATA, s0,
+							 4), 0);
+		r = &t->rows[refs_atable_lookup(t, s0)];
+		KUNIT_EXPECT_EQ(test, r->free, 4);
+		KUNIT_EXPECT_EQ(test, r->nc, 4);
+		/* the page free counts it down */
+		KUNIT_ASSERT_EQ(test, refs_alloc_free_at(alp, REFS_WA_PAGE,
+							 s0 + 4, 4), 0);
+		r = &t->rows[refs_atable_lookup(t, s0)];
+		KUNIT_EXPECT_EQ(test, r->free, 8);
+		KUNIT_EXPECT_EQ(test, r->nc, 0);
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+		refs_alloc_abort(alp);
+		/* the page free alone, on the full row */
+		KUNIT_ASSERT_EQ(test, refs_alloc_free_at(alp, REFS_WA_PAGE,
+							 s0 + 4, 4), 0);
+		r = &t->rows[refs_atable_lookup(t, s0)];
+		KUNIT_EXPECT_EQ(test, r->free, 4);
+		KUNIT_EXPECT_EQ(test, r->nc, 0);
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+		refs_alloc_abort(alp);
 		refs_alloc_release(alp);
 	}
 }
@@ -933,8 +1133,11 @@ static struct kunit_case refs_alloc_cls_test_cases[] = {
 	KUNIT_CASE(alloc_cls_guards),
 	KUNIT_CASE(alloc_cls_busy),
 	KUNIT_CASE(alloc_cls_reserve),
+	KUNIT_CASE(alloc_cls_margin),
 	KUNIT_CASE(alloc_cls_free_kinds),
 	KUNIT_CASE(alloc_cls_data_empty),
+	KUNIT_CASE(alloc_cls_data_forms),
+	KUNIT_CASE(alloc_cls_data_pages),
 	KUNIT_CASE(alloc_cls_find_fixed),
 	KUNIT_CASE(alloc_cls_reserve_parts),
 	KUNIT_CASE(alloc_cls_reserve_net),

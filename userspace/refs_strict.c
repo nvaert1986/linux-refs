@@ -7,7 +7,7 @@
  * and says nothing (F-WR-015); the only check it really makes is the
  * mount (F-WR-014). These checks find what Windows lets through, on the
  * versions a 2.0 writer writes (3.4, 3.7, 3.14). Each finding names the
- * check of the plan (S1 to S16) and the fact it rests on.
+ * check of the plan (S1 to S17) and the fact it rests on.
  *
  * Not yet: the exact allocation (S8) and the 3.4 container counters (S9)
  * wait for the fixed set and the other cluster holders (RE track,
@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "refs_alloc_load.h"
 #include "refs_btree.h"
 #include "refs_format.h"
 #include "refs_le.h"
@@ -30,6 +31,7 @@
 #include "refs_stream.h"
 #include "refs_strict.h"
 #include "refs_util.h"
+#include "refs_wsd.h"
 
 /* Allocator rows (F-WR-016) */
 #define ALLOC_FREE		0x10
@@ -40,6 +42,13 @@
 #define ALLOC_KIND_EMPTY5	5	/* H: a bitmap row with no bit set */
 #define ALLOC_KIND_EMPTY9	9	/* H: the same, 3.14 */
 #define ALLOC_KIND_WHOLE	2	/* no bitmap: the range in one state */
+/*
+ * 3.1-made volumes (boot sector flags 0x0A, F-WR-067): table 0x21 rows of
+ * flags 0x6, no bitmap, all free, reserved (F-WR-125 Q-110 (3); meaning
+ * from the bits, H)
+ */
+#define ALLOC_KIND_RESV6	6
+#define VBR_FROM31		0x0A
 #define ALLOC_FREE_MAX		0xFFFF
 
 /* The table-specific area of a root page's index root (F-BTREE-025) */
@@ -65,6 +74,7 @@ struct file_ent {
 	u32 names;
 	u32 links;
 	bool used;
+	bool unnamed;	/* its sub-type 1 name has no named 0x20 row */
 };
 
 /* A 0x20 row of the name form: the file number a name has in its directory */
@@ -387,6 +397,22 @@ static bool ctl_range_ok(const struct refs_log_info *li, const u8 *a, u32 cs)
 	       refs_le64(a + 0x10) == li->end * k;
 }
 
+/*
+ * A 3.14 volume with boot sector flag 0x20 clear and checkpoint flag
+ * 0x2000 clear whose control record has payload offset 0x38: a Windows 11
+ * upgrade kept the 3.4-form log, which Windows 11 mounts and Server 2025
+ * replaces without loss (F-WR-125 Q-110 (4)). With checkpoint flag 0x2000
+ * set Server 2025 has mounted the volume and never leaves 0x38: an error.
+ */
+#define CKPT_FLAG_SRV2025	0x2000
+
+static bool kept_log38(const struct strict *st, u32 poff)
+{
+	return st->vol->vbr.minor == 14 && poff == 0x38 &&
+	       !(st->vol->vbr.flags & REFS_VBR_FLAG_LINKS) &&
+	       !(st->vol->ck.flags & CKPT_FLAG_SRV2025);
+}
+
 /* The first rule a control block breaks, in the order the facts give them */
 static const char *ctl_rule(const struct strict *st,
 			    const struct refs_log_info *li, const u8 *b)
@@ -411,8 +437,12 @@ static const char *ctl_rule(const struct strict *st,
 		return "payload length not 0xE48";
 	if (poff != 0x38 && poff != 0x40)
 		return "payload offset neither 0x38 nor 0x40";
-	/* the 3.14 driver refuses a payload offset below 0x40 (F-LOG-004) */
-	if (st->vol->vbr.minor == 14 && poff != 0x40)
+	/*
+	 * the 3.14 driver refuses a payload offset below 0x40 (F-LOG-004);
+	 * a Windows 11 upgrade keeps the 0x38 log (boot sector flag 0x20 and
+	 * checkpoint flag 0x2000 clear, F-WR-125): ctl_block() warns
+	 */
+	if (st->vol->vbr.minor == 14 && poff != 0x40 && !kept_log38(st, poff))
 		return "payload offset not 0x40 (3.14)";
 	if (refs_le32(b + LOGB_REC + 0x30) != 1)
 		return "record type not 1 (control)";
@@ -448,6 +478,10 @@ static void ctl_block(struct strict *st, const struct refs_log_info *li,
 		add(st->r, REFS_STRICT_ERR, "S15", "F-LOG-009",
 		    "log control block %d holds sequence 0x%llx: odd ones go to the first block",
 		    i, (unsigned long long)seq);
+	if (kept_log38(st, refs_le32(b + LOGB_REC + 0x28)))
+		add(st->r, REFS_STRICT_WARN, "S15", "F-WR-125",
+		    "log control block %d (cluster 0x%llx): payload offset 0x38 on 3.14, the log a Windows 11 upgrade keeps (Windows 11 mounts it, Server 2025 replaces it at its first mount)",
+		    i, (unsigned long long)li->control[i]);
 }
 
 static int no_rec(void *ctx, const struct refs_log_rec *rec)
@@ -719,6 +753,14 @@ static int alloc_row(void *ctx, const struct refs_row *row)
 			    "table 0x%llx: row 0x%llx: kind %u with clusters marked",
 			    (unsigned long long)a->table,
 			    (unsigned long long)start, kind);
+	} else if (kind == ALLOC_KIND_RESV6 && !row->val[ALLOC_BMOFF] &&
+		   a->table == 0x21 && a->st->vol->vbr.flags == VBR_FROM31) {
+		if (cnt != len && !(len > ALLOC_FREE_MAX && cnt == ALLOC_FREE_MAX))
+			add(r, REFS_STRICT_ERR, "S6", "F-WR-125",
+			    "table 0x21: row 0x%llx of flags 0x6: free count %u of 0x%llx (all free)",
+			    (unsigned long long)start, cnt,
+			    (unsigned long long)len);
+		free = len;
 	} else if (kind == ALLOC_KIND_WHOLE && !row->val[ALLOC_BMOFF]) {
 		if (cnt == 0) {
 			free = 0;
@@ -767,6 +809,28 @@ static int read_summary(struct strict *st, int root, u64 *total, u64 *free)
 	*free = refs_le64(pg->data + IROOT_OFF + IROOT_AREA + SUM_FREE);
 	refs_page_put(pg);
 	return 0;
+}
+
+/*
+ * Total Reserved (F-WR-096) as the writer computes it (refs_alloc_reserve()),
+ * so a test can compare it before and after a fill (spec 038 T018: the
+ * writer never takes from it). Versions the writer does not know: not shown.
+ */
+static void strict_reserve(struct strict *st)
+{
+	struct refs_alloc *al;
+
+	if (st->vol->vbr.minor != 4 && st->vol->vbr.minor != 7 &&
+	    st->vol->vbr.minor != 14)
+		return;
+	al = calloc(1, sizeof(*al));
+	if (!al)
+		return;
+	if (!refs_alloc_open(st->vol, NULL, al)) {
+		st->r->have_reserve = !refs_alloc_reserve(al, &st->r->reserve);
+		refs_alloc_release(al);
+	}
+	free(al);
 }
 
 static void check_alloc_table(struct strict *st, int root)
@@ -969,11 +1033,29 @@ static int own_object(void *ctx, const struct refs_object *o)
 	struct refs_tree t = { .pc = &st->vol->pc, .cmap = &st->vol->cmap,
 			       .root = &o->root, .table_id = o->id };
 
-	if (refs_tree_iter(&t, row_none, NULL, NULL)) {
+	struct refs_tree_info ti;
+
+	if (refs_tree_iter(&t, row_none, NULL, &ti)) {
 		add(st->r, REFS_STRICT_ERR, "S1", "F-OBJ-005",
 		    "table of object 0x%llx unreadable",
 		    (unsigned long long)o->id);
 		s8_skip(st, "a table is unreadable");
+	} else if (ti.rows > ti.root_rows ||
+		   (ti.rows < ti.root_rows &&
+		    ti.schema == REFS_SCHEMA_DIRECTORY)) {
+		/*
+		 * Exact on every folder Windows wrote cleanly, and never
+		 * below the rows on other tables (some 3.4 ones are above);
+		 * Server 2025's failed renames and moves on an upgraded 3.4
+		 * volume leave a folder's above or below its rows, and
+		 * Windows never repairs or uses it (F-BTREE-024, F-WR-125
+		 * Q-111): a warning
+		 */
+		add(st->r, REFS_STRICT_WARN, "S1", "F-BTREE-024",
+		    "table of object 0x%llx: row count %llu for %llu rows",
+		    (unsigned long long)o->id,
+		    (unsigned long long)ti.root_rows,
+		    (unsigned long long)ti.rows);
 	}
 	return 0;
 }
@@ -981,15 +1063,22 @@ static int own_object(void *ctx, const struct refs_object *o)
 static void own_tables(struct strict *st)
 {
 	struct refs_volume *vol = st->vol;
+	struct refs_tree_info ti;
 	struct refs_tree t;
 	int i;
 
 	for (i = 0; i < (int)vol->ck.nroots; i++) {
 		global_tree(vol, i, &t);
-		if (refs_tree_iter(&t, row_none, NULL, NULL)) {
+		if (refs_tree_iter(&t, row_none, NULL, &ti)) {
 			add(st->r, REFS_STRICT_ERR, "S1", "F-CKPT-029",
 			    "global table %d unreadable", i);
 			s8_skip(st, "a table is unreadable");
+		} else if (ti.rows > ti.root_rows) {
+			/* above them is Windows' own (F-BTREE-024, F-V31-014) */
+			add(st->r, REFS_STRICT_WARN, "S1", "F-BTREE-024",
+			    "global table %d: row count %llu for %llu rows", i,
+			    (unsigned long long)ti.root_rows,
+			    (unsigned long long)ti.rows);
 		}
 	}
 	if (refs_obj_iter(vol, own_object, st))
@@ -1029,8 +1118,10 @@ static void own_fixed(struct strict *st)
  * with free 0, or (3.4) in no 0x21 row; free when its bit is clear or it
  * lies in an all-free row. Bitmap rows compare exactly with the owners; in
  * a used range every cluster must be owned, except the log's range (its
- * owner is the log); the ranges of tables 0x20 and 0x22 have their own
- * bitmap rows.
+ * owner is the log). A cluster inside any row of table 0x20 or 0x22,
+ * whatever its start and length, belongs to that allocator: its row says
+ * whether it is allocated, not table 0x21 (which marks 3.1's bands
+ * allocated as a whole, F-WR-125 Q-110 (3)).
  */
 struct mismatch {
 	u64 start;
@@ -1039,6 +1130,22 @@ struct mismatch {
 };
 
 #define S8_LIST_MAX		10
+
+/*
+ * Every Server 2025 upgrade of a 3.4 volume (3.14, boot sector flags word
+ * 0x06) leaves one 16 KiB page run allocated that nothing names, and
+ * Windows never frees it (F-WR-125 Q-107 (4)): a warning as F-WR-067's,
+ * named for what it is. Any other unowned run stays a leak (F-WR-038).
+ */
+#define UPGRADE_SLOT_BYTES	16384
+
+static bool upgrade_slot(const struct strict *st, const struct mismatch *m)
+{
+	const struct refs_vbr *v = &st->vol->vbr;
+
+	return v->minor == 14 && v->flags == 0x6 &&
+	       m->len * v->cluster_size == UPGRADE_SLOT_BYTES;
+}
 
 static void flush_run(struct strict *st, struct mismatch *m, u64 *runs)
 {
@@ -1057,9 +1164,16 @@ static void flush_run(struct strict *st, struct mismatch *m, u64 *runs)
 			    (unsigned long long)m->start,
 			    (unsigned long long)m->len);
 	} else if (runs[1]++ < S8_LIST_MAX) {
-		add(st->r, REFS_STRICT_WARN, "S8", "F-WR-038",
-		    "clusters 0x%llx+0x%llx are allocated but nothing owns them (leaked, as refsutil leak reports)",
-		    (unsigned long long)m->start, (unsigned long long)m->len);
+		if (upgrade_slot(st, m))
+			add(st->r, REFS_STRICT_WARN, "S8", "F-WR-125",
+			    "clusters 0x%llx+0x%llx are allocated but nothing owns them (the page slot a Server 2025 upgrade of 3.4 leaves)",
+			    (unsigned long long)m->start,
+			    (unsigned long long)m->len);
+		else
+			add(st->r, REFS_STRICT_WARN, "S8", "F-WR-038",
+			    "clusters 0x%llx+0x%llx are allocated but nothing owns them (leaked, as refsutil leak reports)",
+			    (unsigned long long)m->start,
+			    (unsigned long long)m->len);
 	}
 	m->len = 0;
 }
@@ -1080,7 +1194,7 @@ static void check_exact(struct strict *st)
 {
 	struct refs_volume *vol = st->vol;
 	u64 n = st->nclusters, c, runs[2] = {}, bad = 0;
-	u8 *cover, *set;
+	u8 *cover, *set, *sub, *subset;
 	struct refs_log_info li;
 	struct mismatch m = {};
 	u32 i;
@@ -1088,22 +1202,33 @@ static void check_exact(struct strict *st)
 
 	cover = calloc((n + 7) / 8, 1);
 	set = calloc((n + 7) / 8, 1);
-	if (!cover || !set || refs_log_find(vol, &li)) {
-		s8_skip(st, cover && set ? "the log is not found" : "out of memory");
+	sub = calloc((n + 7) / 8, 1);
+	subset = calloc((n + 7) / 8, 1);
+	if (!cover || !set || !sub || !subset || refs_log_find(vol, &li)) {
+		s8_skip(st, cover && set && sub && subset ?
+			"the log is not found" : "out of memory");
 		goto out;
 	}
-	/* bitmap rows of all three tables (one cluster may be in two) */
+	/*
+	 * every row of tables 0x20 and 0x22 (one cluster may be in two), and
+	 * the bitmap rows of table 0x21; table 0x22's row at 0x24 is part of
+	 * the fixed set, which table 0x21 marks (F-WR-033): its bitmap only
+	 * adds to 0x21's, as before Q-110
+	 */
 	for (i = 0; i < st->nrows; i++) {
 		const struct arow *a = &st->rows[i];
+		bool small = a->table != 0x21 &&
+			     !(a->table == 0x22 && a->start == FIXED_LOW);
 
-		if (!a->bitmap || a->start >= n)
+		if ((!a->bitmap && !small) || a->start >= n)
 			continue;
 		for (c = 0; c < a->len && a->start + c < n; c++) {
 			u64 x = a->start + c;
+			bool b = a->bitmap ? bit(a->bm, c) : a->used;
 
-			cover[x / 8] |= 1 << (x % 8);
-			if (bit(a->bm, c))
-				set[x / 8] |= 1 << (x % 8);
+			(small ? sub : cover)[x / 8] |= 1 << (x % 8);
+			if (b)
+				(small ? subset : set)[x / 8] |= 1 << (x % 8);
 		}
 	}
 	/* the 0x21 rows in key order: used, all free, or (3.4) no row */
@@ -1112,6 +1237,13 @@ static void check_exact(struct strict *st)
 		bool own_c = bit(st->owned, c), used;
 		const struct arow *r21 = NULL;
 
+		if (bit(sub, c)) {
+			if (own_c != bit(subset, c)) {
+				note(st, &m, runs, c, own_c);
+				bad++;
+			}
+			continue;
+		}
 		if (bit(cover, c)) {
 			if (own_c != bit(set, c)) {
 				note(st, &m, runs, c, own_c);
@@ -1143,6 +1275,8 @@ static void check_exact(struct strict *st)
 out:
 	free(cover);
 	free(set);
+	free(sub);
+	free(subset);
 }
 
 /* S4, S5: records against their data and their names */
@@ -1503,11 +1637,16 @@ static void load_ids(struct strict *st, u64 dir)
 			st->idnames);
 }
 
-/* The file number of a sub-type 1 name: its 0x20 row's, else +0x58 */
-static u64 name_number(const struct strict *st, const struct refs_entry *e)
+/*
+ * The file number of a sub-type 1 name: its 0x20 row's, else +0x58
+ * (@named false)
+ */
+static u64 name_number(const struct strict *st, const struct refs_entry *e,
+		       bool *named)
 {
 	u32 lo = 0, hi = st->nids;
 
+	*named = true;
 	if (e->subtype != 1)
 		return e->file_number;
 	while (lo < hi) {
@@ -1522,13 +1661,40 @@ static u64 name_number(const struct strict *st, const struct refs_entry *e)
 		else
 			hi = mid;
 	}
+	*named = false;
 	return e->file_number;
+}
+
+/*
+ * F-WR-125 (Q-109): on a 3.4 volume upgraded to 3.7 or 3.14, Server 2022
+ * gives a file moved into a folder the number of the file that last left
+ * it, without a named 0x20 row of its own, and a later move of the other
+ * file back home makes that number its named row: two records of the
+ * folder with one number, Windows' own state (refsutil salvage and leak
+ * clean). Not damage, but the moved-in file can no longer be opened by
+ * its file ID there: a warning, and the second name its own identity (a
+ * directory ID with bit 63 set, which no object ID has) so its record is
+ * checked as well.
+ */
+static bool number_twice(struct strict *st, const struct refs_entry *e,
+			 const struct file_ent *f, bool named, u64 num)
+{
+	const struct refs_vbr *v = &st->vol->vbr;
+
+	if (!f->names || e->subtype != 1 || (named && !f->unnamed) ||
+	    v->minor <= 4 || (v->flags & REFS_VBR_FLAG_LINKS))
+		return false;
+	add(st->r, REFS_STRICT_WARN, "S5", "F-WR-125",
+	    "file 0x%llx:0x%llx: the number of two records, one without its own 0x20 row (Windows' state after a move into the folder, Q-109)",
+	    (unsigned long long)e->dir_id, (unsigned long long)num);
+	return true;
 }
 
 static int on_entry(void *ctx, const struct refs_entry *e)
 {
 	struct strict *st = ctx;
 	struct file_ent *f;
+	bool named;
 	u64 num;
 
 	if (++st->entries > NAMES_BUDGET)
@@ -1546,11 +1712,14 @@ static int on_entry(void *ctx, const struct refs_entry *e)
 		return 0;
 	}
 	/* per file identity: the 0x20 row that names it (F-NS-036) */
-	num = name_number(st, e);
+	num = name_number(st, e, &named);
 	f = file_slot(st, e->dir_id, num);
+	if (f && number_twice(st, e, f, named, num))
+		f = file_slot(st, e->dir_id | (1ULL << 63), num);
 	if (!f)
 		return -ENOMEM;
 	if (!f->names++) {
+		f->unnamed = !named;
 		f->links = e->rec.link_count;
 		st->r->files++;
 		check_file_number(st, e->dir_id, num);
@@ -1646,6 +1815,132 @@ static void check_names(struct strict *st)
 	}
 }
 
+/*
+ * S17: object 0x530, the shared security descriptors (F-WR-044): every
+ * row's hash is the one the version's Windows computes (with the 3.7
+ * exception), key and value agree, and no descriptor is stored twice
+ * (Windows' lookup would not find the second copy, so the volume would
+ * hold the same descriptor under two rows).
+ */
+struct sdrow {
+	u32 hash;
+	u32 index;
+	u32 len;
+	u8 *sd;
+};
+
+struct sdtab {
+	struct sdrow *r;
+	u32 n, cap;
+	int err;
+};
+
+static int sd_row(void *ctx, const struct refs_row *row)
+{
+	struct sdtab *t = ctx;
+	struct sdrow *d;
+	u32 rl;
+
+	if (row->key_len != REFS_WSD_KEY_LEN ||
+	    row->val_len < REFS_WSD_ROW_HDR + 20) {
+		t->err = -REFS_EFSCORRUPTED;
+		return 0;
+	}
+	rl = refs_le32(row->val + 8);
+	if (rl < REFS_WSD_ROW_HDR + 20 || rl > row->val_len ||
+	    refs_le32(row->key + 8) != refs_le32(row->val + 4) ||
+	    refs_le32(row->key + 12) != refs_le32(row->val)) {
+		t->err = -REFS_EFSCORRUPTED;
+		return 0;
+	}
+	if (t->n == t->cap) {
+		u32 cap = t->cap ? 2 * t->cap : 64;
+		struct sdrow *nr = realloc(t->r, cap * sizeof(*nr));
+
+		if (!nr)
+			return -ENOMEM;
+		t->r = nr;
+		t->cap = cap;
+	}
+	d = &t->r[t->n];
+	d->len = rl - REFS_WSD_ROW_HDR;
+	d->sd = malloc(d->len);
+	if (!d->sd)
+		return -ENOMEM;
+	memcpy(d->sd, row->val + REFS_WSD_ROW_HDR, d->len);
+	d->hash = refs_le32(row->val);
+	d->index = refs_le32(row->val + 4);
+	t->n++;
+	return 0;
+}
+
+static void check_sd(struct strict *st)
+{
+	struct refs_tree t = { .pc = &st->vol->pc, .cmap = &st->vol->cmap,
+			       .table_id = 0x530, .cmp = refs_wsd_key_cmp };
+	const struct refs_vbr *v = &st->vol->vbr;
+	bool upgraded34 = v->minor > 4 && !(v->flags & REFS_VBR_FLAG_LINKS);
+	struct sdtab tab = {};
+	struct refs_object o;
+	u32 i, j, h;
+	int ret;
+
+	ret = refs_obj_lookup(st->vol, 0x530, &o);
+	if (ret) {
+		add(st->r, REFS_STRICT_INFO, "S17", "F-WR-044",
+		    "security descriptor table not checked (%d)", ret);
+		return;
+	}
+	t.root = &o.root;
+	ret = refs_tree_iter(&t, sd_row, &tab, NULL);
+	if (!ret)
+		ret = tab.err;
+	if (ret) {
+		add(st->r, REFS_STRICT_ERR, "S17", "F-WR-044",
+		    "security descriptor table unreadable or malformed (%d)",
+		    ret);
+		goto out;
+	}
+	add(st->r, REFS_STRICT_INFO, "S17", "F-WR-044",
+	    "%u security descriptor rows", tab.n);
+	for (i = 0; i < tab.n; i++) {
+		h = refs_wsd_hash_ver(tab.r[i].sd, tab.r[i].len,
+				      st->vol->vbr.minor);
+		/*
+		 * a 3.4 volume upgraded to 3.7 or 3.14 (boot sector flag
+		 * 0x20 clear, F-WR-125) keeps the rows 3.4 wrote, hashed
+		 * with 3.4's rule (F-WR-044: 3.4 hashes the stored bytes);
+		 * on 3.4 and 3.7 the rule follows the Windows that wrote
+		 * the row (Windows 10 22H2 dedups on 3.4), so either rule
+		 * is accepted there (F-WR-044, added 2026-12-08)
+		 */
+		if (h != tab.r[i].hash &&
+		    (upgraded34 || v->minor == 4 || v->minor == 7) &&
+		    refs_wsd_hash_ver(tab.r[i].sd, tab.r[i].len, 4) ==
+		    tab.r[i].hash)
+			h = tab.r[i].hash;
+		if (h != tab.r[i].hash && v->minor == 4 &&
+		    refs_wsd_hash_ver(tab.r[i].sd, tab.r[i].len, 7) ==
+		    tab.r[i].hash)
+			h = tab.r[i].hash;
+		if (h != tab.r[i].hash)
+			add(st->r, REFS_STRICT_ERR, "S17", "F-WR-044",
+			    "descriptor row 0x%08x/%u: hash should be 0x%08x",
+			    tab.r[i].hash, tab.r[i].index, h);
+		for (j = 0; j < i; j++)
+			if (tab.r[j].len == tab.r[i].len &&
+			    !memcmp(tab.r[j].sd, tab.r[i].sd, tab.r[i].len))
+				add(st->r, REFS_STRICT_ERR, "S17", "F-WR-044",
+				    "descriptor rows 0x%08x/%u and 0x%08x/%u hold the same bytes",
+				    tab.r[j].hash, tab.r[j].index,
+				    tab.r[i].hash, tab.r[i].index);
+	}
+out:
+	for (i = 0; i < tab.n; i++)
+		free(tab.r[i].sd);
+	free(tab.r);
+}
+
 /**
  * refs_strict_run() - run the strict checks on an open volume
  * @vol: the volume (read-only; its page observer is used meanwhile)
@@ -1677,6 +1972,7 @@ int refs_strict_run(struct refs_volume *vol, struct refs_strict_report *r)
 	check_alloc_table(&st, REFS_ROOT_ALLOC_MEDIUM);
 	check_alloc_table(&st, REFS_ROOT_ALLOC_CONTAINER);
 	check_alloc_table(&st, REFS_ROOT_ALLOC_SMALL);
+	strict_reserve(&st);
 	ret = refs_ns_open(vol, &st.ns);
 	if (ret == -ENOMEM)
 		goto out;
@@ -1688,6 +1984,7 @@ int refs_strict_run(struct refs_volume *vol, struct refs_strict_report *r)
 		check_names(&st);
 		check_object_ids(&st);
 	}
+	check_sd(&st);
 	if (ret)
 		s8_skip(&st, "the directory tree cannot be opened");
 	own_tables(&st);

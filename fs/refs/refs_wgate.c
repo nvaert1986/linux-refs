@@ -1,0 +1,662 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_wgate.c - the mount gates of the writer (spec 034 T002, T003a,
+ * T003b; FR-002, FR-033, FR-034, FR-036): the opt-in, the volume
+ * refusals in a fixed order, the walk for records of an older version and
+ * the poison state of a mount. Every refusal comes before anything is
+ * written and names what refused.
+ *
+ * Shared core: compiled unchanged into the kernel module and the userspace
+ * library.
+ *
+ * Writer choices, not format facts:
+ *  - the order of the checks is the plan's (034 plan "The mount gates"):
+ *    option, version, clean payload, Storage Spaces, 030's refusals, FR-002,
+ *    the allow-list; the first failure is the one reported;
+ *  - a device that cannot be written is refused with the Storage Spaces
+ *    message as well: linux-storage-spaces serves its spaces read-only
+ *    (dm-sspaces, sspaces-export), and a caller that cannot tell what the
+ *    device is still knows it is not writable;
+ *  - the records walk reads every directory's table: the values of 0x10
+ *    rows must have the version's directory schema, those of 0x30
+ *    sub-type 1 and 0x40 rows its file schema (F-NS-006, F-REC-003,
+ *    F-REC-004); a record of an older version marks an upgraded volume
+ *    (F-REC-083).
+ */
+#include "refs_btree.h"
+#include "refs_le.h"
+#include "refs_obj.h"
+#include "refs_util.h"
+#include "refs_wckpt.h"
+#include "refs_wgate.h"
+#include "refs_wns.h"
+#include "refs_wtx.h"
+
+/* Directory row key types (F-NS-002 to F-NS-005, V) */
+#define WG_KEY_OWN		0x10
+#define WG_KEY_NAME		0x30
+#define WG_KEY_REC40		0x40
+#define WG_SUB_RECORD		1
+/* A directory's table schema (F-OBJ-024, namespace.md, V) */
+#define WG_SCHEMA_DIR		0x130
+
+static int say(char *msg, size_t len, const char *what)
+{
+	if (msg && len)
+		snprintf(msg, len, "not supported yet: %s", what);
+	return -EROFS;
+}
+
+/* The walk over the records of every directory */
+struct wg_rec {
+	struct refs_volume *vol;
+	const struct refs_wns_policy *pol;
+	u64 cur;		/* the directory walked */
+	bool upgraded34;	/* 3.7 or 3.14 with boot sector flag 0x20 clear */
+	bool old;
+	bool noname;
+	int ret;
+};
+
+/*
+ * A directory record's name row: 0x38 on 3.4, 0x39 on 3.7 and 3.14
+ * (F-REC-036). Simple keys start with the type, composite ones with
+ * 1 or 2, 0x8000 and the type (F-REC-028, F-REC-029); on a 3.4 volume
+ * upgraded to 3.7 or 3.14 the 3.4 row 0x38 under 0x80000001 (F-WR-125
+ * Q-107 (1)). @ctx gets the type found.
+ */
+#define WG_KEY_PREFIX		8
+
+static int name_row(void *ctx, const struct refs_row *row)
+{
+	u16 *found = ctx;
+	const u8 *lk = row->key + WG_KEY_PREFIX;
+	u16 t;
+
+	if (row->key_len < WG_KEY_PREFIX + 6)
+		return 0;
+	t = (refs_le16(lk) == 1 || refs_le16(lk) == 2) &&
+	    refs_le16(lk + 2) == 0x8000 ? refs_le16(lk + 4) : refs_le16(lk);
+	if (t != 0x38 && t != 0x39)
+		return 0;
+	*found = t;
+	return REFS_ITER_STOP;
+}
+
+/*
+ * On a 3.4 volume upgraded to 3.7 or 3.14 every folder's name row is 3.4's
+ * 0x38 row (F-WR-125 Q-107 (1)); the writer takes parent and name from it
+ * (dir_parent()) and writes that form on a rename, a move or a new folder.
+ * A directory record with no name row at all is refused (c->noname).
+ */
+static int dir_has_name(struct wg_rec *c, const struct refs_row *row)
+{
+	struct refs_tree t = { .pc = &c->vol->pc, .cmap = &c->vol->cmap,
+			       .table_id = c->cur, .emb = row->val,
+			       .emb_len = row->val_len };
+	u16 found = 0;
+	int ret;
+
+	ret = refs_tree_iter(&t, name_row, &found, NULL);
+	if (ret < 0)
+		return ret;
+	if (!found)
+		c->noname = true;
+	return 0;
+}
+
+/*
+ * Server 2025 leaves three records of object 0x520 at their old schema
+ * when it upgrades 3.4 to 3.14 (flags word 0x06) and never converts them;
+ * a writer copies them unchanged (F-WR-125 Q-107 (3)). Their name rows
+ * (0x30, sub-key 1, then the name in UTF-16, F-NS-003) are exempt from
+ * the walk; nothing else is.
+ */
+#define WG_OBJ_SYS520		0x520
+#define WG_NAME_OFF		4
+
+static bool sys520_kept(const struct wg_rec *c, const struct refs_row *row,
+			u16 type)
+{
+	static const char * const names[] = {
+		"Reparse Index", "Security Descriptor Stream",
+		"Volume Direct IO File",
+	};
+	size_t i, j, n;
+
+	if (c->cur != WG_OBJ_SYS520 || type != WG_KEY_NAME ||
+	    c->vol->vbr.minor != 14 || c->vol->vbr.flags != 0x6)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		n = strlen(names[i]);
+		if (row->key_len != WG_NAME_OFF + 2 * n)
+			continue;
+		for (j = 0; j < n; j++)
+			if (refs_le16(row->key + WG_NAME_OFF + 2 * j) !=
+			    (u8)names[i][j])
+				break;
+		if (j == n)
+			return true;
+	}
+	return false;
+}
+
+static int rec_row(void *ctx, const struct refs_row *row)
+{
+	struct wg_rec *c = ctx;
+	struct refs_iroot ir;
+	u16 type, want;
+
+	if (row->key_len < 2)
+		return 0;
+	type = refs_le16(row->key);
+	if (type == WG_KEY_OWN)
+		want = c->pol->dir_schema;
+	else if (type == WG_KEY_REC40 ||
+		 (type == WG_KEY_NAME && row->key_len >= 4 &&
+		  refs_le16(row->key + 2) == WG_SUB_RECORD))
+		want = c->pol->file_schema;
+	else
+		return 0;
+	if (refs_iroot_parse(row->val, row->val_len, &ir)) {
+		c->ret = -REFS_EFSCORRUPTED;
+		return c->ret;
+	}
+	if (ir.schema != want && !sys520_kept(c, row, type)) {
+		c->old = true;
+		return REFS_ITER_STOP;
+	}
+	if (type == WG_KEY_OWN && c->upgraded34) {
+		c->ret = dir_has_name(c, row);
+		if (c->ret)
+			return c->ret;
+		if (c->noname)
+			return REFS_ITER_STOP;
+	}
+	return 0;
+}
+
+static int rec_dir(void *ctx, const struct refs_object *o)
+{
+	struct wg_rec *c = ctx;
+	struct refs_tree t = {};
+	u32 schema;
+	int ret;
+
+	ret = refs_obj_schema(c->vol, o, &schema);
+	if (ret)
+		return ret;
+	if (schema != WG_SCHEMA_DIR)
+		return 0;
+	t.pc = &c->vol->pc;
+	t.cmap = &c->vol->cmap;
+	t.root = &o->root;
+	t.table_id = o->id;
+	c->cur = o->id;
+	ret = refs_tree_iter(&t, rec_row, c, NULL);
+	if (c->ret)
+		return c->ret;
+	if (ret < 0)
+		return ret;
+	return c->old || c->noname ? REFS_ITER_STOP : 0;
+}
+
+/**
+ * refs_wgate_volume() - refuse a volume upgraded from an older version
+ * @vol: the open volume
+ * @msg: gets "not supported yet: upgraded volume" on a refusal
+ * @len: room in @msg
+ *
+ * Walks every directory table (034 FR-002, spec Open 2): a record whose
+ * schema is not the version's own (F-REC-003, F-REC-004), as an upgrade
+ * leaves on records nobody opened since (F-REC-083), refuses writing; so
+ * does, on a 3.4 volume upgraded to 3.7 or 3.14, a directory record
+ * without a name row (dir_has_name()). Exempt: the three 0x520 records
+ * Server 2025 leaves at the old schema (sys520_kept()).
+ *
+ * Return: 0, -EROFS with @msg set, -EOPNOTSUPP for a version other than
+ * 3.4, 3.7, 3.14, or the reader's error.
+ */
+int refs_wgate_volume(struct refs_volume *vol, char *msg, size_t len)
+{
+	struct wg_rec c = { .vol = vol };
+	int ret;
+
+	if (!vol || vol->vbr.v1x || vol->vbr.major != 3)
+		return -EOPNOTSUPP;
+	ret = refs_wns_policy_get(vol->vbr.minor, &c.pol);
+	if (ret)
+		return ret;
+	c.upgraded34 = vol->vbr.minor > 4 &&
+		       !(vol->vbr.flags & REFS_VBR_FLAG_LINKS);
+	ret = refs_obj_iter(vol, rec_dir, &c);
+	if (c.ret)
+		return c.ret;
+	if (ret < 0)
+		return ret;
+	if (c.noname)
+		return say(msg, len,
+			   "upgraded volume (directory record without name row)");
+	if (c.old)
+		return say(msg, len, "upgraded volume");
+	return 0;
+}
+
+/*
+ * Upgrade paths (F-WR-125 "Added 2026-12-08 (Q-108 (2), upgrade paths)",
+ * F-CKPT-054, F-CKPT-028, F-WR-067; owner decision for 2.0.0-beta2): the
+ * writer takes a volume only in one of the forms below, keyed by version,
+ * boot sector flags (+0x2C), checkpoint flags (+0x78) and, for the Server
+ * 2025 upgrade, the payload offset of the log control records
+ * (F-LOG-004). Every other combination of values the allow-list knows one
+ * by one is refused here with the path it names; values the allow-list
+ * does not know are refused there (refs_wallow_volume()).
+ */
+#define WG_VBR_FROM31		0x0A	/* a 3.1 or 3.2 source (F-WR-067) */
+#define WG_CK_2000		0x2000	/* F-CKPT-028 */
+#define WG_LOG_ANY		0	/* the log is not looked at */
+
+static const struct {
+	u8 minor;
+	u32 vbr;
+	u32 ck;
+	u32 log;
+} wg_paths[] = {
+	{ 4, 0x06, 0x2, WG_LOG_ANY },		/* F-WR-010, F-WR-022 */
+	{ 7, 0x26, 0x2, WG_LOG_ANY },		/* F-WR-010, F-WR-022 */
+	{ 14, 0x66, 0x2682, WG_LOG_ANY },	/* F-WR-010, F-WR-022 */
+	{ 14, 0x66, 0x26C2, WG_LOG_ANY },	/* Dev Drive, F-WR-072 */
+	/* 3.4 (or 3.3) upgraded to 3.7 by Server 2022 (F-WR-125) */
+	{ 7, 0x06, 0x2, WG_LOG_ANY },
+	/* 3.4 (or 3.3) upgraded to 3.14 by Server 2025 (F-WR-125) */
+	{ 14, 0x06, 0x2602, 0x40 },
+};
+
+/**
+ * refs_wgate_path() - is a volume's form one of the paths the writer takes
+ * @minor: minor version
+ * @vbr: boot sector flags
+ * @ck: checkpoint flags
+ * @log: payload offset of the log control records (0x38 or 0x40), or 0
+ *	when they could not be read
+ * @msg: gets the refusal, naming the path
+ * @len: room in @msg
+ *
+ * Return: 0 when on the list or left to the allow-list (a value it does
+ * not know); -EROFS with @msg set for a known path the writer does not
+ * take and for any other combination of known values.
+ */
+int refs_wgate_path(u8 minor, u32 vbr, u32 ck, u32 log, char *msg,
+		    size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(wg_paths); i++)
+		if (wg_paths[i].minor == minor && wg_paths[i].vbr == vbr &&
+		    wg_paths[i].ck == ck &&
+		    (wg_paths[i].log == WG_LOG_ANY || wg_paths[i].log == log))
+			return 0;
+	if (msg && len)
+		msg[0] = 0;
+	if (vbr == WG_VBR_FROM31) {
+		if (msg && len)
+			snprintf(msg, len,
+				 "not supported yet: writing a 3.1 or 3.2 volume upgraded to 3.%u (boot sector flags 0x%x)",
+				 minor, vbr);
+		return -EROFS;
+	}
+	if (minor == 14 && !(vbr & REFS_VBR_FLAG_LINKS) &&
+	    (!(ck & WG_CK_2000) || log == 0x38)) {
+		if (msg && len)
+			snprintf(msg, len,
+				 "not supported yet: writing a Windows 11 upgrade to 3.14 (checkpoint flags 0x%x)",
+				 ck);
+		return -EROFS;
+	}
+	if (minor == 14 && vbr == 0x26 && ck == 0x2602)
+		return say(msg, len,
+			   "writing a 3.7 volume upgraded to 3.14 by Server 2025");
+	if (minor == 14 && vbr == 0x06 && ck == 0x2602)
+		return say(msg, len,
+			   "writing a Server 2025 upgrade whose log is not in the 3.14 form");
+	if (!refs_wallow_vbr_flags(minor, vbr) ||
+	    !refs_wallow_ckpt_flags(minor, ck))
+		return 0;
+	if (msg && len)
+		snprintf(msg, len,
+			 "not supported yet: writing 3.%u with boot sector flags 0x%x, checkpoint flags 0x%x",
+			 minor, vbr, ck);
+	return -EROFS;
+}
+
+/*
+ * The payload offset of both log control records (F-LOG-001: the
+ * logfile information table, objects 0x09 and 0x0A, row 1, +0x18 and
+ * +0x20 the control blocks; F-LOG-003, F-LOG-004: the record header at
+ * +0x78 of the block, its payload offset at +0x28). 0 when they cannot be
+ * read or differ.
+ */
+#define WG_LOG_OBJ		0x09
+#define WG_LOG_ROW_LEN		0x30
+#define WG_LOG_CTL0		0x18
+#define WG_LOG_REC		0x78
+#define WG_LOG_POFF		0x28
+
+static int log_row(void *ctx, const struct refs_row *row)
+{
+	u64 *ctl = ctx;
+
+	if (row->key_len != 4 || refs_le32(row->key) != 1 ||
+	    row->val_len < WG_LOG_ROW_LEN)
+		return 0;
+	ctl[0] = refs_le64(row->val + WG_LOG_CTL0);
+	ctl[1] = refs_le64(row->val + WG_LOG_CTL0 + 8);
+	return REFS_ITER_STOP;
+}
+
+static u32 log_poff(struct refs_volume *vol)
+{
+	u8 b[WG_LOG_REC + WG_LOG_POFF + 4];
+	u64 ctl[2] = {};
+	struct refs_object o;
+	u32 poff = 0, p;
+	int i;
+
+	if (refs_obj_lookup(vol, WG_LOG_OBJ, &o) == 0) {
+		struct refs_tree t = { .pc = &vol->pc, .cmap = &vol->cmap,
+				       .root = &o.root,
+				       .table_id = WG_LOG_OBJ };
+
+		if (refs_tree_iter(&t, log_row, ctl, NULL) < 0)
+			return 0;
+	}
+	for (i = 0; i < 2; i++) {
+		if (!ctl[i] || ctl[i] >= vol->vbr.clusters ||
+		    refs_dev_read(vol->dev, ctl[i] * vol->vbr.cluster_size, b,
+				  sizeof(b)) ||
+		    memcmp(b, "MLog", 4))
+			return 0;
+		p = refs_le32(b + WG_LOG_REC + WG_LOG_POFF);
+		if (i && p != poff)
+			return 0;
+		poff = p;
+	}
+	return poff;
+}
+
+/**
+ * refs_wgate_mount() - may this mount write
+ * @vol: the volume, opened by the reader
+ * @flags: REFS_WGATE_OPTIN when -o rw,experimental_write was given;
+ *	REFS_WGATE_SPACES for a Storage Spaces space; REFS_WGATE_RODEV for a
+ *	device that cannot be written
+ * @msg: gets the reason of a refusal, for the caller to print
+ * @len: room in @msg (REFS_WGATE_MSG_LEN)
+ *
+ * In this order (034 FR-033, FR-034): the opt-in (without it -EROFS and a
+ * message naming the option); a version other than 3.4, 3.7, 3.14; a
+ * volume not shut down cleanly (newest checkpoint without the clean
+ * payload, F-WR-006, F-CKPT-048); a Storage Spaces space or a read-only
+ * device; 030's refusals (a metadata checksum other than CRC-64,
+ * F-VBR-012; 3.4 and 3.7 at 64 KiB clusters; a log position a writer
+ * cannot keep, F-WR-003); an upgrade path the writer does not take
+ * (refs_wgate_path()); an upgraded volume (FR-002); then the
+ * allow-list (FR-035). Nothing is written; a refused volume can still be
+ * mounted read-only.
+ *
+ * Return: 0 when writing may start; -EROFS with @msg set; or the reader's
+ * error.
+ */
+int refs_wgate_mount(struct refs_volume *vol, unsigned int flags, char *msg,
+		     size_t len)
+{
+	const struct refs_vbr *v;
+	int ret;
+
+	if (msg && len)
+		msg[0] = 0;
+	if (!(flags & REFS_WGATE_OPTIN)) {
+		if (msg && len)
+			snprintf(msg, len, "read-write needs -o rw,%s",
+				 REFS_WGATE_OPTION);
+		return -EROFS;
+	}
+	if (!vol)
+		return -EINVAL;
+	v = &vol->vbr;
+	if (v->v1x || v->major != 3 || !refs_wckpt_ver_get(v->minor)) {
+		if (msg && len)
+			snprintf(msg, len, "not supported yet: writing ReFS %u.%u",
+				 v->major, v->minor);
+		return -EROFS;
+	}
+	if (vol->ck.unclean)
+		return say(msg, len, "volume not shut down cleanly");
+	if (flags & (REFS_WGATE_SPACES | REFS_WGATE_RODEV))
+		return say(msg, len,
+			   "Storage Spaces space or read-only device");
+	if (refs_wr_vbr_csum_check(v))
+		return say(msg, len, "metadata checksum other than CRC-64");
+	/* 64 KiB clusters on 3.4 and 3.7 are written as at 4 KiB (F-WR-115) */
+	if (refs_wckpt_log_ok(vol->ck.log_lsn, 0))
+		return say(msg, len, "log position");
+	ret = refs_wgate_path(v->minor, v->flags, vol->ck.flags,
+			      v->minor == 14 && !(v->flags & REFS_VBR_FLAG_LINKS) ?
+			      log_poff(vol) : WG_LOG_ANY, msg, len);
+	if (ret)
+		return ret;
+	ret = refs_wgate_volume(vol, msg, len);
+	if (ret)
+		return ret;
+	return refs_wallow_volume(vol, msg, len);
+}
+
+/**
+ * refs_wgate_poison() - stop all writes of the mount after an error
+ * @g: the mount's gate state
+ * @tx: its transaction handle, or NULL when none was begun
+ * @err: the checksum, consistency or I/O error found while writing
+ *
+ * 034 FR-036: the running transaction is aborted and the handle poisoned
+ * (030 refs_wtx_poison()), every later change fails with -EIO
+ * (refs_wgate_check()), reading continues from the last committed
+ * checkpoint. The first error is kept.
+ *
+ * Return: the error that poisoned the mount.
+ */
+int refs_wgate_poison(struct refs_wgate *g, struct refs_wtx *tx, int err)
+{
+	if (!err)
+		err = -EIO;
+	if (!g->poisoned) {
+		g->poisoned = true;
+		g->err = err;
+	}
+	if (tx && refs_wtx_state(tx) != REFS_WTX_NONE)
+		refs_wtx_poison(tx, err);
+	return g->err;
+}
+
+/**
+ * refs_wgate_check() - may the mount still change anything
+ * @g: the mount's gate state
+ *
+ * Return: 0, or -EIO once the mount is poisoned.
+ */
+int refs_wgate_check(const struct refs_wgate *g)
+{
+	return g->poisoned ? -EIO : 0;
+}
+
+/*
+ * The per-entry gate (T015, FR-030): one table of the features 2.1 does
+ * not write. Facts, all V: the attributes reparse point 0x400, extended
+ * attributes 0x40000 and encrypted 0x4000 (F-WR-074, F-NS-017, F-WR-084);
+ * the reparse tag in the standard information +0x54 (F-REC-021); the EA
+ * size at +0x50 on 3.14 (F-REC-020); the rows 0xC0 (reparse point,
+ * F-REC-077), 0xD0 and 0xE0 (EAs, F-FEAT-054), 0x100 (EFS, F-WR-084);
+ * stream snapshots as stream table rows of other elements than 0x1000
+ * and a set header other than (0x1001, 1) (F-FEAT-011 to F-FEAT-013) or
+ * snapshot values (flags 0x1C000000, 0x9C000000, F-FEAT-016); the record's
+ * schema (FR-002, F-REC-003, F-REC-004).
+ */
+#define WG_ATTR_REPARSE		0x400
+#define WG_ATTR_EFS		0x4000
+#define WG_ATTR_EA		0x40000
+#define WG_SI0			0x28
+#define WG_SI_ATTR		0x20
+#define WG_SI_EA		0x50
+#define WG_SI_REPARSE		0x54
+#define WG_SNAP_FLAGS		0x1C000000	/* with 0x80000000 on sparse */
+#define WG_PREFIX		8
+
+struct wg_entry {
+	unsigned int found;
+	int err;
+};
+
+/* The attribute type of a record row (simple, compact or non-compact key) */
+static u16 wg_row_type(const struct refs_row *row)
+{
+	const u8 *lk = row->key + WG_PREFIX;
+
+	if (row->key_len < WG_PREFIX + 6)
+		return 0;
+	if ((refs_le16(lk) == 1 || refs_le16(lk) == 2) &&
+	    refs_le16(lk + 2) == 0x8000)
+		return refs_le16(lk + 4);
+	if (refs_le16(lk) == 3 && !refs_le16(lk + 2) &&
+	    row->key_len >= WG_PREFIX + 0x22)
+		return refs_le16(lk + 0x20);	/* F-STRM-014 */
+	return refs_le16(lk);
+}
+
+/* A stream set element key (24 bytes) at the end of @row's key, or NULL */
+static const u8 *wg_elem(const struct refs_row *row)
+{
+	return row->key_len >= WG_PREFIX + 32 ?
+	       row->key + row->key_len - 24 : NULL;
+}
+
+static int wg_row_cb(void *ctx, const struct refs_row *row)
+{
+	struct wg_entry *g = ctx;
+	u16 t = wg_row_type(row);
+	const u8 *el;
+
+	switch (t) {
+	case 0xC0:
+		g->found |= REFS_WGATE_F_REPARSE;
+		break;
+	case 0xD0:
+	case 0xE0:
+		g->found |= REFS_WGATE_F_EA;
+		break;
+	case 0x100:
+		g->found |= REFS_WGATE_F_EFS;
+		break;
+	case 0xB0:
+		if (row->val_len >= 4 &&
+		    (refs_le32(row->val) & ~0x80000000U) == WG_SNAP_FLAGS)
+			g->found |= REFS_WGATE_F_SNAPSHOT;
+		break;
+	case 0x80:
+	case 0x200:
+		el = wg_elem(row);
+		if (!el || (refs_le16(row->key + WG_PREFIX) == 1 &&
+			    t == 0x80))
+			break;	/* resident 3.14 data or 3.4's one row */
+		if (refs_le64(el) == 8 && row->val_len >= 0x0C &&
+		    (refs_le64(row->val) != 0x1001 ||
+		     refs_le32(row->val + 8) != 1))
+			g->found |= REFS_WGATE_F_SNAPSHOT;
+		else if (refs_le64(el) != 8 && refs_le64(el) != 0x1000)
+			g->found |= REFS_WGATE_F_SNAPSHOT;
+		break;
+	default:
+		break;
+	}
+	return 0;
+}
+
+/**
+ * refs_wgate_feature() - the name of a feature bit of refs_wgate_entry()
+ * @bit: one REFS_WGATE_F_* bit
+ *
+ * Return: a short name for the log line (constitution II).
+ */
+const char *refs_wgate_feature(unsigned int bit)
+{
+	switch (bit) {
+	case REFS_WGATE_F_REPARSE:
+		return "reparse point";
+	case REFS_WGATE_F_EA:
+		return "extended attributes";
+	case REFS_WGATE_F_EFS:
+		return "EFS encryption";
+	case REFS_WGATE_F_SNAPSHOT:
+		return "stream snapshots";
+	case REFS_WGATE_F_SCHEMA:
+		return "a record of another version";
+	default:
+		return "an unknown feature";
+	}
+}
+
+/**
+ * refs_wgate_entry() - may an entry be changed (T015, FR-030)
+ * @pc: page context of the volume (a record's child pages)
+ * @cmap: its container map
+ * @holder: the directory whose table holds the record (F-REC-008)
+ * @rec: the record (a file's or a directory's own)
+ * @len: its length
+ * @dir: a directory's own record
+ * @allow: REFS_WGATE_F_* bits the operation may meet (a rename of a
+ *	reparse point, FR-030's owner exceptions)
+ * @feature: set to the first refused bit's name (refs_wgate_feature())
+ *
+ * Return: 0 when the entry may be changed; -EOPNOTSUPP with @feature for
+ * a feature the operation does not allow; a reader error.
+ */
+int refs_wgate_entry(const struct refs_pctx *pc, const struct refs_cmap *cmap,
+		     u64 holder, const u8 *rec, u32 len, bool dir,
+		     unsigned int allow, const char **feature)
+{
+	const struct refs_wns_policy *pol;
+	struct refs_tree t = {};
+	struct wg_entry g = {};
+	u32 attr, bit;
+	int ret;
+
+	*feature = NULL;
+	ret = refs_wns_policy_get(pc->v->minor, &pol);
+	if (ret)
+		return ret;
+	if (len < 0xA8 || refs_le32(rec) != 0xA8)
+		return -REFS_EFSCORRUPTED;
+	if (refs_le32(rec + 0x0C) != (dir ? pol->dir_schema : pol->file_schema))
+		g.found |= REFS_WGATE_F_SCHEMA;
+	attr = refs_le32(rec + WG_SI0 + WG_SI_ATTR);
+	if ((attr & WG_ATTR_REPARSE) || refs_le32(rec + WG_SI0 + WG_SI_REPARSE))
+		g.found |= REFS_WGATE_F_REPARSE;
+	if ((attr & WG_ATTR_EA) ||
+	    (pc->v->minor == 14 && refs_le32(rec + WG_SI0 + WG_SI_EA)))
+		g.found |= REFS_WGATE_F_EA;
+	if (attr & WG_ATTR_EFS)
+		g.found |= REFS_WGATE_F_EFS;
+	t.pc = pc;
+	t.cmap = cmap;
+	t.table_id = holder;
+	t.emb = rec;
+	t.emb_len = len;
+	ret = refs_tree_iter(&t, wg_row_cb, &g, NULL);
+	if (ret < 0)
+		return ret;
+	g.found &= ~allow;
+	for (bit = 1; bit <= REFS_WGATE_F_SCHEMA; bit <<= 1)
+		if (g.found & bit) {
+			*feature = refs_wgate_feature(bit);
+			return -EOPNOTSUPP;
+		}
+	return 0;
+}

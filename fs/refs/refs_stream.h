@@ -98,6 +98,9 @@ int refs_stream_map(struct refs_stream *s, u64 off, u64 *start, u64 *len,
 int refs_stream_map_lcn(struct refs_stream *s, u64 off, u64 *len,
 			bool *mapped, u64 *lcn, bool *csum);
 int refs_stream_extents(struct refs_stream *s, refs_extent_fn fn, void *ctx);
+int refs_stream_rows(struct refs_stream *s, refs_row_fn fn, void *ctx);
+int refs_stream_rows_info(struct refs_stream *s, refs_row_fn fn, void *ctx,
+			  struct refs_tree_info *info);
 int refs_stream_list_rec(struct refs_volume *vol, const struct refs_recval *rv,
 			 refs_stream_fn fn, void *ctx);
 int refs_stream_list(struct refs_ns *ns, const struct refs_entry *e,

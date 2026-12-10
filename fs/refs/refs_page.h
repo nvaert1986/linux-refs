@@ -90,6 +90,14 @@ struct refs_page {
 #define REFS_PAGE_ROOT		0x1	/* the page is the root of its tree */
 #define REFS_PAGE_COMPACT	0x2	/* compact rows allowed in a leaf */
 #define REFS_PAGE_V1X		0x4	/* a ReFS 1.x page (spec 016) */
+/*
+ * a page below a record on a volume with boot sector flag 0x20 clear: any
+ * directory's table ID is accepted (F-REC-008 exception, F-WR-125)
+ */
+#define REFS_PAGE_ANY_DIR	0x8
+/* directory object IDs: the root and the others (F-OBJ-022, F-OBJ-023) */
+#define REFS_PAGE_ROOT_DIR_ID	0x600
+#define REFS_PAGE_FIRST_DIR_ID	0x701
 
 /**
  * struct refs_row - one live row of a page; the pointers point into the

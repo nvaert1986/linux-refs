@@ -161,6 +161,12 @@ class CompareTest(unittest.TestCase):
         rc, rep = self.run_case(r)
         self.assertEqual(self.status(rep, "refsutil"), "pass")
 
+    def test_leak_incomplete_in_the_summary(self):
+        r = refsutil_result(112, LEAK_CLEAN +
+                            "Leak detection and fixing did not complete successfully.\n")
+        rep = self.assert_fail(r, "refsutil")
+        self.assertIn("refsutil", rep["failed"])
+
     def test_leak_unparsable_is_fail(self):
         r = good_result()
         r["stages"]["refsutil"]["data"]["leak"]["stdout"] = "Finished.\n"
@@ -234,6 +240,15 @@ class LeakParse(unittest.TestCase):
             self.assertEqual(st, "fail", code)
             self.assertIn("crashed", ev)
 
+    def test_incomplete_leak_run_fails(self):
+        out = LEAK_CLEAN + "Leak detection and fixing did not complete successfully.\n"
+        for code in (112, 433, 21):
+            for o, e in ((out, ""), ("Pass 1: Checking cluster leaks...\n",
+                                     "Leak detection and fixing did not complete successfully.\n")):
+                st, ev = self.status(refsutil_result(code, o, e))
+                self.assertEqual(st, "fail", code)
+                self.assertIn("did not complete", ev)
+
     def test_no_parsable_totals_fails(self):
         for code in (0, 21, 793):
             st, _ = self.status(refsutil_result(code, "Pass 1: Checking cluster leaks...\nFinished.\n"))
@@ -257,8 +272,9 @@ if __name__ == "__main__":
 
 
 class DirTimeSlack(unittest.TestCase):
-    """manifest-check --dir-time-slack (F-WR-113): directories only, later
-    on disk only, never the creation time, and off by default."""
+    """manifest-check --dir-time-slack (F-WR-113): directories only, the same
+    bound later and earlier on disk, never the creation time, and off by
+    default."""
 
     def run_check(self, entries, listing, *opts):
         import json
@@ -300,9 +316,20 @@ class DirTimeSlack(unittest.TestCase):
         self.assertEqual(self.run_check(*self.pair("dir", 4_000_000),
                                         "--dir-time-slack", "5"), 0)
 
-    def test_beyond_slack_earlier_file_creation(self):
-        for args in (("dir", 60_000_000), ("dir", -4_000_000),
-                     ("file", 4_000_000), ("dir", 4_000_000, "creation")):
+    def test_directory_earlier_within_slack(self):
+        # a folder rename seen 8 ms earlier on disk than Windows' scan
+        for field in ("last_write", "change", "last_access"):
+            with self.subTest(field=field):
+                self.assertEqual(self.run_check(*self.pair("dir", -80_000, field),
+                                                "--dir-time-slack", "5"), 0)
+        self.assertEqual(self.run_check(*self.pair("dir", -50_000_000),
+                                        "--dir-time-slack", "5"), 0)
+        self.assertEqual(self.run_check(*self.pair("dir", -80_000)), 1)
+
+    def test_beyond_slack_file_creation(self):
+        for args in (("dir", 60_000_000), ("dir", -60_000_000),
+                     ("dir", -50_000_001), ("file", 4_000_000),
+                     ("file", -80_000), ("dir", -80_000, "creation")):
             with self.subTest(args=args):
                 self.assertEqual(self.run_check(*self.pair(*args),
                                                 "--dir-time-slack", "5"), 1)

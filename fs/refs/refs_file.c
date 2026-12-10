@@ -12,8 +12,13 @@
 #include <linux/mm.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
+#include <linux/writeback.h>
 
 #include "refs_fs.h"
+#ifdef REFS_FS_WRITE
+#include "refs_kwr.h"
+#include "refs_wrec.h"
+#endif
 #include "refs_name.h"
 #include "refs_reparse.h"
 
@@ -56,7 +61,21 @@ static int refs_stream_get(struct inode *inode, struct refs_stream **s)
 	struct refs_inode_info *ri = REFS_I(inode);
 	int ret;
 
+#ifdef REFS_FS_WRITE
+	/* the open changes first when they changed this inode; a stream of
+	 * a volume a commit closed since is opened again (spec 038)
+	 */
+	refs_kns_settle(inode);
+	if (ri->stream && ri->sgen != REFS_SB(inode->i_sb)->vgen) {
+		refs_stream_close(ri->stream);
+		ri->stream = NULL;
+	}
+	/* the entry of its name as the volume has it now (links move records) */
+	if (!ri->stream && REFS_SB(inode->i_sb)->kwr)
+		refs_kns_refresh(inode);
+#endif
 	if (!ri->stream) {
+		ri->sgen = REFS_SB(inode->i_sb)->vgen;
 		/* a stream or snapshot file of the stream folder */
 		if (ri->kind == REFS_K_SFILE || ri->kind == REFS_K_SNAPFILE)
 			ret = refs_stream_open(REFS_SB(inode->i_sb)->ns, &ri->e,
@@ -194,9 +213,357 @@ static void refs_readahead(struct readahead_control *rac)
 	mutex_unlock(&sbi->lock);
 }
 
+#ifdef REFS_FS_WRITE
+/*
+ * Buffered writes (spec 038 T011, T012 in a first form): data goes into
+ * the page cache; write_begin checks the space (FR-013, without
+ * reservation counters yet) and reads a partly written folio from the
+ * stream; writeback hands each folio's bytes to the core's data write
+ * (refs_kns_write(), the call refs-fuse makes), which places them in the
+ * open transaction; the commit makes them durable.
+ */
+/*
+ * T017 (spec design note, F-WR-052): the clusters of an integrity file a
+ * write carries bytes over from (the first and last it touches unless
+ * wholly overwritten, and the one the file ends in when the write goes
+ * past the end) are read now; the read checks their digests, so a bad
+ * unit fails the write(2) with EIO instead of the writeback later. Whole
+ * clusters are read, so a bad unit next to the written range also
+ * refuses (stricter than the core's per-unit check, never weaker).
+ */
+static int refs_write_precheck(struct inode *inode, loff_t pos,
+			       unsigned int len)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_stream_info si;
+	struct refs_stream *s;
+	u64 end = (u64)pos + len, vcn[3];
+	u32 cs, done;
+	void *buf;
+	int i, ret;
+
+	mutex_lock(&sbi->lock);
+	ret = refs_stream_get(inode, &s);
+	if (ret)
+		goto out;
+	refs_stream_stat(s, &si);
+	if (!si.checksummed || !si.size)
+		goto out;
+	cs = sbi->vol->vbr.cluster_size;
+	vcn[0] = div_u64(pos, cs);
+	vcn[1] = div_u64(end - 1, cs);
+	vcn[2] = end > si.size ? div_u64(si.size - 1, cs) : vcn[0];
+	buf = kvmalloc(cs, GFP_NOFS);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; !ret && i < 3; i++) {
+		u64 start = vcn[i] * cs;
+		u32 n;
+
+		if ((i && vcn[i] == vcn[0]) || (i == 2 && vcn[2] == vcn[1]))
+			continue;
+		if (start >= si.size)
+			continue;
+		/* wholly overwritten and not where the file ends */
+		if (start >= (u64)pos && start + cs <= end && start + cs < si.size)
+			continue;
+		n = min_t(u64, cs, si.size - start);
+		ret = refs_stream_read(s, start, buf, n, &done);
+	}
+	kvfree(buf);
+	if (ret) {
+		refs_file_warn(inode, "check before a write", ret);
+		ret = refs_user_err(ret);
+	}
+out:
+	mutex_unlock(&sbi->lock);
+	return ret;
+}
+
+static int refs_write_begin(const struct kiocb *iocb,
+			    struct address_space *mapping, loff_t pos,
+			    unsigned int len, struct folio **foliop,
+			    void **fsdata)
+{
+	struct inode *inode = mapping->host;
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct folio *folio;
+	bool fresh;
+	int ret;
+
+	mutex_lock(&sbi->lock);
+	ret = refs_kns_space(inode->i_sb, len);
+	/* a file made in the open transaction has nothing stored to check */
+	fresh = REFS_I(inode)->wnew == sbi->vgen + 1;
+	mutex_unlock(&sbi->lock);
+	if (!ret && REFS_I(inode)->intg && !fresh)
+		ret = refs_write_precheck(inode, pos, len);
+	if (ret)
+		return ret;
+	folio = __filemap_get_folio(mapping, pos / PAGE_SIZE, FGP_WRITEBEGIN,
+				    mapping_gfp_mask(mapping));
+	if (IS_ERR(folio))
+		return PTR_ERR(folio);
+	if (!folio_test_uptodate(folio) && len != folio_size(folio)) {
+		if (folio_pos(folio) >= i_size_read(inode)) {
+			folio_zero_range(folio, 0, folio_size(folio));
+			folio_mark_uptodate(folio);
+		} else {
+			/* the rest of the folio as stored; it unlocks */
+			mutex_lock(&sbi->lock);
+			ret = refs_fill_folio(inode, folio);
+			mutex_unlock(&sbi->lock);
+			folio_lock(folio);
+			if (!ret && !folio_test_uptodate(folio))
+				ret = -EIO;
+			if (ret) {
+				folio_unlock(folio);
+				folio_put(folio);
+				return ret;
+			}
+		}
+	}
+	*foliop = folio;
+	return 0;
+}
+
+static int refs_write_end(const struct kiocb *iocb,
+			  struct address_space *mapping, loff_t pos,
+			  unsigned int len, unsigned int copied,
+			  struct folio *folio, void *fsdata)
+{
+	struct inode *inode = mapping->host;
+
+	if (!folio_test_uptodate(folio)) {
+		/* a whole folio was to be written: only a full copy counts */
+		if (copied < len) {
+			folio_unlock(folio);
+			folio_put(folio);
+			return 0;
+		}
+		folio_mark_uptodate(folio);
+	}
+	if (pos + copied > inode->i_size)
+		i_size_write(inode, pos + copied);
+	folio_mark_dirty(folio);
+	folio_unlock(folio);
+	folio_put(folio);
+	return copied;
+}
+
+/* One folio to the core: the bytes below i_size, page by page */
+static int refs_write_folio(struct inode *inode, struct folio *folio)
+{
+	loff_t pos = folio_pos(folio), size = i_size_read(inode);
+	size_t off;
+	int ret = 0;
+
+	for (off = 0; !ret && off < folio_size(folio) && pos + off < size;
+	     off += PAGE_SIZE) {
+		u32 n = min_t(loff_t, PAGE_SIZE, size - pos - off);
+		char *kaddr = kmap_local_folio(folio, off);
+
+		ret = refs_kns_write(inode, pos + off, kaddr, n);
+		kunmap_local(kaddr);
+	}
+	return ret;
+}
+
+/*
+ * Consecutive dirty folios go to the core in one call of up to
+ * REFS_WB_BATCH bytes (spec 038, write performance): a call per page cost
+ * a commit per page where the core asks for one first (-EAGAIN of a file
+ * whose data table changed in the open transaction, rec_clean()). Our own
+ * size.
+ */
+#define REFS_WB_BATCH	(1024 * 1024)
+
+struct refs_wb {
+	struct inode *inode;
+	u8 *buf;
+	struct folio **fol;
+	u32 n;
+	u32 len;
+	loff_t pos;
+};
+
+/* The batch to the core, then its folios end their writeback */
+static int refs_wb_flush(struct refs_wb *b)
+{
+	struct address_space *mapping = b->inode->i_mapping;
+	struct refs_kwr *k = REFS_SB(b->inode->i_sb)->kwr;
+	int ret = 0;
+	u32 i;
+
+	if (!b->n)
+		return 0;
+	if (b->len)
+		ret = refs_kns_write(b->inode, b->pos, b->buf, b->len);
+	if (ret)
+		mapping_set_error(mapping, ret);
+	for (i = 0; i < b->n; i++) {
+		/* the core holds its clusters now (or the data failed) */
+		if (k)
+			refs_kresv_put(&k->dirty, folio_size(b->fol[i]));
+		folio_end_writeback(b->fol[i]);
+	}
+	b->n = 0;
+	b->len = 0;
+	return ret;
+}
+
+static int refs_writepages(struct address_space *mapping,
+			   struct writeback_control *wbc)
+{
+	struct inode *inode = mapping->host;
+	struct refs_kwr *k = REFS_SB(inode->i_sb)->kwr;
+	struct refs_wb b = { .inode = inode };
+	struct folio *folio = NULL;
+	int err = 0, ret;
+
+	b.buf = kvmalloc(REFS_WB_BATCH, GFP_NOFS);
+	b.fol = kmalloc_array(REFS_WB_BATCH / PAGE_SIZE, sizeof(*b.fol),
+			      GFP_NOFS);
+	while ((folio = writeback_iter(mapping, wbc, folio, &err))) {
+		loff_t pos = folio_pos(folio), size = i_size_read(inode);
+		size_t fs = folio_size(folio);
+		u32 n = pos < size ? min_t(loff_t, fs, size - pos) : 0;
+
+		folio_start_writeback(folio);
+		folio_unlock(folio);
+		if (!b.buf || !b.fol || fs > REFS_WB_BATCH) {
+			/* no batch memory: folio by folio, as before */
+			err = refs_write_folio(inode, folio);
+			if (err)
+				mapping_set_error(mapping, err);
+			if (k)
+				refs_kresv_put(&k->dirty, fs);
+			folio_end_writeback(folio);
+			continue;
+		}
+		if (b.n && (pos != b.pos + b.len || b.len % fs ||
+			    b.len + fs > REFS_WB_BATCH ||
+			    b.n == REFS_WB_BATCH / PAGE_SIZE)) {
+			ret = refs_wb_flush(&b);
+			err = err ? err : ret;
+		}
+		if (!b.n)
+			b.pos = pos;
+		if (n)
+			memcpy_from_folio(b.buf + b.len, folio, 0, n);
+		b.len += n;
+		b.fol[b.n++] = folio;
+		/* the end of the file: nothing can follow */
+		if (n < fs) {
+			ret = refs_wb_flush(&b);
+			err = err ? err : ret;
+		}
+	}
+	ret = refs_wb_flush(&b);
+	err = err ? err : ret;
+	kfree(b.fol);
+	kvfree(b.buf);
+	return err;
+}
+
+/*
+ * A folio turning dirty reserves its size (T018, refs_kwr.h) and arms the
+ * commit work
+ */
+static bool refs_dirty_folio(struct address_space *mapping,
+			     struct folio *folio)
+{
+	struct refs_kwr *k = REFS_SB(mapping->host->i_sb)->kwr;
+
+	if (!filemap_dirty_folio(mapping, folio))
+		return false;
+	if (k) {
+		atomic64_add(folio_size(folio), &k->dirty);
+		/*
+		 * the commit work writes it back and commits within commit=
+		 * seconds (FR-009); a no-op while queued, safe in any context
+		 */
+		queue_delayed_work(system_unbound_wq, &k->commit_work,
+				   READ_ONCE(k->w.commit_s) * HZ);
+	}
+	return true;
+}
+
+/*
+ * A dirty folio truncated away gives its reservation back; the mapping
+ * has AS_RELEASE_ALWAYS (refs_iget()), so truncation calls this before
+ * it cancels the dirty bit
+ */
+static void refs_invalidate_folio(struct folio *folio, size_t off, size_t len)
+{
+	struct refs_kwr *k = REFS_SB(folio->mapping->host->i_sb)->kwr;
+
+	if (k && !off && len == folio_size(folio) && folio_test_dirty(folio))
+		refs_kresv_put(&k->dirty, folio_size(folio));
+}
+
+/* No private data: a clean folio can always go */
+static bool refs_release_folio(struct folio *folio, gfp_t gfp)
+{
+	return true;
+}
+
+/*
+ * O_DIRECT writes are refused in 2.1 (FR-012); reads keep working. With the
+ * change journal the write's reasons join the handle before the bytes go
+ * to the page cache (refs_kns_wnote()): generic_file_write_iter() with
+ * that step between the checks and the write
+ */
+static ssize_t refs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct file *file = iocb->ki_filp;
+	struct inode *inode = file_inode(file);
+	ssize_t ret;
+	int err;
+
+	if (iocb->ki_flags & IOCB_DIRECT)
+		return -EINVAL;
+	/* a descriptor opened before the read-only attribute was set */
+	if (refs_kns_ro(inode))
+		return -EPERM;
+	if (!file->private_data)
+		return generic_file_write_iter(iocb, from);
+	inode_lock(inode);
+	ret = generic_write_checks(iocb, from);
+	if (ret > 0) {
+		err = refs_kns_wnote(file, iocb->ki_pos, ret);
+		ret = err ? err : __generic_file_write_iter(iocb, from);
+	}
+	inode_unlock(inode);
+	if (ret > 0)
+		ret = generic_write_sync(iocb, ret);
+	return ret;
+}
+
+/* fsync, fdatasync (FR-011): write back, then commit */
+static int refs_file_fsync(struct file *file, loff_t start, loff_t end,
+			   int datasync)
+{
+	int ret = file_write_and_wait_range(file, start, end);
+
+	return ret ? ret : refs_kwr_sync(file_inode(file)->i_sb);
+}
+#endif
+
 const struct address_space_operations refs_aops = {
 	.read_folio = refs_read_folio,
 	.readahead = refs_readahead,
+#ifdef REFS_FS_WRITE
+	.write_begin = refs_write_begin,
+	.write_end = refs_write_end,
+	.writepages = refs_writepages,
+	.dirty_folio = refs_dirty_folio,
+	.invalidate_folio = refs_invalidate_folio,
+	.release_folio = refs_release_folio,
+	.migrate_folio = filemap_migrate_folio,
+#endif
 };
 
 /* Open: the stream must open (a refused form fails here, for this file) */
@@ -210,12 +577,55 @@ static int refs_file_open(struct inode *inode, struct file *file)
 	if (ret)
 		return ret;
 	mutex_lock(&sbi->lock);
+#ifdef REFS_FS_WRITE
+	/*
+	 * A file changed in the open transaction (a create a moment ago):
+	 * its stream opens after the next commit, not here (an open would
+	 * commit each time, spec 038 write performance). Whether its data
+	 * carry checksums (T017): as known from an earlier open, or the
+	 * record's integrity attribute; the check before a write then reads
+	 * the stream (a new file has nothing stored to check).
+	 */
+	if (REFS_I(inode)->kind == REFS_K_REAL && refs_kns_changed(inode)) {
+		REFS_I(inode)->intg = REFS_I(inode)->intg ||
+			(REFS_I(inode)->e.rec.attributes_raw &
+			 REFS_WREC_ATTR_INTEGRITY);
+		mutex_unlock(&sbi->lock);
+		goto opened;
+	}
+#endif
 	ret = refs_stream_get(inode, &s);
+	if (!ret) {
+		struct refs_stream_info si;
+
+		refs_stream_stat(s, &si);
+		REFS_I(inode)->intg = si.checksummed;
+	}
 	mutex_unlock(&sbi->lock);
 	if (ret) {
 		refs_file_warn(inode, "open", ret);
 		return refs_user_err(ret);
 	}
+#ifdef REFS_FS_WRITE
+opened:
+	/* the open period of F-USN-010 (3.7 with the journal) */
+	ret = refs_kns_open(inode, file);
+	if (ret)
+		return refs_user_err(ret);
+#endif
+	if (REFS_I(inode)->kind == REFS_K_REAL)
+		atomic_inc(&REFS_I(inode)->nopen);
+	return 0;
+}
+
+/* The open count of pending deletes (spec 038 T010) */
+static int refs_file_release(struct inode *inode, struct file *file)
+{
+#ifdef REFS_FS_WRITE
+	refs_kns_release(inode, file);
+#endif
+	if (REFS_I(inode)->kind == REFS_K_REAL)
+		atomic_dec(&REFS_I(inode)->nopen);
 	return 0;
 }
 
@@ -241,8 +651,7 @@ static loff_t refs_seek_data_hole(struct file *file, loff_t off, int whence)
 	while (!ret) {
 		/*
 		 * A file of millions of extents: killable, and the volume lock
-		 * is let go now and then (review finding 11); the stream stays
-		 * on the inode, which the open file holds
+		 * is let go now and then (review finding 11)
 		 */
 		if (!(++steps % SEEK_BATCH)) {
 			if (fatal_signal_pending(current)) {
@@ -252,6 +661,14 @@ static loff_t refs_seek_data_hole(struct file *file, loff_t off, int whence)
 			mutex_unlock(&sbi->lock);
 			cond_resched();
 			mutex_lock(&sbi->lock);
+			/*
+			 * a commit while the lock was free closes the volume
+			 * and opens it again: the stream is fetched again, on
+			 * the volume the mount has now
+			 */
+			ret = refs_stream_get(inode, &s);
+			if (ret)
+				break;
 		}
 		ret = refs_stream_map(s, pos, &start, &len, &mapped);
 		if (ret == -ENXIO) {	/* the end: a hole there, no data */
@@ -278,17 +695,97 @@ static loff_t refs_file_llseek(struct file *file, loff_t off, int whence)
 	return generic_file_llseek(file, off, whence);
 }
 
+#ifdef REFS_FS_WRITE
+/*
+ * A shared writable mapping (spec 038 T015): the page cache's fault
+ * paths; a page made writable is checked against the space as a
+ * write(2) is (refs-fuse's rule), then marked dirty: writeback hands it
+ * to the core as any dirty folio. The change journal: "Data overwrite"
+ * (a mapping does not change the size) through the file that mapped,
+ * whose release comes after the last unmap, so its Close follows the
+ * mapped writes; later faults find the reason in the handle and cost
+ * nothing. filemap_page_mkwrite() with these steps inside the freeze
+ * protection: a fault during a freeze waits for the thaw and the new
+ * session instead of failing on the stopped one.
+ */
+static vm_fault_t refs_page_mkwrite(struct vm_fault *vmf)
+{
+	struct file *file = vmf->vma->vm_file;
+	struct inode *inode = file_inode(file);
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct folio *folio = page_folio(vmf->page);
+	vm_fault_t vret = VM_FAULT_LOCKED;
+	int ret;
+
+	if (refs_kns_ro(inode))
+		return VM_FAULT_SIGBUS;	/* the read-only attribute */
+	sb_start_pagefault(inode->i_sb);
+	mutex_lock(&sbi->lock);
+	ret = refs_kns_space(inode->i_sb, PAGE_SIZE);
+	mutex_unlock(&sbi->lock);
+	if (!ret)
+		ret = refs_kns_unote(file, REFS_USN_DATA_OVERWRITE);
+	if (ret) {
+		vret = vmf_error(ret);
+		goto out;
+	}
+	file_update_time(file);
+	folio_lock(folio);
+	if (folio->mapping != inode->i_mapping) {
+		folio_unlock(folio);
+		vret = VM_FAULT_NOPAGE;
+		goto out;
+	}
+	/* dirty now: writeback during a freeze write-protects it again */
+	folio_mark_dirty(folio);
+	folio_wait_stable(folio);
+out:
+	sb_end_pagefault(inode->i_sb);
+	return vret;
+}
+
+static const struct vm_operations_struct refs_file_vm_ops = {
+	.fault = filemap_fault,
+	.map_pages = filemap_map_pages,
+	.page_mkwrite = refs_page_mkwrite,
+};
+
+/* Read-only mounts: as 1.x (a shared writable mapping refused) */
+static int refs_file_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	if (!REFS_SB(file_inode(file)->i_sb)->kwr)
+		return generic_file_readonly_mmap(file, vma);
+	file_accessed(file);
+	vma->vm_ops = &refs_file_vm_ops;
+	return 0;
+}
+#endif
+
 const struct file_operations refs_file_fops = {
 	.open = refs_file_open,
+	.release = refs_file_release,
 	.llseek = refs_file_llseek,
 	.read_iter = generic_file_read_iter,
+#ifdef REFS_FS_WRITE
+	.mmap = refs_file_mmap,
+#else
 	.mmap = generic_file_readonly_mmap,
+#endif
 	.splice_read = filemap_splice_read,
+#ifdef REFS_FS_WRITE
+	.write_iter = refs_write_iter,
+	.fsync = refs_file_fsync,
+	.fallocate = refs_kns_fallocate,
+#endif
 };
 
 const struct inode_operations refs_file_iops = {
 	.getattr = refs_getattr,
 	.listxattr = refs_listxattr,
+#ifdef REFS_FS_WRITE
+	.setattr = refs_kns_setattr,
+	.permission = refs_kns_permission,
+#endif
 };
 
 /* ---------- links (FR-013) ---------- */

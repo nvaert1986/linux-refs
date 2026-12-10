@@ -109,6 +109,64 @@ static int ref_freed(const struct refs_wtx *tx, bool real,
 	return 0;
 }
 
+/* The row of @e with @key, or -1 */
+static int row_of(const struct refs_wdirty *e, const u8 *key, u16 klen)
+{
+	u32 j;
+
+	for (j = 0; j < e->node.nrows; j++)
+		if (e->node.rows[j].key_len == klen &&
+		    !memcmp(e->node.rows[j].key, key, klen))
+			return (int)j;
+	return -1;
+}
+
+/*
+ * A slot whose row a later edit moved to another page of the same table
+ * (a leaf split by a create in the same folder, or a merge or collapse
+ * that dropped its page, fix_orphan()): the row moved whole, so the
+ * reference is still at @voff; the slot follows it to the dirty page of
+ * the same table and level that holds the key with that reference (fuzz
+ * seed 70006 on 3.7). Done before any page is sealed. A slot whose row is
+ * gone or no longer names its target stays: seal_deps() refuses it, and a
+ * slot left without a page fails the commit (-EINVAL), never a reference
+ * without its digest.
+ */
+static int fix_follow(struct refs_wtx *tx)
+{
+	u32 cpp = tx->pc->v->clusters_per_page, i, d;
+
+	for (i = 0; i < tx->nfix; i++) {
+		struct refs_wfix *f = &tx->fix[i];
+		const struct refs_wdirty *e = f->e;
+
+		if (e && row_of(e, f->key, f->klen) >= 0)
+			continue;
+		for (d = 0; d < tx->ndirty; d++) {
+			struct refs_wdirty *x = tx->dirty[d];
+			struct refs_pageref ref;
+			int j;
+
+			if (x == e || x->real != f->real ||
+			    x->node.table_id != f->table_id ||
+			    x->node.level != f->level)
+				continue;
+			j = row_of(x, f->key, f->klen);
+			if (j < 0)
+				continue;
+			if (x->node.rows[j].val_len >= f->voff + REF_LEN &&
+			    !refs_pageref_parse(x->node.rows[j].val + f->voff,
+						REF_LEN, REF_LEN, cpp, &ref) &&
+			    ref.lcn[0] == f->target_lcn)
+				f->e = x;
+			break;
+		}
+		if (!f->e)
+			return -EINVAL;
+	}
+	return 0;
+}
+
 /* The rows of a page that name pages of this transaction get their digest */
 static int seal_deps(struct refs_wtx *tx, struct refs_wdirty *e)
 {
@@ -217,12 +275,41 @@ static int seal_roots(struct refs_wtx *tx)
 }
 
 /*
+ * Status bits of a container row that may differ between the two copies of
+ * the container table: Windows converts them in root 7 alone when it
+ * upgrades a volume (F-CONT-015: compare the copies without 0x2000 and
+ * 0x4000; seen on 3.4 volumes upgraded to 3.7 and 3.14). Rows the writer
+ * changes get the same bytes in both copies (F-WR-078); rows it does not
+ * change keep what Windows left.
+ */
+#define PAIR_CONT_STATUS	0x6000
+
+/* One row of a pair's copy against the other's: same value and flags */
+static bool pair_row_same(bool cont, const struct refs_wrow *x,
+			  const struct refs_wrow *y)
+{
+	const u32 off = REFS_CONT_FLAGS_OFF;
+
+	if (x->val_len != y->val_len || x->flags != y->flags)
+		return false;
+	if (!cont || x->val_len < off + 4)
+		return !memcmp(x->val, y->val, x->val_len);
+	return !memcmp(x->val, y->val, off) &&
+	       !((refs_le32(x->val + off) ^ refs_le32(y->val + off)) &
+		 ~(u32)PAIR_CONT_STATUS) &&
+	       !memcmp(x->val + off + 4, y->val + off + 4,
+		       x->val_len - off - 4);
+}
+
+/*
  * The rows of a dirty leaf of one copy of a redundant pair are in the other
- * copy with the same flags and value (F-CKPT-043); a row found in neither
- * way means one copy was edited and the other was not
+ * copy with the same flags and value (F-CKPT-043; the container table's
+ * status bits aside, pair_row_same()); a row found in neither way means
+ * one copy was edited and the other was not
  */
 static int pair_rows(struct refs_wtx *tx, unsigned int a, unsigned int b)
 {
+	const bool cont = a == REFS_ROOT_CONTAINER;
 	struct refs_wtx_tbl ta, tb;
 	struct refs_tree_step *steps;
 	u32 i, j;
@@ -264,9 +351,8 @@ static int pair_rows(struct refs_wtx *tx, unsigned int a, unsigned int b)
 			if (ret)
 				break;
 			pos = steps[depth - 1].pos;
-			if (pos >= leaf.nrows || leaf.rows[pos].val_len != r->val_len ||
-			    leaf.rows[pos].flags != r->flags ||
-			    memcmp(leaf.rows[pos].val, r->val, r->val_len))
+			if (pos >= leaf.nrows ||
+			    !pair_row_same(cont, &leaf.rows[pos], r))
 				ret = -EINVAL;
 			refs_wnode_release(&leaf);
 		}
@@ -391,7 +477,8 @@ static int commit_poison(struct refs_wtx *tx, int err)
 }
 
 /* The checkpoint of the commit, built for the older slot */
-static int build_ckpt(struct refs_wtx *tx, u8 *out)
+static int build_ckpt(struct refs_wtx *tx, u8 *out, const u64 *usn,
+		      unsigned int flags)
 {
 	const struct refs_vbr *v = tx->pc->v;
 	struct refs_wckpt_in in = {};
@@ -407,6 +494,11 @@ static int build_ckpt(struct refs_wtx *tx, u8 *out)
 	in.roots = tx->roots;
 	in.payload = tx->opts.payload;
 	in.log_floor = tx->opts.log_floor;
+	if (flags & REFS_WCKPT_F_DISMOUNT) {
+		in.payload = REFS_WCKPT_PL_CLEAN;
+		in.usn = usn;
+	}
+	in.flags = flags;
 	return refs_wckpt_build(v, &in, out);
 }
 
@@ -478,6 +570,14 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 	if (tx->state != REFS_WTX_OPEN)
 		return tx->state == REFS_WTX_FAILED ? -EIO : -EINVAL;
 	tx->page_writes = 0;
+#if defined(REFS_TEST_FAULT) && REFS_TEST_FAULT == 4
+	/* spec 039 T012: a leaked cluster, taken and never used */
+	if (tx->ndirty) {
+		struct refs_walloc_place leak;
+
+		tx->al->take(tx->al_ctx, REFS_WA_DATA, 1, &leak);
+	}
+#endif
 	ret = tx->al->settle(tx->al_ctx, tx);
 	if (ret)
 		return commit_fail(tx, ret);
@@ -500,6 +600,9 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 		ret = check_pairs(tx);
 	if (ret)
 		return commit_fail(tx, ret);
+	ret = fix_follow(tx);
+	if (ret)
+		return commit_fail(tx, ret);
 	for (i = 0; i < tx->ndirty; i++) {
 		ret = seal_entry(tx, tx->dirty[i]);
 		if (ret)
@@ -508,7 +611,11 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 	ret = seal_roots(tx);
 	if (ret)
 		return commit_fail(tx, ret);
+#if defined(REFS_TEST_FAULT) && REFS_TEST_FAULT == 2
+	ret = 0;	/* spec 039 T012: the checkpoint without the flush */
+#else
 	ret = flush_now(tx);
+#endif
 	if (ret)
 		return commit_flush_fail(tx, ret);
 	if (tx->opts.ctl) {
@@ -520,7 +627,7 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 	out = refs_zalloc(tx->pc->v->cluster_size);
 	if (!out)
 		return commit_fail(tx, -ENOMEM);
-	ret = build_ckpt(tx, out);
+	ret = build_ckpt(tx, out, NULL, 0);
 	if (ret) {
 		refs_free(out);
 		return commit_fail(tx, ret);
@@ -548,6 +655,138 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 	refs_wtx_reset(tx);
 	tx->state = REFS_WTX_COMMITTED;
 	return 0;
+}
+
+/*
+ * One checkpoint of the clean dismount sequence: flush (the previous
+ * checkpoint and every page and data run become durable first, F-WR-040
+ * rules 1 and 3), the control block slot, the checkpoint with no root
+ * change and the clean payload into the older slot (F-WR-010)
+ */
+static int dismount_one(struct refs_wtx *tx, const u64 *usn)
+{
+	u8 *out;
+	int ret;
+
+	ret = flush_now(tx);
+	if (ret)
+		return commit_flush_fail(tx, ret);
+	if (tx->opts.ctl) {
+		ret = tx->opts.ctl(tx->opts.ctl_ctx, tx->base.log_lsn);
+		tx->ctl_calls++;
+		if (ret)
+			return commit_fail(tx, ret);
+	}
+	out = refs_zalloc(tx->pc->v->cluster_size);
+	if (!out)
+		return commit_fail(tx, -ENOMEM);
+	ret = build_ckpt(tx, out, usn, REFS_WCKPT_F_DISMOUNT);
+	if (ret) {
+		refs_free(out);
+		return commit_fail(tx, ret);
+	}
+	ret = refs_dev_write_clusters(tx->pc->dev, tx->pc->v, tx->target_lcn,
+				      out, 1);
+	if (ret) {
+		refs_free(out);
+		return commit_poison(tx, ret);
+	}
+	tx->ckpt_unflushed = true;
+	tx->pending_clock = tx->new_clock;
+	if (tx->al->checkpointed)
+		tx->al->checkpointed(tx->al_ctx);
+	ret = advance(tx, out);
+	refs_free(out);
+	return ret ? commit_poison(tx, ret) : 0;
+}
+
+/**
+ * refs_wtx_dismount() - write the clean dismount sequence
+ * @tx: a handle that committed or aborted, or an open one with no change
+ * @usn: the four values of the clean payload (First USN, Next USN, W, E;
+ *	F-USN-004, F-USN-005), from the change journal (spec 036); NULL for
+ *	four zeros (no journal, F-CKPT-048)
+ *
+ * The clean unmount of spec 037/038 (and a freeze): after the caller's last
+ * commit, both checkpoint slots get a checkpoint with the clean payload,
+ * the second one clock + 1 over the first, no root changed, and each is
+ * flushed at once (F-WR-010; F-WR-040 rules 3 and 4: a flush between two
+ * checkpoint writes, at once at dismount). The newest checkpoint then
+ * reads as shut down cleanly (F-CKPT-048, F-WR-006); the log position is
+ * kept (F-WR-002, F-WR-003). The handle stays usable: refs_wtx_next()
+ * starts the next transaction (after a freeze), whose checkpoints carry
+ * the payload of the handle's options again (none for the writer, F-WR-007).
+ *
+ * Errors follow refs_wtx_commit(): before the first checkpoint write the
+ * volume is unchanged; from it on the allocator is poisoned and the volume
+ * must be opened again (it may read as clean or as not clean, never mixed).
+ *
+ * Return: 0; -EINVAL without a base or on a handle never begun; -EIO on a
+ * failed (poisoned) handle or allocator: a poisoned mount writes no clean
+ * checkpoint and stays not clean, as after a crash; -EBUSY when the open
+ * transaction holds changes (commit them first); or the error that failed
+ * the handle.
+ */
+int refs_wtx_dismount(struct refs_wtx *tx, const u64 *usn)
+{
+	u32 i;
+	int ret;
+
+	if (!tx || !tx->base_buf || tx->state == REFS_WTX_NONE)
+		return -EINVAL;
+	if (tx->state == REFS_WTX_FAILED)
+		return -EIO;
+	if (tx->al->status && tx->al->status(tx->al_ctx))
+		return -EIO;
+	if (tx->state == REFS_WTX_OPEN &&
+	    (tx->changed || tx->ndirty || tx->nfix || tx->nfreed))
+		return -EBUSY;
+	for (i = 0; i < 2; i++) {
+		ret = dismount_one(tx, usn);
+		if (ret)
+			return ret;
+	}
+	ret = flush_now(tx);
+	if (ret)
+		return commit_poison(tx, ret);
+	refs_wtx_reset(tx);
+	tx->state = REFS_WTX_COMMITTED;
+	return 0;
+}
+
+/**
+ * refs_wtx_poison() - stop writing for the mount after an error
+ * @tx: the handle, in any state but REFS_WTX_NONE
+ * @err: the (negative) error that caused it; -EIO when 0
+ *
+ * The poison path of the 2.1 writer (034 FR-036, 037 FR-009, 038 FR-006):
+ * an I/O error, a checksum error or an inconsistency found after an
+ * operation's first change. The open transaction is dropped (nothing of
+ * it was written: the commit writes only at its end), the allocator is
+ * rolled back to the last checkpoint and then poisoned, and the handle is
+ * failed: every later change, commit or dismount through it, and every
+ * refs_wtx_begin() with that allocator, fails with -EIO. Reading continues
+ * from the last committed checkpoint; the volume stays not clean (its
+ * checkpoints since the mount carry no payload, F-WR-007), as after a
+ * crash, and needs no replay (F-WR-002, F-WR-003). A handle already failed
+ * keeps its first error; its allocator is poisoned as well.
+ *
+ * Return: the error the handle failed with.
+ */
+int refs_wtx_poison(struct refs_wtx *tx, int err)
+{
+	if (!tx || !tx->al)
+		return -EINVAL;
+	if (!err)
+		err = -EIO;
+	if (tx->state == REFS_WTX_OPEN) {
+		tx->al->abort(tx->al_ctx);
+		refs_wtx_reset(tx);
+	}
+	refs_wtx_fail(tx, err);
+	if (tx->al->poison)
+		tx->al->poison(tx->al_ctx);
+	return tx->err;
 }
 
 /**

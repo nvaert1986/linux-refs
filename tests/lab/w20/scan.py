@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Print the POSIX-level manifest subset of a real directory.
 
-Usage: scan.py MOUNTPOINT
+Usage: scan.py [--streams xattr] MOUNTPOINT
 
 Same shape as ``step.py model``: path, type, size, sha256, link groups (from
-inode numbers) and the readonly attribute.  Named streams are not scanned
-(a POSIX directory has none), times are left out.
+inode numbers) and the readonly attribute; times are left out.  Named
+streams are not scanned by default (a POSIX directory has none); with
+``--streams xattr`` the named streams of files are read from their user.*
+extended attributes (refs-fuse -o streams=xattr maps a stream "s" to
+"user.s"), so a manifest of an existing volume holds the streams its seed
+files already have.  A stream that cannot be read as an xattr (larger than
+refs-fuse's xattr limit) is left out with a warning on stderr.
 """
 
 import hashlib
@@ -29,7 +34,29 @@ def file_sha256(path):
             h.update(block)
 
 
-def scan_entries(root):
+def xattr_streams(path):
+    """The named streams of a file as user.* xattrs (sorted by name)."""
+    out = []
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except OSError as e:
+        print("scan: %s: cannot list xattrs: %s" % (path, e), file=sys.stderr)
+        return out
+    for name in sorted(names):
+        if not name.startswith("user."):
+            continue
+        try:
+            data = os.getxattr(path, name, follow_symlinks=False)
+        except OSError as e:
+            print("scan: %s: stream %s not read: %s" % (path, name[5:], e),
+                  file=sys.stderr)
+            continue
+        out.append({"name": name[5:], "type": "$DATA", "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest()})
+    return out
+
+
+def scan_entries(root, streams=False):
     found = []          # (relative path, lstat)
     for base, dirs, files in os.walk(root):
         rel = os.path.relpath(base, root)
@@ -53,9 +80,11 @@ def scan_entries(root):
             group = None
             if len(names) > 1:
                 group = groups.setdefault(names[0], "g%d" % (len(groups) + 1))
+            full = os.path.join(root, path)
             entries.append(steplib.make_entry(
-                path, "file", st.st_size, file_sha256(os.path.join(root, path)),
-                [], readonly, len(names), group))
+                path, "file", st.st_size, file_sha256(full),
+                xattr_streams(full) if streams else [], readonly, len(names),
+                group))
         else:
             entries.append(steplib.make_entry(path, "other", 0, None, [],
                                               False, 1, None))
@@ -63,11 +92,18 @@ def scan_entries(root):
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
+    argv = list(sys.argv[1:] if argv is None else argv)
+    streams = False
+    if argv[:2] == ["--streams", "xattr"]:
+        streams = True
+        argv = argv[2:]
+    elif argv[:2] == ["--streams", "none"]:
+        argv = argv[2:]
     if len(argv) != 1 or not os.path.isdir(argv[0]):
         print(__doc__.strip().split("\n")[2], file=sys.stderr)
         return 2
-    json.dump(steplib.build_manifest(scan_entries(argv[0]), "w20-scan"),
+    json.dump(steplib.build_manifest(scan_entries(argv[0], streams),
+                                     "w20-scan"),
               sys.stdout, indent=1)
     print()
     return 0

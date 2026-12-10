@@ -14,13 +14,14 @@
 #            SSPACES_DIR), as VERSION-KIND (default: 6.18.64-builtin
 #            6.18.64-module 6.18.64-kasan 7.3.5-builtin; the folder is
 #            VERSION-KIND-dm); module builds load fs/refs/refs.ko
-#   SSPACES_DIR (default ~/Projects/linux-storage-spaces), SSPACES_CACHE
+#   SSPACES_DIR (default ~/Projects/linux-storage-spaces), SSPACES_CACHE;
+#   REFS_KERNEL_DIR as for build-kernel.sh
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 export SSPACES_DIR=${SSPACES_DIR:-$HOME/Projects/linux-storage-spaces}
 dir=${SSPACES_CACHE:-/mnt/vm/linux-storage-spaces/cache}/spaces
 work=${SSPACES_WORK:-/mnt/vm/linux-storage-spaces/work}/refs-dm
-kernels=/mnt/vm/linux-refs-kernels/build
+kernels=${REFS_KERNEL_DIR:-/mnt/vm/linux-refs-kernels}/build
 variants=("$@")
 [ ${#variants[@]} -eq 0 ] &&
 	variants=(6.18.64-builtin 6.18.64-module 6.18.64-kasan 7.3.5-builtin)

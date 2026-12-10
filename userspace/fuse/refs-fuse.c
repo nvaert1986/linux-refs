@@ -9,7 +9,8 @@
  * libfuse 3.10 or later, low-level (inode-based) API. One inode per file
  * ID (every name of a hard-linked file has the same inode, F-NS-019), one
  * lock around every core call (clarification 4). The image is opened
- * read-only and the mount is read-only (Principle I).
+ * read-only and the mount is read-only (Principle I). The inode numbers
+ * (st_ino) are those of the kernel driver, from the file ID (sino_of()).
  */
 #define FUSE_USE_VERSION 310
 
@@ -17,6 +18,7 @@
 #include <fuse_lowlevel.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <syslog.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "refs_le.h"
@@ -36,11 +39,16 @@
 #include "refs_user.h"
 #include "refs_utf.h"
 #include "refs_volume.h"
+#include "refs_wgate.h"
+#include "refs-fuse-wr.h"
 
 #define NAME_BYTES	(3 * 2 * REFS_NS_NAME_MAX + 8)
 #define HASH_SIZE	65536
 #define TIMEOUT		86400.0		/* the volume never changes */
+/* rw (spec 037 FR-016): attributes are kept short, the core is the writer */
+#define ATTR_TIMEOUT	(fs.rw ? 1.0 : TIMEOUT)
 #define FILETIME_UNIX	116444736000000000ULL
+#define FUSE_ATTR_RO	0x1	/* the read-only attribute (F-WR-063) */
 
 /*
  * Node kinds: the volume's own entries, and the stream folder of spec 009
@@ -54,7 +62,8 @@ enum node_kind { NK_REAL, NK_MIRROR, NK_SLIST, NK_SFILE, NK_SNAPLIST,
 
 /* One inode: a file or directory of the volume, or of the stream folder */
 struct node {
-	fuse_ino_t ino;
+	fuse_ino_t ino;		/* the FUSE node ID: a counter */
+	u64 sino;		/* st_ino: from the identity (sino_of()) */
 	u8 kind;		/* enum node_kind */
 	u64 dir_id;		/* the identity (refs_entry_id()); of the */
 	u64 file_number;	/* owner when the node is virtual */
@@ -72,8 +81,28 @@ struct node {
 	struct refs_ea_wsl wsl;	/* WSL's owner, group and mode */
 	struct refs_entry e;	/* the entry, name copied */
 	u8 name16[2 * REFS_NS_NAME_MAX];
+	u64 pdir;		/* rw: the directory holding the name (e.name) */
+	bool wdirty;		/* rw: changed in the open transaction */
+	bool stale;		/* rw: @e is older than the last commit */
+	bool gone;		/* rw: its name was deleted */
+	bool pending;		/* rw: unlinked while open (FR-013) */
+	u64 alt_pdir;		/* rw: a second name of a linked file */
+	u16 alt_len;		/* (its length; 0: none) */
+	u8 *alt_name;
 	struct node *next_id;	/* hash chains */
 	struct node *next_ino;
+};
+
+/* An inode number not computed from the identity, kept for the mount */
+struct sino_ent {
+	u8 kind;		/* enum node_kind */
+	bool dir;		/* a directory: part of the key, as the kernel */
+	bool moved;
+	u16 slen;
+	u64 dir_id, number;
+	u8 *sname;
+	u64 sino;
+	struct sino_ent *next;
 };
 
 /* What the options set */
@@ -94,6 +123,9 @@ struct options {
 	int raw;
 	char *checkpoint;
 	int rw;
+	int experimental_write;	/* the writer's opt-in (spec 034 FR-033) */
+	unsigned int commit_s;	/* commit= (spec 037 FR-008) */
+	int have_commit;
 	char *pfx;		/* -o pfx=FILE (spec 017 T007) */
 	char *pfx_pass_file;
 	int allow_other;	/* allow_other or allow_root was given */
@@ -113,8 +145,20 @@ static struct {
 	struct node *by_id[HASH_SIZE];
 	struct node *by_ino[HASH_SIZE];
 	fuse_ino_t next_ino;
+	struct sino_ent *sinos[HASH_SIZE];	/* kept until the unmount */
+	u64 sino_next;
 	u32 cluster_size;
-} fs = { .lock = PTHREAD_MUTEX_INITIALIZER };
+	bool rw;		/* the mount writes (spec 037) */
+	struct refs_wsess w;		/* its writer; fs.lock is the writer lock */
+	struct fileh *files;	/* rw: open file handles (stream reopen) */
+	u32 nopen;		/* rw: open real files (FR-013) */
+	u32 nwopen;		/* rw: of them, opened for writing */
+	bool list_all;		/* rw: every listing commits first */
+	pthread_t committer;	/* rw: the commit= timer (FR-008) */
+	pthread_cond_t wake;
+	bool stop;
+	bool started;
+} fs = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
 
 /* ---------- node table (callers hold fs.lock) ---------- */
 
@@ -154,6 +198,102 @@ static struct node *node_find(u8 kind, const struct refs_file_id *id,
 	return NULL;
 }
 
+#define SINO_FILE	0x8000000000000000ULL	/* a file's computed number */
+#define SINO_TABLE	0x4000000000000000ULL	/* an entry's number from the counter */
+#define SINO_VIRT	0x2000000000000000ULL	/* a virtual node's (stream folder) */
+
+static struct sino_ent *sino_find(u8 kind, const struct refs_file_id *id,
+				  bool dir, const u8 *sname, u16 slen)
+{
+	struct sino_ent *s;
+
+	for (s = fs.sinos[hash_id(kind, id, sname, slen)]; s; s = s->next)
+		if (s->kind == kind && s->dir == dir &&
+		    s->dir_id == id->dir && s->number == id->number &&
+		    s->moved == id->moved && s->slen == slen &&
+		    (!slen || !memcmp(s->sname, sname, 2U * slen)))
+			return s;
+	return NULL;
+}
+
+/* Keep @sino as the number of the key; 0 or -ENOMEM */
+static int sino_keep(u8 kind, const struct refs_file_id *id, bool dir,
+		     const u8 *sname, u16 slen, u64 sino)
+{
+	struct sino_ent *s = sino_find(kind, id, dir, sname, slen);
+	u32 h;
+
+	if (s) {
+		s->sino = sino;
+		return 0;
+	}
+	s = calloc(1, sizeof(*s));
+	if (!s)
+		return -ENOMEM;
+	if (slen) {
+		s->sname = malloc(2U * slen);
+		if (!s->sname) {
+			free(s);
+			return -ENOMEM;
+		}
+		memcpy(s->sname, sname, 2U * slen);
+	}
+	s->kind = kind;
+	s->dir = dir;
+	s->moved = id->moved;
+	s->slen = slen;
+	s->dir_id = id->dir;
+	s->number = id->number;
+	s->sino = sino;
+	h = hash_id(kind, id, sname, slen);
+	s->next = fs.sinos[h];
+	fs.sinos[h] = s;
+	return 0;
+}
+
+/* The number a file ID gives without the table, or 0 (refs_ino_of()) */
+static u64 sino_computed(const struct refs_file_id *id, bool dir)
+{
+	if (dir)
+		return id->dir && id->dir < (1ULL << 58) ? id->dir : 0;
+	if (!id->moved && id->dir < (1ULL << 31) && id->number < (1ULL << 32))
+		return SINO_FILE | id->dir << 32 | id->number;
+	return 0;
+}
+
+/*
+ * The inode number (st_ino) of a node of kind @kind for file ID @id (of
+ * the owner for a virtual node; @sname, @slen a stream's name), the same
+ * for the whole mount and for every name of the file (the FUSE node ID is
+ * a counter, made anew after a FORGET: as st_ino tar, rsync -H and du
+ * missed hard links once the kernel had evicted an inode). As the kernel
+ * driver (refs_ino_of()): a directory its object ID below 2^58, a file
+ * bit 63, its directory ID shifted by 32 and its number when both fit;
+ * anything else, every moved file (its original ID can be another file's
+ * computed one, F-NS-042) and every virtual node a number from a counter
+ * (bit 62, virtual nodes bit 61), kept in a table until the unmount. So
+ * two file IDs never share a number, and the read-only and read-write
+ * mounts and the kernel agree for every file that is not moved.
+ *
+ * Return: the number, or 0 when out of memory.
+ */
+static u64 sino_of(u8 kind, const struct refs_file_id *id, bool dir,
+		   const u8 *sname, u16 slen)
+{
+	struct sino_ent *s = sino_find(kind, id, dir, sname, slen);
+	u64 sino;
+
+	if (s)
+		return s->sino;
+	if (kind == NK_REAL) {
+		sino = sino_computed(id, dir);
+		if (sino)
+			return sino;
+	}
+	sino = (kind == NK_REAL ? SINO_TABLE : SINO_VIRT) | ++fs.sino_next;
+	return sino_keep(kind, id, dir, sname, slen, sino) ? 0 : sino;
+}
+
 static bool is_link(const struct node *n);
 static int link_target(const struct node *n, char *out, size_t size);
 
@@ -178,6 +318,12 @@ static struct node *node_get_kind(u8 kind, const struct refs_entry *e,
 	n = calloc(1, sizeof(*n));
 	if (!n)
 		return NULL;
+	n->sino = sino_of(kind, &id, kind == NK_REAL && e->is_dir, sname,
+			  slen);
+	if (!n->sino) {
+		free(n);
+		return NULL;
+	}
 	if (slen) {
 		n->sname = malloc(2U * slen);
 		if (!n->sname) {
@@ -195,6 +341,7 @@ static struct node *node_get_kind(u8 kind, const struct refs_entry *e,
 	n->moved = id.moved;
 	n->level = p ? p->level + 1 : 0;
 	n->parent = p ? p->ino : FUSE_ROOT_ID;
+	n->pdir = p ? p->e.dir_id : 0;
 	n->e = *e;
 	if (e->name && e->name_len) {
 		memcpy(n->name16, e->name, 2 * e->name_len);
@@ -226,7 +373,7 @@ static void node_drop(struct node *n)
 {
 	struct node **pp;
 
-	if (n->ino == FUSE_ROOT_ID || n->nlookup || n->open)
+	if (n->ino == FUSE_ROOT_ID || n->nlookup || n->open || n->wdirty)
 		return;
 	for (pp = &fs.by_id[n->h]; *pp; pp = &(*pp)->next_id)
 		if (*pp == n) {
@@ -239,8 +386,39 @@ static void node_drop(struct node *n)
 			break;
 		}
 	free(n->sname);
+	free(n->alt_name);
 	free(n);
 }
+
+struct fileh;
+/* The operation running (FR-018 log lines) */
+static const char *wr_what = "an operation";
+static void wr_sync(struct node *n);
+static void wr_attr(struct node *n);
+static void wr_ctx(struct refs_wns_ctx *c, struct fileh *h);
+static int wr_view(u64 dir, const u8 *n16, u16 units, struct refs_entry *e,
+		   u8 *stored, bool *changed);
+static int wr_commit(void);
+static void test_hooks_commit(void);
+static void test_hooks_lookup(unsigned long k);
+static void node_refresh(struct node *n);
+static void wr_list_add(struct fileh *h);
+static void wr_list_del(struct fileh *h);
+static void wr_release(struct fileh *h);
+static int wr_setsize(struct node *n, struct fileh *h, u64 size, u64 now);
+static int wr_stream_change(struct node *n, const char *data, size_t len,
+			    u64 off, bool resize);
+static int wr_hopen(struct fileh *h);
+static int wr_pre(void);
+static int wr_ro(const struct node *n);
+static int wr_ro_del(const struct node *n);
+static bool touched_has(u64 dir, const u8 *n16, u16 units);
+static void node_readdress(struct node *n, const struct refs_entry *e,
+			   const struct node *p);
+static bool same_name(u64 a, const u8 *an, u16 al, u64 b, const u8 *bn,
+		      u16 bl);
+static void node_set_alt(struct node *n, u64 pdir, const u8 *n16,
+			 u16 units);
 
 /* ---------- attributes ---------- */
 
@@ -318,7 +496,7 @@ static void node_stat(struct node *n, struct stat *st)
 	const struct refs_record *r = &n->e.rec;
 
 	memset(st, 0, sizeof(*st));
-	st->st_ino = n->ino;
+	st->st_ino = n->sino;
 	st->st_uid = fs.o.uid;
 	st->st_gid = fs.o.gid;
 	st->st_blksize = fs.cluster_size;
@@ -346,6 +524,9 @@ static void node_stat(struct node *n, struct stat *st)
 		st->st_nlink = r->link_count ? r->link_count : 1;
 		st->st_size = r->size;
 		st->st_blocks = r->alloc_size / 512;
+		/* the read-only attribute: no write bit (037 FR-014, T022) */
+		if (r->attributes & FUSE_ATTR_RO)
+			st->st_mode &= ~0222;
 	}
 	if (fs.o.wsl && n->kind == NK_REAL && !is_link(n))
 		node_wsl(n, st);
@@ -372,6 +553,19 @@ static int fuse_err(int ret)
 	case -EIO:
 	case -EACCES:	/* an EFS key that does not match (spec 017) */
 	case -ENXIO:	/* opening a socket (spec 018) */
+	/* the writer's refusals (spec 037 FR-018) */
+	case -EEXIST:
+	case -EBUSY:
+	case -ENOTEMPTY:
+	case -EPERM:
+	case -EINVAL:
+	case -ENOSPC:
+	case -EFBIG:
+	case -E2BIG:
+	case -ENODATA:
+	case -EROFS:
+	case -EMLINK:
+	case -EXDEV:
 		break;
 	default:
 		pos = EIO;
@@ -453,14 +647,16 @@ static int find_stream(const struct refs_entry *e, const char *name,
 static void op_init(void *userdata, struct fuse_conn_info *conn)
 {
 	(void)userdata;
-	(void)conn;		/* read-only: the defaults fit */
+	/* O_TRUNC comes with OPEN, which honours it (fh_trunc()) */
+	if (conn->capable & FUSE_CAP_ATOMIC_O_TRUNC)
+		conn->want |= FUSE_CAP_ATOMIC_O_TRUNC;
 }
 
 static void reply_entry(fuse_req_t req, struct node *n)
 {
 	struct fuse_entry_param ep = {
 		.ino = n->ino,
-		.attr_timeout = TIMEOUT,
+		.attr_timeout = ATTR_TIMEOUT,
 		.entry_timeout = TIMEOUT,
 	};
 
@@ -474,11 +670,16 @@ static void op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 	static u8 name16[2 * REFS_NS_NAME_MAX], stored[2 * REFS_NS_NAME_MAX];
 	struct refs_entry e;
 	struct node *p, *n;
+	bool viewed = false, changed = false;
 	size_t units;
 	int ret;
 
 	pthread_mutex_lock(&fs.lock);
 	p = node_by_ino(parent);
+	if (p && fs.rw)
+		wr_sync(p->kind == NK_REAL ? NULL : p);
+	if (p && p->stale)
+		node_refresh(p);
 	if (!p || !is_dir(p)) {
 		ret = p ? ENOTDIR : ENOENT;
 		goto err;
@@ -522,7 +723,30 @@ static void op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 		ret = ENOENT;	/* no stored name is spelt like this */
 		goto err;
 	}
-	ret = refs_ns_lookup(fs.ns, p->e.dir_id, name16, units, &e, stored);
+	if (fs.rw) {	/* the open transaction (spec 037 FR-006, FR-013) */
+		/*
+		 * a name it touched: the transaction's view of a folder of
+		 * the volume (no commit); a hard-link name, or the stream
+		 * folder's view, commits first
+		 */
+		if (touched_has(p->e.dir_id, name16, units)) {
+			ret = p->kind == NK_REAL ?
+			      wr_view(p->e.dir_id, name16, units, &e, stored,
+				      &changed) : -EAGAIN;
+			if (ret == -EAGAIN)
+				wr_commit();
+			else
+				viewed = true;
+		}
+		if (refs_wpend_lookup(&fs.w.pend, fs.ns->upcase, false,
+				      p->e.dir_id, name16, units)) {
+			ret = ENOENT;
+			goto err;
+		}
+	}
+	if (!viewed)
+		ret = refs_ns_lookup(fs.ns, p->e.dir_id, name16, units, &e,
+				     stored);
 	if (ret) {
 		ret = fuse_err(ret);
 		goto err;
@@ -542,14 +766,24 @@ static void op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 		}
 	} else {
 		n = node_get(&e, p);
+		if (n && fs.rw)
+			node_readdress(n, &e, p);
+		/* an entry newer than the commit: reads commit first */
+		if (n && changed)
+			n->wdirty = true;
 	}
 found:
 	if (!n) {
 		ret = ENOMEM;
 		goto err;
 	}
+	if (fs.rw) {
+		wr_attr(n);
+		n->gone = false;
+	}
 	reply_entry(req, n);
 	pthread_mutex_unlock(&fs.lock);
+	test_hooks_lookup(1);
 	return;
 err:
 	pthread_mutex_unlock(&fs.lock);
@@ -595,11 +829,12 @@ static void op_getattr(fuse_req_t req, fuse_ino_t ino,
 	(void)fi;
 	pthread_mutex_lock(&fs.lock);
 	n = node_by_ino(ino);
+	wr_attr(n);
 	if (n)
 		node_stat(n, &st);
 	pthread_mutex_unlock(&fs.lock);
 	if (n)
-		fuse_reply_attr(req, &st, TIMEOUT);
+		fuse_reply_attr(req, &st, ATTR_TIMEOUT);
 	else
 		fuse_reply_err(req, ENOENT);
 }
@@ -619,6 +854,7 @@ static void op_statx(fuse_req_t req, fuse_ino_t ino, int flags, int mask,
 	(void)fi;
 	pthread_mutex_lock(&fs.lock);
 	n = node_by_ino(ino);
+	wr_attr(n);
 	if (n) {
 		node_stat(n, &st);
 		ft_ts(n->e.rec.t.creation, &bt);
@@ -645,7 +881,7 @@ static void op_statx(fuse_req_t req, fuse_ino_t ino, int flags, int mask,
 	sx.stx_ctime.tv_nsec = st.st_ctim.tv_nsec;
 	sx.stx_btime.tv_sec = bt.tv_sec;
 	sx.stx_btime.tv_nsec = bt.tv_nsec;
-	fuse_reply_statx(req, 0, &sx, TIMEOUT);
+	fuse_reply_statx(req, 0, &sx, ATTR_TIMEOUT);
 }
 #endif
 
@@ -669,7 +905,10 @@ struct dent {
 struct dirlist {
 	struct dent *d;
 	size_t n, max;
-	fuse_ino_t self, parent;
+	fuse_ino_t self;
+	u64 self_sino, parent_sino;	/* the d_ino of "." and ".." */
+	u64 hide_dir;		/* rw: pending deletes of this directory */
+	bool hide;
 };
 
 /* A stored name that cannot be a Linux name: '/' or NUL in it, or a dot name */
@@ -771,6 +1010,9 @@ static int collect(void *ctx, const struct refs_entry *e)
 	char disp[NAME_BYTES];
 	size_t len;
 
+	if (l->hide && refs_wpend_lookup(&fs.w.pend, fs.ns->upcase, false,
+					 l->hide_dir, e->name, e->name_len))
+		return 0;	/* unlinked while open (spec 037 FR-013) */
 	d->kind = NK_REAL;
 	d->e = *e;
 	d->e.name = NULL;	/* set after the listing */
@@ -881,6 +1123,8 @@ static int list_node(struct node *n, struct dirlist *l)
 		ret = refs_map_snapshots(fs.ns, &n->e, collect_stream, &sc);
 		return ret == REFS_ITER_STOP ? 0 : ret;
 	default:
+		l->hide = fs.rw && fs.w.pend.count;
+		l->hide_dir = n->e.dir_id;
 		ret = refs_ns_list(fs.ns, n->e.dir_id, REFS_NS_INFO, collect, l);
 		if (!ret && n->ino == FUSE_ROOT_ID && fs.sdir_shown &&
 		    !dent_virtual(l, NK_MIRROR, &n->e, fs.sdir, strlen(fs.sdir)))
@@ -907,14 +1151,28 @@ static void op_opendir(fuse_req_t req, fuse_ino_t ino,
 		goto err;
 	pthread_mutex_lock(&fs.lock);
 	n = node_by_ino(ino);
+	/*
+	 * a listing reads the last commit: a folder whose names the open
+	 * transaction changed (or any, after a name went at a last close)
+	 * commits first; any other folder's names are the same there
+	 */
+	if (n && fs.rw) {
+		if (n->wdirty || n->kind != NK_REAL || fs.list_all)
+			wr_commit();
+		if (n->stale)
+			node_refresh(n);
+	}
 	if (!n || !is_dir(n)) {
 		ret = n ? ENOTDIR : ENOENT;
 	} else {
 		ret = list_node(n, l);
 		ret = ret ? fuse_err(ret) : 0;
 		if (!ret) {
+			struct node *pn = node_by_ino(n->parent);
+
 			l->self = n->ino;
-			l->parent = n->parent;
+			l->self_sino = n->sino;
+			l->parent_sino = pn ? pn->sino : n->sino;
 			n->open++;
 		}
 	}
@@ -924,8 +1182,8 @@ static void op_opendir(fuse_req_t req, fuse_ino_t ino,
 	for (i = 0; i < l->n; i++)
 		l->d[i].e.name = l->d[i].name16;
 	fi->fh = (uintptr_t)l;
-	fi->keep_cache = 1;
-	fi->cache_readdir = 1;
+	fi->keep_cache = !fs.rw;
+	fi->cache_readdir = !fs.rw;
 	fuse_reply_open(req, fi);
 	return;
 err:
@@ -955,16 +1213,13 @@ static void readdir_common(fuse_req_t req, fuse_ino_t ino, size_t size,
 	pthread_mutex_lock(&fs.lock);
 	for (i = off; i < (off_t)l->n + 2; i++) {
 		struct fuse_entry_param ep = {
-			.attr_timeout = TIMEOUT, .entry_timeout = TIMEOUT,
+			.attr_timeout = ATTR_TIMEOUT, .entry_timeout = TIMEOUT,
 		};
 		const char *name = i == 0 ? "." : i == 1 ? ".." : l->d[i - 2].name;
 		struct node *n = NULL;
 
 		if (i < 2) {
-			n = node_by_ino(i == 0 ? l->self : l->parent);
-			if (n)
-				node_stat(n, &ep.attr);
-			ep.attr.st_ino = i == 0 ? l->self : l->parent;
+			ep.attr.st_ino = i == 0 ? l->self_sino : l->parent_sino;
 			ep.attr.st_mode = S_IFDIR;
 		} else {
 			struct node *dir = node_by_ino(l->self);
@@ -1002,6 +1257,7 @@ static void readdir_common(fuse_req_t req, fuse_ino_t ino, size_t size,
 	pthread_mutex_unlock(&fs.lock);
 	fuse_reply_buf(req, buf, size - rem);
 	free(buf);
+	test_hooks_lookup(i - off);
 }
 
 static void op_readdir(fuse_req_t req, fuse_ino_t ino, size_t size,
@@ -1079,6 +1335,7 @@ static void op_readlink(fuse_req_t req, fuse_ino_t ino)
 
 	pthread_mutex_lock(&fs.lock);
 	n = node_by_ino(ino);
+	wr_sync(n);
 	if (!n)
 		ret = -ENOENT;
 	else if (!is_link(n))
@@ -1099,16 +1356,73 @@ static void op_readlink(fuse_req_t req, fuse_ino_t ino)
 struct fileh {
 	struct refs_stream *s;
 	struct node *n;
+	struct fileh *prev, *next;	/* rw: fs.files */
+	bool wr;			/* rw: opened for writing */
+	struct refs_wusn_hctx uh;	/* rw: the handle's journal reasons */
+	struct refs_whandle wh;		/* rw: its open period (F-USN-010) */
 };
+
+/* The stream a file handle reads (rw: opened at the first read) */
+static int fh_stream(struct fileh *h)
+{
+	struct node *n = h->n;
+
+	if (n->kind == NK_SFILE)	/* a named stream (spec 009) */
+		return refs_stream_open(fs.ns, &n->e, REFS_S_NAMED, n->sname,
+					n->slen, &h->s);
+	if (n->kind == NK_SNAPFILE)	/* a snapshot (spec 014) */
+		return refs_stream_open(fs.ns, &n->e, REFS_S_SNAPSHOT,
+					n->sname, n->slen, &h->s);
+	return refs_stream_open(fs.ns, &n->e, REFS_S_DATA, NULL, 0, &h->s);
+}
+
+/* The close of a file handle (its RELEASE), with fs.lock held */
+static void fh_close(struct fileh *h)
+{
+	if (h->s)
+		refs_stream_close(h->s);
+	if (fs.rw) {
+		wr_list_del(h);
+		if (h->n->kind == NK_REAL)
+			wr_release(h);
+	}
+	if (h->n->open) {
+		h->n->open--;
+		node_drop(h->n);
+	}
+}
+
+/*
+ * O_TRUNC: libfuse asks the kernel for atomic_o_trunc, so the size goes
+ * to 0 here and no setattr follows. Through the open handle, as Windows
+ * records an open with truncate: "Data truncation", then the handle's
+ * further reasons (F-WR-032); an empty file stays as it is, as a
+ * SetLength to the current size writes nothing (F-USN-010).
+ */
+static int fh_trunc(struct fileh *h)
+{
+	struct node *n = h->n;
+	struct stat st;
+
+	if (n->kind == NK_SFILE) {	/* a named stream (spec 009) */
+		node_stat(n, &st);
+		return st.st_size ? wr_stream_change(n, NULL, 0, 0, true) : 0;
+	}
+	if (n->kind != NK_REAL || !n->e.rec.size)
+		return 0;
+	wr_what = "open with truncate";
+	return wr_setsize(n, h, 0, fwr_now());
+}
 
 static void op_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 {
+	bool wr = (fi->flags & O_ACCMODE) != O_RDONLY ||
+		  (fi->flags & (O_TRUNC | O_APPEND));
 	struct fileh *h;
 	struct node *n;
 	int ret = 0;
 
-	if ((fi->flags & O_ACCMODE) != O_RDONLY ||
-	    fi->flags & (O_TRUNC | O_APPEND)) {
+	if (wr && !fs.rw) {
 		fuse_reply_err(req, EROFS);
 		return;
 	}
@@ -1119,23 +1433,43 @@ static void op_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 	}
 	pthread_mutex_lock(&fs.lock);
 	n = node_by_ino(ino);
+	if (n && n->stale)
+		node_refresh(n);
 	if (!n)
 		ret = -ENOENT;
-	else if (n->kind == NK_SFILE)	/* a named stream (spec 009) */
-		ret = refs_stream_open(fs.ns, &n->e, REFS_S_NAMED, n->sname,
-				       n->slen, &h->s);
-	else if (n->kind == NK_SNAPFILE)	/* a snapshot (spec 014) */
-		ret = refs_stream_open(fs.ns, &n->e, REFS_S_SNAPSHOT, n->sname,
-				       n->slen, &h->s);
+	else if (n->kind == NK_SNAPFILE)
+		ret = wr ? -EROFS : 0;		/* snapshots stay (2.4) */
+	else if (n->kind == NK_SFILE)
+		ret = wr ? wr_pre() : 0;	/* streams: whole rewrites */
 	else if (n->kind != NK_REAL || n->e.is_dir)
 		ret = -EISDIR;
 	else if (is_sock(n))	/* as Linux answers for a socket */
 		ret = -ENXIO;
-	else
-		ret = refs_stream_open(fs.ns, &n->e, REFS_S_DATA, NULL, 0, &h->s);
+	else if (wr)
+		ret = wr_pre();
+	if (!ret && wr)
+		ret = wr_ro(n);
+	h->n = n;
+	/* read-only: the stream now; rw: at the first read (commits) */
+	if (!ret && !fs.rw)
+		ret = fh_stream(h);
+	if (!ret && fs.rw && n->kind == NK_REAL)
+		ret = wr_hopen(h);
 	if (!ret) {
-		h->n = n;
+		h->wr = wr;
 		n->open++;
+		if (fs.rw && n->kind == NK_REAL) {
+			fs.nopen++;
+			fs.nwopen += wr;
+			wr_list_add(h);
+		} else if (fs.rw) {
+			wr_list_add(h);
+		}
+		if (fs.rw && (fi->flags & O_TRUNC)) {
+			ret = fh_trunc(h);
+			if (ret)	/* no RELEASE follows a failed OPEN */
+				fh_close(h);
+		}
 	}
 	pthread_mutex_unlock(&fs.lock);
 	if (ret) {
@@ -1144,7 +1478,7 @@ static void op_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 		return;
 	}
 	fi->fh = (uintptr_t)h;
-	fi->keep_cache = 1;	/* the volume never changes (FR-022) */
+	fi->keep_cache = !fs.rw;	/* the volume never changes (FR-022) */
 	fuse_reply_open(req, fi);
 }
 
@@ -1166,7 +1500,14 @@ static void op_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
 		return;
 	}
 	pthread_mutex_lock(&fs.lock);
-	ret = refs_stream_read(h->s, off, buf, size, &done);
+	ret = 0;
+	if (fs.rw) {
+		wr_sync(h->n);
+		if (!h->s)
+			ret = fh_stream(h);
+	}
+	if (!ret)
+		ret = refs_stream_read(h->s, off, buf, size, &done);
 	if (ret)
 		refs_log_ratelimited(REFS_LOG_WARN,
 				     "inode %llu: read at offset %lld failed (%d)",
@@ -1196,6 +1537,13 @@ static void op_lseek(fuse_req_t req, fuse_ino_t ino, off_t off, int whence,
 		return;
 	}
 	pthread_mutex_lock(&fs.lock);
+	if (fs.rw) {
+		wr_sync(h->n);
+		if (!h->s && fh_stream(h)) {
+			ret = -EIO;
+			goto out;
+		}
+	}
 	refs_stream_stat(h->s, &si);
 	if (off < 0 || (u64)off >= si.size) {
 		ret = -ENXIO;
@@ -1227,11 +1575,7 @@ static void op_release(fuse_req_t req, fuse_ino_t ino,
 
 	(void)ino;
 	pthread_mutex_lock(&fs.lock);
-	refs_stream_close(h->s);
-	if (h->n->open) {
-		h->n->open--;
-		node_drop(h->n);
-	}
+	fh_close(h);
 	pthread_mutex_unlock(&fs.lock);
 	free(h);
 	fuse_reply_err(req, 0);
@@ -1247,94 +1591,2030 @@ static void op_statfs(fuse_req_t req, fuse_ino_t ino)
 	sv.f_frsize = fs.cluster_size;
 	sv.f_blocks = fs.vol->vbr.clusters;
 	sv.f_namemax = 6 * REFS_NS_NAME_MAX;	/* bytes (review finding 22) */
-	sv.f_flag = ST_RDONLY;
+	sv.f_flag = fs.rw ? 0 : ST_RDONLY;
+	if (fs.rw) {	/* the margin left out (spec 037 FR-015) */
+		sv.f_bfree = refs_wsess_free_clusters(&fs.w);
+		sv.f_bavail = sv.f_bfree;
+	}
 	pthread_mutex_unlock(&fs.lock);
 	fuse_reply_statfs(req, &sv);
 }
 
-/* ---------- read-only (FR-030) and xattrs (spec 009) ---------- */
+/* ---------- read-write (spec 037) ---------- */
 
-static void op_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
-		       int to_set, struct fuse_file_info *fi)
+/*
+ * Reads and the open transaction (FR-006). The reader has no view of the
+ * transaction's dirty set, so a read that could see a change of the open
+ * transaction commits it first: a lookup of a name created, deleted or
+ * renamed in it, any access to a node it changed, a directory listing
+ * while anything is uncommitted. Other reads see the last commit, which
+ * equals the transaction's state for everything it did not touch (the
+ * core is the only writer). Our own choice (no on-disk rule).
+ */
+#define TOUCH_SLOTS	65536
+static u64 touched[TOUCH_SLOTS];	/* (directory, upcased name) keys */
+static u32 ntouched;
+
+static u64 touch_key(u64 dir, const u8 *n16, u16 units)
 {
-	(void)ino; (void)attr; (void)to_set; (void)fi;
-	fuse_reply_err(req, EROFS);
+	u64 h = 0xCBF29CE484222325ULL ^ dir;
+	u16 i;
+
+	for (i = 0; i < units; i++) {
+		u16 c = refs_le16(n16 + 2 * i);
+
+		if (fs.ns && fs.ns->upcase)
+			c = fs.ns->upcase[c];
+		h = (h ^ c) * 0x100000001B3ULL;
+	}
+	return h ? h : 1;
 }
 
+static void touch(u64 dir, const u8 *n16, u16 units)
+{
+	u64 k = touch_key(dir, n16, units);
+	u32 i = k % TOUCH_SLOTS;
+
+	while (touched[i] && touched[i] != k)
+		i = (i + 1) % TOUCH_SLOTS;
+	if (!touched[i]) {
+		touched[i] = k;
+		ntouched++;
+	}
+}
+
+static bool touched_has(u64 dir, const u8 *n16, u16 units)
+{
+	u64 k;
+	u32 i;
+
+	if (!ntouched)
+		return false;
+	k = touch_key(dir, n16, units);
+	for (i = k % TOUCH_SLOTS; touched[i]; i = (i + 1) % TOUCH_SLOTS)
+		if (touched[i] == k)
+			return true;
+	return false;
+}
+
+/*
+ * The inode number of node @n, whose identity becomes @id. A 3.4 move to
+ * another folder or back home (F-REC-023, F-WR-123: the record keeps the
+ * file ID it had, which Windows reports as the file ID, so only the moved
+ * flag of the identity changes) keeps the number: the new identity takes
+ * it in the table, and the old identity gets a new one from the counter,
+ * so a file that later has the old identity does not share it. Anything
+ * else (another file now, or a live node of the new identity): the
+ * number of the new identity.
+ */
+static void node_resino(struct node *n, const struct refs_file_id *id,
+			bool dir)
+{
+	struct refs_file_id old = { n->dir_id, n->file_number, n->moved };
+	struct node *o = node_find(NK_REAL, id, NULL, 0);
+	u64 sino;
+
+	if (!dir && id->moved != old.moved && id->dir == old.dir &&
+	    id->number == old.number && (!o || o == n)) {
+		sino = SINO_TABLE | ++fs.sino_next;
+		if (!sino_keep(NK_REAL, id, false, NULL, 0, n->sino) &&
+		    !sino_keep(NK_REAL, &old, false, NULL, 0, sino))
+			return;
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs-fuse: no memory for the inode number of a moved file");
+	}
+	sino = sino_of(NK_REAL, id, dir, NULL, 0);
+	if (sino)
+		n->sino = sino;
+}
+
+/* Move a node to the identity of @e (a 3.4 move, a refreshed entry) */
+static void node_rekey(struct node *n, const struct refs_entry *e)
+{
+	struct refs_file_id id;
+	struct node **pp;
+
+	refs_entry_id(e, &id);
+	if (id.dir == n->dir_id && id.number == n->file_number &&
+	    id.moved == n->moved)
+		return;
+	node_resino(n, &id, e->is_dir);
+	for (pp = &fs.by_id[n->h]; *pp; pp = &(*pp)->next_id)
+		if (*pp == n) {
+			*pp = n->next_id;
+			break;
+		}
+	n->dir_id = id.dir;
+	n->file_number = id.number;
+	n->moved = id.moved;
+	n->h = hash_id(n->kind, &id, n->sname, n->slen);
+	n->next_id = fs.by_id[n->h];
+	fs.by_id[n->h] = n;
+}
+
+static void node_set_entry(struct node *n, const struct refs_entry *e)
+{
+	n->e = *e;
+	if (e->name && e->name_len) {
+		memmove(n->name16, e->name, 2 * e->name_len);
+		n->e.name = n->name16;
+	} else {
+		n->e.name = NULL;
+	}
+	if (n->kind == NK_REAL)
+		node_rekey(n, e);
+}
+
+/*
+ * rw: the name a lookup just found in @p addresses node @n from now on (a
+ * file with several names keeps a valid one when another is deleted or
+ * renamed); its entry is the committed one. A changed node keeps its
+ * newer entry.
+ */
+static void node_readdress(struct node *n, const struct refs_entry *e,
+			   const struct node *p)
+{
+	if (n->kind != NK_REAL || n->wdirty)
+		return;
+	/*
+	 * a file with several names found by another one: the address it had
+	 * becomes the alternative (it was a name the file still has), so a
+	 * delete of the name found now leaves a valid address (a link, then
+	 * a delete of the first name: writes through the link failed with
+	 * ENOENT, round-trip set 2)
+	 */
+	if (e->rec.link_count > 1 && n->e.name_len && !n->gone &&
+	    !same_name(n->pdir, n->e.name, n->e.name_len, p->e.dir_id,
+		       e->name, e->name_len))
+		node_set_alt(n, n->pdir, n->e.name, n->e.name_len);
+	node_set_entry(n, e);
+	n->pdir = p->e.dir_id;
+	n->parent = p->ino;
+	n->stale = false;
+	n->gone = false;
+}
+
+static int sfile_size(void *ctx, const struct refs_map_stream *ms)
+{
+	struct node *n = ctx;
+
+	if (ms->se->name_len == n->slen &&
+	    !memcmp(ms->se->name, n->sname, 2U * n->slen)) {
+		n->ssize = ms->se->size;
+		return REFS_ITER_STOP;
+	}
+	return 0;
+}
+
+/* @n's entry as of the last commit (rw: after a change was committed) */
+static void node_refresh(struct node *n)
+{
+	static u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_entry e;
+	int ret;
+
+	/* a changed node's entry is newer than the commit: keep it */
+	if (!n->stale || n->wdirty)
+		return;
+	n->stale = false;
+	if (n->kind != NK_REAL) {
+		struct refs_file_id id = { n->dir_id, n->file_number,
+					   n->moved };
+		struct node *r = node_find(NK_REAL, &id, NULL, 0);
+
+		if (r && r != n) {
+			node_refresh(r);
+			node_set_entry(n, &r->e);
+		}
+		if (n->kind == NK_SFILE)
+			refs_map_streams(fs.ns, &n->e, sfile_size, n);
+		return;
+	}
+	if (n->gone)
+		return;
+	if (n->ino == FUSE_ROOT_ID)
+		ret = refs_ns_resolve(fs.ns, stored, 0, &e, stored);
+	else if (n->e.name_len)
+		ret = refs_ns_lookup(fs.ns, n->pdir, n->e.name, n->e.name_len,
+				     &e, stored);
+	else
+		return;
+	if (ret == -ENOENT && n->alt_len) {	/* its second name */
+		ret = refs_ns_lookup(fs.ns, n->alt_pdir, n->alt_name,
+				     n->alt_len, &e, stored);
+		if (!ret) {
+			n->pdir = n->alt_pdir;
+			n->alt_len = 0;
+		}
+	}
+	if (ret == -ENOENT) {
+		n->gone = true;
+		return;
+	}
+	if (ret || e.rec_err)
+		return;
+	node_set_entry(n, &e);
+}
+
+/*
+ * @n is changed by the operation that just ran: its entry first as of the
+ * last commit (an -EAGAIN retry may have committed), then the change
+ */
+static void wr_dirty(struct node *n)
+{
+	if (n->stale)
+		node_refresh(n);
+	n->wdirty = true;
+}
+
+/* Does (@dir, @n16) name the same entry as the node's address? */
+static bool same_name(u64 a, const u8 *an, u16 al, u64 b, const u8 *bn,
+		      u16 bl)
+{
+	return a == b && touch_key(a, an, al) == touch_key(b, bn, bl);
+}
+
+/* A second name of a linked file: the address when the first goes */
+static void node_set_alt(struct node *n, u64 pdir, const u8 *n16, u16 units)
+{
+	u8 *p = malloc(units ? 2U * units : 1);
+
+	if (!p)
+		return;
+	memcpy(p, n16, 2U * units);
+	free(n->alt_name);
+	n->alt_name = p;
+	n->alt_len = units;
+	n->alt_pdir = pdir;
+}
+
+/* Name (@dir, @n16) of @n was deleted: keep an address that still exists */
+static void node_name_gone(struct node *n, u64 dir, const u8 *n16, u16 units)
+{
+	if (n->alt_len && same_name(n->alt_pdir, n->alt_name, n->alt_len, dir,
+				    n16, units)) {
+		n->alt_len = 0;
+		return;
+	}
+	if (!n->alt_len || !same_name(n->pdir, n->e.name, n->e.name_len, dir,
+				      n16, units))
+		return;
+	memcpy(n->name16, n->alt_name, 2U * n->alt_len);
+	n->e.name = n->name16;
+	n->e.name_len = n->alt_len;
+	n->pdir = n->alt_pdir;
+	n->alt_len = 0;
+}
+
+/*
+ * A node for an entry the operation just made: a node of the same identity
+ * may be left from an entry deleted before (a number given again), so the
+ * new entry and address replace whatever it held
+ */
+static void node_new_entry(struct node *n, const struct refs_entry *e,
+			   const struct node *p)
+{
+	node_set_entry(n, e);
+	n->pdir = p->e.dir_id;
+	n->parent = p->ino;
+	n->gone = false;
+	n->stale = false;
+	n->pending = false;
+	n->alt_len = 0;
+	n->wdirty = true;
+}
+
+/* After a commit or a poisoning: changed nodes read again, names clear */
+static void wr_settle(void)
+{
+	struct node *n, *next;
+	u32 i;
+
+	fs.vol = fs.w.vol;
+	fs.ns = fs.w.ns;
+	memset(touched, 0, sizeof(touched));
+	ntouched = 0;
+	fs.list_all = false;
+	for (i = 0; i < HASH_SIZE; i++)
+		for (n = fs.by_ino[i]; n; n = next) {
+			next = n->next_ino;
+			/*
+			 * no node_drop() here: the operation that commits
+			 * may hold a node the kernel has not counted yet;
+			 * unused nodes go at their forget (or are reused)
+			 */
+			if (n->wdirty || n->kind != NK_REAL) {
+				n->wdirty = false;
+				n->stale = true;
+			}
+		}
+}
+
+/* Commit the open transaction (FR-008); the stream handles reopen later */
+static int wr_commit(void)
+{
+	struct fileh *h;
+	int ret;
+
+	if (!fs.rw || !fs.w.changed)
+		return fs.rw && fs.w.poisoned ? -EIO : 0;
+	for (h = fs.files; h; h = h->next)
+		if (h->s) {
+			refs_stream_close(h->s);
+			h->s = NULL;
+		}
+	ret = refs_wsess_commit(&fs.w);
+	wr_settle();
+	test_hooks_commit();
+	return ret;
+}
+
+/* Before reading @n: commit what it could see uncommitted, refresh it */
+static void wr_sync(struct node *n)
+{
+	if (!fs.rw || !n)
+		return;
+	if (n->wdirty || (n->kind != NK_REAL && fs.w.changed))
+		wr_commit();
+	if (n->stale)
+		node_refresh(n);
+}
+
+/*
+ * The entry of name @n16 of directory @dir as the open transaction has it
+ * (refs_wns_lookup(), 037 FR-006), without a commit; @changed: it may
+ * differ from the last commit (reads of its streams commit first).
+ * -EAGAIN for a hard-link name, which the reader resolves after a commit.
+ * Without open changes the last commit is the transaction's view.
+ */
+static int wr_view(u64 dir, const u8 *n16, u16 units, struct refs_entry *e,
+		   u8 *stored, bool *changed)
+{
+	struct refs_wns_ctx c;
+
+	*changed = false;
+	if (!fs.w.changed || fs.w.poisoned)
+		return refs_ns_lookup(fs.ns, dir, n16, units, e, stored);
+	wr_ctx(&c, NULL);
+	return refs_wns_lookup(fs.w.tx, &c, dir, n16, units, e, stored,
+			       changed);
+}
+
+/*
+ * Before the attributes of @n are shown (lookup, getattr): a node changed
+ * in the open transaction takes its entry from the transaction's view
+ * (no commit); a folder its own record; else as wr_sync()
+ */
+static void wr_attr(struct node *n)
+{
+	static u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_ctx c;
+	struct refs_record r;
+	struct refs_entry e;
+	bool changed;
+
+	if (!fs.rw || !n || n->kind != NK_REAL || !n->wdirty || n->gone ||
+	    !fs.w.changed || fs.w.poisoned) {
+		wr_sync(n);
+		return;
+	}
+	if (n->e.is_dir && !entry_is_link(&n->e)) {
+		wr_ctx(&c, NULL);
+		if (!refs_wns_stat_dir(fs.w.tx, &c, n->e.dir_id, &r)) {
+			n->e.rec = r;
+			return;
+		}
+	} else if (n->e.name_len && n->ino != FUSE_ROOT_ID &&
+		   !wr_view(n->pdir, n->e.name, n->e.name_len, &e, stored,
+			    &changed) && !e.rec_err) {
+		node_set_entry(n, &e);
+		return;
+	}
+	wr_sync(n);
+}
+
+/* The core's is_open (034): file @number of directory @dir is open */
+static bool wr_is_open(void *ctx, u64 dir, u64 number)
+{
+	struct refs_file_id id = { dir, number, false };
+	struct node *n;
+
+	(void)ctx;
+	if (!fs.nopen)
+		return false;
+	n = node_find(NK_REAL, &id, NULL, 0);
+	return n && n->open;
+}
+
+static void wr_ctx(struct refs_wns_ctx *c, struct fileh *h)
+{
+	refs_wsess_ctx(&fs.w, c);
+	c->is_open = wr_is_open;
+	c->usn_h = h && fs.w.usn ? &h->uh : NULL;
+}
+
+/*
+ * The open period of a file handle (F-USN-010, 3.7 with the journal): the
+ * name it was opened through. OPEN carries no name and refs-fuse keeps
+ * one node per file, so the name is known only while the file has one
+ * (an unlink of a name is refused while a handle of unknown name is open).
+ */
+static int wr_hopen(struct fileh *h)
+{
+	struct node *n = h->n;
+	struct refs_wns_ctx c;
+	bool one;
+
+	memset(&h->wh, 0, sizeof(h->wh));
+	wr_ctx(&c, NULL);
+	if (!refs_wns_hperiods(&c))
+		return 0;
+	one = n->e.rec.link_count <= 1 && n->e.name_len && !n->alt_len;
+	return refs_wns_hopen(&c, n->dir_id, n->file_number, n->pdir,
+			      one ? n->e.name : NULL, one ? n->e.name_len : 0,
+			      &h->wh);
+}
+
+/*
+ * -EAGAIN (034): commit and run the operation once more; only when the
+ * transaction holds changes (after a commit the base is its view, so a
+ * second -EAGAIN ends the loop)
+ */
+static bool wr_again(int ret, struct refs_wns_ctx *c)
+{
+	if (ret != -EAGAIN || !fs.w.changed || wr_commit())
+		return false;
+	c->vol = fs.w.vol;
+	c->upcase = fs.w.ns->upcase;
+	return true;
+}
+
+static int wr_pre(void)
+{
+	return fs.rw ? refs_wsess_check(&fs.w) : -EROFS;
+}
+
+/*
+ * A file with the read-only attribute stays unchanged (owner decision
+ * 2026-12-07, refs_wns_ro_file()); a stream node or stream folder asks for
+ * its owner, whose node holds the attributes as changed
+ */
+static int wr_ro(const struct node *n)
+{
+	struct refs_file_id id;
+	struct node *r;
+
+	if (!n || (n->kind != NK_REAL && n->kind != NK_SFILE &&
+		   n->kind != NK_SLIST))
+		return 0;
+	if (n->kind != NK_REAL) {
+		id = (struct refs_file_id){ n->dir_id, n->file_number,
+					    n->moved };
+		r = node_find(NK_REAL, &id, NULL, 0);
+		if (r)
+			n = r;
+	}
+	return refs_wns_ro_file(n->e.is_dir, n->e.rec.attributes) ? -EPERM : 0;
+}
+
+/*
+ * F-WR-120 (owner 2026-12-07, refined 2026-12-08 "like Windows"): the
+ * delete of a file or folder with the read-only attribute and a rename
+ * over such a target are refused; its own rename and move are allowed
+ */
+static int wr_ro_del(const struct node *n)
+{
+	if (!n || n->kind != NK_REAL)
+		return 0;
+	return refs_wns_ro_del(n->e.rec.attributes) ? -EPERM : 0;
+}
+
+/*
+ * FR-015: a change that adds @bytes of data is refused with ENOSPC before
+ * the core runs when the allocator's budget (031: free less Total
+ * Reserved, held clusters and the margin) does not hold the data plus 64
+ * pages for its metadata. The core's own check
+ * covers the data only; a page take that then fails inside the change
+ * would fail the transaction (seen at a full volume, see IMPL-NOTES).
+ * Our own bound, no on-disk value.
+ */
+static int wr_space(u64 bytes)
+{
+	u64 cs = fs.cluster_size, need;
+
+	need = (bytes + cs - 1) / cs +
+	       64ULL * fs.w.vol->vbr.clusters_per_page;
+	if (refs_wsess_budget(&fs.w) >= need)
+		return 0;
+	/*
+	 * the open transaction holds what it freed (pages and clusters come
+	 * back at its checkpoint, F-WR-051): commit, then ask again (spec
+	 * 038: with changes batched a tidy-up of thousands of names filled
+	 * the first metadata container with held pages)
+	 */
+	if (!fs.w.changed || fs.w.poisoned || wr_commit())
+		return -ENOSPC;
+	return refs_wsess_budget(&fs.w) < need ? -ENOSPC : 0;
+}
+
+/* After a core call: account, poison, commit at a bound (FR-008, FR-009) */
+static int wr_post(int ret, u64 data)
+{
+	bool was = fs.w.poisoned;
+
+	if (ret == -EOPNOTSUPP)
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs-fuse: not supported yet: %s on this entry",
+				     wr_what);
+
+	if (ret == -EAGAIN && !fs.w.poisoned)
+		ret = -EIO;	/* the commit before the retry failed */
+	ret = refs_wsess_done(&fs.w, ret, data);
+	if (!was && fs.w.poisoned)
+		wr_settle();
+	else if (!ret && (refs_wsess_due(&fs.w) || ntouched > TOUCH_SLOTS / 2))
+		wr_commit();
+	return ret;
+}
+
+/* A name from FUSE in the stored form; Win32 rules are the core's */
+static int wr_name(const char *name, u8 *out, u16 *units)
+{
+	size_t u = 0;
+	int ret = refs_display_to_utf16(name, strlen(name), out,
+					REFS_NS_NAME_MAX, &u);
+
+	if (ret)
+		return ret == -ENAMETOOLONG ? ret : -EINVAL;
+	if (!u)
+		return -EINVAL;
+	*units = (u16)u;
+	return 0;
+}
+
+/* A real directory node of the volume, refreshed */
+static struct node *wr_dir(fuse_ino_t ino, int *err)
+{
+	struct node *n = node_by_ino(ino);
+
+	*err = 0;
+	if (!n || n->gone) {
+		*err = -ENOENT;
+		return NULL;
+	}
+	if (n->kind != NK_REAL) {
+		*err = -EPERM;	/* the stream folder (FR-012) */
+		return NULL;
+	}
+	if (n->stale)
+		node_refresh(n);
+	if (!n->e.is_dir || is_link(n)) {
+		*err = -ENOTDIR;
+		return NULL;
+	}
+	return n;
+}
+
+/* A real file or directory node addressed by its name (not the root) */
+static struct node *wr_node(fuse_ino_t ino, int *err)
+{
+	struct node *n = node_by_ino(ino);
+
+	*err = 0;
+	if (!n || n->gone) {
+		*err = -ENOENT;
+		return NULL;
+	}
+	if (n->kind != NK_REAL) {
+		*err = -EOPNOTSUPP;
+		return NULL;
+	}
+	if (n->stale)
+		node_refresh(n);
+	if (n->ino == FUSE_ROOT_ID || !n->e.name_len) {
+		*err = -EPERM;	/* the root has no name to change it by */
+		return NULL;
+	}
+	return n;
+}
+
+/* The entry @n16 of directory @p as committed (a commit first if touched) */
+static struct node *wr_child(struct node *p, const u8 *n16, u16 units,
+			     int *err)
+{
+	static u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_entry e;
+	struct node *n;
+	bool viewed = false, changed = false;
+
+	/* a touched name: the transaction's view (a hard link's: commit) */
+	if (touched_has(p->e.dir_id, n16, units)) {
+		*err = wr_view(p->e.dir_id, n16, units, &e, stored, &changed);
+		if (*err == -EAGAIN)
+			wr_commit();
+		else
+			viewed = true;
+	}
+	if (refs_wpend_lookup(&fs.w.pend, fs.ns->upcase, false, p->e.dir_id,
+			      n16, units)) {
+		*err = -ENOENT;
+		return NULL;
+	}
+	if (!viewed)
+		*err = refs_ns_lookup(fs.ns, p->e.dir_id, n16, units, &e,
+				      stored);
+	if (!*err && e.rec_err)
+		*err = e.rec_err;
+	if (*err)
+		return NULL;
+	n = node_get(&e, p);
+	if (!n) {
+		*err = -ENOMEM;
+		return NULL;
+	}
+	node_readdress(n, &e, p);
+	if (changed)
+		n->wdirty = true;
+	return n;
+}
+
+static u64 ts_ft(const struct timespec *ts)
+{
+	return (u64)((s64)ts->tv_sec * 10000000LL + ts->tv_nsec / 100 +
+		     (s64)FILETIME_UNIX);
+}
+
+/* The entry of a new file or directory, until the commit reads it */
+static void wr_new_entry(struct refs_entry *e, const u8 *n16, u16 units,
+			 u64 dir, u64 number, bool is_dir, u64 now)
+{
+	memset(e, 0, sizeof(*e));
+	e->name = n16;
+	e->name_len = units;
+	e->subtype = 1;
+	e->dir_id = dir;
+	e->file_number = number;
+	e->is_dir = is_dir;
+	e->rec.is_dir = is_dir;
+	e->rec.t.creation = now;
+	e->rec.t.write = now;
+	e->rec.t.change = now;
+	e->rec.t.access = now;
+	e->rec.attributes = is_dir ? 0x10 : 0x20;
+	e->rec.link_count = 1;
+	e->rec.file_number = number;
+}
+
+static void wr_list_add(struct fileh *h)
+{
+	h->prev = NULL;
+	h->next = fs.files;
+	if (fs.files)
+		fs.files->prev = h;
+	fs.files = h;
+}
+
+static void wr_list_del(struct fileh *h)
+{
+	if (h->prev)
+		h->prev->next = h->next;
+	else if (fs.files == h)
+		fs.files = h->next;
+	if (h->next)
+		h->next->prev = h->prev;
+	h->prev = NULL;
+	h->next = NULL;
+}
+
+/*
+ * The last close of a file handle: its journal Close record (036); the
+ * last release of a file unlinked while open deletes it (FR-013, 034
+ * FR-027; F-USN-009 for its record)
+ */
+/*
+ * A pending delete ran (the last release): a create waiting for its name
+ * goes on. FUSE sends RELEASE after close(2) has returned, so a create of
+ * the same name right after the close can arrive first.
+ */
+static pthread_cond_t pend_done = PTHREAD_COND_INITIALIZER;
+
+static void wr_release(struct fileh *h)
+{
+	static u8 n16[2 * REFS_NS_NAME_MAX];
+	struct node *n = h->n;
+	struct refs_wns_ctx c;
+	u64 now = fwr_now(), dir = 0;
+	u16 units = 0;
+	int ret = 0;
+
+	wr_what = "the last close";
+	if (fs.nopen)
+		fs.nopen--;
+	if (h->wr && fs.nwopen)
+		fs.nwopen--;
+	if (wr_pre()) {
+		refs_wpend_hput(&fs.w.pend, &h->wh);
+		return;
+	}
+	if (n->stale)
+		node_refresh(n);
+	if (h->wh.f) {
+		/* F-USN-010: a name held by this handle may go now */
+		struct refs_wns_hgone g;
+
+		wr_ctx(&c, NULL);
+		do {
+			ret = refs_wns_hclose(fs.w.tx, &c, &h->wh, now, &g);
+		} while (wr_again(ret, &c));
+		refs_wpend_hput(&fs.w.pend, &h->wh);
+		if (!ret && g.removed) {
+			touch(g.dir_id, g.name, g.units);
+			node_name_gone(n, g.dir_id, g.name, g.units);
+			wr_dirty(n);
+			fs.list_all = true;	/* its folder's listing */
+		}
+		if (!ret && g.final)
+			n->pending = true;	/* the delete below */
+		if (ret == -EOPNOTSUPP)
+			refs_log_ratelimited(REFS_LOG_WARN,
+					     "refs-fuse: not supported yet: the delete of a name unlinked while open; it stays hidden until the unmount");
+		ret = wr_post(ret == -EOPNOTSUPP ? 0 : ret, 0);
+		pthread_cond_broadcast(&pend_done);
+		if (ret)
+			return;
+		ret = 0;
+	}
+	if (n->pending && n->open == 1) {
+		ret = refs_wpend_drop(&fs.w.pend, n->dir_id, n->file_number,
+				      &dir, n16, &units);
+		n->pending = false;
+		if (ret)
+			return;
+		wr_ctx(&c, NULL);
+		c.usn_open_delete = true;
+		n->open--;	/* not open any more for the core's check */
+		do {
+			refs_alloc_margin_use(fs.w.al, true);
+			ret = refs_wns_unlink(fs.w.tx, &c, dir, n16, units, now);
+			refs_alloc_margin_use(fs.w.al, false);
+		} while (wr_again(ret, &c));
+		n->open++;
+		if (!ret) {
+			/*
+			 * a lookup of the name must not find the committed
+			 * entry (a create of it right after the close got
+			 * the deleted file's node: its setattr ENOENT)
+			 */
+			touch(dir, n16, units);
+			/*
+			 * only the file's last known name makes it gone: a
+			 * hard link's name deleted while open leaves the
+			 * other names (seed 60847: RELEASE after the next
+			 * UNLINK under load, then ENOENT through the others)
+			 */
+			if (!n->alt_len && same_name(n->pdir, n->e.name,
+						     n->e.name_len, dir, n16,
+						     units))
+				n->gone = true;
+			else
+				node_name_gone(n, dir, n16, units);
+			wr_dirty(n);
+			fs.list_all = true;	/* its folder's listing */
+		}
+		ret = wr_post(ret, 0);
+		/*
+		 * refused before a change (what is not built yet, for example
+		 * a data table that grew past one level after the unlink): the
+		 * name stays hidden and held until the unmount, after which
+		 * the file is back as after a crash (F-WR-082), not under the
+		 * running mount (spec 038)
+		 */
+		if (ret == -EOPNOTSUPP &&
+		    !refs_wpend_add(&fs.w.pend, dir, n16, units, n->dir_id,
+				    n->file_number)) {
+			n->pending = true;
+			refs_log_ratelimited(REFS_LOG_WARN,
+					     "refs-fuse: not supported yet: the delete of a file unlinked while open; it stays hidden until the unmount");
+			ret = 0;
+		}
+		pthread_cond_broadcast(&pend_done);
+		if (ret)
+			refs_log_ratelimited(REFS_LOG_WARN,
+					     "refs-fuse: the delete of a file unlinked while open failed (%d); its name is back",
+					     ret);
+		return;
+	}
+	if (!fs.w.usn || !h->uh.reasons || n->gone || !n->e.name_len)
+		return;
+	wr_ctx(&c, h);
+	do {
+		ret = refs_wns_usn_close(fs.w.tx, &c, n->pdir, n->e.name,
+					 n->e.name_len, now);
+	} while (wr_again(ret, &c));
+	wr_post(ret, 0);
+}
+
+/*
+ * Writes into the stream folder (spec 009 mapping, 037 FR-012): the core
+ * takes a named stream's whole content (035 `refs_wns_stream_write()`),
+ * so a write, a truncate or an extend of a stream file reads the stream,
+ * changes the copy and writes it back whole. Our own bound on that copy.
+ */
+#define WR_STREAM_MAX	(8U << 20)
+
+/* The owner of stream node @n as the core addresses it */
+static int wr_owner(struct node *n, u64 *dir, const u8 **name, u16 *units,
+		    struct node **real)
+{
+	struct refs_file_id id = { n->dir_id, n->file_number, n->moved };
+	struct node *r = node_find(NK_REAL, &id, NULL, 0);
+
+	*real = r;
+	if (r && !r->gone && r->e.name_len && r->ino != FUSE_ROOT_ID) {
+		if (r->stale)
+			node_refresh(r);
+		*dir = r->pdir;
+		*name = r->e.name;
+		*units = r->e.name_len;
+		return 0;
+	}
+	if (n->e.is_dir || !n->e.name_len)
+		return -EOPNOTSUPP;	/* streams on folders: 035 T028 */
+	*dir = n->e.dir_id;
+	*name = n->e.name;
+	*units = n->e.name_len;
+	return 0;
+}
+
+/* The stream's content as committed, into a buffer of @room bytes */
+static int wr_stream_read(struct node *n, u8 *buf, u64 room, u64 *size)
+{
+	struct refs_stream_info si;
+	struct refs_stream *st;
+	u32 done = 0;
+	int ret;
+
+	wr_sync(n);
+	ret = refs_stream_open(fs.ns, &n->e, REFS_S_NAMED, n->sname, n->slen,
+			       &st);
+	if (ret == -ENOENT) {
+		*size = 0;
+		return 0;
+	}
+	if (ret)
+		return ret;
+	refs_stream_stat(st, &si);
+	ret = si.size > room ? -EFBIG : 0;
+	if (!ret && si.size)
+		ret = refs_stream_read(st, 0, buf, (u32)si.size, &done);
+	if (!ret && done != si.size)
+		ret = -EIO;
+	refs_stream_close(st);
+	*size = si.size;
+	return ret;
+}
+
+/* Write stream node @n whole: @size bytes of @buf */
+static int wr_stream_put(struct node *n, const u8 *buf, u64 size)
+{
+	struct refs_wns_ctx c;
+	struct node *real = NULL;
+	const u8 *name = NULL;
+	u64 dir = 0, now = fwr_now();
+	u16 units = 0;
+	int ret = wr_owner(n, &dir, &name, &units, &real);
+
+	if (!ret)
+		ret = wr_ro(n);
+	if (!ret)
+		ret = wr_space(size);
+	if (ret)
+		return ret;
+	wr_ctx(&c, NULL);
+	do {
+		ret = refs_wns_stream_write(fs.w.tx, &c, dir, name, units,
+					    n->sname, n->slen, buf, (u32)size,
+					    now);
+	} while (wr_again(ret, &c));
+	if (!ret) {
+		if (real)
+			wr_dirty(real);
+		n->ssize = size;
+		n->wdirty = true;
+	}
+	return wr_post(ret, size);
+}
+
+/* write(2) or a size change of a stream file */
+static int wr_stream_change(struct node *n, const char *data, size_t len,
+			    u64 off, bool resize)
+{
+	u64 size = 0, end = resize ? off : off + len;
+	u8 *buf;
+	int ret;
+
+	if (end > WR_STREAM_MAX)
+		return -EFBIG;
+	buf = calloc(1, WR_STREAM_MAX);
+	if (!buf)
+		return -ENOMEM;
+	ret = wr_stream_read(n, buf, WR_STREAM_MAX, &size);
+	if (!ret) {
+		if (resize) {
+			if (end > size)
+				memset(buf + size, 0, end - size);
+			size = end;
+		} else {
+			if (off > size)
+				memset(buf + size, 0, off - size);
+			memcpy(buf + off, data, len);
+			if (end > size)
+				size = end;
+		}
+		ret = wr_stream_put(n, buf, size);
+	}
+	free(buf);
+	return ret;
+}
+
+/* create in a stream folder: a new empty stream of the folder's owner */
+static int wr_stream_create(struct node *p, const char *name,
+			    struct node **out)
+{
+	static u8 sn[2 * REFS_NS_NAME_MAX];
+	struct node *n;
+	u16 su = 0;
+	int ret;
+
+	if (p->kind != NK_SLIST)
+		return -EPERM;
+	if (!refs_map_name_ok(name, strlen(name)) ||
+	    !strcmp(name, REFS_MAP_SNAPDIR))
+		return -EINVAL;
+	ret = wr_name(name, sn, &su);
+	if (ret)
+		return ret;
+	n = node_get_kind(NK_SFILE, &p->e, p, sn, su, 0);
+	if (!n)
+		return -ENOMEM;
+	ret = wr_stream_put(n, NULL, 0);
+	if (ret) {
+		node_drop(n);
+		return ret;
+	}
+	*out = n;
+	return 0;
+}
+
+/* unlink in a stream folder: delete the stream */
+static int wr_stream_delete(struct node *p, const char *name)
+{
+	static u8 sn[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_ctx c;
+	struct node *real = NULL;
+	const u8 *oname = NULL;
+	u64 dir = 0, now = fwr_now();
+	u16 su = 0, units = 0;
+	int ret;
+
+	if (p->kind != NK_SLIST)
+		return -EPERM;
+	ret = wr_name(name, sn, &su);
+	if (!ret)
+		ret = wr_owner(p, &dir, &oname, &units, &real);
+	if (!ret)
+		ret = wr_ro(p);
+	if (ret)
+		return ret;
+	wr_ctx(&c, NULL);
+	do {
+		ret = refs_wns_stream_delete(fs.w.tx, &c, dir, oname, units, sn,
+					     su, now);
+	} while (wr_again(ret, &c));
+	if (!ret && real)
+		wr_dirty(real);
+	if (!ret)
+		p->wdirty = true;
+	return wr_post(ret, 0);
+}
+
+/* create, mknod (regular files): the new file, opened when @fi is given */
+static void wr_create(fuse_req_t req, fuse_ino_t parent, const char *name,
+		      struct fuse_file_info *fi)
+{
+	static u8 n16[2 * REFS_NS_NAME_MAX];
+	struct fuse_entry_param ep = {
+		.attr_timeout = ATTR_TIMEOUT, .entry_timeout = TIMEOUT,
+	};
+	struct fileh *h = NULL;
+	struct refs_wns_ctx c;
+	struct refs_wns_new nw = {};
+	struct refs_entry e;
+	struct node *p = NULL, *n = NULL;
+	struct timespec until;
+	u16 units = 0;
+	u64 now = fwr_now();
+	bool waited = false;
+	int ret;
+
+	wr_what = "create";
+	if (fi) {
+		h = calloc(1, sizeof(*h));
+		if (!h) {
+			fuse_reply_err(req, ENOMEM);
+			return;
+		}
+	}
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec += 2;	/* our bound for a RELEASE still on its way */
+	pthread_mutex_lock(&fs.lock);
+again:
+	ret = wr_pre();
+	p = node_by_ino(parent);
+	if (!ret && p && p->kind == NK_SLIST) {	/* a new named stream */
+		ret = wr_stream_create(p, name, &n);
+		goto made;
+	}
+	if (!ret)
+		p = wr_dir(parent, &ret);
+	if (!ret)
+		ret = wr_name(name, n16, &units);
+	if (!ret)
+		ret = wr_space(0);
+	if (!ret) {
+		/* create with open: the new handle's reasons (036, F-WR-060) */
+		wr_ctx(&c, h);
+		do {
+			ret = refs_wns_create(fs.w.tx, &c, p->e.dir_id, n16,
+					      units, now, &nw);
+		} while (wr_again(ret, &c));
+	}
+	/*
+	 * the name of a file unlinked while open (FR-013): when its last
+	 * close is in flight, wait for that RELEASE (the statics are filled
+	 * again after the wait: other requests ran meanwhile)
+	 */
+	if (ret == -EBUSY && !waited &&
+	    refs_wpend_lookup(&fs.w.pend, fs.ns->upcase, false, p->e.dir_id,
+			      n16, units)) {
+		u8 wn[2 * REFS_NS_NAME_MAX];
+		u64 wdir = p->e.dir_id;
+
+		memcpy(wn, n16, 2U * units);
+		while (!fs.w.poisoned &&
+		       refs_wpend_lookup(&fs.w.pend, fs.ns->upcase, false,
+					 wdir, wn, units) &&
+		       !pthread_cond_timedwait(&pend_done, &fs.lock, &until))
+			;
+		waited = true;
+		goto again;
+	}
+	if (!ret) {
+		touch(p->e.dir_id, n16, units);
+		wr_dirty(p);
+		wr_new_entry(&e, n16, units, p->e.dir_id, nw.number, false,
+			     now);
+		n = node_get(&e, p);
+		if (n)
+			node_new_entry(n, &e, p);
+	}
+	ret = wr_post(ret, 0);
+made:
+	if (!ret && !n)
+		ret = -ENOMEM;
+	if (!ret) {
+		node_stat(n, &ep.attr);
+		ep.ino = n->ino;
+		n->nlookup++;
+		if (h) {
+			h->n = n;
+			h->wr = true;
+			/* a new file: its one name (refused only on ENOMEM) */
+			if (n->kind == NK_REAL && wr_hopen(h))
+				refs_log_ratelimited(REFS_LOG_WARN,
+						     "refs-fuse: no memory for the open period of a new file");
+			n->open++;
+			if (n->kind == NK_REAL) {
+				fs.nopen++;
+				fs.nwopen++;
+			}
+			wr_list_add(h);
+		}
+	}
+	pthread_mutex_unlock(&fs.lock);
+	if (ret) {
+		free(h);
+		fuse_reply_err(req, fuse_err(ret));
+		return;
+	}
+	if (fi) {
+		fi->fh = (uintptr_t)h;
+		fuse_reply_create(req, &ep, fi);
+	} else {
+		fuse_reply_entry(req, &ep);
+	}
+}
+
+static void op_create(fuse_req_t req, fuse_ino_t parent, const char *name,
+		      mode_t mode, struct fuse_file_info *fi)
+{
+	if (!fs.rw)
+		fuse_reply_err(req, EROFS);
+	else if (!S_ISREG(mode))
+		fuse_reply_err(req, EOPNOTSUPP);
+	else
+		wr_create(req, parent, name, fi);
+}
+
+/* Regular files only; devices, FIFOs and sockets are reparse points (2.4) */
 static void op_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
 		     mode_t mode, dev_t rdev)
 {
-	(void)parent; (void)name; (void)mode; (void)rdev;
-	fuse_reply_err(req, EROFS);
+	(void)rdev;
+	if (!fs.rw)
+		fuse_reply_err(req, EROFS);
+	else if (!S_ISREG(mode))
+		fuse_reply_err(req, EOPNOTSUPP);
+	else
+		wr_create(req, parent, name, NULL);
 }
 
 static void op_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
 		     mode_t mode)
 {
-	(void)parent; (void)name; (void)mode;
-	fuse_reply_err(req, EROFS);
+	static u8 n16[2 * REFS_NS_NAME_MAX];
+	struct fuse_entry_param ep = {
+		.attr_timeout = ATTR_TIMEOUT, .entry_timeout = TIMEOUT,
+	};
+	struct refs_wns_ctx c;
+	struct refs_entry e;
+	struct node *p = NULL, *n = NULL;
+	u64 now = fwr_now(), id = 0;
+	u16 units = 0;
+	int ret;
+
+	wr_what = "mkdir";
+	(void)mode;
+	pthread_mutex_lock(&fs.lock);
+	ret = wr_pre();
+	if (!ret)
+		p = wr_dir(parent, &ret);
+	if (!ret)
+		ret = wr_name(name, n16, &units);
+	if (!ret)
+		ret = wr_space(0);
+	if (!ret) {
+		wr_ctx(&c, NULL);
+		do {
+			ret = refs_wns_mkdir(fs.w.tx, &c, &fs.w.ids,
+					     p->e.dir_id, n16, units, now, &id);
+		} while (wr_again(ret, &c));
+	}
+	if (!ret) {
+		touch(p->e.dir_id, n16, units);
+		wr_dirty(p);
+		wr_new_entry(&e, n16, units, id, 0, true, now);
+		n = node_get(&e, p);
+		if (n)
+			node_new_entry(n, &e, p);
+	}
+	ret = wr_post(ret, 0);
+	if (!ret && !n)
+		ret = -ENOMEM;
+	if (!ret) {
+		node_stat(n, &ep.attr);
+		ep.ino = n->ino;
+		n->nlookup++;
+	}
+	pthread_mutex_unlock(&fs.lock);
+	if (ret)
+		fuse_reply_err(req, fuse_err(ret));
+	else
+		fuse_reply_entry(req, &ep);
+}
+
+/*
+ * The target of a rename or move over a name it had (F-WR-124), addressed
+ * by that name, which names the moved file now: a linked file (a 0x40
+ * record) is addressed by another name its record still lists
+ * (refs_wns_other_name(); a record changed in the transaction: commit,
+ * then again), else the node is gone, without an address. Kept at the
+ * replaced name, its writes went into the moved file (fuse-fuzz seed 3758
+ * on 3.14: a link's name moved over a name of another linked file).
+ * Also a linked file whose name an unlink deleted when the node knew no
+ * other name (more than two names: fuse-fuzz seed 4373).
+ * Called after wr_post(), with the node already gone and without an
+ * address, so a commit's refresh cannot give it the moved file's entry.
+ */
+static void wr_replaced(struct node *t, u64 dir, const u8 *n16, u16 units)
+{
+	static u8 other[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_ctx c;
+	u64 odir = 0;
+	u16 ou = 0;
+	int ret, tries;
+
+	if (t->e.is_dir)
+		return;
+	for (tries = 0; tries < 2; tries++) {
+		/* the node's entry may predate the link (sub-type 1 then) */
+		wr_ctx(&c, NULL);
+		ret = refs_wns_other_name(fs.w.tx, &c, t->e.file_number,
+					  t->e.dir_id, dir, n16, units, &odir,
+					  other, &ou);
+		if (ret != -EAGAIN || wr_commit())
+			break;
+	}
+	if (ret)
+		return;
+	memcpy(t->name16, other, 2U * ou);
+	t->e.name = t->name16;
+	t->e.name_len = ou;
+	t->pdir = odir;
+	t->gone = false;
+	wr_dirty(t);
+}
+
+static int wr_remove(fuse_ino_t parent, const char *name, bool dir)
+{
+	static u8 n16[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_ctx c;
+	struct node *p = NULL, *n = NULL;
+	u64 now = fwr_now();
+	bool held = false, lost = false;
+	u16 units = 0;
+	int ret;
+
+	wr_what = "unlink or rmdir";
+	ret = wr_pre();
+	p = node_by_ino(parent);
+	if (!ret && p && p->kind == NK_SLIST)
+		return dir ? -ENOTDIR : wr_stream_delete(p, name);
+	if (!ret)
+		p = wr_dir(parent, &ret);
+	if (!ret)
+		ret = wr_name(name, n16, &units);
+	if (!ret)
+		n = wr_child(p, n16, units, &ret);
+	if (ret)
+		return ret;
+	if (n->e.is_dir != dir && !is_link(n)) {
+		node_drop(n);
+		return dir ? -ENOTDIR : -EISDIR;
+	}
+	ret = wr_ro_del(n);
+	if (ret) {
+		node_drop(n);
+		return ret;
+	}
+	wr_ctx(&c, NULL);
+	if (dir && n->open && fs.w.usn && fs.w.tx->pc->v->minor == 14) {
+		/*
+		 * a folder held open and removed: 3.14 writes "Hard link
+		 * change | Close" and no later record was seen (H, F-USN-009)
+		 */
+		ret = -EOPNOTSUPP;
+	} else if (!dir && n->open && n->kind == NK_REAL &&
+		   refs_wns_hheld(&c, n->dir_id, n->file_number, p->e.dir_id,
+				  n16, units)) {
+		/*
+		 * 3.7 with the journal: a name an open handle was opened
+		 * through stays until the last of them closes (F-USN-010)
+		 */
+		for (;;) {
+			wr_ctx(&c, NULL);
+			ret = refs_wns_hhide(fs.w.tx, &c, n->dir_id,
+					     n->file_number, p->e.dir_id, n16,
+					     units, now);
+			if (!wr_again(ret, &c))
+				break;
+		}
+		held = !ret;
+	} else if (!dir && n->open && n->kind == NK_REAL &&
+		   (!refs_wns_hperiods(&c) || n->e.rec.link_count <= 1)) {
+		/*
+		 * hide now, delete at the last close (FR-013, F-USN-009);
+		 * what that delete would refuse is refused now, before any
+		 * change (spec 038: a refused delete at the last close
+		 * brought the name back)
+		 */
+		for (;;) {
+			wr_ctx(&c, NULL);
+			c.usn_open_delete = true;
+			c.check_only = true;
+			ret = refs_wns_unlink(fs.w.tx, &c, p->e.dir_id, n16,
+					      units, now);
+			if (!wr_again(ret, &c))
+				break;
+		}
+		wr_ctx(&c, NULL);
+		if (!ret && fs.w.usn)
+			ret = refs_wns_usn_hide(fs.w.tx, &c, p->e.dir_id, n16,
+						units, now);
+		if (!ret)
+			ret = refs_wpend_add(&fs.w.pend, p->e.dir_id, n16,
+					     units, n->dir_id, n->file_number);
+		if (!ret)
+			n->pending = true;
+	} else {
+		do {
+			refs_alloc_margin_use(fs.w.al, true);
+			ret = dir ? refs_wns_rmdir(fs.w.tx, &c, p->e.dir_id,
+						   n16, units, now) :
+				    refs_wns_unlink(fs.w.tx, &c, p->e.dir_id,
+						    n16, units, now);
+			refs_alloc_margin_use(fs.w.al, false);
+		} while (wr_again(ret, &c));
+	}
+	if (!ret) {
+		touch(p->e.dir_id, n16, units);
+		wr_dirty(p);
+		wr_dirty(n);
+		if (!n->pending && !held)
+			node_name_gone(n, p->e.dir_id, n16, units);
+		/*
+		 * still addressed by the deleted name: a linked file has
+		 * another name the node did not know (it keeps two; a third
+		 * link pushed the first out, fuse-fuzz seed 4373), its
+		 * record lists it
+		 */
+		if (!dir && !n->pending && !held &&
+		    n->e.rec.link_count > 1 &&
+		    same_name(n->pdir, n->e.name, n->e.name_len,
+			      p->e.dir_id, n16, units)) {
+			n->e.name_len = 0;
+			n->gone = true;
+			lost = true;
+		}
+	}
+	ret = wr_post(ret, 0);
+	if (!ret && lost)
+		wr_replaced(n, p->e.dir_id, n16, units);
+	node_drop(n);
+	return ret;
 }
 
 static void op_unlink(fuse_req_t req, fuse_ino_t parent, const char *name)
 {
-	(void)parent; (void)name;
-	fuse_reply_err(req, EROFS);
+	int ret;
+
+	pthread_mutex_lock(&fs.lock);
+	ret = wr_remove(parent, name, false);
+	pthread_mutex_unlock(&fs.lock);
+	fuse_reply_err(req, ret ? fuse_err(ret) : 0);
+}
+
+static void op_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name)
+{
+	int ret;
+
+	pthread_mutex_lock(&fs.lock);
+	ret = wr_remove(parent, name, true);
+	pthread_mutex_unlock(&fs.lock);
+	fuse_reply_err(req, ret ? fuse_err(ret) : 0);
 }
 
 static void op_symlink(fuse_req_t req, const char *link, fuse_ino_t parent,
 		       const char *name)
 {
 	(void)link; (void)parent; (void)name;
-	fuse_reply_err(req, EROFS);
+	fuse_reply_err(req, fs.rw ? EOPNOTSUPP : EROFS);	/* 2.4 */
+}
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE	1
+#endif
+
+/*
+ * A file moved to another folder: on 3.4 its identity becomes its
+ * original file ID (F-REC-023, refs_entry_id()), so the node is keyed
+ * anew from the transaction's view of the new name; else a lookup of the
+ * new name made a second node for the file and the first one kept the old
+ * address (fuse-fuzz seed 60340: a second move, then reads by the kernel's
+ * inode answered ENOENT). Called after wr_post(), which marks the
+ * transaction changed (a move run again after an -EAGAIN commit was not
+ * in the view before: seed 3870). A record the view cannot read commits
+ * first and the node takes its entry from the commit. 3.7 and 3.14 keep
+ * the identity (the record stays, F-WR-045 s5).
+ */
+static void wr_moved(struct node *n, u64 dir, const u8 *n16, u16 units)
+{
+	static u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_entry e;
+	bool changed;
+
+	if (!wr_view(dir, n16, units, &e, stored, &changed) && !e.rec_err) {
+		node_rekey(n, &e);
+		return;
+	}
+	if (!wr_commit())
+		node_refresh(n);
 }
 
 static void op_rename(fuse_req_t req, fuse_ino_t parent, const char *name,
 		      fuse_ino_t newparent, const char *newname,
 		      unsigned int flags)
 {
-	(void)parent; (void)name; (void)newparent; (void)newname; (void)flags;
-	fuse_reply_err(req, EROFS);
+	static u8 o16[2 * REFS_NS_NAME_MAX], n16[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_ctx c;
+	struct node *p = NULL, *np = NULL, *n = NULL, *t = NULL;
+	u16 ou = 0, nu = 0;
+	u64 now = fwr_now();
+	bool moved = false, treplaced = false;
+	int ret, tret;
+
+	wr_what = "rename";
+	pthread_mutex_lock(&fs.lock);
+	ret = wr_pre();
+	/* RENAME_EXCHANGE, RENAME_WHITEOUT: not supported (034 refuses) */
+	if (!ret && (flags & ~RENAME_NOREPLACE))
+		ret = -EINVAL;
+	if (!ret)
+		p = wr_dir(parent, &ret);
+	if (!ret)
+		np = wr_dir(newparent, &ret);
+	if (!ret)
+		ret = wr_name(name, o16, &ou);
+	if (!ret)
+		ret = wr_name(newname, n16, &nu);
+	if (!ret)
+		n = wr_child(p, o16, ou, &ret);
+	if (!ret) {
+		t = wr_child(np, n16, nu, &tret);
+		if (t == n)
+			t = NULL;	/* a case change of the same name */
+		if (t && (flags & RENAME_NOREPLACE))
+			ret = -EEXIST;
+		if (!t && tret != -ENOENT && tret)
+			ret = tret;
+	}
+	/* the source may be read-only, a replaced target not (F-WR-120) */
+	if (!ret)
+		ret = wr_ro_del(t);
+	if (!ret) {
+		wr_ctx(&c, NULL);
+		do {
+			refs_alloc_margin_use(fs.w.al, true);
+			ret = p == np ?
+			      refs_wns_rename(fs.w.tx, &c, p->e.dir_id, o16, ou,
+					      n16, nu, now) :
+			      refs_wns_move(fs.w.tx, &c, p->e.dir_id, o16, ou,
+					    np->e.dir_id, n16, nu, now);
+			refs_alloc_margin_use(fs.w.al, false);
+		} while (wr_again(ret, &c));
+	}
+	if (!ret) {
+		touch(p->e.dir_id, o16, ou);
+		touch(np->e.dir_id, n16, nu);
+		wr_dirty(p);
+		wr_dirty(np);
+		wr_dirty(n);	/* refreshed under its old name first */
+		if (n->alt_len && same_name(n->alt_pdir, n->alt_name,
+					    n->alt_len, p->e.dir_id, o16, ou) &&
+		    !same_name(n->pdir, n->e.name, n->e.name_len,
+			       p->e.dir_id, o16, ou)) {
+			/* its second name was renamed: the address stays */
+			node_set_alt(n, np->e.dir_id, n16, nu);
+			goto renamed;
+		}
+		memcpy(n->name16, n16, 2U * nu);
+		n->e.name = n->name16;
+		n->e.name_len = nu;
+		n->pdir = np->e.dir_id;
+		n->parent = np->ino;
+		n->gone = false;
+		moved = p != np && !n->e.is_dir;
+renamed:
+		if (t) {
+			/*
+			 * the replaced name names the moved file now (F-WR-124):
+			 * the target's node keeps another name it knows, else
+			 * it is gone (a lookup through another name finds it
+			 * again); a refresh by the old address would take the
+			 * moved file's entry
+			 */
+			if (!t->alt_len && same_name(t->pdir, t->e.name,
+						     t->e.name_len,
+						     np->e.dir_id, n16, nu)) {
+				t->e.name_len = 0;
+				t->gone = true;
+				treplaced = true;
+			} else {
+				node_name_gone(t, np->e.dir_id, n16, nu);
+			}
+			wr_dirty(t);
+		}
+	}
+	ret = wr_post(ret, 0);
+	/* after wr_post(): the move is in the transaction's view */
+	if (!ret && treplaced)
+		wr_replaced(t, np->e.dir_id, n16, nu);
+	if (!ret && moved)
+		wr_moved(n, np->e.dir_id, n16, nu);
+	if (t)
+		node_drop(t);
+	if (n)
+		node_drop(n);
+	pthread_mutex_unlock(&fs.lock);
+	fuse_reply_err(req, ret ? fuse_err(ret) : 0);
 }
 
 static void op_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent,
 		    const char *newname)
 {
-	(void)ino; (void)newparent; (void)newname;
-	fuse_reply_err(req, EROFS);
+	static u8 n16[2 * REFS_NS_NAME_MAX];
+	struct fuse_entry_param ep = {
+		.attr_timeout = ATTR_TIMEOUT, .entry_timeout = TIMEOUT,
+	};
+	struct refs_wns_ctx c;
+	struct node *n = NULL, *np = NULL;
+	u64 now = fwr_now();
+	u16 nu = 0;
+	int ret;
+
+	wr_what = "link";
+	pthread_mutex_lock(&fs.lock);
+	ret = wr_pre();
+	if (!ret)
+		n = wr_node(ino, &ret);
+	if (!ret)
+		np = wr_dir(newparent, &ret);
+	if (!ret)
+		ret = wr_name(newname, n16, &nu);
+	if (!ret && n->e.is_dir)
+		ret = -EPERM;
+	if (!ret)
+		ret = wr_space(0);
+	if (!ret) {
+		wr_ctx(&c, NULL);
+		do {
+			ret = refs_wns_link(fs.w.tx, &c, n->pdir, n->e.name,
+					    n->e.name_len, np->e.dir_id, n16,
+					    nu, now);
+		} while (wr_again(ret, &c));
+	}
+	if (!ret) {
+		touch(np->e.dir_id, n16, nu);
+		wr_dirty(np);
+		wr_dirty(n);
+		n->e.rec.link_count = (n->e.rec.link_count ?
+				       n->e.rec.link_count : 1) + 1;
+		node_set_alt(n, n->pdir, n->e.name, n->e.name_len);
+		memcpy(n->name16, n16, 2U * nu);
+		n->e.name = n->name16;
+		n->e.name_len = nu;
+		n->pdir = np->e.dir_id;
+	}
+	ret = wr_post(ret, 0);
+	if (!ret) {
+		node_stat(n, &ep.attr);
+		ep.ino = n->ino;
+		n->nlookup++;
+	}
+	pthread_mutex_unlock(&fs.lock);
+	if (ret)
+		fuse_reply_err(req, fuse_err(ret));
+	else
+		fuse_reply_entry(req, &ep);
 }
 
 static void op_write(fuse_req_t req, fuse_ino_t ino, const char *buf,
 		     size_t size, off_t off, struct fuse_file_info *fi)
 {
-	(void)ino; (void)buf; (void)size; (void)off; (void)fi;
-	fuse_reply_err(req, EROFS);
+	struct fileh *h = (struct fileh *)(uintptr_t)fi->fh;
+	struct refs_wns_ctx c;
+	struct node *n;
+	u64 now = fwr_now();
+	int ret;
+
+	wr_what = "write";
+	(void)ino;
+	if (!fs.rw) {
+		fuse_reply_err(req, EROFS);
+		return;
+	}
+	pthread_mutex_lock(&fs.lock);
+	n = h->n;
+	ret = wr_pre();
+	if (!ret && n->stale)
+		node_refresh(n);
+	if (!ret)
+		ret = wr_ro(n);
+	if (!ret && n->kind == NK_SFILE) {
+		ret = off < 0 ? -EINVAL : size ?
+		      wr_stream_change(n, buf, size, off, false) : 0;
+		goto out;
+	}
+	if (!ret && (n->kind != NK_REAL || n->e.is_dir))
+		ret = -EOPNOTSUPP;
+	if (!ret && n->stale)
+		node_refresh(n);
+	if (!ret && (off < 0 || size > 0x7FFFFFFF))
+		ret = -EINVAL;
+	if (!ret)
+		ret = wr_space(size);
+	if (!ret && size) {
+		wr_ctx(&c, h);
+		do {
+			ret = refs_wns_write(fs.w.tx, &c, n->pdir, n->e.name,
+					     n->e.name_len, off, (const u8 *)buf,
+					     size, now);
+		} while (wr_again(ret, &c));
+		if (!ret) {
+			wr_dirty(n);
+			if ((u64)off + size > n->e.rec.size)
+				n->e.rec.size = (u64)off + size;
+			n->e.rec.t.write = now;
+			n->e.rec.t.change = now;
+		}
+		ret = wr_post(ret, size);
+	}
+out:
+	pthread_mutex_unlock(&fs.lock);
+	if (ret)
+		fuse_reply_err(req, fuse_err(ret));
+	else
+		fuse_reply_write(req, size);
 }
 
-static void op_create(fuse_req_t req, fuse_ino_t parent, const char *name,
-		      mode_t mode, struct fuse_file_info *fi)
+/*
+ * The size of file @n through handle @h (NULL: no handle), as a setattr
+ * and an open with O_TRUNC change it; the handle's journal reasons
+ * (F-WR-032, F-USN-010). The caller checked the read-only attribute.
+ */
+static int wr_setsize(struct node *n, struct fileh *h, u64 size, u64 now)
 {
-	(void)parent; (void)name; (void)mode; (void)fi;
-	fuse_reply_err(req, EROFS);
+	struct refs_wns_ctx c;
+	int ret = 0;
+
+	if (size > n->e.rec.size)
+		ret = wr_space(0);
+	if (ret)
+		return ret;
+	wr_ctx(&c, h);
+	do {
+		refs_alloc_margin_use(fs.w.al, size < n->e.rec.size);
+		ret = refs_wns_setsize(fs.w.tx, &c, n->pdir, n->e.name,
+				       n->e.name_len, size, now);
+		refs_alloc_margin_use(fs.w.al, false);
+	} while (wr_again(ret, &c));
+	if (!ret) {
+		wr_dirty(n);
+		n->e.rec.size = size;
+		n->e.rec.t.write = now;
+		n->e.rec.t.change = now;
+	}
+	return wr_post(ret, 0);
 }
 
+/* Size, then times, then the mode's read-only bit; owners never change */
+static void op_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
+		       int to_set, struct fuse_file_info *fi)
+{
+	struct fileh *h = fi ? (struct fileh *)(uintptr_t)fi->fh : NULL;
+	struct refs_wns_ctx c;
+	struct stat st;
+	struct node *n = NULL;
+	u64 now = fwr_now(), wt = 0, at = 0;
+	u32 nattr = 0;
+	int ret;
+
+	wr_what = "setattr";
+	if (!fs.rw) {
+		fuse_reply_err(req, EROFS);
+		return;
+	}
+	pthread_mutex_lock(&fs.lock);
+	ret = wr_pre();
+	n = node_by_ino(ino);
+	if (!ret && n && n->kind == NK_SFILE) {
+		/* a stream file: its size; times are the owner's (spec 009) */
+		node_stat(n, &st);
+		if (to_set & (FUSE_SET_ATTR_MODE | FUSE_SET_ATTR_UID |
+			      FUSE_SET_ATTR_GID))
+			ret = -EPERM;
+		if (!ret && (to_set & FUSE_SET_ATTR_SIZE))
+			ret = wr_ro(n);
+		if (!ret && (to_set & FUSE_SET_ATTR_SIZE))
+			ret = attr->st_size < 0 ? -EINVAL :
+			      wr_stream_change(n, NULL, 0, attr->st_size, true);
+		goto out;
+	}
+	n = NULL;
+	if (!ret)
+		n = wr_node(ino, &ret);
+	if (ret == -EPERM && !(to_set & (FUSE_SET_ATTR_SIZE |
+					 FUSE_SET_ATTR_MODE)))
+		ret = 0;	/* the root: owners and times as shown */
+	if (ret)
+		goto out;
+	if (!n)
+		n = node_by_ino(ino);
+	node_stat(n, &st);
+	/* the checks that refuse come first (FR-007, FR-014) */
+	if (to_set & (FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID))
+		ret = refs_wns_chown_ok(st.st_uid, st.st_gid,
+					to_set & FUSE_SET_ATTR_UID ?
+					attr->st_uid : st.st_uid,
+					to_set & FUSE_SET_ATTR_GID ?
+					attr->st_gid : st.st_gid);
+	nattr = n->e.rec.attributes;
+	if (!ret && (to_set & FUSE_SET_ATTR_MODE))
+		ret = refs_wns_chmod_attr(n->e.is_dir, n->e.rec.attributes,
+					  st.st_mode & 07777,
+					  attr->st_mode & 07777, &nattr);
+	if (!ret && (to_set & FUSE_SET_ATTR_SIZE) && n->e.is_dir)
+		ret = -EISDIR;
+	if (!ret && (to_set & (FUSE_SET_ATTR_SIZE | FUSE_SET_ATTR_ATIME |
+			       FUSE_SET_ATTR_MTIME)))
+		ret = wr_ro(n);
+	if (ret || n->ino == FUSE_ROOT_ID)
+		goto out;
+	wr_ctx(&c, h);
+	if (to_set & FUSE_SET_ATTR_SIZE) {
+		ret = attr->st_size < 0 ? -EINVAL :
+		      wr_setsize(n, h, attr->st_size, now);
+		if (ret)
+			goto out;
+	}
+	if (to_set & (FUSE_SET_ATTR_ATIME | FUSE_SET_ATTR_MTIME)) {
+		at = to_set & FUSE_SET_ATTR_ATIME_NOW ? now :
+		     ts_ft(&attr->st_atim);
+		wt = to_set & FUSE_SET_ATTR_MTIME_NOW ? now :
+		     ts_ft(&attr->st_mtim);
+		do {
+			ret = refs_wns_settimes(fs.w.tx, &c, n->pdir,
+						n->e.name, n->e.name_len, NULL,
+						to_set & FUSE_SET_ATTR_MTIME ?
+						&wt : NULL,
+						to_set & FUSE_SET_ATTR_ATIME ?
+						&at : NULL, now);
+		} while (wr_again(ret, &c));
+		if (!ret) {
+			wr_dirty(n);
+			if (to_set & FUSE_SET_ATTR_MTIME)
+				n->e.rec.t.write = wt;
+			if (to_set & FUSE_SET_ATTR_ATIME)
+				n->e.rec.t.access = at;
+			n->e.rec.t.change = now;
+		}
+		ret = wr_post(ret, 0);
+		if (ret)
+			goto out;
+	}
+	if ((to_set & FUSE_SET_ATTR_MODE) && nattr != n->e.rec.attributes) {
+		do {
+			ret = refs_wns_setattr(fs.w.tx, &c, n->pdir, n->e.name,
+					       n->e.name_len, nattr, now);
+		} while (wr_again(ret, &c));
+		if (!ret) {
+			wr_dirty(n);
+			n->e.rec.attributes = nattr;
+			n->e.rec.t.change = now;
+		}
+		ret = wr_post(ret, 0);
+	}
+out:
+	if (!ret && n)
+		node_stat(n, &st);
+	pthread_mutex_unlock(&fs.lock);
+	if (ret)
+		fuse_reply_err(req, fuse_err(ret));
+	else
+		fuse_reply_attr(req, &st, ATTR_TIMEOUT);
+}
+
+static void op_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
+		     struct fuse_file_info *fi)
+{
+	int ret = 0;
+
+	(void)ino; (void)datasync; (void)fi;
+	if (fs.rw) {
+		pthread_mutex_lock(&fs.lock);
+		ret = wr_commit();	/* commit, flush after the checkpoint */
+		pthread_mutex_unlock(&fs.lock);
+	}
+	fuse_reply_err(req, ret ? EIO : 0);
+}
+
+/* user.<stream> (spec 009) and the attribute xattrs (FR-012) */
 static void op_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 			const char *value, size_t size, int flags)
 {
-	(void)ino; (void)name; (void)value; (void)size; (void)flags;
-	fuse_reply_err(req, EROFS);
+	static u8 sn16[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_ctx c;
+	struct node *n = NULL;
+	u64 now = fwr_now();
+	u16 su = 0;
+	int ret, a = refs_map_attrib_of(name);
+
+	wr_what = "setxattr";
+	if (!fs.rw) {
+		fuse_reply_err(req, EROFS);
+		return;
+	}
+	pthread_mutex_lock(&fs.lock);
+	ret = wr_pre();
+	if (!ret)
+		n = wr_node(ino, &ret);
+	if (ret)
+		goto out;
+	wr_ctx(&c, NULL);
+	if (a >= 0) {
+		u32 v;
+
+		if (size != (a == REFS_MAP_DOS ? 1U : 4U)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (a == REFS_MAP_DOS)
+			v = (n->e.rec.attributes & ~0xFFU) | (u8)value[0];
+		else if (a == REFS_MAP_NTFS)
+			memcpy(&v, value, 4);
+		else
+			v = (u32)(u8)value[0] << 24 | (u32)(u8)value[1] << 16 |
+			    (u32)(u8)value[2] << 8 | (u8)value[3];
+		do {
+			ret = refs_wns_setattr(fs.w.tx, &c, n->pdir, n->e.name,
+					       n->e.name_len, v, now);
+		} while (wr_again(ret, &c));
+		if (!ret) {
+			wr_dirty(n);
+			n->e.rec.attributes = v;
+		}
+		ret = wr_post(ret, 0);
+		goto out;
+	}
+	if (strncmp(name, REFS_MAP_XATTR_PREFIX,
+		    sizeof(REFS_MAP_XATTR_PREFIX) - 1) ||
+	    fs.mode == REFS_MAP_NONE) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	ret = wr_name(name + sizeof(REFS_MAP_XATTR_PREFIX) - 1, sn16, &su);
+	if (!ret)
+		ret = wr_ro(n);
+	if (!ret && (flags & (XATTR_CREATE | XATTR_REPLACE))) {
+		struct sfind f;
+		int fr;
+
+		wr_sync(n);
+		fr = find_stream(&n->e, name + sizeof(REFS_MAP_XATTR_PREFIX) -
+				 1, false, &f);
+		if ((flags & XATTR_CREATE) && !fr)
+			ret = -EEXIST;
+		else if ((flags & XATTR_REPLACE) && fr == -ENOENT)
+			ret = -ENODATA;
+	}
+	if (!ret && size > REFS_MAP_XATTR_MAX)
+		ret = -E2BIG;
+	if (!ret)
+		ret = wr_space(size);
+	if (!ret) {
+		do {
+			ret = refs_wns_stream_write(fs.w.tx, &c, n->pdir,
+						    n->e.name, n->e.name_len,
+						    sn16, su, (const u8 *)value,
+						    size, now);
+		} while (wr_again(ret, &c));
+		if (!ret)
+			wr_dirty(n);
+		ret = wr_post(ret, size);
+	}
+out:
+	pthread_mutex_unlock(&fs.lock);
+	fuse_reply_err(req, ret ? fuse_err(ret) : 0);
 }
 
 static void op_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
 {
-	(void)ino; (void)name;
-	fuse_reply_err(req, EROFS);
+	static u8 sn16[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_ctx c;
+	struct node *n = NULL;
+	u64 now = fwr_now();
+	u16 su = 0;
+	int ret;
+
+	wr_what = "removexattr";
+	if (!fs.rw) {
+		fuse_reply_err(req, EROFS);
+		return;
+	}
+	pthread_mutex_lock(&fs.lock);
+	ret = wr_pre();
+	if (!ret)
+		n = wr_node(ino, &ret);
+	if (!ret && (strncmp(name, REFS_MAP_XATTR_PREFIX,
+			     sizeof(REFS_MAP_XATTR_PREFIX) - 1) ||
+		     fs.mode == REFS_MAP_NONE))
+		ret = -EOPNOTSUPP;
+	if (!ret)
+		ret = wr_name(name + sizeof(REFS_MAP_XATTR_PREFIX) - 1, sn16,
+			      &su);
+	if (!ret)
+		ret = wr_ro(n);
+	if (!ret) {
+		wr_ctx(&c, NULL);
+		do {
+			ret = refs_wns_stream_delete(fs.w.tx, &c, n->pdir,
+						     n->e.name, n->e.name_len,
+						     sn16, su, now);
+		} while (wr_again(ret, &c));
+		if (!ret)
+			wr_dirty(n);
+		ret = wr_post(ret, 0);
+		if (ret == -ENOENT)
+			ret = -ENODATA;
+	}
+	pthread_mutex_unlock(&fs.lock);
+	fuse_reply_err(req, ret ? fuse_err(ret) : 0);
 }
 
+/* Mode 0 past the end only; punch hole and the rest: not built (035) */
 static void op_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
 			 off_t offset, off_t length, struct fuse_file_info *fi)
 {
-	(void)ino; (void)mode; (void)offset; (void)length; (void)fi;
-	fuse_reply_err(req, EROFS);
+	struct fileh *h = (struct fileh *)(uintptr_t)fi->fh;
+	struct refs_wns_ctx c;
+	struct node *n;
+	u64 now = fwr_now(), end;
+	int ret;
+
+	wr_what = "fallocate";
+	(void)ino;
+	if (!fs.rw) {
+		fuse_reply_err(req, EROFS);
+		return;
+	}
+	if (mode || offset < 0 || length <= 0) {
+		fuse_reply_err(req, mode ? EOPNOTSUPP : EINVAL);
+		return;
+	}
+	pthread_mutex_lock(&fs.lock);
+	n = h->n;
+	ret = wr_pre();
+	if (!ret && (n->kind != NK_REAL || n->e.is_dir))
+		ret = -EOPNOTSUPP;
+	if (!ret && n->stale)
+		node_refresh(n);
+	if (!ret)
+		ret = wr_ro(n);
+	end = (u64)offset + (u64)length;
+	if (!ret && end > n->e.rec.size)
+		ret = wr_space(0);
+	if (!ret && end > n->e.rec.size) {
+		wr_ctx(&c, h);
+		do {
+			ret = refs_wns_setsize(fs.w.tx, &c, n->pdir, n->e.name,
+					       n->e.name_len, end, now);
+		} while (wr_again(ret, &c));
+		if (!ret) {
+			wr_dirty(n);
+			n->e.rec.size = end;
+		}
+		ret = wr_post(ret, 0);
+	}
+	pthread_mutex_unlock(&fs.lock);
+	fuse_reply_err(req, ret ? fuse_err(ret) : 0);
+}
+
+/*
+ * The commit= timer (FR-008): pending changes commit within commit=
+ * seconds. While a file is open for writing the timer waits, up to four
+ * intervals: a file written and closed within that time is committed
+ * whole (the kernel splits one write(2) into several FUSE requests, a
+ * commit between them would keep half of it). Our own choice.
+ */
+static void *committer(void *arg)
+{
+	struct timespec ts, now;
+	time_t since = 0;
+
+	(void)arg;
+	pthread_mutex_lock(&fs.lock);
+	while (!fs.stop) {
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_sec += 1;
+		pthread_cond_timedwait(&fs.wake, &fs.lock, &ts);
+		if (fs.stop)
+			break;
+		if (!fs.w.changed) {
+			since = 0;
+			continue;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (!since)
+			since = now.tv_sec;
+		if (now.tv_sec - since >= (time_t)fs.w.commit_s &&
+		    (!fs.nwopen ||
+		     now.tv_sec - since >= 4 * (time_t)fs.w.commit_s)) {
+			wr_commit();
+			since = 0;
+		}
+	}
+	pthread_mutex_unlock(&fs.lock);
+	return NULL;
 }
 
 /* ---------- xattrs (spec 009 FR-002, FR-010, FR-011) ---------- */
@@ -1382,8 +3662,18 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 	int ret = 0, a;
 
 	a = refs_map_attrib_of(name);
+	/* security.*, trusted.*: none (asked at every write, never commit) */
+	if (a < 0 && strncmp(name, REFS_EA_XATTR_SYSTEM,
+			     sizeof(REFS_EA_XATTR_SYSTEM) - 1) &&
+	    strcmp(name, REFS_MAP_REPARSE_XATTR) &&
+	    strncmp(name, REFS_MAP_XATTR_PREFIX,
+		    sizeof(REFS_MAP_XATTR_PREFIX) - 1)) {
+		fuse_reply_err(req, ENODATA);
+		return;
+	}
 	pthread_mutex_lock(&fs.lock);
 	n = node_by_ino(ino);
+	wr_sync(n);
 	if (!n) {
 		ret = -ENOENT;
 	} else if (n->kind != NK_REAL) {
@@ -1516,6 +3806,7 @@ static void op_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size)
 
 	pthread_mutex_lock(&fs.lock);
 	n = node_by_ino(ino);
+	wr_sync(n);
 	if (!n)
 		ret = -ENOENT;
 	else if (n->kind == NK_REAL && fs.mode != REFS_MAP_NONE)
@@ -1556,7 +3847,7 @@ static const struct fuse_lowlevel_ops ops = {
 	.mknod = op_mknod,
 	.mkdir = op_mkdir,
 	.unlink = op_unlink,
-	.rmdir = op_unlink,
+	.rmdir = op_rmdir,
 	.symlink = op_symlink,
 	.rename = op_rename,
 	.link = op_link,
@@ -1565,6 +3856,8 @@ static const struct fuse_lowlevel_ops ops = {
 	.setxattr = op_setxattr,
 	.removexattr = op_removexattr,
 	.fallocate = op_fallocate,
+	.fsync = op_fsync,
+	.fsyncdir = op_fsync,
 	.getxattr = op_getxattr,
 	.listxattr = op_listxattr,
 #if FUSE_MAJOR_VERSION == 3 && FUSE_MINOR_VERSION >= 18
@@ -1599,6 +3892,9 @@ static const struct fuse_opt opt_spec[] = {
 	OPT("parent=%s", parent),
 	OPT("raw", raw),
 	OPT("checkpoint=%s", checkpoint),
+	OPT("experimental_write", experimental_write),
+	OPT("commit=%u", commit_s),
+	OPT("commit=", have_commit),
 #ifdef REFS_HAVE_EFS
 	OPT("pfx=%s", pfx),
 	OPT("pfx_pass_file=%s", pfx_pass_file),
@@ -1620,7 +3916,7 @@ static const char help[] =
 	"\nMount a ReFS volume read-only. IMAGE is a partition, a disk or a disk\n"
 	"image: raw, VHDX, VHD (fixed, dynamic, differencing) or qcow2, with a\n"
 	"GPT or MBR; the one ReFS partition is found by itself. Images are\n"
-	"never written to.\n\n"
+	"never written to, unless -o rw,experimental_write asks for it.\n\n"
 	"  -o uid=N,gid=N       owner of every file (default: you)\n"
 	"  -o umask=M           permission mask (default 022)\n"
 	"  -o fmask=M,dmask=M   masks for files and directories\n"
@@ -1639,6 +3935,14 @@ static const char help[] =
 	"  -o streamdir=NAME    the stream folder's name\n"
 	"  -o nocsum            do not verify data checksums (recovery; logged)\n"
 	"  -o wsl               owner, group and permissions from WSL's metadata\n"
+	"  -o rw,experimental_write\n"
+	"                       experimental writing (release 2.1): raw images\n"
+	"                       and devices of ReFS 3.4, 3.7 and 3.14 that were\n"
+	"                       shut down cleanly; other volumes are refused\n"
+	"                       with the reason. Unmount with fusermount3 -u for\n"
+	"                       a clean volume\n"
+	"  -o commit=N          with rw: commit changes every N seconds (1 to\n"
+	"                       60, default 5); fsync commits at once\n"
 	"  -o cache_mb=N        cache of verified metadata pages, in MiB\n"
 	"                       (default 64; 0 turns it off)\n"
 #ifdef REFS_HAVE_EFS
@@ -1662,8 +3966,9 @@ static int opt_proc(void *data, const char *arg, int key,
 	(void)outargs;
 	switch (key) {
 	case KEY_RW:
-		fprintf(stderr, "refs-fuse: the mount is always read-only (rw refused)\n");
-		exit(REFS_EXIT_START);
+		/* decided once the volume is open (write_optin()) */
+		fs.o.rw = 1;
+		return 0;
 	case KEY_ALLOW:
 		fs.o.allow_other = 1;
 		return 1;	/* passed on to libfuse */
@@ -1682,6 +3987,240 @@ static int opt_proc(void *data, const char *arg, int key,
 		return 1;
 	}
 	return 1;
+}
+
+/*
+ * rw and experimental_write (spec 034 FR-033, FR-034; spec 037 FR-001,
+ * FR-002), before the volume is opened: each without the other is
+ * refused; writing refuses nocsum, force_version and checkpoint=older
+ */
+static int write_optin(void)
+{
+	if (!fs.o.rw && !fs.o.experimental_write)
+		return 0;
+	if (!fs.o.rw || !fs.o.experimental_write) {
+		fprintf(stderr, "refs-fuse: rw needs -o rw,%s %s\n",
+			REFS_WGATE_OPTION,
+			"(writing is experimental in 2.1)");
+		return -EINVAL;
+	}
+	if (fs.o.nocsum || fs.o.force_version ||
+	    (fs.o.checkpoint && strcmp(fs.o.checkpoint, "newest"))) {
+		fprintf(stderr, "refs-fuse: not supported yet: rw with %s\n",
+			fs.o.nocsum ? "nocsum" : fs.o.force_version ?
+			"force_version" : "checkpoint=older");
+		return -EINVAL;
+	}
+	if (fs.o.have_commit && (fs.o.commit_s < REFS_WSESS_COMMIT_MIN ||
+				 fs.o.commit_s > REFS_WSESS_COMMIT_MAX)) {
+		fprintf(stderr, "refs-fuse: commit=%u: 1 to 60 seconds\n",
+			fs.o.commit_s);
+		return -EINVAL;
+	}
+	if (!fs.o.have_commit)
+		fs.o.commit_s = REFS_WSESS_COMMIT_DEFAULT;
+	fs.rw = true;
+	return 0;
+}
+
+#ifdef REFS_TEST_HOOKS
+#include "refs_wdev.h"
+/*
+ * Test build only (spec 037 T005, T006): REFS_FUSE_BOUND=BYTES lowers the
+ * data bound of a commit; REFS_FUSE_FAIL_AFTER=N makes the first device
+ * write or flush after the Nth commit fail (030's recording device)
+ */
+static struct refs_wdev *test_wd;
+static unsigned long test_after;
+static bool test_armed;
+
+static void test_hooks_start(void)
+{
+	const char *f = getenv("REFS_FUSE_FAIL_AFTER");
+
+	if (!f || refs_wdev_create(fs.dev, &test_wd))
+		return;
+	refs_ns_close(fs.ns);
+	refs_volume_close(fs.vol);
+	fs.ns = NULL;
+	fs.vol = NULL;
+	if (refs_volume_open(&test_wd->dev, NULL, &fs.vol) ||
+	    refs_ns_open(fs.vol, &fs.ns))
+		exit(REFS_EXIT_START);
+	test_after = strtoul(f, NULL, 10);
+	test_armed = true;
+	if (!test_after) {
+		refs_wdev_fail_at(test_wd, 0);
+		test_armed = false;
+	}
+}
+
+static void test_hooks_commit(void)
+{
+	if (test_armed && fs.w.commits >= test_after) {
+		refs_wdev_fail_at(test_wd, test_wd->count);
+		test_armed = false;
+	}
+}
+
+static struct fuse_session *test_se;
+
+/* Nodes the kernel still counts, the root apart */
+static u32 test_counted(void)
+{
+	struct node *n;
+	u32 i, c = 0;
+
+	for (i = 0; i < HASH_SIZE; i++)
+		for (n = fs.by_ino[i]; n; n = n->next_ino)
+			c += n->ino != FUSE_ROOT_ID && n->nlookup;
+	return c;
+}
+
+/*
+ * SIGUSR2 (test build): the kernel forgets what it can, as under memory
+ * pressure. Every name of the root is invalidated, so every unused
+ * dentry below it goes and its inode is evicted (FORGET); then one line
+ * on stderr, after the FORGETs came or 1 second: "refs-fuse: test:
+ * evicted, N nodes still counted". A read-write mount commits first, so
+ * the root's listing has every name. REFS_FUSE_EVICT_EVERY=N raises it
+ * after every N names looked up or listed (signals that come while it
+ * runs count once):
+ * evictions in the middle of a tree walk (fuse-e2e.sh --evict).
+ */
+static void *test_evict(void *arg)
+{
+	sigset_t *set = arg;
+	struct dirlist l = {};
+	struct node *root;
+	size_t i;
+	u32 left = 0;
+	int sig, t;
+
+	while (!sigwait(set, &sig)) {
+		pthread_mutex_lock(&fs.lock);
+		if (fs.rw)
+			wr_commit();
+		root = node_by_ino(FUSE_ROOT_ID);
+		if (refs_ns_list(fs.ns, root->e.dir_id, REFS_NS_INFO, collect,
+				 &l))
+			fprintf(stderr, "refs-fuse: test: the root's listing failed\n");
+		pthread_mutex_unlock(&fs.lock);
+		for (i = 0; i < l.n; i++)
+			fuse_lowlevel_notify_inval_entry(test_se, FUSE_ROOT_ID,
+							 l.d[i].name,
+							 strlen(l.d[i].name));
+		if (fs.sdir_shown)
+			fuse_lowlevel_notify_inval_entry(test_se, FUSE_ROOT_ID,
+							 fs.sdir,
+							 strlen(fs.sdir));
+		dirlist_free(&l);
+		for (t = 0; t < 100; t++) {
+			pthread_mutex_lock(&fs.lock);
+			left = test_counted();
+			pthread_mutex_unlock(&fs.lock);
+			if (!left)
+				break;
+			usleep(10000);
+		}
+		fprintf(stderr, "refs-fuse: test: evicted, %u nodes still counted\n",
+			left);
+		fflush(stderr);
+	}
+	return NULL;
+}
+
+static sigset_t test_set;
+static unsigned long test_every, test_lookups;
+
+/* @k more names handed to the kernel (lookups, listing entries) */
+static void test_hooks_lookup(unsigned long k)
+{
+	unsigned long c;
+
+	if (!test_every || !k)
+		return;
+	c = __atomic_add_fetch(&test_lookups, k, __ATOMIC_RELAXED);
+	if (c / test_every != (c - k) / test_every)
+		kill(getpid(), SIGUSR2);
+}
+
+/*
+ * Before the mount and any other thread: SIGUSR2 waits (blocked) for
+ * test_evict(), started by test_hooks_run() after fuse_daemonize()
+ */
+static void test_hooks_session(struct fuse_session *se)
+{
+	const char *e = getenv("REFS_FUSE_EVICT_EVERY");
+
+	test_se = se;
+	test_every = e ? strtoul(e, NULL, 10) : 0;
+	sigemptyset(&test_set);
+	sigaddset(&test_set, SIGUSR2);
+	pthread_sigmask(SIG_BLOCK, &test_set, NULL);
+}
+
+static void test_hooks_run(void)
+{
+	pthread_t t;
+
+	if (!pthread_create(&t, NULL, test_evict, &test_set))
+		pthread_detach(t);
+}
+#else
+static void test_hooks_start(void)
+{
+}
+
+static void test_hooks_commit(void)
+{
+}
+
+static void test_hooks_session(struct fuse_session *se)
+{
+	(void)se;
+}
+
+static void test_hooks_run(void)
+{
+}
+
+static void test_hooks_lookup(unsigned long k)
+{
+	(void)k;
+}
+#endif
+
+/* The volume open for writing: the mount gates, then the writer (FR-002) */
+static int write_start(void)
+{
+	struct refs_open_opts oo = { 0 };
+	char msg[REFS_WGATE_MSG_LEN];
+	int ret;
+
+	if (!fs.rw)
+		return 0;
+	if (refs_wgate_mount(fs.vol, REFS_WGATE_OPTIN, msg, sizeof(msg))) {
+		fprintf(stderr, "refs-fuse: %s: %s\n", image,
+			msg[0] ? msg : "the write gates failed");
+		return -EROFS;
+	}
+	test_hooks_start();
+	ret = refs_wsess_start(&fs.w, fs.vol->pc.dev, &oo, fs.vol, fs.ns,
+			       fs.o.commit_s);
+#ifdef REFS_TEST_HOOKS
+	if (!ret && getenv("REFS_FUSE_BOUND"))
+		fs.w.data_bound = strtoull(getenv("REFS_FUSE_BOUND"), NULL, 0);
+#endif
+	if (ret) {
+		fprintf(stderr, "refs-fuse: %s: not supported yet: %s (%d)\n",
+			image, ret == -EUCLEAN ?
+			"a volume that was not shut down cleanly" :
+			ret == -EOPNOTSUPP ? "writing this volume" :
+			"the writer could not start", ret);
+		return ret;
+	}
+	return 0;
 }
 
 static void to_syslog(enum refs_log_level level, const char *line)
@@ -1709,8 +4248,8 @@ static int add_mount_opts(struct fuse_args *args)
 		esc[k++] = image[i];
 	}
 	esc[k] = 0;
-	if (asprintf(&opt, "-oro,nodev,default_permissions,subtype=refs-fuse,fsname=%s",
-		     esc) < 0) {
+	if (asprintf(&opt, "-o%snodev,default_permissions,subtype=refs-fuse,fsname=%s",
+		     fs.rw ? "" : "ro,", esc) < 0) {
 		free(esc);
 		return -1;
 	}
@@ -1751,6 +4290,7 @@ static int open_volume(void)
 	}
 	tool.partition = fs.o.partition;
 	tool.img.raw = fs.o.raw;
+	tool.rw = fs.rw;
 	if (fs.o.checkpoint) {
 		if (strcmp(fs.o.checkpoint, "older") &&
 		    strcmp(fs.o.checkpoint, "newest")) {
@@ -1808,6 +4348,51 @@ static int open_volume(void)
 		}
 	}
 	return 0;
+}
+
+/*
+ * Unmount (FR-004): the timer stops, open handles' pending deletes run
+ * as their releases came (the kernel releases every file before the
+ * session ends), the last batch commits and the clean dismount follows
+ */
+static int write_stop(void)
+{
+	int ret;
+
+	pthread_mutex_lock(&fs.lock);
+	fs.stop = true;
+	pthread_cond_broadcast(&fs.wake);
+	pthread_mutex_unlock(&fs.lock);
+	if (fs.started) {
+		pthread_join(fs.committer, NULL);
+		fs.started = false;
+	}
+	pthread_mutex_lock(&fs.lock);
+	if (fs.w.closed) {
+		pthread_mutex_unlock(&fs.lock);
+		return 0;
+	}
+	if (fs.w.pend.count)
+		refs_log(REFS_LOG_WARN,
+			 "refs-fuse: %u file(s) unlinked while open were still open at unmount; they stay",
+			 fs.w.pend.count);
+	{
+		struct fileh *h;
+
+		for (h = fs.files; h; h = h->next)
+			if (h->s) {
+				refs_stream_close(h->s);
+				h->s = NULL;
+			}
+	}
+	ret = refs_wsess_close(&fs.w);
+	fs.vol = fs.w.vol;
+	fs.ns = fs.w.ns;
+	if (!ret && fs.w.committed)
+		refs_log(REFS_LOG_INFO, "refs-fuse: %s: %u commit(s), clean dismount",
+			 image, fs.w.commits);
+	pthread_mutex_unlock(&fs.lock);
+	return ret;
 }
 
 int main(int argc, char **argv)
@@ -1874,8 +4459,18 @@ int main(int argc, char **argv)
 		fprintf(stderr, "refs-fuse: bad streamdir=%s\n", fs.sdir);
 		return REFS_EXIT_START;
 	}
-	if (open_volume())
+	if (write_optin())
 		return REFS_EXIT_START;
+	if (open_volume() || write_start()) {
+		if (fs.w.vol) {
+			refs_wsess_free(&fs.w);
+		} else {
+			refs_ns_close(fs.ns);
+			refs_volume_close(fs.vol);
+		}
+		refs_dev_put(fs.dev);
+		return REFS_EXIT_START;
+	}
 	if (fs.o.nocsum)
 		fprintf(stderr, "refs-fuse: nocsum: data checksums are not verified\n");
 	if (add_mount_opts(&args))
@@ -1884,6 +4479,7 @@ int main(int argc, char **argv)
 	se = fuse_session_new(&args, &ops, sizeof(ops), NULL);
 	if (!se)
 		goto out;
+	test_hooks_session(se);
 	if (fuse_set_signal_handlers(se))
 		goto out_session;
 	if (fuse_session_mount(se, co.mountpoint))
@@ -1896,11 +4492,20 @@ int main(int argc, char **argv)
 			syslog(LOG_WARNING, "%s: mounted with nocsum: %s", image,
 			       "data checksums are not verified");
 	}
+	test_hooks_run();
+	if (fs.rw) {
+		if (pthread_create(&fs.committer, NULL, committer, NULL))
+			goto out_unmount;
+		fs.started = true;
+	}
 	if (co.singlethread)
 		ret = fuse_session_loop(se);
 	else
 		ret = fuse_session_loop_mt(se, &lc);
 	ret = ret ? REFS_EXIT_SOME : REFS_EXIT_OK;
+out_unmount:
+	if (fs.rw && write_stop())
+		ret = REFS_EXIT_SOME;
 	fuse_session_unmount(se);
 out_signals:
 	fuse_remove_signal_handlers(se);
@@ -1909,8 +4514,13 @@ out_session:
 out:
 	free(co.mountpoint);
 	fuse_opt_free_args(&args);
-	refs_ns_close(fs.ns);
-	refs_volume_close(fs.vol);
+	if (fs.rw) {
+		write_stop();
+		refs_wsess_free(&fs.w);
+	} else {
+		refs_ns_close(fs.ns);
+		refs_volume_close(fs.vol);
+	}
 	refs_dev_put(fs.dev);
 	refs_tool_efs_free(&fs.efs);
 	return ret;

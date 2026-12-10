@@ -24,6 +24,16 @@ static int bad(const char **why, const char *what)
 	return -REFS_EFSCORRUPTED;
 }
 
+/* The first u64 of a row's key: of a compact row the u64 at +0x0C */
+static u64 key_u64(const u8 *row)
+{
+	if (refs_le16(row + REFS_ROW_FLAGS_OFF) & REFS_ROW_FLAG_COMPACT)
+		return refs_le64(row + REFS_CROW_KEY_OFF);
+	if (refs_le16(row + REFS_ROW_KEY_LEN_OFF) < 8)
+		return 0;
+	return refs_le64(row + refs_le16(row + REFS_ROW_KEY_OFF_OFF));
+}
+
 /*
  * Walks the row area: every row leads to the next, key and value lie in the
  * row. @state gets one byte per 8 bytes of the area.
@@ -40,10 +50,17 @@ static int walk_area(const u8 *h, u32 rs, u32 re, u8 *state, u32 *live,
 
 		if (re - off < REFS_ROW_HDR_SIZE)
 			return bad(why, "row area does not tile");
+		flags = refs_le16(h + off + REFS_ROW_FLAGS_OFF);
 		size = refs_le32(h + off + REFS_ROW_SIZE_OFF);
+		/*
+		 * a compact row: its length at +0x0A, its place in the tiling
+		 * that length rounded up to 8 (offsets are multiples of 8,
+		 * F-BTREE-062)
+		 */
+		if (flags & REFS_ROW_FLAG_COMPACT)
+			size = (refs_le16(h + off + REFS_CROW_LEN_OFF) + 7) & ~7U;
 		if (size < REFS_ROW_HDR_SIZE || size % 8 || size > re - off)
 			return bad(why, "row size");
-		flags = refs_le16(h + off + REFS_ROW_FLAGS_OFF);
 		if (!(flags & REFS_ROW_FLAG_COMPACT)) {
 			ko = refs_le16(h + off + REFS_ROW_KEY_OFF_OFF);
 			kl = refs_le16(h + off + REFS_ROW_KEY_LEN_OFF);
@@ -119,8 +136,10 @@ static int check_form(const u8 *r, bool inner, bool keyed, bool record,
  * row count, the key index naming every live row once with a row start,
  * one 0x2 row in an inner node that the last key index entry names (none in
  * a leaf), and 0x28 to 0x48 byte references with the volume's checksum type
- * as inner values. With WCHK_PLAIN: high key index bits 0xFFFF, base key 0
- * and node flag 0x08 clear (F-WR-077, F-BTREE-038); with WCHK_PROP2 node
+ * as inner values. With WCHK_PLAIN: high key index bits 0xFFFF and base key
+ * 0 when node flag 0x08 is clear (F-WR-077, F-BTREE-038), and with it the
+ * delta form of F-BTREE-060 (high bits plus the base key equal the key's
+ * first u64, the last entry of an inner node 0xFFFF); with WCHK_PROP2 node
  * flag 0x04 set exactly for the schemas that ask for it; with WCHK_FORMS
  * the row layout above.
  *
@@ -154,8 +173,8 @@ int refs_wchk_page(const struct refs_page *pg, const struct refs_vbr *v,
 		return bad(why, "key index too small");
 	if (!!(nf & REFS_NODE_INNER) != inner)
 		return bad(why, "node flag inner and level");
-	if ((flags & WCHK_PLAIN) && ((nf & 0x08) || refs_le64(h + 0x18)))
-		return bad(why, "delta keys or base key in a plain node");
+	if ((flags & WCHK_PLAIN) && !(nf & 0x08) && refs_le64(h + 0x18))
+		return bad(why, "base key in a plain node");
 	if ((flags & WCHK_PROP2) &&
 	    !!(nf & 0x04) != !!(refs_wpage_schema_flags(schema) & 0x04))
 		return bad(why, "node flag 0x04 against the schema");
@@ -181,7 +200,10 @@ int refs_wchk_page(const struct refs_page *pg, const struct refs_vbr *v,
 			ret = bad(why, "key index entry");
 			goto out;
 		}
-		if ((flags & WCHK_PLAIN) && (ent >> 16) != 0xFFFF) {
+		if ((flags & WCHK_PLAIN) &&
+		    (!(nf & 0x08) || (inner && i == nrows - 1) ?
+		     (ent >> 16) != 0xFFFF :
+		     key_u64(h + off) - refs_le64(h + 0x18) != (ent >> 16))) {
 			ret = bad(why, "high bits of a key index entry");
 			goto out;
 		}
@@ -213,7 +235,7 @@ int refs_wchk_page(const struct refs_page *pg, const struct refs_vbr *v,
 		if (inner) {
 			if (row.val_len < 0x28 || row.val_len > 0x48 ||
 			    refs_pageref_parse(row.val, row.val_len, row.val_len,
-					       pg->size == REFS_PAGE_SIZE_4K ? 4 : 1,
+					       v->clusters_per_page,
 					       &ref) ||
 			    ref.csum_type != refs_wr_page_csum_type()) {
 				ret = bad(why, "inner row value");

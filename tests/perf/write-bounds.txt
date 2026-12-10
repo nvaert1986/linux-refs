@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The write pathology bounds of spec 039 FR-006 (adopted 2026-12-06),
+# sourced by tests/perf/wbench.sh: a write benchmark that does not finish
+# within 10 minutes, or a single write, fsync or namespace call that takes
+# longer than 60 s, fails the gate. 2.1 has no regression threshold.
+BENCH_MAX_S=600
+CALL_MAX_S=60

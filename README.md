@@ -22,23 +22,28 @@ recommended version for everyone who reads ReFS volumes (backups,
 recovery, migrations). It is the long-term-support series: it keeps
 getting bug and security fixes ([SECURITY.md](SECURITY.md)).
 
-**2.0.x is the first release of the 2.x line and may still have bugs.**
-It reads volumes exactly as 1.5 does and adds `mkfs.refs`, which makes a
-new ReFS volume. `mkfs.refs`, and the write support that follows in later
-2.x releases, are **experimental** for now: use them on disks and images
-you can afford to lose, never on data you need, and keep backups. Choose
-2.0.x only if you want to try `mkfs.refs`; for reading, stay on 1.5.x.
+**2.0.x is a beta (pre-releases of the 2.x line) and may still have
+bugs.** It reads volumes as 1.5 does and adds `mkfs.refs`, which makes a
+new ReFS volume, and, from 2.0.0-beta2, writing to existing ReFS 3.4, 3.7
+and 3.14 volumes with both drivers. Writing is **experimental** and
+**opt-in**: a mount is read-only unless you add `-o rw,experimental_write`.
+**Back up first:** use `mkfs.refs` and writing only on disks and images
+you can afford to lose, never on data you need, and keep a copy. Choose
+2.0.x only if you want to try them; for reading, stay on 1.5.x.
 
-**Status:** 2.0 adds `mkfs.refs` and `refs-info --check --strict` (see
-[RELEASE-NOTES.md](RELEASE-NOTES.md)); the drivers and the other tools
-still never write. Release gate: [docs/TESTING.md](docs/TESTING.md).
+**Status:** 2.0 adds `mkfs.refs` and `refs-info --check --strict`;
+2.0.0-beta2 adds experimental writing in refs-fuse and the kernel driver
+(see [RELEASE-NOTES.md](RELEASE-NOTES.md)). The other tools never write.
+Release gate: [docs/TESTING.md](docs/TESTING.md).
 
 ## Safe by design
 
-- **The readers never write.** Every mount is read-only and the tools
-  never write to your disk or image. The only tool that writes is
-  `mkfs.refs` (2.0, experimental), which formats a target you name and
-  refuses a mounted one.
+- **Read-only unless you ask.** Every mount is read-only and the tools
+  never write to your disk or image. Writing happens only with the
+  explicit `-o rw,experimental_write` (2.0.0-beta2, experimental), which
+  refuses any volume it cannot write safely and leaves it unchanged; the
+  only tool that writes is `mkfs.refs` (2.0, experimental), which formats
+  a target you name and refuses a mounted one.
 - **It never guesses.** If a file cannot be read with certainty (for
   example an encrypted file), you get an error for that one
   file instead of wrong data. The rest of the volume stays readable.
@@ -84,13 +89,18 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it does not do (yet)
 
-`mkfs.refs` (2.0, in development) makes empty ReFS 3.4, 3.7 and 3.14 volumes
-on image files; a shipped build still refuses until the last format facts
-are stated (see [docs/USAGE.md](docs/USAGE.md)). Windows may upgrade a 3.4
-volume when it mounts it.
+Writing (2.0.0-beta2, experimental) covers ReFS 3.4, 3.7 and 3.14
+volumes that were shut down cleanly, raw images and devices only; other
+versions, volumes not shut down cleanly, Storage Spaces and files that use
+features the writer cannot write yet (compressed, EFS-encrypted, reparse
+points, ...) are refused with the reason
+([RELEASE-NOTES.md](RELEASE-NOTES.md)). `mkfs.refs` (2.0, experimental)
+makes empty ReFS 3.4, 3.7 and 3.14 volumes (see
+[docs/USAGE.md](docs/USAGE.md)). Windows may upgrade a 3.4 volume when it
+mounts it.
 
 It cannot read BitLocker volumes (unlock those first, for
-example with dislocker), and apart from `mkfs.refs` it never writes. EFS-encrypted files (Windows
+example with dislocker). EFS-encrypted files (Windows
 Server 2025 and later) are refused, unless you give the tools or
 `refs-fuse` your own key, exported from Windows as a PFX file (new in 1.3,
 see [docs/USAGE.md](docs/USAGE.md)); the kernel driver never decrypts.
@@ -137,11 +147,12 @@ checkpoint, deleted files recovered where intact, timelines from the
 redo log and the change journal; VHDX, VHD and qcow2 images in the tools;
 4096-byte sectors on every ReFS version 3.1 to 3.14; ReFS 3.2 and 3.3).
 
-- **2.x:** write support, step by step: 2.0 the basics on ReFS 3.4, 3.7
-  and 3.14 (kernel driver and FUSE, an explicit opt-in); 2.1 reading and
-  writing volumes that were not shut down cleanly (the redo log
-  replayed); later releases formatting, the remaining features, repair,
-  the older ReFS versions and Storage Spaces.
+- **2.x:** write support, step by step: 2.0 `mkfs.refs` (2.0.0-beta1);
+  2.1 the basics on ReFS 3.4, 3.7 and 3.14 (kernel driver and FUSE, an
+  explicit opt-in; 2.0.0-beta2); 2.2 plain `rw` and writing volumes that
+  were not shut down cleanly (the redo log replayed); later releases
+  ReFS 3.1 to 3.3, the remaining features, repair, Storage Spaces and the
+  older ReFS versions.
 - Later: WSL's special files (FIFOs, devices, WSL symlinks) as Linux file
   types.
 
@@ -150,8 +161,9 @@ redo log and the change journal; VHDX, VHD and qcow2 images in the tools;
 linux-refs is free software under the GNU General Public License version 2
 only ([COPYING](COPYING)). **Use it at your own risk:** it comes with no
 warranty of any kind (sections 11 and 12 of the licence), and the authors
-are not liable for any damage or loss of data. The readers never write to a
-volume, but keep your own copy of data that matters.
+are not liable for any damage or loss of data. Nothing is written to a
+volume unless you ask for it (`mkfs.refs`, or a mount with
+`experimental_write`), but keep your own copy of data that matters.
 
 linux-refs is an independent project. It is not affiliated with, endorsed
 by or supported by Microsoft. Microsoft, Windows, Windows Server and ReFS

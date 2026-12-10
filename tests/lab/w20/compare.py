@@ -178,6 +178,10 @@ PASS_HEADING = re.compile(r"^\s*pass\s+\d+(?:\s*(?:of|/)\s*\d+)?\s*[:.\-]?", re.
 # verdict; the parsed totals are. Only a crash (access violation,
 # 0xC0000005, as signed or unsigned 32 bit) is a failure by itself.
 CRASH_CODES = (-1073741819, 0xC0000005)
+# A pass that gave up ends with this line (seen with exit codes 112, 433
+# and 21); the totals printed before it are no verdict then.
+LEAK_INCOMPLETE = re.compile(r"leak\s+detection\s+and\s+fixing\s+did\s+not\s+complete\s+successfully",
+                             re.I)
 
 
 def parse_leaks(text):
@@ -221,6 +225,9 @@ def check_refsutil(result):
         notes.append("salvage: No corruption is detected")
     lout = str(leak.get("stdout", "")) + "\n" + str(leak.get("stderr", ""))
     nums = parse_leaks(lout)
+    if LEAK_INCOMPLETE.search(lout):
+        fails.append("leak: the leak detection did not complete (exit code %s): no verdict"
+                     % leak.get("exit_code"))
     if any(n for n, _ in nums):
         for n, line in nums:
             if n:
@@ -272,7 +279,8 @@ def strict(refs_info, image):
 
 # --- 5, 6. manifests --------------------------------------------------------------
 
-# seconds a directory time on disk may trail Windows' scan (F-WR-113)
+# seconds a directory time on disk may differ from Windows' scan, later or
+# earlier (F-WR-113)
 DIR_TIME_SLACK = 5
 
 
@@ -292,8 +300,9 @@ def check_reader(rundir, build, after):
     try:
         with open(listing, "w", encoding="utf-8") as f:
             f.write(out)
-        # Windows may update a directory's times shortly after its online
-        # scan (F-WR-113): allow a few seconds, directories only
+        # a directory's times can differ a little from the online scan, later
+        # (Windows updates them after it) or earlier (F-WR-113): the same
+        # bound both ways, directories only
         rc, o, e = run([sys.executable, "-I", os.path.join(LAB, "manifest-check.py"),
                         "--dir-time-slack", str(DIR_TIME_SLACK), man, listing])
     finally:

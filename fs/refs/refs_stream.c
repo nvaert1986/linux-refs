@@ -1382,6 +1382,50 @@ int refs_stream_extents(struct refs_stream *s, refs_extent_fn fn, void *ctx)
 	return 0;
 }
 
+/**
+ * refs_stream_rows() - the extent rows of a stream's only layer, as stored
+ *	(the writer's extent map, spec 035 T005)
+ * @s: the stream (3.x), non-resident, without snapshot layers
+ * @fn: called per row in key order with the whole compact row as value
+ *	(F-BTREE-049); returns 0, REFS_ITER_STOP or a negative errno
+ * @ctx: passed to @fn
+ *
+ * Return: 0 (also for a resident stream: no rows), -EOPNOTSUPP for ReFS
+ * 1.x or a stream with more than one layer (F-FEAT-016), or the first
+ * error.
+ */
+int refs_stream_rows(struct refs_stream *s, refs_row_fn fn, void *ctx)
+{
+	return refs_stream_rows_info(s, fn, ctx, NULL);
+}
+
+/**
+ * refs_stream_rows_info() - refs_stream_rows() with the walk's facts
+ * @s: the stream
+ * @fn: called for every extent row
+ * @ctx: passed to @fn
+ * @info: gets the stream table's root level and pages, or NULL; left
+ *	zeroed for a resident stream
+ *
+ * Return: as refs_stream_rows().
+ */
+int refs_stream_rows_info(struct refs_stream *s, refs_row_fn fn, void *ctx,
+			  struct refs_tree_info *info)
+{
+	struct refs_tree t;
+	int ret;
+
+	if (info)
+		memset(info, 0, sizeof(*info));
+	if (s->v1x || s->nlay > 1)
+		return -EOPNOTSUPP;
+	if (s->resident || !s->nlay)
+		return 0;
+	layer_tree(s, &s->lay[0], &t);
+	ret = refs_tree_iter(&t, fn, ctx, info);
+	return ret == REFS_ITER_STOP ? 0 : ret;
+}
+
 struct list_ctx {
 	struct refs_volume *vol;
 	refs_stream_fn fn;

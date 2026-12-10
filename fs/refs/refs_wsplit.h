@@ -15,8 +15,8 @@
  *	(valid for a reader, F-BTREE-056)
  * @REFS_WSEP_DIR: a directory table: name rows (key type 0x30) are cut
  *	(F-WR-050, F-BTREE-061), every other row kind is @REFS_WSEP_LAST
- * @REFS_WSEP_VCN: a stream table: the right page's first VCN minus 1
- *	(F-WR-054, F-BTREE-063)
+ * @REFS_WSEP_VCN: a stream table: the last VCN the left page covers
+ *	(F-WR-118, F-BTREE-063)
  */
 enum refs_wsep_table {
 	REFS_WSEP_LAST,
@@ -26,6 +26,14 @@ enum refs_wsep_table {
 
 /* A stream table separator: u64 VCN, then 1 (F-WR-054) */
 #define REFS_WSEP_VCN_KEY_LEN	16
+/* An extent row's key: u64 start VCN, u32 cluster count (F-REC-066, F-REC-067) */
+#define REFS_WSEP_EXT_KEY_LEN	12
+/*
+ * The share of a stream table leaf that stays left in a split: 248 of 580
+ * extent rows (F-WR-118: V for the counts on 3.4, 3.7 and 3.14, D for the
+ * formula, H for 50 % as the rule of every stream table split)
+ */
+#define REFS_WSPLIT_STREAM_PCT	50
 
 int refs_wsplit_point(const struct refs_wnode *n, u32 new_pos, u32 new_size,
 		      u8 pct, u32 *left_rows);
@@ -33,6 +41,7 @@ int refs_wsep_name(const u16 *upcase, refs_key_cmp cmp, const void *cmp_ctx,
 		   const u8 *left, u16 llen, const u8 *right, u16 rlen,
 		   u8 *out, u16 *outlen);
 enum refs_wsep_table refs_wsep_table_of(u32 schema);
+u64 refs_wsep_vcn_last(const u8 *key, u16 klen);
 int refs_wsep_key(enum refs_wsep_table kind, const u16 *upcase,
 		  refs_key_cmp cmp, const void *cmp_ctx, const u8 *left,
 		  u16 llen, const u8 *right, u16 rlen, u8 *out, u16 outmax,

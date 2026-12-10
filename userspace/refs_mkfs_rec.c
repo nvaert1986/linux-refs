@@ -25,7 +25,9 @@
  *  - index root +0x14 = 2 and +0x16 (F-BTREE-065, F-WR-037);
  *  - the size of every record (refs_wbulk_embedded(), F-WR-095, F-WR-110).
  *
- * The padding of a 0x20 value is free (F-NS-004): zeros.
+ * The padding of a 0x20 value is free (F-NS-004): zeros. The standard
+ * information, the `$I30` row and the name row come from the shared core
+ * (refs_wrec.c), which the namespace writer uses for new records.
  */
 #include <errno.h>
 #include <string.h>
@@ -35,19 +37,13 @@
 #include "refs_util.h"
 #include "refs_wbulk.h"
 #include "refs_wobj.h"
+#include "refs_wrec.h"
 
-#define ARENA_SIZE	16384
+#define ARENA_SIZE	32768
 #define STD_LEN		128
 #define STREAM_SUM_LEN	96
 #define ATTR_PREFIX	8
-#define I30_BODY_LEN	128
-#define I30_HDR_LEN	12
-/* 3.4: `$I30` value of 140 bytes and 8 zero bytes after them (F-WR-043) */
-#define I30_PAD_34	8
 
-#define ATTR_NAME_34	0x38
-#define ATTR_NAME_37	0x39
-#define ATTR_I30	0x90
 #define ATTR_DATA	0x80
 #define ATTR_STREAM	0xB0
 
@@ -56,20 +52,8 @@
 #define KEY_ID		0x20
 #define KEY_NAME	0x30
 
-/* Standard information offsets (F-REC-010 to F-REC-024) */
-#define STD_ATTR	0x20
-#define STD_SEC		0x28
-#define STD_NUMBER	0x58
-#define STD_ONE		0x70	/* u8 1 on every record (F-WR-110) */
 /* The parent of both directory records' own names: the root (F-WR-110) */
 #define NAME_PARENT	0x600
-
-/* The constant start of the `$I30` body (F-WR-043); the rest is zero */
-static const u8 i30_start[] = {
-	0x30, 0x00, 0x00, 0x00, 0x40, 0x02, 0x01, 0x00,
-	0x16, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
-	0x70, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00,
-};
 
 /* The system files of 0x520 on 3.4 and 3.7 (F-WR-037) */
 enum sysfile_kind {
@@ -174,17 +158,19 @@ static int dir_row(struct arena *a, struct refs_row *r, const u8 *key,
 /* Standard information (F-WR-110); a zero @hash leaves the reference 0, 0 */
 static void std_fill(u8 *s, u64 ft, u32 attr, u32 hash, u64 number)
 {
+	struct refs_wrec_si si = {};
 	int i;
 
 	for (i = 0; i < 4; i++)
-		refs_put_le64(s + 8 * i, ft);
-	refs_put_le32(s + STD_ATTR, attr);
+		si.times[i] = ft;
+	si.attr = attr;
 	if (hash) {
-		refs_put_le32(s + STD_SEC, hash);
-		refs_put_le32(s + STD_SEC + 4, REFS_MKFS_SD_INDEX);
+		si.sd_hash = hash;
+		si.sd_index = REFS_MKFS_SD_INDEX;
 	}
-	refs_put_le64(s + STD_NUMBER, number);
-	s[STD_ONE] = 1;
+	si.number = number;
+	si.links = 1;
+	refs_wrec_si_put(s, &si);
 }
 
 /* +0x16 where F-WR-037 gives it: 1 at 4 KiB clusters, 2 at 64 KiB */
@@ -264,77 +250,36 @@ static int stream_table(struct arena *a, const struct refs_vbr *v, u64 obj,
 
 /* ---- the directory records ---- */
 
-/* The `$I30` row of a directory record (F-WR-043) */
+/* The `$I30` row of a directory record (F-WR-043), built by the core */
 static int i30_row(struct arena *a, const struct refs_vbr *v,
 		   struct refs_row *r)
 {
-	u8 lk[24] = {};
-	u32 vlen = I30_HDR_LEN + I30_BODY_LEN +
-		   (v->minor == 4 ? I30_PAD_34 : 0);
-	u8 *val = ar_get(a, vlen);
-	u32 lk_len;
+	u8 *buf = ar_get(a, REFS_WREC_ROWBUF);
 
-	if (!val)
+	if (!buf)
 		return -ENOMEM;
-	refs_put_le32(val + 4, I30_BODY_LEN);
-	refs_put_le32(val + 8, I30_HDR_LEN);
-	memcpy(val + I30_HDR_LEN, i30_start, sizeof(i30_start));
-	if (v->minor == 4) {
-		refs_put_le16(lk, ATTR_I30);
-		lk_len = 4 + put_utf16(lk + 4, "$I30");
-	} else {
-		refs_put_le16(lk, 2);
-		refs_put_le16(lk + 2, 0x8000);
-		refs_put_le16(lk + 4, ATTR_I30);
-		refs_put_le16(lk + 6, 5);
-		lk_len = 8 + put_utf16(lk + 8, "$I30");
-	}
-	return attr_row(a, r, lk, lk_len, val, vlen, 0);
+	return refs_wrec_i30_row(v->minor, r, buf, REFS_WREC_ROWBUF);
 }
 
 /*
- * The own name row of a directory record (F-WR-110, F-WR-043): on 3.4 a 0x38
- * row with a simple key and the value header u32 0, u32 0x52 + 2 x name
- * length, u32 0x1000C, then the data: +0x08 the parent, +0x48 u16 the name
- * length, +0x4E u16 0x30, +0x50 u16 2, +0x52 the name, zeros up to the
- * value length (the leftover bytes of +0x10 to +0x47 and +0x4A to +0x4D
- * are free: zeros); on 3.7 and 3.14 a
- * 0x39 row whose value is its key part: u16 2, 0x8000, 0x39, 0x0D, the
- * parent, u64 0, the name
+ * The own name row of a directory record (F-WR-110, F-WR-043), built by the
+ * core: parent 0x600; on 3.4 the 0x38 value of the length F-WR-110 gives
+ * for the name, its times and attributes zero (the leftover bytes Windows
+ * leaves there are free)
  */
 static int name_attr_row(struct arena *a, const struct refs_vbr *v, u32 idx,
 			 struct refs_row *r)
 {
+	const struct refs_wrec_n38 n38 = { .val_len = dirnames[idx].len_34 };
 	const char *name = dirnames[idx].name;
-	u32 n = strlen(name);
-	u8 *d;
+	u8 *buf = ar_get(a, REFS_WREC_ROWBUF);
+	u8 *u = ar_get(a, 2 * strlen(name));
 
-	if (v->minor == 4) {
-		static const u8 lk[6] = { ATTR_NAME_34, 0, 0, 0, 0, 0 };
-		u32 vl = dirnames[idx].len_34;
-
-		d = ar_get(a, vl);
-		if (!d)
-			return -ENOMEM;
-		refs_put_le32(d + 4, 0x52 + 2 * n);
-		refs_put_le32(d + 8, 0x1000C);
-		refs_put_le64(d + I30_HDR_LEN + 0x08, NAME_PARENT);
-		refs_put_le16(d + I30_HDR_LEN + 0x48, n);
-		refs_put_le16(d + I30_HDR_LEN + 0x4E, 0x30);
-		refs_put_le16(d + I30_HDR_LEN + 0x50, 2);
-		put_utf16(d + I30_HDR_LEN + 0x52, name);
-		return attr_row(a, r, lk, sizeof(lk), d, vl, 0);
-	}
-	d = ar_get(a, 24 + 2 * n);
-	if (!d)
+	if (!buf || !u)
 		return -ENOMEM;
-	refs_put_le16(d, 2);
-	refs_put_le16(d + 2, 0x8000);
-	refs_put_le16(d + 4, ATTR_NAME_37);
-	refs_put_le16(d + 6, 0x0D);
-	refs_put_le64(d + 8, NAME_PARENT);
-	put_utf16(d + 24, name);
-	return attr_row(a, r, d, 24 + 2 * n, d, 24 + 2 * n, 0);
+	put_utf16(u, name);
+	return refs_wrec_name_row(v->minor, NAME_PARENT, u, strlen(name),
+				  &n38, r, buf, REFS_WREC_ROWBUF);
 }
 
 /* The own record of a directory (key 0x10): standard information and two rows */

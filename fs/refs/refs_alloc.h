@@ -74,7 +74,6 @@ enum refs_atab {
  *	size (an aligned one is split)
  * @REFS_AQ_NEXT_META: the first metadata container has no room and which
  *	container Windows names next is not known (Q-097 (1), H)
- * @REFS_AQ_EMPTY_CONT: data into a container flagged 0x2000 (3.7, 3.14)
  *	needs a container row change that Windows makes and we do not
  * @REFS_AQ_RESERVE: the reserve (Total Reserved) is not known at this
  *	cluster size (F-WR-096 measured 4 KiB and 64 KiB)
@@ -88,7 +87,6 @@ enum refs_aq {
 	REFS_AQ_FREE_ROWLESS,
 	REFS_AQ_LONG_ROW,
 	REFS_AQ_NEXT_META,
-	REFS_AQ_EMPTY_CONT,
 	REFS_AQ_RESERVE,
 	REFS_AQ_FORMAT_CS,
 	REFS_AQ_COUNT
@@ -514,13 +512,18 @@ struct refs_atxn {
  *	0x400, F-WR-042), summed when the container rows are set
  * @no_log: opened without Logfile Information (REFS_AOPEN_NO_LOG): the
  *	fixed set is incomplete, so take and free refuse with -EROFS
- * @next_meta: Windows' rule for the container that follows the first
- *	metadata container is known (Q-097 (1) is H); false: a full first
- *	metadata container ends the search with -EOPNOTSUPP
+ * @next_meta: pages go on into the next table 0x21 row with room in key
+ *	order, data containers included (F-WR-117; set by refs_alloc_open());
+ *	false: a full first metadata container ends the search with
+ *	-EOPNOTSUPP
  * @format: made by refs_alloc_format(): refs_alloc_emit() computes table
  *	0x22's summary from its rows (F-WR-018)
  * @settle_rounds: rounds refs_alloc_settle() may run before it gives up
  *	with -EDEADLK; 0 for REFS_ASETTLE_ROUNDS (a lower value is for tests)
+ * @margin: the writer's margin in clusters (037 FR-015, refs_wmargin_pages()):
+ *	page and data takes leave it free unless @margin_open; 0 without one
+ * @margin_open: the operation in progress is a delete, a rename or a
+ *	truncate, which may use the margin (refs_alloc_margin_use())
  */
 struct refs_alloc {
 	u32 minor;
@@ -544,7 +547,18 @@ struct refs_alloc {
 	bool next_meta;
 	bool format;
 	u32 settle_rounds;
+	u64 margin;
+	bool margin_open;
 };
+
+/*
+ * The writer's margin on a full volume (037 FR-015, proposal adopted by the
+ * owner 2026-12-06; our own policy, no on-disk value): room for
+ * REFS_WMARGIN_OPS deletes or renames, each (tree depth + 1) pages for
+ * every table it touches, at least REFS_WMARGIN_MIN_PAGES pages
+ */
+#define REFS_WMARGIN_OPS	16
+#define REFS_WMARGIN_MIN_PAGES	64
 
 /* Reasons the self check reports (refs_alloc_check()) */
 enum refs_ack {
@@ -687,6 +701,7 @@ void *refs_alloc_grow(void *p, u32 *cap, size_t esz, u32 need);
 
 /* refs_alloc_cls.c: version rules, classes, placement, the walloc calls */
 const struct refs_ver_rules *refs_ver_rules(unsigned int minor);
+bool refs_alloc_data_state(const struct refs_alloc *al, u32 k, u32 *state);
 enum refs_acls refs_alloc_class(const struct refs_alloc *al,
 				const struct refs_acont *c);
 const char *refs_acls_name(enum refs_acls cls);
@@ -708,6 +723,11 @@ void refs_alloc_walloc_ops(struct refs_walloc_ops *ops);
 u64 refs_alloc_free_data(const struct refs_alloc *al);
 int refs_alloc_reserve(const struct refs_alloc *al, u64 *reserve);
 u64 refs_alloc_budget(const struct refs_alloc *al);
+u64 refs_alloc_meta_room(struct refs_alloc *al, u32 n, u64 want);
+u64 refs_wmargin_pages(const u8 *depth, u32 n);
+void refs_alloc_set_margin(struct refs_alloc *al, u64 clusters);
+void refs_alloc_margin_use(struct refs_alloc *al, bool open);
+u64 refs_alloc_free_avail(const struct refs_alloc *al);
 bool refs_alloc_is_free(const struct refs_alloc *al, u64 lcn);
 
 /* refs_alloc_hold.c: the hold list */

@@ -36,6 +36,22 @@ class Unsupported(Exception):
     pass
 
 
+def xattr_stream(op, full):
+    """Named streams as user.* xattrs (refs-fuse, spec 009 and 037 FR-012).
+
+    Values up to 64 KiB only (REFS_MAP_XATTR_MAX); larger streams are
+    recorded unsupported."""
+    name = "user." + op["stream"]
+    if op["op"] == "delete":
+        os.removexattr(full, name)
+        return
+    if op["op"] != "stream" or op["size"] > 65536:
+        raise Unsupported()
+    data = steplib.stream_bytes(op["seed"], op["path"], 0, op["size"],
+                                op["stream"])
+    os.setxattr(full, name, data)
+
+
 def write_all(fd, data, off=None):
     view = memoryview(data)
     while view:
@@ -65,24 +81,59 @@ def punch(fd, off, length):
     return rc == 0
 
 
+class Partial(OSError):
+    """A compound op refused after some of its system calls took effect;
+    ``ops`` are the step ops (format_op) that describe what took effect."""
+
+    def __init__(self, err, ops):
+        super().__init__(err.errno, err.strerror)
+        self.ops = ops
+
+
 def do_sparse(op, full, notes):
+    """The size (or the new file's data), then each zero range: punch hole,
+    or zeros written where it is not available. Each system call is
+    refused before it changes anything, but the op is several calls: a
+    refusal after the first one leaves the earlier calls' effect, which
+    the Partial error names as step ops (fuzz seed 81007, spec 037)."""
     size = op["size"]
     exists = os.path.lexists(full)
     flags = os.O_WRONLY | (0 if exists else os.O_CREAT | os.O_EXCL)
     fd = os.open(full, flags, 0o644)
+    done_zero = []
+    started = False
     try:
         if exists:
             os.ftruncate(fd, size)
         else:
             write_stream(fd, op["seed"], op["path"], 0, size)
+        started = True
         for off, length in op["zero"]:
             if not punch(fd, off, length):
                 notes.append("punch hole unavailable, wrote zeros")
                 done = 0
                 while done < length:
                     n = min(CHUNK, length - done)
-                    write_all(fd, bytes(n), off + done)
+                    try:
+                        write_all(fd, bytes(n), off + done)
+                    except OSError:
+                        if done:
+                            done_zero.append((off, done))
+                        raise
                     done += n
+            done_zero.append((off, length))
+    except OSError as e:
+        if not started or isinstance(e, Partial):
+            raise
+        if exists:
+            ops = [{"op": "trunc", "path": op["path"], "size": size}]
+        else:
+            ops = [{"op": "create", "path": op["path"], "size": size,
+                    "pattern": "lab", "seed": op["seed"]}]
+        if done_zero:
+            ops = [dict(op, zero=done_zero)]
+        notes.append("refused after its first system call")
+        raise Partial(e, [steplib.format_op(o) for o in ops]) from e
     finally:
         os.close(fd)
 
@@ -121,6 +172,12 @@ def do_op(op, mount, notes):
                 done += n
         finally:
             os.close(fd)
+    elif name == "overwrite":
+        fd = os.open(full, os.O_WRONLY | os.O_TRUNC)
+        try:
+            write_stream(fd, op["seed"], op["path"], 0, op["size"])
+        finally:
+            os.close(fd)
     elif name == "trunc":
         os.truncate(full, op["size"])
     elif name == "rename":
@@ -153,6 +210,13 @@ def do_op(op, mount, notes):
             os.close(fd)
     elif name == "sync":
         os.sync()
+        # sync(2) does not reach a FUSE file system (refs-fuse, spec 037):
+        # an fsync of the mount's root directory commits it there
+        fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     else:
         raise AssertionError(name)
 
@@ -162,6 +226,7 @@ def run(step, mount, keep_going=False):
     records = []
     for index, op in enumerate(step["ops"]):
         notes = []
+        partial = None
         start = time.time_ns()
         try:
             do_op(op, mount, notes)
@@ -170,10 +235,13 @@ def run(step, mount, keep_going=False):
             result = "unsupported"
         except OSError as e:
             result = errno.errorcode.get(e.errno, "errno%s" % e.errno)
+            partial = getattr(e, "ops", None)
         end = time.time_ns()
         rec = {"index": index, "op": op["op"],
                "args": {k: v for k, v in op.items() if k != "op"},
                "start_ns": start, "end_ns": end, "return": result}
+        if partial:
+            rec["partial"] = partial
         if notes:
             rec["notes"] = sorted(set(notes))
         records.append(rec)
@@ -188,7 +256,12 @@ def main(argv=None):
     ap.add_argument("mountpoint")
     ap.add_argument("--ops-json")
     ap.add_argument("--keep-going", action="store_true")
+    ap.add_argument("--streams", choices=("none", "xattr"), default="none",
+                    help="xattr: named streams as user.* xattrs (refs-fuse)")
     args = ap.parse_args(argv)
+    global STREAM_BACKEND
+    if args.streams == "xattr":
+        STREAM_BACKEND = xattr_stream
     try:
         step = steplib.read_step(args.stepfile)
     except steplib.StepError as e:

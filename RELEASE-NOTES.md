@@ -1,3 +1,228 @@
+# linux-refs 2.0.0-beta2 release notes (pre-release)
+
+Release date: 2026-12-10. Release gate: passed (spec 039: checks, the
+Storage Spaces part, the write part and fuzzing segments 1 to 4), in
+parts, with this documented exception. Release commit 78c43fb: 2da74ee with two kernel fixes
+for writable mounts (below) and two fuzz harness fixes; this
+documentation-only commit follows it, as for beta1. On 78c43fb: checks,
+the write part and fuzzing segments 3 and 4: passed (2026-12-10).
+Fuzzing segments 1 and 2 passed on 2da74ee, the Storage Spaces part on
+fc66bd4; both are carried over by the owner's decisions of 2026-12-09
+(the later changes: the writer's allocator, which the Storage Spaces part
+does not reach; the two kernel fixes, lock and commit handling that the
+checks and the write part cover; the harness fixes of segment 3). Segment
+3 first ran on 2da74ee and failed on two harness faults, no driver fault:
+fuzz_wobj took the correct refusal of a used-up ID space for a crash,
+and fuzz_wusn had no seeds and never ran; both fixed in 78c43fb.
+
+The second
+pre-release of the 2.x line (release 2.1 of the plan), published as a
+GitHub pre-release from the public branch 2.x, source tarball only.
+
+**Which version to use:** the 1.5.x series stays the recommended,
+read-only version and keeps getting bug and security fixes. 2.0.x is a
+beta. 2.0.0-beta2 adds writing to existing volumes; writing is
+**experimental** and only happens when you ask for it. Back up the volume
+or image first, use it only on disks and images you can afford to lose,
+and keep the copy until Windows has mounted the result.
+
+## New in 2.0.0-beta2
+
+- **Writing to existing ReFS 3.4, 3.7 and 3.14 volumes**, in both drivers,
+  with an explicit opt-in. Without it every mount stays read-only, as in
+  1.5 and 2.0.0-beta1. See
+  [docs/USAGE.md](docs/USAGE.md#writing-with-refs-fuse-21-experimental).
+  - **refs-fuse:** `refs-fuse -o rw,experimental_write image.raw ~/refs`
+    (both options are needed). Raw images, partitions of raw disk images
+    and block devices.
+  - **Kernel driver:** `mount -t refs -o rw,experimental_write,commit=5
+    /dev/sdb2 /mnt/refs`. The module needs `CONFIG_REFS_FS_WRITE` (the
+    default); a module built without it refuses `experimental_write`.
+    Remount `ro` to `rw` needs the opt-in; `fsfreeze` commits and marks the
+    volume clean.
+- **Volumes Windows upgraded:** ReFS 3.4 volumes that Windows Server 2022
+  upgraded to 3.7, or Windows Server 2025 upgraded to 3.14, are writable
+  too. They stay in the form Windows left them; the writer never changes
+  a volume's version. Other upgrade paths are refused (see Safety).
+- **What works:** creating, writing, truncating and extending files,
+  `mkdir`, `rmdir`, `unlink` (a file still open keeps its data until the
+  last close), `rename` and moves, hard links (3.7 and 3.14), times, the
+  Windows read-only attribute (`chmod u-w` and `u+w`) and named streams
+  (`user.*` xattrs and files in `.refs-streams`). The kernel driver also
+  has shared writable `mmap` and `fallocate` past the end.
+- **The change journal is kept:** when a volume has one on, the writer
+  adds the records Windows would, with the reasons gathered per open
+  handle and a record with `close` at the last close, so backup and
+  search software that reads the journal stays correct.
+- **Crash safety:** changes are committed as copy on write checkpoints
+  every `commit=` seconds (1 to 60, default 5), at `fsync` and at the
+  unmount. A crash keeps the last commit; the volume then reads as not
+  shut down cleanly and Windows mounts it as it is.
+- **Stable inode numbers in refs-fuse:** a file's inode number now comes
+  from its file ID, as in the kernel driver. Every name of a file has one
+  number for the whole mount, also after the kernel dropped and looked up
+  the file again, and files that were not moved keep their numbers across
+  mounts and between refs-fuse and the kernel driver. (Before, refs-fuse
+  numbered files by a counter, so a number could change within a mount.)
+  A file moved on ReFS 3.4 keeps its number for the mount only, in both
+  drivers.
+- **The Windows read-only attribute** shows as missing write bits: in
+  refs-fuse on every mount, in the kernel driver on read-write mounts.
+- **Carried over from 2.0.0-beta1:** `mkfs.refs` (experimental) and the
+  strict checker, `refs-info --check --strict`. The strict checker now
+  knows the states Windows leaves on upgraded volumes (they are warnings,
+  not errors), warns on a folder whose row count differs from its rows,
+  and prints the reserved total.
+- **The release gate has a write part:** step runs per version and
+  driver, long and random operation sequences, crash cuts and kills,
+  a soak run and the kernel write tests under KASAN; every volume is
+  checked with the strict checker and read back.
+
+## Reader fixes (these matter for 1.5.x too)
+
+- **Files below a moved record could not be read** on ReFS 3.4 volumes
+  made by Windows Server 2019 or Windows 10, and on volumes Windows
+  upgraded from 3.1 to 3.4 to a newer version. There a file or folder
+  moved to another folder keeps the pages below its record with the old
+  folder's ID, and pages Windows writes later get the new one. The reader
+  refused such a file as damaged ("table ID"). On every volume of that
+  kind (boot sector flag 0x20 clear) the pages below a record may now
+  carry any folder's ID; native 3.7 and 3.14 volumes keep the exact
+  check. A 1.5.3 release with this fix follows after 2.0.0-beta2.
+- **A folder whose stored row count differs from its rows** (seen on
+  volumes Windows Server 2025 upgraded) is listed in full; the count is
+  no longer taken as a bound. The strict checker warns about it, and the
+  writer refuses changes inside such a folder.
+
+## Not in this beta
+
+- Plain `rw` without the opt-in and log replay of unclean volumes (2.2),
+  `refs-upgrade` (2.2), ReFS 3.1 to 3.3 (2.3), changes to files that use
+  features the writer cannot write yet (see below; 2.4), `fsck.refs`
+  (2.5), Storage Spaces (2.6 and 2.8) and ReFS 1.x (2.7).
+
+## Safety
+
+- Fixed before this release (found by reading the code during the
+  gate, not seen in a run), both on a writable kernel mount and both
+  reads of freed memory after a commit reopened the volume:
+  - `SEEK_DATA` or `SEEK_HOLE` on a file of more than 1,024 extent runs
+    while a commit ran: the driver let its lock go part way and went on
+    with a stream of the closed volume. It now fetches the stream again.
+  - unlink or rename over one name of a file with several names (hard
+    links) at the moment a commit was due: the search for the file's
+    next name used the state from before the commit. It now takes the
+    current state.
+  A new VM test (tests/kernel/seek-race.sh, KASAN kernel: SEEK_HOLE over
+  a file of 1,600 runs and unlink/rename of linked names while commits
+  run) made the unfixed driver report the first one after 80 seconds
+  and ran 300 seconds clean with the fixes (3,228 walks, 1,138 link
+  rounds).
+- Read-only stays the default. `rw` without `experimental_write` (or the
+  other way round) is refused with a message naming the option.
+- Writing is refused at the mount, with the reason (and in the kernel
+  log), and the volume is left unchanged, for:
+  - a volume not shut down cleanly (let Windows mount it once first);
+  - a version other than 3.4, 3.7 and 3.14 ("not supported yet: writing
+    ReFS 3.N");
+  - upgrade paths other than Server 2022 and Server 2025 upgrading 3.4:
+    a 3.1 or 3.2 volume upgraded to a later 3.x, a Windows 11 upgrade to
+    3.14, a 3.7 volume upgraded to 3.14 by Server 2025, a Server 2025
+    upgrade whose log is not in the 3.14 form, and a pending upgrade (the
+    message names the path);
+  - a volume feature, table, schema or container state the writer does
+    not know, including compressed or compacted containers (the message
+    names it), and a metadata checksum other than CRC-64;
+  - `nocsum`, `force_version` and `checkpoint=older` with writing; qcow2,
+    VHD and VHDX images (refs-fuse; use a raw image); a kernel module
+    built without `CONFIG_REFS_FS_WRITE`.
+- ReFS on Storage Spaces cannot be written: linux-storage-spaces 1.0
+  serves the virtual disk read-only (its nbd export and device-mapper
+  target have no write path), so a mount for writing fails at the device.
+  Writing to simple and mirror spaces is planned for 2.6.
+- These cases are refused because either the format facts for writing
+  them are not stated yet, or writing them in a way Windows does not
+  expect could damage the volume. The writer refuses instead of guessing.
+- A write error stops writing for the mount (the kernel driver turns the
+  mount read-only, as ext4 does with `errors=remount-ro`); reading goes on
+  from the last commit.
+- A full volume answers `ENOSPC` and keeps room for deletes and renames.
+
+## Windows acceptance
+
+Round-trip set 4: 48 volumes written on Linux (24 through refs-fuse, 24
+through the kernel driver; ReFS 3.4, 3.7 and 3.14 at 4 KiB and 64 KiB,
+volumes made by Windows and by `mkfs.refs`; 120 operations each from the
+step generator, with 3.4 moves, multi-level stream tables, overwrites,
+hard links and change journal records, then the tool sequences), each
+ending with a clean unmount and `refs-info --check --strict` without
+errors, then mounted by Windows: 48 of 48 passed (Windows events and
+volume health, `refsutil` leak scan, the files Windows reads equal to the
+writer's model). Two `--strict` warnings after Windows' own changes name
+clusters Windows itself leaked (as `refsutil leak` reports them). These
+volumes were written by commit 2e061f4; the release commit adds one
+allocator fix (a full data container that holds metadata pages keeps its
+page count), which the gate's write part and fuzzing cover; the Windows
+round trips were not repeated for it.
+
+## Known limitations
+
+- On a **writable** mount, after a rename, move or hard link in the same
+  mount (owner decision 2026-12-09: fixed in 2.0.0-beta3):
+  - the `.refs-streams` folder can keep showing the listing it had when
+    first opened (new streams and folders are not shown) until the
+    volume is mounted again;
+  - a renamed, moved or linked file's named streams, extended
+    attributes, reparse data or link target can fail to read (EIO)
+    until the next mount; in the worst case a stream file of the folder
+    could show another file's stream. File data itself is not affected.
+    After such changes, unmount and mount again before reading streams,
+    or mount with `streams=xattr`.
+
+- Files that use a feature the writer cannot write yet stay read-only per
+  file (reading works), for example compressed or EFS-encrypted files,
+  stream snapshots, reparse points and extended attributes; unlink and
+  rename of junctions are allowed. Refused with `EOPNOTSUPP` and logged
+  once with the operation.
+- On a volume that has block-cloned or deduplicated (shared) clusters,
+  rewriting or freeing file data is refused (`EOPNOTSUPP`): the writer
+  does not keep the clusters' reference counts yet.
+- On 3.4 volumes Windows upgraded: the rename, move and delete of a file
+  whose number Windows gave to another file after a move are refused
+  (`EOPNOTSUPP`); writing its data works.
+- Refused with `EOPNOTSUPP`: symlinks, device nodes, FIFOs, sockets,
+  punching holes, `RENAME_EXCHANGE`, other `fallocate` modes, and changes
+  the writer does not support yet on an entry (logged once with the
+  operation). `EINVAL` for names Windows cannot open (trailing dot or
+  space, `CON`, `NUL`, `COM1`, and the characters `\ : * ? " < > |`) and
+  for `O_DIRECT` writes in the kernel driver.
+- A file with the Windows read-only attribute cannot be changed, deleted or
+  replaced (`EPERM`) until `chmod u+w`; rename and move are allowed.
+- On a volume Windows wrote, a data container that Windows filled
+  completely while it also held metadata pages: a later free of one of
+  those pages by the writer is refused and the mount turns read-only
+  (nothing is written, the volume keeps its last state). Not seen on the
+  lab volumes; Windows' exact form of such rows is still being checked.
+- A crash can keep the first part of a `write` call that had not returned
+  yet (a page-aligned part of its data, or a file emptied by an open with
+  `O_TRUNC` that was under way). Data covered by `fsync` or a commit is
+  never lost, and the metadata is always the old or the new state.
+- Large sequential writes through the kernel driver are slower than
+  through refs-fuse: the data is copied through the block device's page
+  cache. Small writes, `fsync` and namespace operations need a kernel
+  with the CRC library's arch code (`CONFIG_CRC_OPTIMIZATIONS`, which
+  distribution kernels have) for full speed. The write speed of this
+  release is stored as the baseline; later releases are gated against it.
+- refs-fuse: `sync` does not reach the file system (`fsync` a file to
+  commit at once), and `ls` or `stat` of an entry changed since the last
+  commit may cost a commit.
+- Named streams: each change rewrites the whole stream.
+- Windows tools: in the test lab, `refsutil` on Windows Server 2022 did not
+  finish on a volume with exactly 0 free clusters. Windows itself mounts
+  and uses such a volume; free some space before running `refsutil` on
+  it.
+
+---
 # linux-refs 2.0.0-beta1 release notes (pre-release)
 
 Release date: 2026-12-05. Release gate: passed, in parts on several

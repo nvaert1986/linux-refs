@@ -145,6 +145,8 @@ void refs_wids_commit(struct refs_wids *ids);
 void refs_wids_abort(struct refs_wids *ids);
 int refs_wids_next_file(const struct refs_wobj_policy *pol, u64 counter_in,
 			u64 *number, u64 *counter_out);
+int refs_wids_above(const struct refs_wobj_policy *pol, u64 max_key,
+		    u64 *number, u64 *counter_out);
 
 /**
  * struct refs_wobjrow - an object table row to build (F-OBJ-003 to F-OBJ-011)

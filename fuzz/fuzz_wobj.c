@@ -140,8 +140,17 @@ static void check(struct refs_volume *vol)
 		FUZZ_ASSERT(f0.last_id == f5.last_id && f0.last_id >= pol->id_floor);
 	if (ret)
 		return;
-	/* an ID handed out is above every ID of the table, and never reused */
-	FUZZ_ASSERT(!refs_wids_next_dir(&ids, &id));
+	/*
+	 * an ID handed out is above every ID of the table, and never reused;
+	 * a table whose last ID is already the highest refuses (-ENOSPC, the
+	 * only error: gate 2026-12-10 segment 3, a forged +0x88 of all ones)
+	 */
+	ret = refs_wids_next_dir(&ids, &id);
+	if (ret) {
+		FUZZ_ASSERT(ret == -ENOSPC && ids.last_id == U64_MAX);
+		refs_wids_abort(&ids);
+		return;
+	}
 	FUZZ_ASSERT(id > rc.max_id);
 	FUZZ_ASSERT(id > pol->id_floor);
 	FUZZ_ASSERT(id > ids.committed);

@@ -82,8 +82,11 @@ static void wckpt_table(struct kunit *test)
 		u32 optional;
 	} want[] = {
 		{ 4, 0x68, 0x2, 0xD0, 0x680, 0x1 | 0x2 | 0x4 | 0x20 | 0x80 | 0x100 | 0x1000, 0x10 },
-		{ 7, 0x68, 0x2, 0xD0, 0x680, 0x1 | 0x2 | 0x4 | 0x20, 0x10 },
-		{ 14, 0x30, 0x2682, 0xE8, 0x388, 0x1 | 0x2 | 0x4 | 0x20, 0x10 },
+		/* 7, 8, 12 optional on 3.7 and 3.14: data container states */
+		{ 7, 0x68, 0x2, 0xD0, 0x680, 0x1 | 0x2 | 0x4 | 0x20,
+		  0x10 | 0x80 | 0x100 | 0x1000 },
+		{ 14, 0x30, 0x2682, 0xE8, 0x388, 0x1 | 0x2 | 0x4 | 0x20,
+		  0x10 | 0x80 | 0x100 | 0x1000 },
 	};
 	u32 i, r;
 	unsigned int minor;
@@ -382,6 +385,48 @@ static void wckpt_payload(struct kunit *test)
 			KUNIT_EXPECT_MEMEQ(test, c->out + ver->payload_off + 0x20,
 					   c->w->img + RB_CKPT_LCN0 * (u64)cs +
 					   ver->payload_off + 0x20, 0x48);
+
+		/* the USN values of the journal, in their order (F-USN-005) */
+		{
+			static const u64 usn[REFS_WCKPT_USN_COUNT] = {
+				0x1015000, 0x3014940, 0x2000000, 0x2000000
+			};
+			u32 saved = c->in.changed;
+
+			c->in.usn = usn;
+			KUNIT_ASSERT_EQ(test, refs_wckpt_build(&c->v, &c->in,
+							       c->out), 0);
+			parse_out(test, c, ck);
+			for (i = 0; i < 4; i++) {
+				KUNIT_EXPECT_EQ(test, ck->usn[i], usn[i]);
+				KUNIT_EXPECT_EQ(test, refs_le64(c->out +
+						ver->payload_off + 8 * i), usn[i]);
+			}
+			/* a dismount checkpoint: no root change (F-WR-010) */
+			c->in.flags = REFS_WCKPT_F_DISMOUNT;
+			KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in,
+							       c->out), -EINVAL);
+			c->in.changed = 0;
+			KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in,
+							       c->out), 0);
+			parse_out(test, c, ck);
+			KUNIT_EXPECT_FALSE(test, ck->unclean);
+			KUNIT_EXPECT_EQ(test, ck->usn[1], usn[1]);
+			/* ... and only with the clean payload */
+			c->in.payload = REFS_WCKPT_PL_NONE;
+			KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in,
+							       c->out), -EINVAL);
+			c->in.payload = REFS_WCKPT_PL_KEEP;
+			KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in,
+							       c->out), -EINVAL);
+			/* without the flag no change is still refused */
+			c->in.payload = REFS_WCKPT_PL_CLEAN;
+			c->in.flags = 0;
+			KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in,
+							       c->out), -EINVAL);
+			c->in.changed = saved;
+			c->in.usn = NULL;
+		}
 		wfx_free(c->w);
 	}
 }

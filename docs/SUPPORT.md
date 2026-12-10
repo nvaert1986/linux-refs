@@ -11,6 +11,13 @@ refused fails with `EOPNOTSUPP` (not supported) or `EIO` (damaged) for that
 file only; the rest of the volume stays readable. linux-refs never returns
 data it is not sure of.
 
+**Writing (2.0.0-beta2, experimental):** the 2.x series adds an opt-in
+writer (`-o rw,experimental_write`, kernel driver and `refs-fuse`) for
+ReFS 3.4, 3.7 and 3.14 and for 3.4 volumes upgraded by Windows Server 2022
+and 2025. What it writes, what it refuses and its known limits are in
+[USAGE.md](USAGE.md) and [RELEASE-NOTES.md](../RELEASE-NOTES.md). The
+tables below describe reading; back up a volume before writing to it.
+
 ## ReFS versions
 
 | ReFS version | Written by | Supported | Tested on |

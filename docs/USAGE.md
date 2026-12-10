@@ -5,6 +5,12 @@ installed ([INSTALL.md](../INSTALL.md)). Every tool and `refs-fuse` also
 has a manual page (`man refs-ls`, or `man -l man/refs-ls.1` in the source
 tree).
 
+**2.0.x is a beta.** Reading works as in the 1.5.x series, which stays the
+recommended version for reading. `mkfs.refs` and writing to existing
+volumes (2.0.0-beta2) are experimental and opt-in: nothing is written
+unless you run `mkfs.refs` or mount with `-o rw,experimental_write`.
+Back up the volume or image first.
+
 ## The tools
 
 The tools read volumes and disk images directly, without mounting and
@@ -48,7 +54,68 @@ streams and Windows attributes: see "Streams and Windows attributes"
 below. A file that cannot be
 read correctly fails with `EIO` or `EOPNOTSUPP` for that file only; every
 change fails with `EROFS`. `mount -t fuse.refs-fuse` and fstab entries
-work too (see `man refs-fuse`).
+work too (see `man refs-fuse`). A file with the Windows read-only
+attribute is shown without write bits (2.1).
+
+### Writing with refs-fuse (2.1, experimental)
+
+**Experimental:** write only to images whose contents you can afford to
+lose; keep a copy.
+
+```
+refs-fuse -o rw,experimental_write image.raw ~/refs
+cp -a ~/project ~/refs/
+fusermount3 -u ~/refs           # commits and marks the volume clean
+```
+
+Both options are needed (`rw` alone, or `experimental_write` alone, is
+refused with a message). Writing works on raw images, partitions of raw
+disk images (`partition=`, `offset=`) and block devices of ReFS 3.4, 3.7
+and 3.14 that were shut down cleanly; the image is opened exclusively.
+ReFS 3.4 volumes that Windows Server 2022 upgraded to 3.7 or Windows
+Server 2025 upgraded to 3.14 are writable too; the writer never changes a
+volume's version. Refused at start, with the reason: qcow2, VHD and VHDX
+images ("not supported yet: rw on ... images"), `nocsum`, `force_version`,
+`checkpoint=older`, volumes not shut down cleanly, other ReFS versions
+("not supported yet: writing ReFS 3.N"), other upgrade paths (a 3.1 or
+3.2 volume upgraded to a later 3.x, a Windows 11 upgrade to 3.14, a 3.7
+volume upgraded to 3.14 by Server 2025; the message names the path),
+and every volume feature the writer does not know
+(the message names it).
+
+Changes are collected and committed every `commit=` seconds (1 to 60,
+default 5), when a batch grows large, at `fsync` and at the unmount; the
+unmount then marks the volume clean. `sync` does not reach a FUSE file
+system: `fsync` a file (or the mount's root directory) to commit at once. A crash or `kill -9` keeps the last
+commit: the volume reads as not shut down cleanly, Windows mounts it as it
+is, and refs-fuse refuses `rw` on it until Windows has mounted it once. A
+write error stops writing for the mount (later changes fail with `EIO`,
+reading goes on, the changes since the last commit are lost).
+
+What works: creating, writing, truncating and extending files, `mkdir`,
+`rmdir`, `unlink` (a file still open keeps its data until the last close;
+its name is gone at once), `rename` within a folder and moves where the
+version allows them, hard links (3.7, 3.14), times (`touch`), `chmod u-w`
+and `a-w` (sets the read-only attribute) and `chmod u+w` (clears it),
+named streams as `user.*` xattrs up to 64 KiB and as files in
+`.refs-streams` (each change rewrites the whole stream; a file's folder
+there appears with its first stream), and the attribute xattrs.
+Refused: symlinks, device nodes, FIFOs and sockets (`EOPNOTSUPP`), other
+mode changes and owner changes (`EPERM`; owner and modes come from the
+mount options), `RENAME_EXCHANGE`, names Windows cannot open (a trailing
+dot or space, `CON`, `NUL`, `COM1`, ..., `\ : * ? " < > |`: `EINVAL`),
+renames and folders inside `.refs-streams`, punching holes, and changes the 2.1
+writer does not support yet on that entry (`EOPNOTSUPP`, logged once with
+the operation): files that are compressed, EFS-encrypted, have stream
+snapshots, a reparse point or extended attributes stay read-only (unlink
+and rename of junctions work), and on a volume with block-cloned or
+deduplicated clusters file data is not rewritten or freed. A file with
+the Windows read-only attribute cannot be changed, deleted or replaced
+(`EPERM`) until `chmod u+w`; rename and move are allowed. When the volume
+has a change journal on, every change adds the records Windows would. A
+full volume answers `ENOSPC` and keeps room for deletes and renames.
+Inode numbers come from the file ID: one number per file for the whole
+mount (a file moved on 3.4 keeps it for that mount only).
 
 ## Mounting with the kernel driver
 
@@ -63,9 +130,10 @@ Kernels 6.18 and later (tested: the whole lab on 6.18.64, 7.0.14 and 7.3.5
 in 4-CPU test VMs, built in and as a module, and under KASAN and UBSAN; a
 build check and part of the lab on 6.18.0; the KUnit suites on a 6.18.63
 host; see [TESTING.md](TESTING.md)), as a module or built in (`scripts/kernel-integrate.sh
-TREE` adds `fs/refs` to a kernel tree; `CONFIG_REFS_FS`). Every mount is
-read-only: a `rw` mount or a remount to `rw` is refused, and nothing is
-ever written to the device. Options: `uid=`, `gid=`, `umask=`, `fmask=`,
+TREE` adds `fs/refs` to a kernel tree; `CONFIG_REFS_FS`). Without
+`experimental_write` (below) every mount is read-only: a `rw` mount turns
+read-only, a remount to `rw` is refused, and nothing is ever written to
+the device. Options: `uid=`, `gid=`, `umask=`, `fmask=`,
 `dmask=` (owner and modes), `driveletter=X` (absolute link targets on that
 drive point into the mount), `force_version` (try a 3.x version outside 3.1
 to 3.14; logged), `streams=`, `streamdir=` and `nocsum` (below), and
@@ -78,6 +146,55 @@ A file that cannot be read correctly fails with `EIO` or `EOPNOTSUPP` for
 that file only, with a rate-limited kernel log line naming it. For an
 image file, use a loop device (`losetup -rP`) or, for VHDX, VHD and qcow2,
 `qemu-nbd --read-only` (the tools and `refs-fuse` read those directly).
+
+### Writing with the kernel driver (2.1, experimental)
+
+**Experimental:** write only to volumes whose contents you can afford to
+lose; keep a copy.
+
+```
+mount -t refs -o rw,experimental_write,commit=5 /dev/sdb2 /mnt/refs
+cp -a ~/project /mnt/refs/
+umount /mnt/refs                # commits and marks the volume clean
+```
+
+The module must be built with `CONFIG_REFS_FS_WRITE` (the default); a
+module built without it refuses `experimental_write` with "built without
+write support (CONFIG_REFS_FS_WRITE)". Writing covers the same volumes,
+operations and refusals as refs-fuse (above): ReFS 3.4, 3.7 and 3.14 that
+were shut down cleanly, every feature the writer does not know refused at
+the mount with a log line naming it; `nocsum` and `force_version` with
+writing are refused ("not supported yet: ... with writing"). A refused
+read-write mount or remount fails with `EROFS` and the reason in the
+kernel log; the device stays as it was.
+
+- `commit=N` (1 to 60 seconds, default 5): changes are committed N seconds
+  after the first one, at once when a batch grows large, and at `fsync`,
+  `fdatasync`, `sync`, `syncfs` and the unmount (which then marks the
+  volume clean). File data reaches the volume at the kernel's writeback
+  and is made durable by the next commit.
+- Remount: `ro` to `rw` needs `experimental_write` (at the mount or the
+  remount, else `EROFS`); `rw` to `ro` writes everything back, commits and
+  marks the volume clean (refused while a file unlinked while open is
+  still open); `rw` to `rw` may change `commit=`.
+- `fsfreeze -f` commits and marks the volume clean (a copy taken while
+  frozen is a clean volume); `fsfreeze -u` goes on writing. Refused
+  (`EBUSY`) while a file unlinked while open is still open.
+- Files: buffered writes, shared writable `mmap`, `truncate`,
+  `fallocate` mode 0 past the end (other modes `EOPNOTSUPP`); `O_DIRECT`
+  writes `EINVAL` (reads work). A write into an integrity-stream file
+  whose units around the written range do not match their digests fails
+  with `EIO` at the call.
+- Space: a write is accepted only when the free space covers it, the
+  dirty data not yet written back and the writer's margin; otherwise
+  `ENOSPC` at the call (never a lost write at writeback). `df` shows the
+  free space less the margin and the dirty data.
+- An unlinked file that is still open keeps its data until the last
+  close; its name is hidden at once and refused to new files (`EBUSY`),
+  and a rename over it is `EBUSY`. A crash before the last close brings
+  the file back.
+- A write error stops writing for the mount: it turns read-only (logged),
+  later changes fail, reading goes on from the last commit.
 
 ## Streams and Windows attributes
 

@@ -36,10 +36,14 @@
  *	names the same LCNs.
  * @vol_value: index root +0x14 (F-BTREE-022), 0 for the usual 2; root only
  * @root16: index root +0x16 (F-BTREE-065); root only
- * @delta_keys: a leaf with delta keys (node flag 0x08, base key 0,
- *	F-BTREE-060): the high half of each key index entry is the first u64
- *	of the row's key, which must be below 0x10000; used where a fact gives
- *	the form (root 11 on 3.14 at format, F-WR-112)
+ * @delta_keys: a node with delta keys (node flag 0x08, F-BTREE-060): the
+ *	high half of each key index entry is the first u64 of the row's key
+ *	less @base_key (64-bit, wrapping), which must be below 0x10000; of an
+ *	inner node every entry but the last, which keeps 0xFFFF. Used where a
+ *	fact gives the form (root 11 on 3.14 at format, F-WR-112; stream
+ *	tables, F-WR-118)
+ * @base_key: index header +0x18 of a node with @delta_keys (F-BTREE-034);
+ *	0 otherwise
  * @pages_below: pages in the tree minus one (F-BTREE-023); root only
  * @tree_rows: leaf rows in the whole tree (F-BTREE-024); root only
  * @tsa: the table-specific area of a root page (F-BTREE-025), @tsa_len
@@ -63,6 +67,7 @@ struct refs_wpage_args {
 	u16 vol_value;
 	u16 root16;
 	bool delta_keys;
+	u64 base_key;
 	u64 pages_below;
 	u64 tree_rows;
 	const u8 *tsa;
@@ -83,8 +88,11 @@ struct refs_wpage_args {
  * @root: root page, with an index root
  * @keyed: the rows (of a leaf) hold their key as the start of the value
  *	(refs_wpage_schema_keyed())
- * @delta: the leaf's key index has delta keys (node flag 0x08,
+ * @compact_ok: a leaf of a stream table: compact rows may be added
+ *	(F-BTREE-054)
+ * @delta: the key index has delta keys (node flag 0x08,
  *	refs_wpage_args.delta_keys)
+ * @base_key: their base (index header +0x18), refs_wpage_args.base_key
  * @real_addr: the table is addressed with real LCNs (F-CKPT-042)
  * @sealed: refs_wpage_seal() ran; the page accepts no more rows
  * @minor: minor version of the volume
@@ -110,8 +118,10 @@ struct refs_wpage {
 	bool root;
 	bool real_addr;
 	bool keyed;
+	bool compact_ok;
 	bool delta;
 	bool sealed;
+	u64 base_key;
 	u8 minor;
 	u64 pass;
 	u64 clock;

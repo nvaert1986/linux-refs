@@ -61,8 +61,11 @@ test:
 	tests/tools/refs-part-test.sh $(TESTB)
 	tests/tools/refs-extract-test.sh $(TESTB)
 	tests/tools/refs-fuse-test.sh $(TESTB)
+	tests/tools/refs-fuse-rw-test.sh $(TESTB)
 	tests/tools/install-test.sh
 	tests/mkfs/exit-codes.sh $(TESTB)
+	tests/crash/test-crash.sh
+	tests/soak/soak-args-test.sh
 	@# the review findings' own tests (exit 77: skipped, e.g. no lab cache)
 	@for t in tests/review/*.sh; do \
 		out=$$("$$t" $(TESTB) 2>&1); rc=$$?; \

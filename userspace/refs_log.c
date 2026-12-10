@@ -34,10 +34,14 @@
 
 /*
  * The control area: where the control block record's payload starts
- * (F-WR-036: block +0xB0 on 3.4 and 3.7, +0xB8 on 3.14), and its fields
+ * (F-WR-036: block +0xB0 on 3.4 and 3.7, +0xB8 on 3.14), and its fields.
+ * The record header gives the payload offset at +0x28 (F-LOG-004: 0x38
+ * or 0x40, a reader takes it from the field); a Windows 11 upgrade to
+ * 3.14 keeps the 0x38 form (F-WR-125)
  */
 #define CTL_AREA_V34		0xB0
 #define CTL_AREA_V314		0xB8
+#define CTL_REC_POFF		(LOG_HDR_LEN + 0x28)
 #define CTL_COUNTER		0x00	/* one higher in the newer copy (H) */
 #define CTL_LSN			0x18
 #define CTL_GUID		0x28
@@ -114,13 +118,13 @@ static int info_row(void *ctx, const struct refs_row *row)
 static void read_control(struct refs_volume *vol, struct refs_log_info *li)
 {
 	u32 cs = vol->vbr.cluster_size;
-	u32 area = vol->vbr.minor >= 14 ? CTL_AREA_V314 : CTL_AREA_V34;
-	u32 best = 0;
+	u32 dflt = vol->vbr.minor >= 14 ? CTL_AREA_V314 : CTL_AREA_V34;
+	u32 best = 0, area, poff, at[2] = {};
 	u8 *buf;
 	int i, pick = -1;
 	static const u8 zero[16];
 
-	if (cs < area + CTL_GUID + 16)
+	if (cs < CTL_AREA_V314 + CTL_GUID + 16)
 		return;
 	buf = malloc(2 * (size_t)cs);
 	if (!buf)
@@ -132,8 +136,11 @@ static void read_control(struct refs_volume *vol, struct refs_log_info *li)
 		if (li->control[i] >= vol->vbr.clusters ||
 		    refs_read_cluster(vol->dev, &vol->vbr, li->control[i], b))
 			continue;
+		poff = refs_le32(b + CTL_REC_POFF);
+		area = poff == 0x38 || poff == 0x40 ? LOG_HDR_LEN + poff : dflt;
 		if (!memcmp(b + area + CTL_GUID, zero, 16))
 			continue;
+		at[i] = area;
 		n = refs_le32(b + area + CTL_COUNTER);
 		if (pick < 0 || n > best) {
 			pick = i;
@@ -141,7 +148,7 @@ static void read_control(struct refs_volume *vol, struct refs_log_info *li)
 		}
 	}
 	if (pick >= 0) {
-		const u8 *a = buf + pick * cs + area;
+		const u8 *a = buf + pick * cs + at[pick];
 
 		li->ctl_lsn[0] = refs_le64(a + CTL_LSN);
 		li->ctl_lsn[1] = refs_le64(a + CTL_LSN + 8);

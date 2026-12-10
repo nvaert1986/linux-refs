@@ -19,7 +19,13 @@
  *  - an error that is more than a refused argument (no space, no memory, a
  *    device error) makes the handle TX_FAILED, which is final: a half-made
  *    change must never commit; only refs_wtx_abort() and refs_wtx_release()
- *    work after it.
+ *    work after it;
+ *  - the writer of 2.1 (specs 034 to 038) poisons the handle with
+ *    refs_wtx_poison() on any error after an operation's first change: the
+ *    open transaction is dropped, the handle and the allocator refuse every
+ *    later change with -EIO, and no clean checkpoint is written any more;
+ *  - at a clean unmount (and a freeze) refs_wtx_dismount() writes the two
+ *    checkpoints with the clean payload, each flushed (F-WR-010).
  */
 #ifndef REFS_WTX_H
 #define REFS_WTX_H
@@ -31,6 +37,12 @@
 
 /* The caller formats a new volume (mkfs): 64 KiB on 3.4 and 3.7 is allowed */
 #define REFS_WTX_FORMAT		0x1
+/*
+ * The caller goes on with its own read-write session after reopening the
+ * volume (specs 037, 038): the newest checkpoint may be the payload-less
+ * one this session committed (see struct refs_wtx_opts @session_clock)
+ */
+#define REFS_WTX_SESSION	0x2
 
 /**
  * enum refs_wtx_state - state of a transaction handle
@@ -75,6 +87,13 @@ struct refs_wtx_tbl {
  *	block of the interval (F-WR-040 rule 2); NULL in 2.0 on existing
  *	volumes; an error fails the commit before the checkpoint is written
  * @ctl_ctx: its context
+ * @session_clock: with REFS_WTX_SESSION, the clock of the last checkpoint
+ *	this session committed. Every checkpoint written while a volume is
+ *	mounted carries no payload (F-CKPT-048, F-WR-007), so after the
+ *	session's first commit the newest checkpoint reads as not clean; it
+ *	is accepted only when its clock is exactly this one (the session's
+ *	own, needing no replay: F-WR-002, F-WR-010). Any other unclean
+ *	volume stays refused.
  */
 struct refs_wtx_opts {
 	unsigned int flags;
@@ -82,6 +101,7 @@ struct refs_wtx_opts {
 	u64 log_floor;
 	int (*ctl)(void *ctx, u64 lsn);
 	void *ctl_ctx;
+	u64 session_clock;
 };
 
 /**
@@ -196,6 +216,7 @@ int refs_wtx_cow(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 /* Roots */
 int refs_wtx_set_root(struct refs_wtx *tx, unsigned int idx,
 		      const struct refs_pageref *ref);
+int refs_wtx_touch_required(struct refs_wtx *tx, u32 skip);
 const struct refs_pageref *refs_wtx_root(const struct refs_wtx *tx,
 					 unsigned int idx);
 int refs_wtx_slot(struct refs_wtx *tx, u64 table_id,
@@ -207,6 +228,8 @@ int refs_wtx_obj_root(struct refs_wtx *tx, u64 obj_id,
 /* The commit (refs_wcommit.c) */
 int refs_wtx_commit(struct refs_wtx *tx, bool sync);
 int refs_wtx_flush(struct refs_wtx *tx);
+int refs_wtx_dismount(struct refs_wtx *tx, const u64 *usn);
+int refs_wtx_poison(struct refs_wtx *tx, int err);
 u32 refs_wtx_data_written(const struct refs_wtx *tx);
 u16 refs_wtx_data_flags(const struct refs_wtx *tx, u32 token, u16 written);
 

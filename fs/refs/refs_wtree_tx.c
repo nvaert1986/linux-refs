@@ -125,13 +125,16 @@ const struct refs_wtree_ops refs_wtree_tx_ops = {
  * @tx: the open transaction; the tree's reader view must use the same
  *	volume (the same page context) as the transaction
  *
- * Return: 0, or -EINVAL for a missing argument or a tree in an embedded
- * root.
+ * A tree whose root is embedded in a row value (2.1) attaches the same way:
+ * its pages below go through the transaction with the tree's table ID
+ * (F-REC-008), and the caller puts @wt->emb into its row.
+ *
+ * Return: 0, or -EINVAL for a missing argument.
  */
 int refs_wtree_attach(struct refs_wtree *wt, struct refs_wtree_tx *ctx,
 		      struct refs_wtx *tx)
 {
-	if (!wt || !wt->t || !ctx || !tx || wt->t->emb)
+	if (!wt || !wt->t || !ctx || !tx)
 		return -EINVAL;
 	ctx->tx = tx;
 	ctx->table_id = wt->t->table_id;
@@ -150,11 +153,12 @@ int refs_wtree_attach(struct refs_wtree *wt, struct refs_wtree_tx *ctx,
  * object table get the new root reference (refs_wtx_obj_root()). Does
  * nothing when no edit changed the root.
  *
- * Return: 0, or the error of refs_wtx_obj_root().
+ * Return: 0, -EINVAL for an embedded root (its value goes into its row), or
+ * the error of refs_wtx_obj_root().
  */
 int refs_wtree_store_obj(struct refs_wtree *wt, u64 obj_id)
 {
-	if (!wt || !wt->tx)
+	if (!wt || !wt->tx || wt->t->emb)
 		return -EINVAL;
 	if (!wt->root_changed)
 		return 0;
@@ -169,11 +173,12 @@ int refs_wtree_store_obj(struct refs_wtree *wt, u64 obj_id)
  * Call once, after the last edit and before the commit. Does nothing when
  * no edit changed the root.
  *
- * Return: 0, or the error of refs_wtx_set_root().
+ * Return: 0, -EINVAL for an embedded root, or the error of
+ * refs_wtx_set_root().
  */
 int refs_wtree_store_root(struct refs_wtree *wt, unsigned int idx)
 {
-	if (!wt || !wt->tx)
+	if (!wt || !wt->tx || wt->t->emb)
 		return -EINVAL;
 	if (!wt->root_changed)
 		return 0;

@@ -241,6 +241,21 @@ static int parse_header_v1x(struct refs_page *pg, u64 block, u64 table_id,
 	return parse_node(pg);
 }
 
+/*
+ * The table ID of a page (F-BTREE-008): the tree's own. Pages below a
+ * record on a volume with boot sector flag 0x20 clear may carry the ID of
+ * a folder the record was in before, and one table may mix IDs (F-REC-008
+ * exception, F-WR-125); there any directory ID is accepted: the root
+ * 0x600 or 0x701 and up (F-OBJ-022, F-OBJ-023).
+ */
+static bool table_id_ok(u64 id, u64 table_id, unsigned int flags)
+{
+	if (id == table_id)
+		return true;
+	return (flags & REFS_PAGE_ANY_DIR) &&
+	       (id == REFS_PAGE_ROOT_DIR_ID || id >= REFS_PAGE_FIRST_DIR_ID);
+}
+
 /**
  * refs_page_parse() - check a page whose checksum was already verified
  * @pg: page with @data and @size set
@@ -248,7 +263,8 @@ static int parse_header_v1x(struct refs_page *pg, u64 block, u64 table_id,
  * @volsig: the volume signature
  * @table_id: the table the page must belong to
  * @flags: REFS_PAGE_ROOT when the page is the root of its tree;
- *	REFS_PAGE_COMPACT when compact rows may occur in a leaf
+ *	REFS_PAGE_COMPACT when compact rows may occur in a leaf;
+ *	REFS_PAGE_ANY_DIR when any directory's table ID is accepted
  *
  * Checks the header (F-BTREE-001, F-BTREE-002, F-BTREE-004, F-BTREE-007,
  * F-BTREE-008), the index root of a root page (F-BTREE-014, F-BTREE-016,
@@ -283,7 +299,7 @@ int refs_page_parse(struct refs_page *pg, const u64 *lcns, u32 volsig,
 		if (refs_le64(d + REFS_HDR_SELF_LCN_OFF + 8 * j) != lcns[j])
 			return page_bad(pg, "self LCN");
 	if (refs_le64(d + REFS_HDR_TABLE_HI_OFF) ||
-	    refs_le64(d + REFS_HDR_TABLE_LO_OFF) != table_id)
+	    !table_id_ok(refs_le64(d + REFS_HDR_TABLE_LO_OFF), table_id, flags))
 		return page_bad(pg, "table ID");
 
 	ptr = refs_le32(d + REFS_PAGE_IHDR_PTR_OFF);

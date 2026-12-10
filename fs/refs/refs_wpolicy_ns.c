@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_wpolicy_ns.c - the per-version table of the namespace writer (spec
+ * 034 T001, plan "Per-version differences"). No other file of the writer
+ * tests a version for these items. V = verified fact.
+ */
+#include "refs_format.h"
+#include "refs_util.h"
+#include "refs_vbr.h"
+#include "refs_wns.h"
+
+static const struct refs_wns_policy wns_pol[] = {
+	{
+		.minor = 4,
+		.file_schema = 0x180,		/* F-REC-003, V */
+		.dir_schema = 0x190,		/* F-REC-004, V */
+		.stream_schema = 0x1A0,		/* F-REC-005, V */
+		.file_rec_len = 640,		/* F-WR-095, V */
+		.dir_rec_len = 640,		/* F-WR-095, V */
+		.ref_row_len = 72,		/* F-NS-017, V */
+		.i30_len = 148,			/* F-WR-043, V */
+		.name_attr = 0x38,		/* F-WR-043, V */
+		.hard_links = false,		/* F-WR-055, V */
+		.move_form = REFS_WNS_MOVE_RECORD,	/* F-WR-026, V */
+		.rmdir_keep = REFS_WNS_KEEP_OBJ_PC,	/* F-WR-114, V */
+		.rec_counter = true,		/* F-WR-026, V */
+		.first_file = 1,		/* F-WR-026, V */
+		.resident_empty = false,	/* F-WR-095, V */
+		.case_sensitive = false,	/* F-NS-024, V */
+	},
+	{
+		.minor = 7,
+		.file_schema = 0x1C0,		/* F-REC-003, V */
+		.dir_schema = 0x1D0,		/* F-REC-004, V */
+		.stream_schema = 0x1A0,		/* F-REC-005, V */
+		.file_rec_len = 800,		/* F-WR-095, V */
+		.dir_rec_len = 640,		/* F-WR-095, V */
+		.ref_row_len = 72,		/* F-NS-017, V */
+		.i30_len = 140,			/* F-WR-043, V */
+		.name_attr = 0x39,		/* F-WR-043, V */
+		.hard_links = true,		/* F-WR-055, V */
+		.move_form = REFS_WNS_MOVE_0X40,	/* F-WR-026, V */
+		.rmdir_keep = REFS_WNS_KEEP_OBJ,	/* F-WR-114, V */
+		.rec_counter = true,		/* F-WR-026, V */
+		.first_file = 2,		/* F-WR-026, V */
+		.resident_empty = false,	/* F-WR-095, V */
+		.case_sensitive = false,	/* F-NS-024, V */
+	},
+	{
+		.minor = 14,
+		.file_schema = 0x1E0,		/* F-REC-003, V */
+		.dir_schema = 0x1F0,		/* F-REC-004, V */
+		.stream_schema = 0x200,		/* F-REC-005, V */
+		.file_rec_len = 0,		/* fit to size, F-WR-095, V */
+		.dir_rec_len = 0,		/* fit to size, F-WR-095, V */
+		.ref_row_len = 84,		/* F-NS-017, V */
+		.i30_len = 140,			/* F-WR-043, V */
+		.name_attr = 0x39,		/* F-WR-043, V */
+		.hard_links = true,		/* F-WR-055, V */
+		.move_form = REFS_WNS_MOVE_0X40,	/* F-WR-026, V */
+		.rmdir_keep = REFS_WNS_KEEP_OBJ,	/* F-WR-114, V */
+		.rec_counter = false,		/* +0x58 is 0, F-WR-026, V */
+		.first_file = 2,		/* F-WR-026, V */
+		.resident_empty = true,		/* F-WR-095, V */
+		.case_sensitive = true,		/* F-NS-024, V */
+	},
+};
+
+/**
+ * refs_wns_policy_get() - the namespace writer's table entry of a version
+ * @minor: minor version of the volume
+ * @out: set to the entry
+ *
+ * Return: 0, or -EOPNOTSUPP for any version but 3.4, 3.7 and 3.14 (034
+ * FR-002).
+ */
+int refs_wns_policy_get(u8 minor, const struct refs_wns_policy **out)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(wns_pol); i++) {
+		if (wns_pol[i].minor == minor) {
+			*out = &wns_pol[i];
+			return 0;
+		}
+	}
+	return -EOPNOTSUPP;
+}
+
+/*
+ * A 3.4 volume upgraded to 3.7 (Server 2022) or 3.14 (Server 2025) keeps
+ * 3.4's move, delete and replace rules and refuses hard links (F-WR-125,
+ * V); its records and tables are the version's (F-REC-083), but a
+ * folder's name row stays 3.4's 0x38 row (F-WR-125 Q-107 (1)), so only
+ * these four entries differ from the version's own
+ */
+static const struct refs_wns_policy wns_pol_up34[] = {
+	{
+		.minor = 7,
+		.file_schema = 0x1C0,		/* F-REC-003, V */
+		.dir_schema = 0x1D0,		/* F-REC-004, V */
+		.stream_schema = 0x1A0,		/* F-REC-005, V */
+		.file_rec_len = 800,		/* F-WR-095, V */
+		.dir_rec_len = 640,		/* F-WR-095, V */
+		.ref_row_len = 72,		/* F-NS-017, V */
+		.i30_len = 140,			/* F-WR-043, V */
+		.name_attr = 0x38,		/* F-WR-125 Q-107, V */
+		.hard_links = false,		/* F-WR-125, V */
+		.move_form = REFS_WNS_MOVE_RECORD,	/* F-WR-125, V */
+		.rmdir_keep = REFS_WNS_KEEP_OBJ_PC,	/* F-WR-125, V */
+		.rec_counter = true,		/* F-WR-026, V */
+		.first_file = 2,		/* F-WR-026, V */
+		.resident_empty = false,	/* F-WR-095, V */
+		.case_sensitive = false,	/* F-NS-024, V */
+	},
+	{
+		.minor = 14,
+		.file_schema = 0x1E0,		/* F-REC-003, V */
+		.dir_schema = 0x1F0,		/* F-REC-004, V */
+		.stream_schema = 0x200,		/* F-REC-005, V */
+		.file_rec_len = 0,		/* fit to size, F-WR-095, V */
+		.dir_rec_len = 0,		/* fit to size, F-WR-095, V */
+		.ref_row_len = 84,		/* F-NS-017, V */
+		.i30_len = 140,			/* F-WR-043, V */
+		.name_attr = 0x38,		/* F-WR-125 Q-107, V */
+		.hard_links = false,		/* F-WR-125, V */
+		.move_form = REFS_WNS_MOVE_RECORD,	/* F-WR-125, V */
+		.rmdir_keep = REFS_WNS_KEEP_OBJ_PC,	/* F-WR-125, V */
+		.rec_counter = false,		/* +0x58 is 0, F-WR-026, V */
+		.first_file = 2,		/* F-WR-026, V */
+		.resident_empty = true,		/* F-WR-095, V */
+		.case_sensitive = true,		/* F-NS-024, V */
+	},
+};
+
+/**
+ * refs_wns_rules34() - does the volume follow 3.4's namespace rules
+ * @v: its boot sector
+ *
+ * 3.4, and a 3.4 volume upgraded to 3.7 or 3.14: boot sector flag 0x20
+ * clear (F-VBR-022, F-WR-125: the version bytes say 3.7 or 3.14, the flag
+ * stays as 3.4 had it).
+ *
+ * Return: true for form-1 moves, no hard links.
+ */
+bool refs_wns_rules34(const struct refs_vbr *v)
+{
+	return v->minor == 4 || !(v->flags & REFS_VBR_FLAG_LINKS);
+}
+
+/**
+ * refs_wns_policy_vbr() - the namespace policy of a volume
+ * @v: its boot sector
+ * @out: the policy
+ *
+ * The version's (refs_wns_policy_get()); on a 3.4 volume upgraded to 3.7
+ * or 3.14 (refs_wns_rules34()) the version's with 3.4's moves, rmdir and
+ * no hard links (F-WR-125).
+ *
+ * Return: 0, -EOPNOTSUPP for a version without a policy.
+ */
+int refs_wns_policy_vbr(const struct refs_vbr *v,
+			const struct refs_wns_policy **out)
+{
+	u32 i;
+
+	if (v->minor == 4 || !refs_wns_rules34(v))
+		return refs_wns_policy_get(v->minor, out);
+	for (i = 0; i < ARRAY_SIZE(wns_pol_up34); i++) {
+		if (wns_pol_up34[i].minor == v->minor) {
+			*out = &wns_pol_up34[i];
+			return 0;
+		}
+	}
+	return -EOPNOTSUPP;
+}

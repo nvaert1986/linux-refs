@@ -182,12 +182,32 @@ refuse() {	# NAME PATTERN ARGS...
 truncate -s 1M "$tmp/zero.img"
 refuse r1 'no ReFS volume' "$tmp/zero.img" "$tmp/r1"
 refuse r2 'ReFS partitions, choose one' "$tmp/two.img" "$tmp/r2"
-refuse r3 'rw refused' -o rw "$img" "$tmp/r3"
+# the writer's opt-in (spec 034 FR-033, spec 037 FR-001, FR-002): rw and
+# experimental_write need each other; the gates refuse the builder's
+# invented volume naming the item; options the writer refuses
+sha_r=$(sha256sum <"$img")
+refuse r3 'rw needs -o rw,experimental_write \(writing is experimental in 2.1\)' \
+	-o rw "$img" "$tmp/r3"
+refuse r3b 'not supported yet: ' -o rw,experimental_write "$img" "$tmp/r3b"
+refuse r3c 'rw needs -o rw,experimental_write' -o experimental_write "$img" "$tmp/r3c"
+refuse r3d 'not supported yet: rw with nocsum' -o rw,experimental_write,nocsum \
+	"$img" "$tmp/r3d"
+refuse r3e 'not supported yet: rw with force_version' \
+	-o rw,experimental_write,force_version "$img" "$tmp/r3e"
+refuse r3f 'not supported yet: rw with checkpoint=older' \
+	-o rw,experimental_write,checkpoint=older "$img" "$tmp/r3f"
+refuse r3g 'commit=0: 1 to 60 seconds' -o rw,experimental_write,commit=0 \
+	"$img" "$tmp/r3g"
+refuse r3h 'commit=61: 1 to 60 seconds' -o rw,experimental_write,commit=61 \
+	"$img" "$tmp/r3h"
+[[ $(sha256sum <"$img") == "$sha_r" ]] || fail "rw refusals: image changed"
 refuse r4 '^usage' "$img"
 refuse r5 'bad driveletter' -o driveletter=12 "$img" "$tmp/r5"
 refuse r6 'cannot open' "$tmp/missing.img" "$tmp/r6"
 "$F" --version | grep -q '^refs-fuse (linux-refs) ' || fail "--version"
 "$F" --help | grep -q 'driveletter' || fail "--help"
+"$F" --help | grep -q 'commit=N' && "$F" --help | grep -q 'rw,experimental_write' ||
+	fail "--help: the write options (spec 037 T023)"
 
 # damaged volumes (FR-031): refused cleanly at mount, or mounted with
 # errors per entry; the daemon never dies and unmounts

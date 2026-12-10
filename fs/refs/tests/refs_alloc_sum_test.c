@@ -344,7 +344,7 @@ static void sum_cont_live(struct kunit *test)
 	refs_alloc_release(al);
 }
 
-/* T037: data into a container in state 0x2000 is refused, rows unchanged */
+/* T037: data into a container in state 0x2000 is taken (F-WR-100) */
 static void sum_empty_container(struct kunit *test)
 {
 	u32 m;
@@ -357,11 +357,11 @@ static void sum_empty_container(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, cv_volume(al, minors[m]), 0);
 		KUNIT_ASSERT_EQ(test, cv_setflags(al, CV_DATA, REFS_CF_EMPTY), 0);
 		free0 = al->sum[REFS_AT_MEDIUM].free;
-		KUNIT_EXPECT_EQ(test, refs_alloc_take(al, REFS_WA_DATA, 8, &pl),
-				-EOPNOTSUPP);
-		KUNIT_EXPECT_EQ(test, al->why, REFS_AQ_EMPTY_CONT);
+		KUNIT_EXPECT_EQ(test, refs_alloc_take(al, REFS_WA_DATA, 8, &pl), 0);
+		KUNIT_EXPECT_EQ(test, al->sum[REFS_AT_MEDIUM].free, free0 - 8);
+		refs_alloc_abort(al);
 		KUNIT_EXPECT_EQ(test, al->sum[REFS_AT_MEDIUM].free, free0);
-		KUNIT_EXPECT_FALSE(test, al->txn.active);
+		KUNIT_EXPECT_EQ(test, al->cont[CV_DATA].flags, (u32)REFS_CF_EMPTY);
 		refs_alloc_release(al);
 	}
 }

@@ -1,0 +1,744 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * refs_wext.c - the extent map of one stream (spec 035 part B: T005, T006):
+ * the runs of a stream table in memory, decoded from and encoded to the
+ * compact extent rows, checked when loaded, and edited by one primitive
+ * that replaces a VCN range and merges neighbours.
+ *
+ * Shared core: compiled unchanged into the kernel module and the userspace
+ * library.
+ *
+ * Facts followed (docs/format/records.md F-REC-063 to F-REC-076,
+ * F-REC-081, F-REC-085; btree.md F-BTREE-049 to F-BTREE-054; features.md
+ * F-FEAT-003 to F-FEAT-008, F-FEAT-025, F-FEAT-031; write-side.md F-WR-054):
+ *  - V, an extent row is a compact row: +0x00 virtual LCN, +0x08 row
+ *    flags, +0x0A row length, +0x0C start VCN and +0x14 cluster count (the
+ *    12-byte key), then the digests of a checksummed row, one per unit, the
+ *    length exactly 0x18 + units x digest size (F-FEAT-025);
+ *  - V, the flags a writer meets: 0x50 written, 0x40 allocated and never
+ *    written, 0x60 mapping no data, and the checksummed flag of the volume
+ *    (0xD0, or 0x150 on 3.4 and 3.7 at 64 KiB; F-FEAT-003);
+ *  - V, rows ordered by start VCN (F-REC-075), clusters of no row are holes
+ *    (F-REC-069);
+ *  - V, a writer may store merged runs (F-WR-054).
+ *
+ * Writer choices, not format facts:
+ *  - a map refuses the rows of stream snapshot layers (0x48, 0x58, 0x450,
+ *    F-FEAT-061), encrypted rows (0x850) and 0x200: the writer does not
+ *    edit them (Principle I);
+ *  - a 0x60 row's LCN is not a cluster address (F-REC-070); which LCN a
+ *    part of a cut 0x60 row would carry is not stated, so a replace that
+ *    cuts one is refused, while a replace that covers it whole drops it;
+ *  - neighbours merge when their flags are equal, their VCNs and LCNs
+ *    follow on and neither is a 0x60 row; a merged run stays below 2^32
+ *    clusters (the count is a u32, F-REC-067);
+ *  - units of the integrity digests are whole parts of a cluster (4 KiB of
+ *    a 4 KiB cluster, 16 KiB of a 64 KiB cluster, F-FEAT-006, F-FEAT-007),
+ *    so a run cut at a cluster carries exactly the digests of its clusters.
+ */
+#include "refs_format.h"
+#include "refs_le.h"
+#include "refs_util.h"
+#include "refs_vbr.h"
+#include "refs_wdata.h"
+#include "refs_wext.h"
+#include "refs_wtree.h"
+
+/* Extent row fields (F-REC-063 to F-REC-067) */
+#define WX_LCN_OFF		0x00
+#define WX_FLAGS_OFF		0x08
+#define WX_LEN_OFF		0x0A
+#define WX_VCN_OFF		0x0C
+#define WX_COUNT_OFF		0x14
+
+/* The most clusters a run holds: its count is a u32 (F-REC-067) */
+#define WX_MAX_RUN		0xFFFFFFFFULL
+
+/**
+ * refs_wext_geom_get() - the checksum geometry of a volume's data
+ * @v: geometry of the volume
+ * @g: set
+ *
+ * The data checksum type must be 2, "by cluster size" (F-FEAT-031, the
+ * only value verified): CRC-32C per 4 KiB unit with 4-byte digests on
+ * 4 KiB clusters (F-FEAT-006), CRC-64/NVME per 16 KiB unit with 8-byte
+ * digests on 64 KiB clusters (F-FEAT-007); the checksummed row flags are
+ * the version's (F-FEAT-003).
+ *
+ * Return: 0, or -EOPNOTSUPP for any other type, cluster size or version.
+ */
+int refs_wext_geom_get(const struct refs_vbr *v, struct refs_wext_geom *g)
+{
+	const struct refs_wdata_policy *p;
+	int ret;
+
+	if (!v || !g || v->v1x || v->major != 3)
+		return -EOPNOTSUPP;
+	ret = refs_wdata_policy_get(v->minor, &p);
+	if (ret)
+		return ret;
+	if (v->csum_type != REFS_CSUM_TYPE_DEFAULT)
+		return -EOPNOTSUPP;
+	memset(g, 0, sizeof(*g));
+	g->cluster_size = v->cluster_size;
+	if (v->cluster_size == 4096) {
+		g->unit = 4096;
+		g->dsize = 4;
+		g->csum_type = REFS_CSUM_CRC32C;
+		g->csum_flag = p->csum_flag_4k;
+	} else if (v->cluster_size == 65536) {
+		g->unit = 16384;
+		g->dsize = 8;
+		g->csum_type = REFS_CSUM_CRC64;
+		g->csum_flag = p->csum_flag_64k;
+	} else {
+		return -EOPNOTSUPP;
+	}
+	g->units_per_cluster = g->cluster_size / g->unit;
+	return 0;
+}
+
+/* Checkpoint flag 0x80 (F-CKPT-025, F-CKPT-054) and the run flags it picks */
+#define WX_CK_RUN80		0x80
+#define WX_RUN_CSUM_MASK	0x180
+#define WX_RUN_CSUM_100		0x100
+
+/**
+ * refs_wext_geom_ck() - the checksum geometry of a volume's data, with the
+ *	checkpoint's flags
+ * @v: geometry of the volume
+ * @ck_flags: the checkpoint flags (+0x78) the writer keeps
+ * @g: set
+ *
+ * As refs_wext_geom_get(); on 3.14 the checksummed row flag then follows
+ * checkpoint flag 0x80 (F-CKPT-054, D, V values): with the bit set, or
+ * with CRC-32C data checksums (4 KiB clusters), run flag 0x80 (0xD0);
+ * with the bit clear and CRC-64 (64 KiB clusters), 0x100 (0x150). A
+ * native 3.14 volume has the bit (0x2682), a 3.4 volume Server 2025
+ * upgraded to 3.14 does not (0x2602). On 3.4 and 3.7 the table's flags
+ * are the same values (F-FEAT-003).
+ *
+ * Return: as refs_wext_geom_get().
+ */
+int refs_wext_geom_ck(const struct refs_vbr *v, u32 ck_flags,
+		      struct refs_wext_geom *g)
+{
+	int ret = refs_wext_geom_get(v, g);
+
+	if (ret)
+		return ret;
+	if (v->minor == 14 && !(ck_flags & WX_CK_RUN80) &&
+	    g->csum_type != REFS_CSUM_CRC32C)
+		g->csum_flag = (g->csum_flag & ~WX_RUN_CSUM_MASK) |
+			       WX_RUN_CSUM_100;
+	return 0;
+}
+
+/* Is @flags a row flag word the writer handles (F-REC-081, F-FEAT-003) */
+static bool flags_ok(const struct refs_wext_geom *g, u16 flags)
+{
+	return flags == REFS_WEXT_WRITTEN || flags == REFS_WEXT_UNWRITTEN ||
+	       flags == REFS_WEXT_NODATA || flags == g->csum_flag;
+}
+
+static bool has_dig(const struct refs_wext_geom *g, u16 flags)
+{
+	return flags == g->csum_flag;
+}
+
+/* Bytes of the digests of @n clusters */
+static u64 dig_len(const struct refs_wext_geom *g, u64 n)
+{
+	return n * g->units_per_cluster * g->dsize;
+}
+
+/**
+ * refs_wext_row_parse() - decode one extent row
+ * @g: the volume's checksum geometry
+ * @row: the row bytes (the whole compact row, F-BTREE-049)
+ * @len: their number
+ * @e: set to the run; @e->dig points into @row (not owned)
+ *
+ * Checks: the row length field equals @len; the flags are ones the writer
+ * handles; a checksummed row holds exactly the digests of its clusters
+ * (F-FEAT-025), any other row is 0x18 bytes (F-REC-081); the count is not
+ * zero and the run does not pass the end of the VCN space.
+ *
+ * Return: 0, or -REFS_EFSCORRUPTED for a row the rules refuse,
+ * -EOPNOTSUPP for flags the writer does not edit.
+ */
+int refs_wext_row_parse(const struct refs_wext_geom *g, const u8 *row,
+			u32 len, struct refs_wext *e)
+{
+	u16 flags;
+	u64 want;
+
+	if (!g || !row || !e || len < REFS_WEXT_ROW_LEN)
+		return -REFS_EFSCORRUPTED;
+	memset(e, 0, sizeof(*e));
+	flags = refs_le16(row + WX_FLAGS_OFF);
+	if (refs_le16(row + WX_LEN_OFF) != len)
+		return -REFS_EFSCORRUPTED;
+	if (!flags_ok(g, flags))
+		return -EOPNOTSUPP;
+	e->vlcn = refs_le64(row + WX_LCN_OFF);
+	e->flags = flags;
+	e->vcn = refs_le64(row + WX_VCN_OFF);
+	e->n = refs_le32(row + WX_COUNT_OFF);
+	if (!e->n || e->vcn + e->n < e->vcn)
+		return -REFS_EFSCORRUPTED;
+	want = REFS_WEXT_ROW_LEN + (has_dig(g, flags) ? dig_len(g, e->n) : 0);
+	if (want != len)
+		return -REFS_EFSCORRUPTED;
+	if (has_dig(g, flags))
+		e->dig = (u8 *)row + REFS_WEXT_ROW_LEN;
+	return 0;
+}
+
+/**
+ * refs_wext_row_len() - length of the row of a run
+ * @g: the volume's checksum geometry
+ * @e: the run
+ *
+ * Return: 0x18, plus the digests for a checksummed run (F-FEAT-004).
+ */
+u32 refs_wext_row_len(const struct refs_wext_geom *g, const struct refs_wext *e)
+{
+	return REFS_WEXT_ROW_LEN +
+	       (has_dig(g, e->flags) ? (u32)dig_len(g, e->n) : 0);
+}
+
+/**
+ * refs_wext_row_build() - encode one extent row
+ * @g: the volume's checksum geometry
+ * @e: the run; a checksummed run must carry its digests
+ * @out: the row
+ * @max: room in @out
+ * @len: set to the row length
+ *
+ * Return: 0, -EINVAL for flags the writer does not write, a run without
+ * its digests, a zero count, -ENOSPC when @max is too small.
+ */
+int refs_wext_row_build(const struct refs_wext_geom *g,
+			const struct refs_wext *e, u8 *out, u32 max, u32 *len)
+{
+	u32 l;
+
+	if (!g || !e || !out || !len || !e->n || !flags_ok(g, e->flags) ||
+	    (has_dig(g, e->flags) && !e->dig))
+		return -EINVAL;
+	l = refs_wext_row_len(g, e);
+	if (l > max)
+		return -ENOSPC;
+	memset(out, 0, REFS_WEXT_ROW_LEN);
+	refs_put_le64(out + WX_LCN_OFF, e->vlcn);
+	refs_put_le16(out + WX_FLAGS_OFF, e->flags);
+	refs_put_le16(out + WX_LEN_OFF, l);
+	refs_put_le64(out + WX_VCN_OFF, e->vcn);
+	refs_put_le32(out + WX_COUNT_OFF, e->n);
+	if (has_dig(g, e->flags))
+		memcpy(out + REFS_WEXT_ROW_LEN, e->dig, dig_len(g, e->n));
+	*len = l;
+	return 0;
+}
+
+/**
+ * refs_wext_init() - an empty map
+ * @m: the map
+ * @g: the volume's checksum geometry (copied)
+ */
+void refs_wext_init(struct refs_wext_map *m, const struct refs_wext_geom *g)
+{
+	memset(m, 0, sizeof(*m));
+	m->g = *g;
+}
+
+static void run_free(struct refs_wext *e)
+{
+	refs_free(e->dig);
+	e->dig = NULL;
+}
+
+/**
+ * refs_wext_free() - free a map's runs
+ * @m: the map, or NULL
+ */
+void refs_wext_free(struct refs_wext_map *m)
+{
+	u32 i;
+
+	if (!m)
+		return;
+	for (i = 0; i < m->n; i++)
+		run_free(&m->r[i]);
+	refs_free(m->r);
+	m->r = NULL;
+	m->n = 0;
+	m->cap = 0;
+}
+
+/**
+ * refs_wext_free_runs() - free runs handed out by refs_wext_replace()
+ * @r: the array, or NULL
+ * @n: its runs
+ */
+void refs_wext_free_runs(struct refs_wext *r, u32 n)
+{
+	u32 i;
+
+	for (i = 0; r && i < n; i++)
+		run_free(&r[i]);
+	refs_free(r);
+}
+
+static int reserve(struct refs_wext **r, u32 *cap, u32 need)
+{
+	struct refs_wext *nr;
+	u32 nc;
+
+	if (need <= *cap)
+		return 0;
+	nc = *cap ? *cap : 8;
+	while (nc < need) {
+		if (nc > U32_MAX / 2)
+			return -ENOMEM;
+		nc *= 2;
+	}
+	nr = refs_zalloc((size_t)nc * sizeof(*nr));
+	if (!nr)
+		return -ENOMEM;
+	if (*r)
+		memcpy(nr, *r, (size_t)*cap * sizeof(*nr));
+	refs_free(*r);
+	*r = nr;
+	*cap = nc;
+	return 0;
+}
+
+/* A copy of @src's clusters [@off, @off + @n) as a run of its own */
+static int run_part(const struct refs_wext_geom *g, const struct refs_wext *src,
+		    u64 off, u64 n, struct refs_wext *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->vcn = src->vcn + off;
+	out->vlcn = src->flags == REFS_WEXT_NODATA ? src->vlcn :
+		    src->vlcn + off;
+	out->n = (u32)n;
+	out->flags = src->flags;
+	if (!src->dig)
+		return 0;
+	out->dig = refs_alloc(dig_len(g, n));
+	if (!out->dig)
+		return -ENOMEM;
+	memcpy(out->dig, src->dig + dig_len(g, off), dig_len(g, n));
+	return 0;
+}
+
+/**
+ * refs_wext_add() - append a run while loading
+ * @m: the map
+ * @e: the run (digests copied from @e->dig)
+ *
+ * The runs must come in VCN order (F-REC-075), must not overlap, and must
+ * have flags the writer handles with digests exactly for checksummed runs;
+ * the map takes no row it would refuse to write back.
+ *
+ * Return: 0, -REFS_EFSCORRUPTED for a run out of order or overlapping,
+ * -EOPNOTSUPP for flags the writer does not edit, -EINVAL for a run
+ * without the digests its flags need, -ENOMEM.
+ */
+int refs_wext_add(struct refs_wext_map *m, const struct refs_wext *e)
+{
+	struct refs_wext *last;
+	int ret;
+
+	if (!m || !e)
+		return -EINVAL;
+	if (!e->n || e->vcn + e->n < e->vcn)
+		return -REFS_EFSCORRUPTED;
+	if (!flags_ok(&m->g, e->flags))
+		return -EOPNOTSUPP;
+	if (has_dig(&m->g, e->flags) != !!e->dig)
+		return -EINVAL;
+	if (m->n) {
+		last = &m->r[m->n - 1];
+		if (e->vcn < last->vcn + last->n)
+			return -REFS_EFSCORRUPTED;
+	}
+	ret = reserve(&m->r, &m->cap, m->n + 1);
+	if (ret)
+		return ret;
+	ret = run_part(&m->g, e, 0, e->n, &m->r[m->n]);
+	if (ret)
+		return ret;
+	m->n++;
+	return 0;
+}
+
+/**
+ * refs_wext_load_row() - append the run of one extent row while loading
+ * @m: the map
+ * @row: the row bytes
+ * @len: their number
+ *
+ * Return: as refs_wext_row_parse() and refs_wext_add().
+ */
+int refs_wext_load_row(struct refs_wext_map *m, const u8 *row, u32 len)
+{
+	struct refs_wext e;
+	int ret;
+
+	ret = refs_wext_row_parse(&m->g, row, len, &e);
+	if (ret)
+		return ret;
+	return refs_wext_add(m, &e);
+}
+
+/* May @b follow @a as one run (F-WR-054) */
+static bool mergeable(const struct refs_wext *a, const struct refs_wext *b)
+{
+	return a->flags == b->flags && a->flags != REFS_WEXT_NODATA &&
+	       a->vcn + a->n == b->vcn && a->vlcn + a->n == b->vlcn &&
+	       (u64)a->n + b->n <= WX_MAX_RUN;
+}
+
+/* Joins @b to @a; @b's digests are freed */
+static int merge_into(const struct refs_wext_geom *g, struct refs_wext *a,
+		      struct refs_wext *b)
+{
+	if (a->dig) {
+		u8 *d = refs_alloc(dig_len(g, (u64)a->n + b->n));
+
+		if (!d)
+			return -ENOMEM;
+		memcpy(d, a->dig, dig_len(g, a->n));
+		memcpy(d + dig_len(g, a->n), b->dig, dig_len(g, b->n));
+		refs_free(a->dig);
+		a->dig = d;
+	}
+	a->n += b->n;
+	run_free(b);
+	return 0;
+}
+
+/* Index of the first run that ends after @vcn */
+static u32 first_after(const struct refs_wext_map *m, u64 vcn)
+{
+	u32 lo = 0, hi = m->n;
+
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (m->r[mid].vcn + m->r[mid].n <= vcn)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* The new runs lie inside the range, in order, valid and not overlapping */
+static int check_new(const struct refs_wext_map *m, u64 vcn, u64 n,
+		     const struct refs_wext *nr, u32 nn)
+{
+	u64 at = vcn;
+	u32 i;
+
+	for (i = 0; i < nn; i++) {
+		const struct refs_wext *e = &nr[i];
+
+		if (!e->n || e->vcn < at || e->vcn + e->n < e->vcn ||
+		    e->vcn + e->n > vcn + n)
+			return -EINVAL;
+		if (!flags_ok(&m->g, e->flags) || e->flags == REFS_WEXT_NODATA ||
+		    has_dig(&m->g, e->flags) != !!e->dig)
+			return -EINVAL;
+		at = e->vcn + e->n;
+	}
+	return 0;
+}
+
+/**
+ * refs_wext_replace() - replace the clusters of a VCN range
+ * @m: the map
+ * @vcn: first cluster of the range
+ * @n: clusters in the range (not 0)
+ * @nr: the new runs, in VCN order, inside the range, not overlapping
+ *	(their digests are copied); the parts of the range they do not cover
+ *	become holes (F-REC-069)
+ * @nn: their number
+ * @dropped: set to the old runs' parts inside the range, for the caller to
+ *	free or decrement (refs_wext_free_runs()); may be NULL
+ * @ndropped: their number
+ *
+ * Splits the runs at the edges of the range (a checksummed run keeps the
+ * digests of its clusters), removes what lies inside, puts the new runs
+ * in and merges neighbours (F-WR-054). On an error nothing changed.
+ *
+ * Return: 0; -EINVAL for a bad range or new run (a 0x60 run is never new);
+ * -EOPNOTSUPP when the range cuts a 0x60 run; -ENOMEM.
+ */
+int refs_wext_replace(struct refs_wext_map *m, u64 vcn, u64 n,
+		      const struct refs_wext *nr, u32 nn,
+		      struct refs_wext **dropped, u32 *ndropped)
+{
+	struct refs_wext *out = NULL, *drop = NULL;
+	u32 ocap = 0, on = 0, dcap = 0, dn = 0, i, a;
+	u64 end;
+	int ret;
+
+	if (dropped)
+		*dropped = NULL;
+	if (ndropped)
+		*ndropped = 0;
+	if (!m || !n || vcn + n < vcn || (nn && !nr))
+		return -EINVAL;
+	end = vcn + n;
+	ret = check_new(m, vcn, n, nr, nn);
+	if (ret)
+		return ret;
+	a = first_after(m, vcn);
+	/* a 0x60 run cut by the range: its parts' LCNs are not stated */
+	for (i = a; i < m->n && m->r[i].vcn < end; i++) {
+		const struct refs_wext *e = &m->r[i];
+
+		if (e->flags == REFS_WEXT_NODATA &&
+		    (e->vcn < vcn || e->vcn + e->n > end))
+			return -EOPNOTSUPP;
+	}
+	ret = reserve(&out, &ocap, m->n + nn + 2);
+	if (ret)
+		goto fail;
+	for (i = 0; i < a; i++)
+		out[on++] = m->r[i];
+	for (i = a; i < m->n && m->r[i].vcn < end; i++) {
+		const struct refs_wext *e = &m->r[i];
+		u64 lo = e->vcn > vcn ? e->vcn : vcn;
+		u64 hi = e->vcn + e->n < end ? e->vcn + e->n : end;
+
+		if (e->vcn < vcn) {
+			ret = run_part(&m->g, e, 0, vcn - e->vcn, &out[on]);
+			if (ret)
+				goto fail;
+			on++;
+		}
+		ret = reserve(&drop, &dcap, dn + 1);
+		if (!ret)
+			ret = run_part(&m->g, e, lo - e->vcn, hi - lo, &drop[dn]);
+		if (ret)
+			goto fail;
+		dn++;
+	}
+	{
+		u32 j;
+
+		for (j = 0; j < nn; j++) {
+			ret = run_part(&m->g, &nr[j], 0, nr[j].n, &out[on]);
+			if (ret)
+				goto fail;
+			on++;
+		}
+	}
+	/* the right part of the last run that the range cut */
+	for (i = a; i < m->n && m->r[i].vcn < end; i++)
+		;
+	if (i > a && m->r[i - 1].vcn + m->r[i - 1].n > end) {
+		const struct refs_wext *e = &m->r[i - 1];
+
+		ret = run_part(&m->g, e, end - e->vcn, e->vcn + e->n - end,
+			       &out[on]);
+		if (ret)
+			goto fail;
+		on++;
+	}
+	{
+		u32 rest = i, j;
+
+		ret = reserve(&out, &ocap, on + (m->n - rest));
+		if (ret)
+			goto fail;
+		for (j = rest; j < m->n; j++)
+			out[on++] = m->r[j];
+		/* the old runs that were cut or dropped go */
+		for (j = a; j < rest; j++)
+			run_free(&m->r[j]);
+	}
+	refs_free(m->r);
+	m->r = out;
+	m->cap = ocap;
+	m->n = on;
+	/* merge around the range, from just before it to just after it */
+	for (i = a ? a - 1 : 0; i + 1 < m->n;) {
+		if (m->r[i].vcn > end)
+			break;
+		if (mergeable(&m->r[i], &m->r[i + 1])) {
+			ret = merge_into(&m->g, &m->r[i], &m->r[i + 1]);
+			if (ret)
+				return ret;	/* the map stays valid, unmerged */
+			memmove(&m->r[i + 1], &m->r[i + 2],
+				(m->n - i - 2) * sizeof(*m->r));
+			m->n--;
+			continue;
+		}
+		i++;
+	}
+	m->dirty = true;
+	if (dropped) {
+		*dropped = drop;
+		*ndropped = dn;
+	} else {
+		refs_wext_free_runs(drop, dn);
+	}
+	return 0;
+fail:
+	/* only the copies made here are freed; @m is untouched */
+	for (i = 0; i < on; i++)
+		if (i >= a)
+			run_free(&out[i]);
+	refs_free(out);
+	refs_wext_free_runs(drop, dn);
+	return ret;
+}
+
+/**
+ * refs_wext_check() - the map's own rules
+ * @m: the map
+ * @merged: also no two neighbours that would merge (true for a map only
+ *	the writer edited: Windows may store a contiguous range in several
+ *	rows, F-REC-073)
+ *
+ * Sorted, not overlapping, counts above zero, flags the writer handles,
+ * digests exactly on checksummed runs.
+ *
+ * Return: 0, or -REFS_EFSCORRUPTED.
+ */
+int refs_wext_check(const struct refs_wext_map *m, bool merged)
+{
+	u32 i;
+
+	for (i = 0; i < m->n; i++) {
+		const struct refs_wext *e = &m->r[i];
+
+		if (!e->n || !flags_ok(&m->g, e->flags) ||
+		    has_dig(&m->g, e->flags) != !!e->dig)
+			return -REFS_EFSCORRUPTED;
+		if (i && (m->r[i - 1].vcn + m->r[i - 1].n > e->vcn ||
+			  (merged && mergeable(&m->r[i - 1], e))))
+			return -REFS_EFSCORRUPTED;
+	}
+	return 0;
+}
+
+/**
+ * refs_wext_clone() - a copy of a map, digests included
+ * @dst: set to the copy (refs_wext_free() it)
+ * @src: the map
+ *
+ * The writer keeps the map as loaded next to the edited one, so that
+ * refs_wext_store() changes only the rows that differ.
+ *
+ * Return: 0, or -ENOMEM (@dst is then empty).
+ */
+int refs_wext_clone(struct refs_wext_map *dst, const struct refs_wext_map *src)
+{
+	u32 i;
+	int ret;
+
+	refs_wext_init(dst, &src->g);
+	for (i = 0; i < src->n; i++) {
+		ret = reserve(&dst->r, &dst->cap, dst->n + 1);
+		if (!ret)
+			ret = run_part(&src->g, &src->r[i], 0, src->r[i].n,
+				       &dst->r[dst->n]);
+		if (ret) {
+			refs_wext_free(dst);
+			return ret;
+		}
+		dst->n++;
+	}
+	return 0;
+}
+
+/* Delete the row of @e from the stream table (key: VCN and count) */
+static int store_del(struct refs_wtree *wt, const struct refs_wext_geom *g,
+		     const struct refs_wext *e, u8 *row)
+{
+	u32 len;
+	int ret = refs_wext_row_build(g, e, row, 0xFFFF, &len);
+
+	if (ret)
+		return ret;
+	return refs_wtree_delete(wt, row + WX_VCN_OFF, REFS_WEXT_KEY_LEN);
+}
+
+static int store_ins(struct refs_wtree *wt, const struct refs_wext_geom *g,
+		     const struct refs_wext *e, u8 *row)
+{
+	u32 len;
+	int ret = refs_wext_row_build(g, e, row, 0xFFFF, &len);
+
+	if (ret)
+		return ret;
+	/* a compact row: the whole row is the value (F-BTREE-049) */
+	return refs_wtree_insert(wt, row + WX_VCN_OFF, REFS_WEXT_KEY_LEN, row,
+				 len, e->flags);
+}
+
+static bool same_run(const struct refs_wext_geom *g, const struct refs_wext *a,
+		     const struct refs_wext *b)
+{
+	return a->vcn == b->vcn && a->n == b->n && a->vlcn == b->vlcn &&
+	       a->flags == b->flags &&
+	       (!a->dig || !memcmp(a->dig, b->dig, dig_len(g, a->n)));
+}
+
+/**
+ * refs_wext_store() - write the changed runs into the stream table
+ * @wt: the stream table, open in the tree writer (its root embedded in the
+ *	record or a page; the caller stores the new root, 032)
+ * @old: the map as it was loaded from that table
+ * @m: the edited map (same geometry)
+ *
+ * Rows of runs that are equal in both maps stay untouched (T007); every
+ * other old row is deleted and every other new row inserted through the
+ * tree writer, which splits leaves and grows the root (F-WR-054,
+ * F-WR-050). Rows are compact extent rows (F-BTREE-049, F-REC-063 to
+ * F-REC-067). A run is not updated in place: its key holds the count,
+ * which may change, so it goes as a delete and an insert.
+ *
+ * Return: 0, -EINVAL for maps of another geometry, -ENOMEM, or the tree
+ * writer's error (the handle is then failed, and so is the transaction).
+ */
+int refs_wext_store(struct refs_wtree *wt, const struct refs_wext_map *old,
+		    const struct refs_wext_map *m)
+{
+	u32 i = 0, j = 0;
+	u8 *row;
+	int ret = 0;
+
+	if (!wt || !old || !m || memcmp(&old->g, &m->g, sizeof(m->g)))
+		return -EINVAL;
+	row = refs_alloc(0xFFFF);
+	if (!row)
+		return -ENOMEM;
+	/* deletes first, so that an insert never meets a key it replaces */
+	while (!ret && i < old->n) {
+		const struct refs_wext *o = &old->r[i];
+
+		while (j < m->n && m->r[j].vcn < o->vcn)
+			j++;
+		if (!(j < m->n && same_run(&m->g, o, &m->r[j])))
+			ret = store_del(wt, &m->g, o, row);
+		i++;
+	}
+	for (i = 0, j = 0; !ret && j < m->n; j++) {
+		const struct refs_wext *e = &m->r[j];
+
+		while (i < old->n && old->r[i].vcn < e->vcn)
+			i++;
+		if (!(i < old->n && same_run(&m->g, &old->r[i], e)))
+			ret = store_ins(wt, &m->g, e, row);
+	}
+	refs_free(row);
+	return ret;
+}

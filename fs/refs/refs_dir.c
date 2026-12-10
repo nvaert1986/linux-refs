@@ -9,6 +9,9 @@
 #include <linux/slab.h>
 
 #include "refs_fs.h"
+#ifdef REFS_FS_WRITE
+#include "refs_kwr.h"
+#endif
 #include "refs_reparse.h"
 #include "refs_le.h"
 #include "refs_name.h"
@@ -21,6 +24,9 @@ static struct dentry *refs_lookup(struct inode *dir, struct dentry *dentry,
 	struct refs_entry e;
 	u8 *name16, *stored;
 	size_t units;
+#ifdef REFS_FS_WRITE
+	bool changed = false;
+#endif
 	int ret;
 
 	if (dentry->d_name.len > NAME_BYTES)
@@ -37,7 +43,7 @@ static struct dentry *refs_lookup(struct inode *dir, struct dentry *dentry,
 	 * name (review finding 20)
 	 */
 	if (sbi->sdir_shown && dir == d_inode(dir->i_sb->s_root) &&
-	    refs_display_eq(sbi->ns->upcase, !REFS_I(dir)->case_sensitive,
+	    refs_display_eq(sbi->upcase, !REFS_I(dir)->case_sensitive,
 			    dentry->d_name.name, dentry->d_name.len,
 			    sbi->sdir, strlen(sbi->sdir))) {
 		inode = refs_iget_virt(dir->i_sb, REFS_K_MIRROR,
@@ -51,13 +57,36 @@ static struct dentry *refs_lookup(struct inode *dir, struct dentry *dentry,
 	if (ret || !units) {
 		ret = -ENOENT;	/* no stored name is spelt like this */
 	} else {
+#ifdef REFS_FS_WRITE
+		/* the open transaction's view while it holds changes */
+		ret = refs_kns_lookup(dir, name16, (u16)units, &e, stored,
+				      &changed);
+#else
 		ret = refs_ns_lookup(sbi->ns, REFS_I(dir)->e.dir_id, name16,
 				     units, &e, stored);
+#endif
+#ifdef REFS_FS_WRITE
+		/* a name unlinked while open is hidden (spec 038 T010) */
+		if (!ret && refs_kns_hidden(sbi, REFS_I(dir)->e.dir_id, name16,
+					    units))
+			ret = -ENOENT;
+#endif
 		if (!ret && e.rec_err)
 			ret = e.rec_err;
 	}
 	if (!ret)
 		inode = refs_iget(dir->i_sb, &e, refs_dentry_depth(dentry));
+	/*
+	 * the writer addresses it by the parent and name it was first found
+	 * by (spec 038; refs_iget() gave an inode without one this entry)
+	 */
+	if (!ret && !IS_ERR(inode) && !REFS_I(inode)->wpdir)
+		REFS_I(inode)->wpdir = REFS_I(dir)->e.dir_id;
+#ifdef REFS_FS_WRITE
+	/* changed in the open transaction: its reads commit first */
+	if (!ret && !IS_ERR(inode) && changed)
+		refs_kns_mark(inode);
+#endif
 	mutex_unlock(&sbi->lock);
 	kfree(name16);
 	if (ret == -ENOENT)
@@ -67,10 +96,70 @@ static struct dentry *refs_lookup(struct inode *dir, struct dentry *dentry,
 	return d_splice_alias(inode, dentry);
 }
 
+#ifdef REFS_FS_WRITE
+/*
+ * ->create lost its "excl" argument in a 7.x kernel (7.3.5 has the four
+ * argument form, 7.0.14 the five): the form this kernel's
+ * inode_operations has is picked by its type, not by a version number
+ */
+static int refs_dir_create4(struct mnt_idmap *idmap, struct inode *dir,
+			    struct dentry *dentry, umode_t mode)
+{
+	return refs_kns_create(idmap, dir, dentry, mode, false);
+}
+
+#define REFS_CREATE5 __builtin_types_compatible_p(			\
+	typeof(((const struct inode_operations *)NULL)->create),	\
+	typeof(refs_kns_create) *)
+
+/*
+ * open(2) of a name not in the dcache, or not there (spec 038): the
+ * lookup as ->lookup does it; with O_CREAT on a name that does not exist
+ * the create and the open are one handle, whose change journal reasons
+ * start with "File create" (refs_kns_create_open(), F-WR-032). The VFS
+ * clears O_CREAT on a read-only mount (EROFS) before calling this.
+ */
+static int refs_atomic_open(struct inode *dir, struct dentry *dentry,
+			    struct file *file, unsigned int flags,
+			    umode_t mode)
+{
+	struct dentry *res = NULL;
+	int ret;
+
+	if (d_in_lookup(dentry)) {
+		res = refs_lookup(dir, dentry, 0);
+		if (IS_ERR(res))
+			return PTR_ERR(res);
+		if (res)
+			dentry = res;
+	}
+	if (!(flags & O_CREAT) || d_really_is_positive(dentry))
+		return finish_no_open(file, res);
+	ret = refs_kns_create_open(dir, dentry, file);
+	dput(res);
+	return ret;
+}
+#endif
+
+/*
+ * The changes (spec 038 T008) are in every build with the writer: on a
+ * read-only mount the VFS refuses them (EROFS) before calling them
+ */
 const struct inode_operations refs_dir_iops = {
 	.lookup = refs_lookup,
 	.getattr = refs_getattr,
 	.listxattr = refs_listxattr,
+#ifdef REFS_FS_WRITE
+	.setattr = refs_kns_setattr,
+	.create = __builtin_choose_expr(REFS_CREATE5, refs_kns_create,
+					refs_dir_create4),
+	.atomic_open = refs_atomic_open,
+	.mkdir = refs_kns_mkdir,
+	.unlink = refs_kns_unlink,
+	.rmdir = refs_kns_rmdir,
+	.rename = refs_kns_rename,
+	.link = refs_kns_link,
+#endif
 };
 
 /* One listed name: inode number, type, the display name */
@@ -174,6 +263,10 @@ static int refs_collect(void *ctx, const struct refs_entry *e)
 
 	if (!len)
 		return 0;
+#ifdef REFS_FS_WRITE
+	if (refs_kns_hidden(l->sbi, l->dir_id, e->name, e->name_len))
+		return 0;
+#endif
 	ino = refs_ino_of(l->sbi, e);
 	if (!ino)
 		return -ENOMEM;
@@ -230,6 +323,16 @@ static int refs_dir_open(struct inode *inode, struct file *file)
 	int ret;
 
 	mutex_lock(&sbi->lock);
+#ifdef REFS_FS_WRITE
+	/* a read-write mount: the open changes first when they changed this
+	 * directory, a listing of an older volume is built again (spec 038)
+	 */
+	refs_kns_settle(inode);
+	if (ri->mirror && ri->mgen != sbi->vgen) {
+		refs_dirlist_free(ri->mirror);
+		ri->mirror = NULL;
+	}
+#endif
 	/*
 	 * Built once per directory and shared, as a mirror's (the volume does
 	 * not change while mounted): later opens neither rebuild it under the
@@ -246,6 +349,7 @@ static int refs_dir_open(struct inode *inode, struct file *file)
 		return -ENOMEM;
 	}
 	l->sbi = sbi;
+	l->dir_id = ri->e.dir_id;
 	ret = refs_ns_list(sbi->ns, ri->e.dir_id, 0, refs_collect, l);
 	/* the stream folder in the root (spec 009 clarification 1) */
 	if (!ret && sbi->sdir_shown && inode == d_inode(inode->i_sb->s_root))
@@ -253,8 +357,10 @@ static int refs_dir_open(struct inode *inode, struct file *file)
 				       refs_virt_ino(REFS_K_MIRROR,
 						     &REFS_I(inode)->e, NULL, 0),
 				       DT_DIR);
-	if (!ret)
+	if (!ret) {
 		ri->mirror = refs_dirlist_get(l);
+		ri->mgen = sbi->vgen;
+	}
 	mutex_unlock(&sbi->lock);
 	if (ret) {
 		refs_dirlist_free(l);
@@ -287,8 +393,20 @@ int refs_iterate(struct file *file, struct dir_context *ctx)
 	return 0;
 }
 
+#ifdef REFS_FS_WRITE
+/* fsync of a directory commits (spec 038 FR-011) */
+static int refs_dir_fsync(struct file *file, loff_t start, loff_t end,
+			  int datasync)
+{
+	return refs_kwr_sync(file_inode(file)->i_sb);
+}
+#endif
+
 const struct file_operations refs_dir_fops = {
 	.open = refs_dir_open,
+#ifdef REFS_FS_WRITE
+	.fsync = refs_dir_fsync,
+#endif
 	.release = refs_dir_release,
 	.iterate_shared = refs_iterate,
 	.llseek = generic_file_llseek,

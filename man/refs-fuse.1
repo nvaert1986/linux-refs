@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-FUSE 1 2026-12-04 "linux-refs 2.0.0-beta1" "User Commands"
+.TH REFS-FUSE 1 2026-12-09 "linux-refs 2.0.0-beta2" "User Commands"
 .nh
 .SH NAME
 refs-fuse \- mount a ReFS volume read-only with FUSE
@@ -37,7 +37,8 @@ also differencing images with their parents (see
 .BR refs-info (1)),
 with a GPT or MBR partition table and 512- or 4096-byte sectors; the one
 ReFS partition is found by itself.
-Images are never written to.
+Images are never written to, unless writing is asked for with
+.BR "\-o rw,experimental_write" .
 .PP
 What the mount shows:
 .IP \(bu 2
@@ -120,9 +121,13 @@ or
 .B EOPNOTSUPP
 for that file only; the rest of the volume stays readable.
 Every request that would change the volume fails with
-.BR EROFS .
+.BR EROFS ,
+and
 .I IMAGE
-is opened read-only and never written.
+is opened read-only and never written, unless the mount is read-write
+(see
+.BR "\-o rw,experimental_write" ).
+A file with the Windows read-only attribute has no write bits.
 .SH OPTIONS
 .TP
 .BI \-o " uid=N" , gid=N
@@ -242,9 +247,47 @@ Read the PFX password from the first line of
 .IR FILE .
 .TP
 .B \-o ro
-Accepted; the mount is always read-only.
+Accepted; the mount is read-only.
 .B rw
-is refused.
+alone, and
+.B experimental_write
+alone, are refused with a message naming both.
+.TP
+.B \-o rw,experimental_write
+Experimental writing (release 2.1). The volume is checked first: ReFS
+3.4, 3.7 or 3.14, shut down cleanly, a writable image, and nothing on it
+the writer does not know (flags, tables, schemas, object IDs); a volume
+that fails a check is refused with
+.RB \(dq "not supported yet:" \(dq
+and the reason. Only raw images, partitions of them and block devices
+are written (qcow2, VHD and VHDX are refused); the image is opened
+exclusively;
+.BR nocsum ,
+.B force_version
+and
+.B checkpoint=older
+are refused. Changes are committed every
+.B commit=
+seconds, when a batch grows large, at
+.BR fsync (2)
+and at the unmount, which marks the volume clean; a crash keeps the last
+commit and leaves the volume not clean (refused for writing until Windows
+mounts it). A write error stops writing for the mount
+.RB ( EIO ),
+reading goes on. Symlinks, device nodes, mode changes other than the
+write bits of a file, owner changes, renames and folders in the stream
+folder, and punching holes are refused (files in the stream folder are
+written as whole streams); changes the writer does not support yet on an
+entry fail with
+.B EOPNOTSUPP
+and are logged.
+.TP
+.BI \-o " commit=N"
+With
+.BR "rw,experimental_write" :
+commit the collected changes every
+.I N
+seconds (1 to 60, default 5).
 .TP
 .B \-f
 Stay in the foreground; messages go to standard error.

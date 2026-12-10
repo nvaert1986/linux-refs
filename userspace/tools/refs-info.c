@@ -450,6 +450,9 @@ static void print_strict_text(const struct refs_strict_report *r)
 	printf("  Allocator rows:     %llu (table 0x21: %llu clusters free)\n",
 	       (unsigned long long)r->alloc_rows,
 	       (unsigned long long)r->alloc_free);
+	if (r->have_reserve)
+		printf("  Total Reserved:     %llu clusters (F-WR-096)\n",
+		       (unsigned long long)r->reserve);
 	for (i = 0; i < r->n && i < STRICT_TEXT_MAX; i++)
 		printf("  %-7s %-3s %-11s %s\n", sev_name[r->f[i].sev],
 		       r->f[i].check, r->f[i].fact, r->f[i].text);
@@ -472,6 +475,8 @@ static void print_strict_json(const struct refs_strict_report *r)
 	jnum("page_reads", r->pages);
 	jnum("allocator_rows", r->alloc_rows);
 	jnum("allocator_free", r->alloc_free);
+	if (r->have_reserve)
+		jnum("total_reserved", r->reserve);
 	jnum("directory_counters", r->counters);
 	jnum("last_object_id", r->last_id);
 	jopen("findings", '[');

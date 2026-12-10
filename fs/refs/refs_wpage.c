@@ -18,7 +18,13 @@
  *    starts with its key, so the key is stored once;
  *  - free space is zeros (Windows leaves old bytes there, F-WR-023);
  *  - the pass count (header +0x18) is written as 0 (F-BTREE-006);
- *  - compact rows (F-BTREE-049) are refused, dead rows are never written.
+ *  - compact rows (F-BTREE-049) go only into the leaves of stream tables
+ *    (F-BTREE-054, schemas F-REC-005); a compact row takes its length
+ *    rounded up to 8 in the row area and the next row starts there
+ *    (F-BTREE-069, V), so a checksummed row of 0x18 + 4 x n bytes
+ *    (F-FEAT-025) with n odd is followed by 4 bytes of padding, written
+ *    as zeros (F-BTREE-069: a writer writes zeros);
+ *  - dead rows are never written.
  */
 #include "refs_le.h"
 #include "refs_util.h"
@@ -40,11 +46,8 @@
 #define REFS_IROOT_VOLVAL_DEFAULT	2
 /* Index header: header fields of F-BTREE-026 to F-BTREE-036 */
 #define REFS_IHDR_FREE_OFF		0x08
-#define REFS_IHDR_BASE_KEY_OFF		0x18
 /* Node flag 0x04 (F-BTREE-060, F-WR-077) */
 #define REFS_NODE_PROP2			0x04
-/* Node flag 0x08: delta keys (F-BTREE-060) */
-#define REFS_NODE_DELTA			0x08
 /* Pass count field of the page header (F-BTREE-006) */
 #define REFS_HDR_PASS_OFF		0x18
 /*
@@ -85,7 +88,7 @@ bool refs_wpage_table_real(u64 table_id)
  * Node flag 0x04 is set on every node of a table whose schema has property
  * bit 0x2: the schemas 0x120, 0x1A0, 0x200, 0xE010, 0xE080 and 0xE0B0, on
  * 3.4, 3.7 and 3.14 alike (F-WR-077). Node flag 0x08 (delta keys) comes
- * only from refs_wpage_args.delta_keys (F-WR-112).
+ * only from refs_wpage_args.delta_keys (F-WR-112, F-WR-118).
  *
  * Return: 0 or 0x04.
  */
@@ -221,6 +224,9 @@ int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 	pg->root = a->root;
 	pg->minor = v->minor;
 	pg->keyed = !a->level && refs_wpage_schema_keyed(a->schema);
+	/* compact rows: leaves of stream tables only (F-BTREE-054, F-REC-005) */
+	pg->compact_ok = !a->level &&
+			 (a->schema == 0x1A0 || a->schema == 0x200);
 	pg->clock = a->clock;
 	pg->cmp = a->cmp;
 	pg->cmp_ctx = a->cmp_ctx;
@@ -228,10 +234,11 @@ int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 			 (a->level ? REFS_NODE_INNER : 0) |
 			 refs_wpage_schema_flags(a->schema);
 	if (a->delta_keys) {
-		if (a->level)
-			return -EINVAL;
 		pg->delta = true;
+		pg->base_key = a->base_key;
 		pg->node_flags |= REFS_NODE_DELTA;
+	} else if (a->base_key) {
+		return -EINVAL;
 	}
 
 	ptr = a->root ? REFS_IROOT_MIN_FIXED + a->tsa_len :
@@ -305,8 +312,59 @@ static const u8 *row_key(const struct refs_wpage *pg, u32 off, u16 *len)
 {
 	const u8 *r = pg->data + pg->ihdr + off;
 
+	if (refs_le16(r + REFS_ROW_FLAGS_OFF) & REFS_ROW_FLAG_COMPACT) {
+		*len = REFS_CROW_KEY_LEN;
+		return r + REFS_CROW_KEY_OFF;
+	}
 	*len = refs_le16(r + REFS_ROW_KEY_LEN_OFF);
 	return r + refs_le16(r + REFS_ROW_KEY_OFF_OFF);
+}
+
+/*
+ * A compact row (F-BTREE-049): the value is the whole row, its length at
+ * +0x0A, its 12-byte key at +0x0C; flags as the row carries them, none of
+ * the driver's reject mask (F-BTREE-054)
+ */
+static int add_compact(struct refs_wpage *pg, const struct refs_row *row)
+{
+	u32 rsize;
+	u8 *r;
+	int res, ret;
+
+	if (!pg->compact_ok)
+		return -EOPNOTSUPP;
+	if ((row->flags & REFS_CROW_REJECT) || row->val_len < REFS_CROW_MIN ||
+	    row->val_len > 0xFFFF ||
+	    refs_le16(row->val + REFS_ROW_FLAGS_OFF) != row->flags ||
+	    refs_le16(row->val + REFS_CROW_LEN_OFF) != row->val_len ||
+	    row->key_len != REFS_CROW_KEY_LEN ||
+	    memcmp(row->key, row->val + REFS_CROW_KEY_OFF, REFS_CROW_KEY_LEN))
+		return -EINVAL;
+	if (pg->rows_end > REFS_KIDX_MAX_OFF)
+		return -EINVAL;
+	rsize = align8(row->val_len);
+	if (rsize > refs_wpage_room(pg))
+		return -ENOSPC;
+	if (pg->cmp && pg->prev_row) {
+		u16 plen;
+		const u8 *pkey = row_key(pg, pg->prev_row, &plen);
+
+		ret = pg->cmp(pg->cmp_ctx, pkey, plen, row->key, row->key_len,
+			      &res);
+		if (ret)
+			return ret;
+		if (res == 0)
+			return -EEXIST;
+		if (res > 0)
+			return -EINVAL;
+	}
+	r = pg->data + pg->ihdr + pg->rows_end;
+	memset(r, 0, rsize);
+	memcpy(r, row->val, row->val_len);
+	pg->prev_row = pg->rows_end;
+	pg->rows_end += rsize;
+	pg->nrows++;
+	return 0;
 }
 
 static int add_row(struct refs_wpage *pg, const struct refs_row *row,
@@ -323,7 +381,7 @@ static int add_row(struct refs_wpage *pg, const struct refs_row *row,
 	if ((row->key_len && !row->key) || (row->val_len && !row->val))
 		return -EINVAL;
 	if (row->flags & REFS_ROW_FLAG_COMPACT)
-		return -EOPNOTSUPP;
+		return inkey ? -EINVAL : add_compact(pg, row);
 	inner = pg->level > 0;
 	last = row->flags & REFS_ROW_FLAG_LAST;
 	if (inner) {
@@ -423,14 +481,15 @@ static int add_row(struct refs_wpage *pg, const struct refs_row *row,
  * value is a 0x30-byte page reference with digest offset 8 and the volume's
  * checksum type (F-BTREE-055, F-BTREE-062) and the last row, and only it,
  * has flag 0x0002 (F-BTREE-046, F-BTREE-062); its key is not
- * compared. Dead rows and compact rows are not written. On a page of a
+ * compared. A compact row (flag 0x40) goes only into a leaf of a stream
+ * table, its value the whole row (F-BTREE-049). Dead rows are not written. On a page of a
  * table whose rows hold the key in the value (refs_wpage_schema_keyed()) the
  * value must start with the key, which is then stored once.
  *
  * Return: 0, -ENOSPC when the row does not fit (the caller splits),
  * -EEXIST for a key equal to the previous one, -EINVAL for a bad row, a key
- * out of order or a page that is sealed, -EOPNOTSUPP for a compact row, or
- * the error of the key comparison.
+ * out of order or a page that is sealed, -EOPNOTSUPP for a compact row
+ * outside a stream table's leaf, or the error of the key comparison.
  */
 int refs_wpage_add_row(struct refs_wpage *pg, const struct refs_row *row)
 {
@@ -463,15 +522,16 @@ int refs_wpage_add_row_inkey(struct refs_wpage *pg, const struct refs_row *row)
  *
  * Writes the key index at the end of the page (plain entries: high 16 bits
  * set, base key 0, node flag 0x08 clear, F-WR-077; with @delta_keys the
- * delta form of F-BTREE-060 with base key 0), the index header and
+ * delta form of F-BTREE-060 with the base key of the arguments, the last
+ * entry of an inner node 0xFFFF), the index header and
  * the pass count, leaves the free space zero (spec 030 FR-004) and computes
  * the reference in @pg->ref: the CRC-64 of the whole page (F-CSUM-012,
  * F-CSUM-014) over the page's own LCNs. An inner node needs at least one
  * row, the last of which carries flag 0x0002 (F-BTREE-062). The page takes
  * no more rows afterwards.
  *
- * Return: 0, -EINVAL for a page that is sealed or an inner node that breaks
- * the rule above.
+ * Return: 0, -EINVAL for a page that is sealed, an inner node that breaks
+ * the rule above, or a delta key that does not fit 16 bits.
  */
 int refs_wpage_seal(struct refs_wpage *pg)
 {
@@ -489,21 +549,31 @@ int refs_wpage_seal(struct refs_wpage *pg)
 	ks = space - REFS_KIDX_ENTRY_SIZE * pg->nrows;
 	off = REFS_IHDR_SIZE;
 	for (i = 0; i < pg->nrows; i++) {
+		const u8 *row = h + off;
+		bool compact = refs_le16(row + REFS_ROW_FLAGS_OFF) &
+			       REFS_ROW_FLAG_COMPACT;
 		u32 high = REFS_KIDX_PLAIN_HIGH;
 
-		if (pg->delta) {
-			/* the key's first u64 minus the base key 0 (F-BTREE-060) */
-			const u8 *row = h + off;
+		if (pg->delta && !(pg->level && i == pg->nrows - 1)) {
+			/*
+			 * the key's first u64 minus the base key; of a compact
+			 * row the u64 at +0x0C (F-BTREE-060)
+			 */
 			u64 k = 0;
 
-			if (refs_le16(row + REFS_ROW_KEY_LEN_OFF) >= 8)
+			if (compact)
+				k = refs_le64(row + REFS_CROW_KEY_OFF);
+			else if (refs_le16(row + REFS_ROW_KEY_LEN_OFF) >= 8)
 				k = refs_le64(row + refs_le16(row + REFS_ROW_KEY_OFF_OFF));
+			k -= pg->base_key;
 			if (k > 0xFFFF)
 				return -EINVAL;
 			high = (u32)k << 16;
 		}
 		refs_put_le32(h + ks + REFS_KIDX_ENTRY_SIZE * i, high | off);
-		off += refs_le32(h + off + REFS_ROW_SIZE_OFF);
+		/* a compact row: length at +0x0A, padded to 8 (F-BTREE-069) */
+		off += compact ? align8(refs_le16(row + REFS_CROW_LEN_OFF)) :
+		       refs_le32(row + REFS_ROW_SIZE_OFF);
 	}
 	refs_put_le32(h + REFS_IHDR_ROWS_START_OFF, REFS_IHDR_SIZE);
 	refs_put_le32(h + REFS_IHDR_ROWS_END_OFF, pg->rows_end);
@@ -512,7 +582,7 @@ int refs_wpage_seal(struct refs_wpage *pg)
 	h[REFS_IHDR_NODE_FLAGS_OFF] = pg->node_flags;
 	refs_put_le32(h + REFS_IHDR_KIDX_START_OFF, ks);
 	refs_put_le32(h + REFS_IHDR_ROW_COUNT_OFF, pg->nrows);
-	refs_put_le64(h + REFS_IHDR_BASE_KEY_OFF, 0);
+	refs_put_le64(h + REFS_IHDR_BASE_KEY_OFF, pg->delta ? pg->base_key : 0);
 	refs_put_le32(h + REFS_IHDR_KIDX_END_OFF, space);
 	refs_put_le64(pg->data + REFS_HDR_PASS_OFF, pg->pass);
 	pg->sealed = true;

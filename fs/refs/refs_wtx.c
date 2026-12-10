@@ -17,9 +17,13 @@
  *    back at once;
  *  - the volume must be cleanly shut down (the newest checkpoint has a
  *    payload, V, F-WR-012 rule), the VBR upgrade flag 0x80 must be clear
- *    (F-WR-012), and a commit on an existing 3.4 or 3.7 volume at 64 KiB
- *    is refused: no fact covers it (plan block E); a caller that formats a
- *    new volume sets REFS_WTX_FORMAT;
+ *    (F-WR-012); a commit on an existing 3.4 or 3.7 volume at 64 KiB
+ *    follows the 4 KiB facts with the 64 KiB values (F-WR-115, V; the
+ *    030 block E refusal is gone); REFS_WTX_FORMAT marks a caller that
+ *    formats a new volume;
+ *  - the 3.14 volume heat table (object 0x30) is not rewritten at every
+ *    commit: Windows rewrites it only when its rows change (F-WR-115
+ *    corrects F-WR-023 there), and this writer never changes its rows;
  *  - the dirty set is an array searched linearly: a transaction holds
  *    tens to a few thousand pages; a hash comes when a measured need does;
  *  - a provisional reference is an unwritten digest of 0; an inner row
@@ -300,9 +304,11 @@ static void make_pref(const struct refs_wtx *tx, struct refs_wdirty *e)
  * pending upgrade (VBR flag 0x80, F-WR-012), a commit on an existing 3.4 or
  * 3.7 volume at 64 KiB, a checkpoint whose reference size or roots are not
  * the version's (-EINVAL), a volume not shut down cleanly (-EUCLEAN,
- * F-CKPT-048, F-WR-012), a log position outside F-WR-003 (-EINVAL) and an
- * allocator whose @al->status is not 0 (-EIO: a commit failed after its
- * checkpoint write, the volume must be opened again). On any error the
+ * F-CKPT-048, F-WR-012; with REFS_WTX_SESSION the session's own
+ * last checkpoint is accepted, see struct refs_wtx_opts), a log position
+ * outside F-WR-003 (-EINVAL) and an allocator whose @al->status is not
+ * 0 (-EIO: a commit failed after its checkpoint write, the volume must be
+ * opened again). On any error the
  * handle is REFS_WTX_NONE: no call but refs_wtx_begin() and
  * refs_wtx_release() works on it.
  *
@@ -345,9 +351,6 @@ int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
 		return -EOPNOTSUPP;
 	if (opts)
 		tx->opts = *opts;
-	if (v->cluster_size == 65536 && v->minor != 14 &&
-	    !(tx->opts.flags & REFS_WTX_FORMAT))
-		return -EOPNOTSUPP;
 	if (tx->opts.payload > REFS_WCKPT_PL_NONE)
 		return -EINVAL;
 
@@ -358,7 +361,10 @@ int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
 	    tx->base.nroots != REFS_CKPT_ROOT_COUNT ||
 	    tx->base.groots != refs_global_roots)
 		return -EINVAL;
-	if (tx->base.unclean)
+	/* our own session's payload-less checkpoint (F-CKPT-048, F-WR-007) */
+	if (tx->base.unclean &&
+	    (!(tx->opts.flags & REFS_WTX_SESSION) ||
+	     tx->base.clock != tx->opts.session_clock))
 		return -EUCLEAN;
 	if (refs_wckpt_log_ok(tx->base.log_lsn, tx->opts.log_floor))
 		return -EINVAL;
@@ -551,20 +557,23 @@ int refs_wtx_put(struct refs_wtx *tx, struct refs_wnode *node,
 	return 0;
 }
 
-static void fix_drop(struct refs_wtx *tx, const struct refs_wdirty *e)
+/*
+ * The slots of a page that is gone: a slot's row is never removed while
+ * the slot exists (refs_wobj_remove() refuses it), so a page with slots is
+ * dropped only when a merge or collapse moved its rows to another page of
+ * the same table and level. The slots stay, without a page, and
+ * fix_follow() finds their rows at the commit; dropping them left the
+ * moved row with its provisional reference (a 3.14 rmdir merged the
+ * object table leaf of a folder made in the same transaction: its table
+ * root got no digest, spec 038 T025).
+ */
+static void fix_orphan(struct refs_wtx *tx, const struct refs_wdirty *e)
 {
-	u32 i = 0;
+	u32 i;
 
-	while (i < tx->nfix) {
-		if (tx->fix[i].e != e) {
-			i++;
-			continue;
-		}
-		refs_free(tx->fix[i].key);
-		memmove(&tx->fix[i], &tx->fix[i + 1],
-			sizeof(*tx->fix) * (tx->nfix - i - 1));
-		tx->nfix--;
-	}
+	for (i = 0; i < tx->nfix; i++)
+		if (tx->fix[i].e == e)
+			tx->fix[i].e = NULL;
 }
 
 /**
@@ -604,7 +613,7 @@ int refs_wtx_drop(struct refs_wtx *tx, u64 table_id,
 		ret = tx->al->free_at(tx->al_ctx, kind, e->place.lcn, cpp);
 		if (ret)
 			return refs_wtx_fail(tx, ret);
-		fix_drop(tx, e);
+		fix_orphan(tx, e);
 		for (i = 0; i < tx->ndirty && tx->dirty[i] != e; i++)
 			;
 		memmove(&tx->dirty[i], &tx->dirty[i + 1],
@@ -689,6 +698,8 @@ static int node_clone(struct refs_wnode *dst, const struct refs_wnode *src)
 	dst->has_ref = src->has_ref;
 	dst->dead_rows = src->dead_rows;
 	dst->dead_bytes = src->dead_bytes;
+	dst->delta = src->delta;
+	dst->base = src->base;
 	if (!src->nrows)
 		return 0;
 	dst->rows = refs_zalloc(sizeof(*dst->rows) * src->nrows);
@@ -858,6 +869,51 @@ int refs_wtx_cow(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 }
 
 /**
+ * refs_wtx_touch_required() - carry the roots every checkpoint must change
+ * @tx: an open transaction
+ * @skip: roots left alone (REFS_WCKPT_ROOT() bits): the ones the
+ *	allocator's settle rewrites itself (031, struct refs_ver_rules @roots)
+ *
+ * Every checkpoint carries the roots of refs_wckpt_required() anew
+ * (F-WR-022); a root this transaction did not change gets its page
+ * rewritten unchanged at a new place (F-WR-023). For the writers of 2.1
+ * (specs 037, 038) before each commit.
+ *
+ * Return: 0, or the error of the load or the put (which fails the handle
+ * where refs_wtx_put() does).
+ */
+int refs_wtx_touch_required(struct refs_wtx *tx, u32 skip)
+{
+	u32 need, i;
+	int ret = 0;
+
+	if (!tx || tx->state != REFS_WTX_OPEN)
+		return -EINVAL;
+	need = refs_wckpt_required(tx->pc->v->minor);
+	for (i = 0; !ret && i < REFS_CKPT_ROOT_COUNT; i++) {
+		struct refs_wtx_tbl tbl;
+		struct refs_wnode n;
+		struct refs_pageref old, nw;
+
+		if (!(need & REFS_WCKPT_ROOT(i)) || (skip & (1U << i)) ||
+		    (tx->changed & REFS_WCKPT_ROOT(i)))
+			continue;
+		ret = refs_wtx_global_tbl(i, &tbl);
+		old = *refs_wtx_root(tx, i);
+		if (!ret)
+			ret = refs_wtx_load(tx, &tbl, &old, true, &n);
+		if (!ret) {
+			ret = refs_wtx_put(tx, &n, &old, &nw);
+			if (ret)
+				refs_wnode_release(&n);
+		}
+		if (!ret)
+			ret = refs_wtx_set_root(tx, i, &nw);
+	}
+	return ret;
+}
+
+/**
  * refs_wtx_set_root() - a global table has a new root
  * @tx: the transaction
  * @idx: root index (F-CKPT-029 to F-CKPT-041)
@@ -954,6 +1010,9 @@ int refs_wtx_slot(struct refs_wtx *tx, u64 table_id,
 		return refs_wtx_fail(tx, -ENOMEM);
 	memcpy(k, key, klen);
 	tx->fix[tx->nfix].e = e;
+	tx->fix[tx->nfix].table_id = e->node.table_id;
+	tx->fix[tx->nfix].real = e->real;
+	tx->fix[tx->nfix].level = e->node.level;
 	tx->fix[tx->nfix].key = k;
 	tx->fix[tx->nfix].klen = klen;
 	tx->fix[tx->nfix].voff = voff;

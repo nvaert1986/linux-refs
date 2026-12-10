@@ -31,10 +31,13 @@ current directory; `-I -m unittest discover -s . -p test_w20.py` works).
   upwards extend with zeros. `sparse PATH size=N zero=off,len[;off,len]`
   creates the file (content up to N) when missing, otherwise resizes it to
   N, then zeroes the ranges (punch hole). `stream` creates or replaces.
+  `overwrite PATH size=N seed=S` opens an existing file with O_TRUNC
+  (Windows: TRUNCATE_EXISTING) and writes N bytes of new content; `gen
+  --no-overwrite` gives a seed's step as before this operation existed.
 - `rename` replaces a file by a file or an empty directory by a directory;
   everything else is an error. Files that are read-only (`setattr
-  readonly=1`) refuse write, append, trunc, stream, sparse, delete and
-  being replaced; `readonly` is modelled for files only.
+  readonly=1`) refuse write, append, trunc, overwrite, stream, sparse,
+  delete and being replaced; `readonly` is modelled for files only.
 - Named streams: the Linux executor records them as `unsupported`
   (`STREAM_BACKEND` is the hook for the FUSE mapping); `compare_manifests`
   can ignore streams.

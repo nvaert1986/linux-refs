@@ -9,6 +9,7 @@
 #include <linux/hash.h>
 #include <linux/mm.h>
 #include <linux/namei.h>
+#include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/stringhash.h>
 
@@ -56,6 +57,14 @@ struct inode *refs_alloc_inode(struct super_block *sb)
 	ri->sname = NULL;
 	ri->slen = 0;
 	ri->mirror = NULL;
+	ri->wpdir = 0;
+	ri->wnew = 0;
+	ri->wtx = 0;
+	ri->sgen = 0;
+	ri->mgen = 0;
+	atomic_set(&ri->nopen, 0);
+	ri->pending = false;
+	ri->intg = false;
 	return &ri->vfs_inode;
 }
 
@@ -68,6 +77,11 @@ void refs_free_inode(struct inode *inode)
 void refs_evict_inode(struct inode *inode)
 {
 	truncate_inode_pages_final(&inode->i_data);
+#ifdef REFS_FS_WRITE
+	/* the last close of a file unlinked while open (spec 038 T010) */
+	if (REFS_I(inode)->pending)
+		refs_kns_evict(inode);
+#endif
 	refs_file_evict(inode);
 	refs_dirlist_free(REFS_I(inode)->mirror);
 	REFS_I(inode)->mirror = NULL;
@@ -116,9 +130,13 @@ static int refs_ino_cmp(u64 d1, u64 f1, bool dir, bool moved,
 	return 0;
 }
 
-/* The table's number for a file ID, made when new; 0 when out of memory */
-static u64 refs_ino_mapped(struct refs_sb_info *sbi, u64 dir_id, u64 fnum,
-			   bool dir, bool moved)
+/*
+ * The table's entry of a file ID; with @make a new one (a counter number)
+ * when it has none. NULL when it has none, or out of memory.
+ */
+static struct refs_ino_node *refs_ino_node_of(struct refs_sb_info *sbi,
+					      u64 dir_id, u64 fnum, bool dir,
+					      bool moved, bool make)
 {
 	struct rb_node **p = &sbi->ino_map.rb_node, *parent = NULL;
 	struct refs_ino_node *n;
@@ -129,13 +147,15 @@ static u64 refs_ino_mapped(struct refs_sb_info *sbi, u64 dir_id, u64 fnum,
 		parent = *p;
 		c = refs_ino_cmp(dir_id, fnum, dir, moved, n);
 		if (!c)
-			return n->ino;
+			return n;
 		p = c < 0 ? &(*p)->rb_left : &(*p)->rb_right;
 	}
+	if (!make)
+		return NULL;
 	/* charged to the memory cgroup that first meets the file ID */
 	n = kmalloc(sizeof(*n), GFP_KERNEL_ACCOUNT);
 	if (!n)
-		return 0;
+		return NULL;
 	n->dir_id = dir_id;
 	n->file_number = fnum;
 	n->is_dir = dir;
@@ -143,7 +163,17 @@ static u64 refs_ino_mapped(struct refs_sb_info *sbi, u64 dir_id, u64 fnum,
 	n->ino = BIT_ULL(62) | ++sbi->ino_next;
 	rb_link_node(&n->rb, parent, p);
 	rb_insert_color(&n->rb, &sbi->ino_map);
-	return n->ino;
+	return n;
+}
+
+/* The table's number for a file ID, made when new; 0 when out of memory */
+static u64 refs_ino_mapped(struct refs_sb_info *sbi, u64 dir_id, u64 fnum,
+			   bool dir, bool moved)
+{
+	struct refs_ino_node *n = refs_ino_node_of(sbi, dir_id, fnum, dir,
+						   moved, true);
+
+	return n ? n->ino : 0;
 }
 
 /**
@@ -157,6 +187,7 @@ void refs_ino_map_free(struct refs_sb_info *sbi)
 	rbtree_postorder_for_each_entry_safe(n, tmp, &sbi->ino_map, rb)
 		kfree(n);
 	sbi->ino_map = RB_ROOT;
+	sbi->ino_over = false;
 }
 
 /**
@@ -185,10 +216,64 @@ u64 refs_ino_of(struct refs_sb_info *sbi, const struct refs_entry *e)
 	if (e->is_dir)
 		return id.dir && id.dir < BIT_ULL(58) ? id.dir :
 		       refs_ino_mapped(sbi, id.dir, 0, true, false);
-	if (!id.moved && id.dir < BIT_ULL(31) && id.number < BIT_ULL(32))
-		return BIT_ULL(63) | id.dir << 32 | id.number;
+	if (!id.moved && id.dir < BIT_ULL(31) && id.number < BIT_ULL(32)) {
+		/* a number a 3.4 move gave elsewhere (refs_ino_rekey()) */
+		struct refs_ino_node *n = sbi->ino_over ?
+			refs_ino_node_of(sbi, id.dir, id.number, false, false,
+					 false) : NULL;
+
+		return n ? n->ino : BIT_ULL(63) | id.dir << 32 | id.number;
+	}
 	return refs_ino_mapped(sbi, id.dir, id.number, false, id.moved);
 }
+
+#ifdef REFS_FS_WRITE
+/**
+ * refs_ino_rekey() - a 3.4 move keeps the file's inode number (spec 038)
+ * @inode: a REFS_K_REAL inode of a file
+ * @e: the entry it has now (after a move, or found again later)
+ *
+ * On 3.4 a move to another folder or back home changes only the moved
+ * flag of the file ID (F-REC-023). The inode keeps its number for the
+ * mount, as refs-fuse's (037 "Stable inode numbers"): the new ID takes
+ * the inode's number in the table, the old ID a new counter number (3.4
+ * gives a deleted file's number again: a later file with the old ID must
+ * not share it), and the inode is found by the new ID (refs_iget_test()).
+ * Any other change of the ID: nothing (the next lookup after an eviction
+ * numbers it from the new ID, as refs-fuse). Out of memory: nothing
+ * either (the number may then change after an eviction, as before).
+ *
+ * Context: holds the core lock (refs_iget() runs under it, so no lookup
+ * meets the inode half rekeyed); the inode stays hashed on its number.
+ */
+void refs_ino_rekey(struct inode *inode, const struct refs_entry *e)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	const struct refs_file_id *o = &ri->id;
+	struct refs_file_id id, *nid = &id;
+	struct refs_ino_node *nn, *on;
+	bool computed;
+
+	refs_entry_id(e, &id);
+	if (ri->kind != REFS_K_REAL || ri->e.is_dir || nid->dir != o->dir ||
+	    nid->number != o->number || nid->moved == o->moved)
+		return;
+	computed = o->dir < BIT_ULL(31) && o->number < BIT_ULL(32);
+	nn = refs_ino_node_of(sbi, nid->dir, nid->number, false, nid->moved,
+			      true);
+	on = nn ? refs_ino_node_of(sbi, o->dir, o->number, false, o->moved,
+				   true) : NULL;
+	if (!on)
+		return;
+	/* an unmoved ID refs_ino_of() would compute: the table overrides */
+	if (computed)
+		sbi->ino_over = true;
+	nn->ino = inode->i_ino;
+	on->ino = BIT_ULL(62) | ++sbi->ino_next;
+	ri->id = *nid;
+}
+#endif
 
 /**
  * refs_entry_is_link() - a symlink or junction (F-REC-087)
@@ -292,6 +377,22 @@ static void refs_set_entry(struct refs_inode_info *ri,
 	}
 }
 
+#ifdef REFS_FS_WRITE
+/**
+ * refs_kns_set_entry() - give an inode the entry it has now (spec 038)
+ * @inode: a REFS_K_REAL inode
+ * @e: its entry from a lookup after a commit (a rename, or another name)
+ *
+ * Its stream is opened again at the next use (refs_sb_info.vgen).
+ * The caller holds the core lock.
+ */
+void refs_kns_set_entry(struct inode *inode, const struct refs_entry *e)
+{
+	refs_ino_rekey(inode, e);
+	refs_set_entry(REFS_I(inode), e);
+}
+#endif
+
 static void refs_set_times(struct inode *inode, const struct refs_record *r)
 {
 	struct timespec64 ts;
@@ -373,8 +474,18 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
 	inode = iget5_locked(sb, k.ino, refs_iget_test, refs_iget_set, &k);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
-	if (!refs_inode_is_new(inode))
+	if (!refs_inode_is_new(inode)) {
+#ifdef REFS_FS_WRITE
+		/*
+		 * a read-write mount: an inode whose name went away takes the
+		 * name it is found by now (the writer's address, spec 038)
+		 */
+		if (sbi->kwr && REFS_I(inode)->kind == REFS_K_REAL &&
+		    !REFS_I(inode)->wpdir)
+			refs_kns_set_entry(inode, e);
+#endif
 		return inode;
+	}
 	ri = REFS_I(inode);
 	refs_set_entry(ri, e);
 	ri->stream = NULL;
@@ -406,9 +517,22 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
 		set_nlink(inode, r->link_count ? r->link_count : 1);
 	} else {
 		inode->i_mode = S_IFREG | (0666 & ~sbi->opts.fmask);
+#ifdef REFS_FS_WRITE
+		/*
+		 * a read-write mount shows the read-only attribute as no write
+		 * bit, as refs-fuse (037 FR-014, spec 038); read-only mounts
+		 * show the 1.x mode
+		 */
+		if (sbi->kwr && (r->attributes & 1))
+			inode->i_mode &= ~0222;
+#endif
 		inode->i_op = &refs_file_iops;
 		inode->i_fop = &refs_file_fops;
 		inode->i_mapping->a_ops = &refs_aops;
+#ifdef REFS_FS_WRITE
+		/* reservations of dirty folios (spec 038 T018, refs_file.c) */
+		mapping_set_release_always(inode->i_mapping);
+#endif
 		set_nlink(inode, r->link_count ? r->link_count : 1);
 		inode->i_size = r->size;
 		inode->i_blocks = r->alloc_size >> 9;
@@ -462,6 +586,9 @@ struct inode *refs_iget_virt(struct super_block *sb, u8 kind,
 		inode->i_op = &refs_file_iops;
 		inode->i_fop = &refs_file_fops;
 		inode->i_mapping->a_ops = &refs_aops;
+#ifdef REFS_FS_WRITE
+		mapping_set_release_always(inode->i_mapping);
+#endif
 		inode->i_size = ssize;
 		inode->i_blocks = (ssize + 511) >> 9;
 	} else {
@@ -494,7 +621,7 @@ static bool refs_dir_ci(const struct dentry *dir)
 
 static int refs_d_hash(const struct dentry *dir, struct qstr *str)
 {
-	const u16 *upcase = REFS_SB(dir->d_sb)->ns->upcase;
+	const u16 *upcase = REFS_SB(dir->d_sb)->upcase;
 	unsigned long hash;
 	size_t pos = 0;
 	u32 c;
@@ -542,7 +669,7 @@ static int refs_d_compare(const struct dentry *dentry, unsigned int len,
 			  const char *str, const struct qstr *name)
 {
 	const struct dentry *dir = READ_ONCE(dentry->d_parent);
-	const u16 *upcase = REFS_SB(dentry->d_sb)->ns->upcase;
+	const u16 *upcase = REFS_SB(dentry->d_sb)->upcase;
 
 	return !refs_display_eq(upcase, refs_dir_ci(dir), str, len,
 				name->name, name->len);

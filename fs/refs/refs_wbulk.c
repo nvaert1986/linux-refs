@@ -21,7 +21,11 @@
  *    schemas 0x180, 0x190, 0x1D0, 0x1F0, 800 for 0x1C0 and 0x1E0, 376 for
  *    the stream tables), on 3.14 the used bytes rounded up to 8, at least
  *    248 for a 0x200 stream table (F-WR-095); the key index ends at the
- *    end of the value and the free gap lies in between.
+ *    end of the value and the free gap lies in between;
+ *  - V, the key index of a stream table root at level 0: 0xFFFF entries on
+ *    3.4 and 3.7 (node flags 0x06), delta keys with base 0 on 3.14 (node
+ *    flags 0x0E) while every start VCN fits 16 bits (F-WR-118), as the
+ *    tree writer writes the same root (refs_wedit.c).
  *
  * Writer choices, not format facts:
  *  - the fill share is the owner's choice of 2026-12-02, 90 % of a page as
@@ -43,8 +47,10 @@
  *    transaction (the pages already put are not given back here);
  *  - an embedded root has the rows in the order given (their keys have the
  *    record's own order, not a table's), is a single node, and refuses
- *    -E2BIG what does not fit: growing it into pages below is 2.1 work;
- *    the largest one built is REFS_WBULK_EMB_MAX bytes.
+ *    -E2BIG what does not fit: an existing one grows into pages below
+ *    through the tree writer's edits (refs_wedit.c, 2.1), which write it
+ *    with refs_wnode_emit_emb(); the largest one built is
+ *    REFS_WBULK_EMB_MAX bytes.
  */
 #include "refs_le.h"
 #include "refs_util.h"
@@ -72,6 +78,8 @@ static const struct wb_schema wb_schemas[] = {
 
 /* 3.14: the least size of a 0x200 data stream table (F-WR-095) */
 #define WB_STREAM2_MIN		248
+/* The other stream table schema (3.4 and 3.7, F-REC-005) */
+#define WB_SCHEMA_STREAM1	0x1A0
 #define WB_SCHEMA_STREAM2	0x200
 /* Share below which the last node is balanced with the one before it */
 #define WB_MIN_SHARE		4	/* a quarter of the capacity */
@@ -116,10 +124,12 @@ int refs_wbulk_tsa_len(u32 schema, u32 *len)
  * @size: set to the size of the value
  *
  * 3.4 and 3.7: the fixed size of the schema, whatever the content (F-WR-095);
- * 3.14: @used rounded up to 8, at least 248 for a 0x200 stream table.
+ * 3.14: @used rounded up to 8, at least 248 for a 0x200 stream table, at
+ * most REFS_WTREE_EMB_314_STREAM_MAX for a stream table (F-WR-118).
  *
  * Return: 0, -EINVAL for a version or a schema without a rule, -E2BIG when
- * @used does not fit the fixed size or exceeds REFS_WBULK_EMB_MAX.
+ * @used does not fit the fixed size, a 3.14 stream table's one level, or
+ * REFS_WBULK_EMB_MAX.
  */
 int refs_wbulk_emb_size(u8 minor, u32 schema, u32 used, u32 *size)
 {
@@ -137,6 +147,10 @@ int refs_wbulk_emb_size(u8 minor, u32 schema, u32 used, u32 *size)
 		sz = (used + 7) & ~7U;
 		if (schema == WB_SCHEMA_STREAM2 && sz < WB_STREAM2_MIN)
 			sz = WB_STREAM2_MIN;
+		if ((schema == WB_SCHEMA_STREAM1 ||
+		     schema == WB_SCHEMA_STREAM2) &&
+		    sz > REFS_WTREE_EMB_314_STREAM_MAX)
+			return -E2BIG;
 		break;
 	default:
 		return -EINVAL;
@@ -648,6 +662,63 @@ static bool name_row(const struct refs_wbulk *a, const struct refs_row *r)
 				    r->flags);
 }
 
+/*
+ * A 3.14 stream table root at level 0 has delta keys with base 0 when every
+ * row's first u64 fits 16 bits (F-WR-118); an empty one stays plain (no
+ * fact for it)
+ */
+static bool emb_delta(const struct refs_wbulk *a, const struct refs_row *rows,
+		      u32 n)
+{
+	u32 i;
+
+	if (a->v->minor != 14 || !n ||
+	    (a->schema != WB_SCHEMA_STREAM1 && a->schema != WB_SCHEMA_STREAM2))
+		return false;
+	for (i = 0; i < n; i++)
+		if (rows[i].key_len < 8 || refs_le64(rows[i].key) > 0xFFFF)
+			return false;
+	return true;
+}
+
+/*
+ * The embedded value from the root page @pg of @n rows: the same bytes as
+ * the page's root part (index root, area, index header, rows), the key
+ * index moved to the end of the value and the free gap in between
+ * (F-WR-095); the size by the version's rule (refs_wbulk_emb_size())
+ */
+static int emb_from_page(const struct refs_wpage *pg, u8 minor, u32 schema,
+			 u32 tsa_len, u16 root16, u32 n, u8 *out, u32 outmax,
+			 u32 *len)
+{
+	u32 ptr, head, size, used, ks;
+	u8 *h;
+	int ret;
+
+	/* what the value needs: index root, area, index header, rows, key index */
+	ptr = REFS_IROOT_MIN_FIXED + tsa_len;
+	head = ptr + pg->rows_end;
+	used = head + REFS_KIDX_ENTRY_SIZE * n;
+	ret = refs_wbulk_emb_size(minor, schema, used, &size);
+	if (!ret && size > outmax)
+		ret = -ENOSPC;
+	if (ret)
+		return ret;
+	memset(out, 0, size);
+	memcpy(out, pg->data + REFS_HDR_SIZE, head);
+	ks = size - ptr - REFS_KIDX_ENTRY_SIZE * n;
+	memcpy(out + ptr + ks,
+	       pg->data + pg->ihdr + (pg->size - pg->ihdr) -
+	       REFS_KIDX_ENTRY_SIZE * n, REFS_KIDX_ENTRY_SIZE * n);
+	refs_put_le16(out + WB_IROOT16_OFF, root16);
+	h = out + ptr;
+	refs_put_le32(h + WB_IHDR_FREE_OFF, ks - pg->rows_end);
+	refs_put_le32(h + REFS_IHDR_KIDX_START_OFF, ks);
+	refs_put_le32(h + REFS_IHDR_KIDX_END_OFF, size - ptr);
+	*len = size;
+	return 0;
+}
+
 /**
  * refs_wbulk_embedded() - build the embedded root of a record
  * @a: the table: geometry, schema, table-specific area (the standard
@@ -665,7 +736,8 @@ static bool name_row(const struct refs_wbulk *a, const struct refs_row *r)
  * @len: set to the value's size: refs_wbulk_emb_size()
  *
  * The root is a node of its own: level 0, node flag 0x2 (and 0x4 for the
- * schemas of F-WR-077), pages below 0, row count @n (F-BTREE-023,
+ * schemas of F-WR-077, 0x8 for a 3.14 stream table whose start VCNs fit 16
+ * bits, F-WR-118), pages below 0, row count @n (F-BTREE-023,
  * F-BTREE-024). The caller puts the value into the row of the record
  * (flag 0x1 on 3.7 and 3.14, F-BTREE-047) and checks the area's content.
  *
@@ -679,8 +751,7 @@ int refs_wbulk_embedded(const struct refs_wbulk *a, const struct refs_row *rows,
 	struct refs_wpage_args pa = {};
 	struct refs_wpage pg;
 	u64 lcns[REFS_REF_LCNS] = {};
-	u32 tsa_len = a ? a->tsa_len : 0, ptr, head, size, used, ks, i;
-	u8 *h;
+	u32 tsa_len = a ? a->tsa_len : 0, i;
 	int ret;
 
 	if (!a || !a->v || !out || !len || (n && !rows))
@@ -700,6 +771,7 @@ int refs_wbulk_embedded(const struct refs_wbulk *a, const struct refs_row *rows,
 	pa.tree_rows = n;
 	pa.tsa = a->tsa;
 	pa.tsa_len = tsa_len;
+	pa.delta_keys = emb_delta(a, rows, n);
 	ret = refs_wpage_init(&pg, &pa);
 	for (i = 0; !ret && i < n; i++) {
 		ret = name_row(a, &rows[i]) ?
@@ -711,31 +783,57 @@ int refs_wbulk_embedded(const struct refs_wbulk *a, const struct refs_row *rows,
 	}
 	if (!ret)
 		ret = refs_wpage_seal(&pg);
-	if (ret)
-		goto out;
-	/* what the value needs: index root, area, index header, rows, key index */
-	ptr = REFS_IROOT_MIN_FIXED + tsa_len;
-	head = ptr + pg.rows_end;
-	used = head + REFS_KIDX_ENTRY_SIZE * n;
-	ret = refs_wbulk_emb_size(a->v->minor, a->schema, used, &size);
-	if (!ret && size > outmax)
-		ret = -ENOSPC;
-	if (ret)
-		goto out;
-	/* the same bytes as the page's root part, the key index moved to the end */
-	memset(out, 0, size);
-	memcpy(out, pg.data + REFS_HDR_SIZE, head);
-	ks = size - ptr - REFS_KIDX_ENTRY_SIZE * n;
-	memcpy(out + ptr + ks,
-	       pg.data + pg.ihdr + (pg.size - pg.ihdr) -
-	       REFS_KIDX_ENTRY_SIZE * n, REFS_KIDX_ENTRY_SIZE * n);
-	refs_put_le16(out + WB_IROOT16_OFF, a->root16);
-	h = out + ptr;
-	refs_put_le32(h + WB_IHDR_FREE_OFF, ks - pg.rows_end);
-	refs_put_le32(h + REFS_IHDR_KIDX_START_OFF, ks);
-	refs_put_le32(h + REFS_IHDR_KIDX_END_OFF, size - ptr);
-	*len = size;
-out:
+	if (!ret)
+		ret = emb_from_page(&pg, a->v->minor, a->schema, tsa_len,
+				    a->root16, n, out, outmax, len);
+	refs_wpage_free(&pg);
+	return ret;
+}
+
+/**
+ * refs_wnode_emit_emb() - the embedded value of a root node (2.1)
+ * @n: a root node: its rows, table-specific area, counters, level and
+ *	volume value; an inner root's rows name the pages below it
+ * @out: gets the value as refs_wbulk_embedded() lays it out (F-WR-095)
+ * @outmax: room in @out
+ * @len: set to the value's size: fixed on 3.4 and 3.7, fit to size on 3.14
+ *	(refs_wbulk_emb_size())
+ *
+ * What the tree writer writes in place of a root page when the root of the
+ * tree is embedded in a row value (F-REC-002): index root (pages below and
+ * row count as @n holds them, F-BTREE-023, F-BTREE-024), node flags 0x2
+ * for a leaf, 0x3 for an inner root (the root of a multi-level stream
+ * table or record, F-WR-054, F-WR-114), plus 0x4 for the schemas of
+ * F-WR-077 and the key index form of @n (@n->delta, F-WR-118). The caller
+ * puts the value into its row.
+ *
+ * Return: 0; -EINVAL for a node that is not a root or a schema without a
+ * record size rule; -E2BIG when the rows do not fit the fixed size (3.4,
+ * 3.7) or REFS_WBULK_EMB_MAX; -ENOSPC when @outmax is too small; or the
+ * page builder's error.
+ */
+int refs_wnode_emit_emb(const struct refs_wnode *n, u8 *out, u32 outmax,
+			u32 *len)
+{
+	struct refs_wpage_args pa;
+	struct refs_wpage pg;
+	u64 lcns[REFS_REF_LCNS] = {};
+	int ret;
+
+	if (!n || !n->root || !n->v || !out || !len)
+		return -EINVAL;
+	refs_wnode_args(n, &pa);
+	pa.lcns = lcns;
+	ret = refs_wpage_init(&pg, &pa);
+	if (!ret)
+		ret = refs_wnode_emit(n, &pg);
+	if (ret == -ENOSPC)
+		ret = -E2BIG;
+	if (!ret)
+		ret = refs_wpage_seal(&pg);
+	if (!ret)
+		ret = emb_from_page(&pg, n->v->minor, n->schema, n->tsa_len,
+				    n->root16, n->nrows, out, outmax, len);
 	refs_wpage_free(&pg);
 	return ret;
 }

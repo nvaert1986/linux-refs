@@ -6,6 +6,7 @@
 *.img
 *.raw
 /build/
+tests/crash/build/
 *.o
 *.ko
 *.mod

@@ -17,12 +17,33 @@
  *    the reader and by the number of pages the volume holds.
  */
 #include "refs_util.h"
+#include "refs_wbulk.h"
 #include "refs_wtree.h"
 
 /* Stream tables and table 0x0F can hold a count above their rows */
 #define REFS_WTREE_SCHEMA_STREAM1	0x1A0
 #define REFS_WTREE_SCHEMA_STREAM2	0x200
 #define REFS_WTREE_TID_GLOBAL11		0x0F
+
+/*
+ * The most bytes an embedded root may take: the fixed size of the schema
+ * on 3.4 and 3.7 (F-WR-095), REFS_WTREE_EMB_314_STREAM_MAX for a 3.14
+ * stream table (F-WR-118), REFS_WTREE_EMB_314_MAX for the other 3.14 roots
+ * (F-WR-114 part 2); 0 for a schema without a size rule
+ */
+static u32 emb_cap(u8 minor, u32 schema)
+{
+	u32 size;
+
+	if (minor == 14 && (schema == REFS_WTREE_SCHEMA_STREAM1 ||
+			    schema == REFS_WTREE_SCHEMA_STREAM2))
+		return refs_wbulk_emb_size(minor, schema, 0, &size) ? 0 :
+		       REFS_WTREE_EMB_314_STREAM_MAX;
+	if (minor == 14)
+		return refs_wbulk_emb_size(minor, schema, 0, &size) ? 0 :
+		       REFS_WTREE_EMB_314_MAX;
+	return refs_wbulk_emb_size(minor, schema, 0, &size) ? 0 : size;
+}
 
 /**
  * refs_wtree_open() - open a tree for the writer
@@ -34,6 +55,8 @@
  * deltas, except for the tables whose counters Windows leaves one too high
  * (stream tables, global root 11; F-BTREE-024): those are counted again by
  * walking the tree, so that the writer writes exact counts (FR-005).
+ * For a root embedded in a row value the room the value may take is set
+ * (@wt->emb_cap). Release with refs_wtree_close().
  *
  * Return: 0, or the reader's error for the root page.
  */
@@ -54,6 +77,8 @@ int refs_wtree_open(struct refs_wtree *wt, const struct refs_tree *t,
 	wt->schema = pg->schema;
 	if (!t->emb)
 		wt->root = *t->root;
+	else
+		wt->emb_cap = emb_cap(t->pc->v->minor, pg->schema);
 	wt->pages_below = pg->pages_below;
 	wt->tree_rows = pg->tree_rows;
 	if (pg->schema == REFS_WTREE_SCHEMA_STREAM1 ||
@@ -62,6 +87,22 @@ int refs_wtree_open(struct refs_wtree *wt, const struct refs_tree *t,
 		ret = refs_wtree_recount(t, &wt->pages_below, &wt->tree_rows);
 	refs_page_put(pg);
 	return ret;
+}
+
+/**
+ * refs_wtree_close() - free what the handle owns
+ * @wt: the handle, or NULL
+ *
+ * The embedded value of the last edit (@wt->emb); a tree of pages owns
+ * nothing. The handle may be opened again.
+ */
+void refs_wtree_close(struct refs_wtree *wt)
+{
+	if (!wt)
+		return;
+	refs_free(wt->emb);
+	wt->emb = NULL;
+	wt->emb_len = 0;
 }
 
 static int bump(u64 *v, s64 delta)
@@ -196,8 +237,13 @@ int refs_wtree_check(const struct refs_wtree *wt)
 	u64 pages, rows;
 	int ret;
 
-	if (!t.emb)
+	if (!t.emb) {
 		t.root = &wt->root;
+	} else if (wt->emb) {
+		/* the value the last edit made */
+		t.emb = wt->emb;
+		t.emb_len = wt->emb_len;
+	}
 	ret = refs_wtree_recount(&t, &pages, &rows);
 	if (ret)
 		return ret;

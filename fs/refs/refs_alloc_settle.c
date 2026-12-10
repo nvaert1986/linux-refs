@@ -35,6 +35,13 @@
  *    every row they change (F-WR-078); only the containers a bit change
  *    reached are looked at, a container whose stored counters were wrong
  *    at open is not repaired unless it is changed;
+ *  - on 3.7 and 3.14 the state word (+0x14) of every data container a bit
+ *    change of table 0x21 reached is set exactly from the bitmap: 0x2000
+ *    when all its clusters are free, 0x4000 when all are allocated, else
+ *    neither (F-WR-078 writer rule; F-WR-100: Windows' states after every
+ *    step); the counters stay as found; both copies get the same bytes and
+ *    the container tables (roots 7 and 8) and table 0x22 (root 12, their
+ *    pages) are opened only when a row really changes;
  *  - the loop gives up after REFS_ASETTLE_ROUNDS rounds (al->settle_rounds
  *    overrides it for tests) with -EDEADLK; each page gets its place once
  *    in the transaction, so a table with few pages needs three rounds;
@@ -111,6 +118,17 @@ static struct stab *tab_of(struct sctx *c, unsigned int idx)
 		if (c->tab[i].idx == idx)
 			return &c->tab[i];
 	return NULL;
+}
+
+/* The table, opened when this commit has not opened it yet */
+static int tab_get(struct sctx *c, unsigned int idx, struct stab **out)
+{
+	*out = tab_of(c, idx);
+	if (*out)
+		return 0;
+	if (c->ntab >= ARRAY_SIZE(c->tab))
+		return -EINVAL;
+	return tab_open(c, idx, out);
 }
 
 static unsigned int root_of(enum refs_atab tbl)
@@ -203,6 +221,7 @@ static int collect(struct sctx *c, u32 from, u32 to)
 {
 	struct refs_alloc *al = c->al;
 	bool live = refs_ver_rules(al->minor)->cmode == REFS_CM_LIVE;
+	u32 st;
 	u32 e;
 	int ret = 0;
 
@@ -223,13 +242,14 @@ static int collect(struct sctx *c, u32 from, u32 to)
 			for (i = refs_atable_lower(t, u->start);
 			     !ret && i < t->n && t->rows[i].start < end; i++)
 				ret = dk_add(c, u->table, t->rows[i].start);
-			if (!ret && live && u->table == REFS_AT_MEDIUM) {
+			if (!ret && u->table == REFS_AT_MEDIUM) {
 				for (lcn = u->start; !ret && lcn < end;) {
 					int k = cont_at(al, lcn);
 
 					if (k < 0)
 						break;
-					ret = cd_add(c, k);
+					if (live || refs_alloc_data_state(al, k, &st))
+						ret = cd_add(c, k);
 					lcn = al->cont[k].start + al->cont[k].len;
 				}
 			}
@@ -292,12 +312,15 @@ static int tree_row(struct sctx *c, struct stab *s, u64 start, u8 *okey,
 static int write_row(struct sctx *c, enum refs_atab tbl, u64 start)
 {
 	struct refs_alloc *al = c->al;
-	struct stab *s = tab_of(c, root_of(tbl));
+	struct stab *s;
 	u8 key[REFS_AROW_KEY_LEN], okey[REFS_AROW_KEY_LEN];
 	u8 *val, *oval;
 	u32 vlen = 0, olen = 0;
 	int i, ret;
 
+	ret = tab_get(c, root_of(tbl), &s);
+	if (ret)
+		return ret;
 	i = refs_atable_lookup(&al->t[tbl], start);
 	if (!s || i < 0 || al->t[tbl].rows[i].start != start)
 		return s ? 0 : -EINVAL;
@@ -330,16 +353,24 @@ out:
 	return ret;
 }
 
-/* 3.4: the counters of container @k in both copies of the container table */
+/*
+ * Container @k in both copies of the container table: the counters on 3.4,
+ * the state word of a data container on 3.7 and 3.14 (written only when it
+ * differs from the word loaded at open, which both copies hold, F-WR-078)
+ */
 static int write_cont(struct sctx *c, u32 k)
 {
 	static const unsigned int roots[2] = { REFS_ROOT_CONTAINER,
 					       REFS_ROOT_CONTAINER2 };
+	bool live = refs_ver_rules(c->al->minor)->cmode == REFS_CM_LIVE;
 	u8 key[REFS_CONT_KEY_LEN] = {}, okey[REFS_CONT_KEY_LEN];
 	u8 *val, *nv;
-	u32 i, olen;
+	u32 i, olen, st = 0;
 	int ret = 0;
 
+	if (!live && (!refs_alloc_data_state(c->al, k, &st) ||
+		      st == c->al->cont[k].flags))
+		return 0;
 	val = refs_alloc(2 * CONT_VMAX);
 	if (!val)
 		return -ENOMEM;
@@ -347,28 +378,37 @@ static int write_cont(struct sctx *c, u32 k)
 	refs_put_le64(key + REFS_CONT_KEY_ID_OFF, c->al->cont[k].id);
 	memcpy(key + REFS_CONT_KEY_TAIL_OFF, REFS_CONT_KEY_TAIL, 8);
 	for (i = 0; !ret && i < 2; i++) {
-		struct stab *s = tab_of(c, roots[i]);
+		struct stab *s;
 
-		if (!s) {
-			ret = -EINVAL;
+		ret = live ? (tab_of(c, roots[i]) ? 0 : -EINVAL) :
+			     tab_get(c, roots[i], &s);
+		if (ret)
 			break;
-		}
+		s = tab_of(c, roots[i]);
 		/* the container's id is the row's start: the key's first u64 */
 		ret = tree_row(c, s, c->al->cont[k].id, okey, val, CONT_VMAX, &olen);
 		if (ret)
 			break;
-		if (!olen || memcmp(okey, key, sizeof(key))) {
+		if (olen < REFS_CONT_FLAGS_OFF + 4 ||
+		    memcmp(okey, key, sizeof(key))) {
 			ret = -REFS_EFSCORRUPTED;
 			break;
 		}
 		memcpy(nv, val, olen);
-		ret = refs_alloc_cont_fill(c->al, k, nv, olen);
-		/* only the counters are the allocator's: the state stays */
-		memcpy(nv + REFS_CONT_FLAGS_OFF, val + REFS_CONT_FLAGS_OFF, 4);
+		if (live) {
+			ret = refs_alloc_cont_fill(c->al, k, nv, olen);
+			/* only the counters are the allocator's: the state stays */
+			memcpy(nv + REFS_CONT_FLAGS_OFF,
+			       val + REFS_CONT_FLAGS_OFF, 4);
+		} else {
+			refs_put_le32(nv + REFS_CONT_FLAGS_OFF, st);
+		}
 		if (ret || !memcmp(nv, val, olen))
 			continue;
 		ret = refs_wtree_update(&s->wt, key, sizeof(key), nv, olen, 0);
 	}
+	if (!ret && !live)
+		c->al->cont[k].flags = st;
 	refs_free(val);
 	return ret;
 }

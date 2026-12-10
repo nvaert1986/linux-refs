@@ -14,6 +14,7 @@
 
 #include <kunit/test.h>
 
+#include "refs_le.h"
 #include "refs_pcache.h"
 #include "refs_strict.h"
 #include "refs_user.h"
@@ -881,6 +882,264 @@ static void wcommit_strict(struct kunit *test)
 	}
 }
 
+/* The checkpoint in slot @slot of an image, parsed; 0 when it is valid */
+static int ckpt_at(struct cenv *c, const u8 *image, u64 lcn,
+		   struct refs_ckpt *ck)
+{
+	const struct wfx *w = c->w;
+
+	return refs_ckpt_parse(image + lcn * w->bp.cluster_size,
+			       &w->vol->vbr, lcn, ck);
+}
+
+static const u64 dm_usn[REFS_WCKPT_USN_COUNT] = {
+	0x1000, 0x2D40, 0, 0
+};
+
+/*
+ * Spec 030 (2.1 part, 037 T015): the clean dismount after a commit is a
+ * flush, a checkpoint with the clean payload, a flush, the second one, a
+ * flush (F-WR-010, F-WR-040 rules 3 and 4); both slots then carry the
+ * payload with the USN values handed in (F-CKPT-048, F-USN-004), the same
+ * roots, clocks one apart; the handle goes on (a freeze) and its next
+ * commit has no payload again (F-WR-007)
+ */
+static void wcommit_dismount(struct kunit *test)
+{
+	int l;
+
+	for (l = 0; l < NLAYOUT; l++) {
+		struct cenv *c = cenv_open(test, l, true);
+		struct wfx *w = c->w;
+		struct refs_ckpt *a, *b;
+		u32 cs = w->bp.cluster_size, n0, n, i, pl;
+		u64 slot_a;
+		const u8 *pa, *pb;
+
+		a = kunit_kzalloc(test, sizeof(*a), GFP_KERNEL);
+		b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+		KUNIT_ASSERT_TRUE(test, a && b);
+		/* the writer's payload choice (F-WR-007) */
+		w->opts.payload = REFS_WCKPT_PL_NONE;
+		KUNIT_ASSERT_EQ(test, run(c, WFX_TX_ROWS), 0);
+		/* a mid-session checkpoint: no payload (F-WR-006, F-WR-007) */
+		wfx_read_all(w, c->scratch);
+		KUNIT_ASSERT_EQ(test, ckpt_at(c, c->scratch, RB_CKPT_LCN0, a), 0);
+		KUNIT_EXPECT_EQ(test, a->pl_off, 0);
+		KUNIT_EXPECT_EQ(test, a->pl_len, 0);
+		n0 = refs_wdev_nevents(c->wd);
+		slot_a = w->tx.target_lcn;
+		KUNIT_ASSERT_EQ(test, refs_wtx_dismount(&w->tx, dm_usn), 0);
+		KUNIT_EXPECT_EQ(test, w->tx.state, REFS_WTX_COMMITTED);
+		n = refs_wdev_nevents(c->wd);
+		KUNIT_ASSERT_EQ(test, n, n0 + 5);
+		for (i = 0; i < 5; i++) {
+			const struct refs_wev *e = refs_wdev_event(c->wd, n0 + i);
+
+			KUNIT_EXPECT_EQ(test, e->kind,
+					i % 2 ? REFS_WEV_WRITE : REFS_WEV_FLUSH);
+			if (i % 2) {
+				KUNIT_EXPECT_EQ(test, e->len, cs);
+				KUNIT_EXPECT_EQ(test, e->off,
+						(i == 1 ? slot_a :
+						 (slot_a == RB_CKPT_LCN0 ?
+						  RB_CKPT_LCN1 : RB_CKPT_LCN0)) * (u64)cs);
+			}
+		}
+		/* two more checkpoints, each durable */
+		KUNIT_EXPECT_EQ(test, w->al.nckpted, 3);
+		KUNIT_EXPECT_EQ(test, w->al.ndurable, 3);
+		KUNIT_EXPECT_FALSE(test, w->tx.ckpt_unflushed);
+		wfx_read_all(w, c->scratch);
+		KUNIT_ASSERT_EQ(test, ckpt_at(c, c->scratch, RB_CKPT_LCN0, a), 0);
+		KUNIT_ASSERT_EQ(test, ckpt_at(c, c->scratch, RB_CKPT_LCN1, b), 0);
+		pl = w->bp.minor >= 14 ? 0x388 : 0x680;
+		KUNIT_EXPECT_EQ(test, a->pl_off, pl);
+		KUNIT_EXPECT_EQ(test, b->pl_off, pl);
+		KUNIT_EXPECT_EQ(test, a->pl_len, REFS_WCKPT_PAYLOAD_LEN);
+		KUNIT_EXPECT_EQ(test, b->pl_len, REFS_WCKPT_PAYLOAD_LEN);
+		KUNIT_EXPECT_FALSE(test, a->unclean);
+		KUNIT_EXPECT_FALSE(test, b->unclean);
+		pa = c->scratch + RB_CKPT_LCN0 * (u64)cs;
+		pb = c->scratch + RB_CKPT_LCN1 * (u64)cs;
+		for (i = 0; i < REFS_WCKPT_USN_COUNT; i++) {
+			KUNIT_EXPECT_EQ(test, refs_le64(pa + pl + 8 * i), dm_usn[i]);
+			KUNIT_EXPECT_EQ(test, refs_le64(pb + pl + 8 * i), dm_usn[i]);
+		}
+		/* clocks one apart, above the commit's; roots the same (F-WR-010) */
+		KUNIT_EXPECT_EQ(test, a->clock > b->clock ? a->clock - b->clock :
+				b->clock - a->clock, 1);
+		KUNIT_EXPECT_EQ(test, a->clock > b->clock ? a->clock : b->clock,
+				c->old_clock + 3);
+		for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++)
+			KUNIT_EXPECT_EQ(test, memcmp(&a->roots[i], &b->roots[i],
+						     sizeof(a->roots[i])), 0);
+		KUNIT_EXPECT_EQ(test, classify_n(c, c->scratch, WFX_TX_ROWS, 3),
+				ST_NEW);
+		/* a freeze goes on: the next commit has no payload again */
+		KUNIT_ASSERT_EQ(test, wfx_next(w), 0);
+		wfx_touch_required(w);
+		KUNIT_ASSERT_EQ(test, refs_wtx_commit(&w->tx, true), 0);
+		wfx_read_all(w, c->scratch);
+		KUNIT_ASSERT_EQ(test, ckpt_at(c, c->scratch, w->tx.base.lcn, a), 0);
+		KUNIT_EXPECT_EQ(test, a->pl_len, 0);
+		KUNIT_EXPECT_EQ(test, a->clock, c->old_clock + 4);
+		/* without USN values the payload is four zeros */
+		KUNIT_ASSERT_EQ(test, refs_wtx_dismount(&w->tx, NULL), 0);
+		wfx_read_all(w, c->scratch);
+		KUNIT_ASSERT_EQ(test, ckpt_at(c, c->scratch, w->tx.base.lcn, a), 0);
+		KUNIT_EXPECT_EQ(test, a->pl_len, REFS_WCKPT_PAYLOAD_LEN);
+		pa = c->scratch + w->tx.base.lcn * (u64)cs;
+		for (i = 0; i < REFS_WCKPT_USN_COUNT; i++)
+			KUNIT_EXPECT_EQ(test, refs_le64(pa + pl + 8 * i), 0);
+		cenv_close(c);
+	}
+}
+
+/* What the dismount refuses, and its cut points */
+static void wcommit_dismount_cuts(struct kunit *test)
+{
+	int l;
+
+	for (l = 0; l < NLAYOUT; l++) {
+		struct cenv *c = cenv_open(test, l, false);
+		struct wfx *w = c->w;
+		u8 *base;
+		u32 n0, n, k;
+
+		/* a handle never begun */
+		KUNIT_EXPECT_EQ(test, refs_wtx_dismount(&w->tx, dm_usn), -EINVAL);
+		/* an open transaction with changes: commit it first */
+		KUNIT_ASSERT_EQ(test, run(c, WFX_TX_OBJ), 0);
+		KUNIT_ASSERT_EQ(test, wfx_next(w), 0);
+		wfx_touch_required(w);
+		n0 = refs_wdev_nevents(c->wd);
+		KUNIT_EXPECT_EQ(test, refs_wtx_dismount(&w->tx, dm_usn), -EBUSY);
+		KUNIT_EXPECT_EQ(test, refs_wdev_nevents(c->wd), n0);
+		/* an aborted handle may dismount: the base is unchanged */
+		refs_wtx_abort(&w->tx);
+		KUNIT_EXPECT_EQ(test, refs_wtx_dismount(&w->tx, dm_usn), 0);
+		KUNIT_EXPECT_EQ(test, refs_wdev_nevents(c->wd), n0 + 5);
+		cenv_close(c);
+
+		/* every cut of commit plus dismount: old, new not clean, new clean */
+		c = cenv_open(test, l, false);
+		w = c->w;
+		KUNIT_ASSERT_EQ(test, run(c, WFX_TX_ROWS), 0);
+		n0 = refs_wdev_nevents(c->wd);
+		KUNIT_ASSERT_EQ(test, refs_wtx_dismount(&w->tx, dm_usn), 0);
+		n = refs_wdev_nevents(c->wd);
+		base = kunit_kzalloc(test, w->isz, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, base);
+		for (k = 0; k <= n; k++) {
+			struct refs_dev *d = NULL;
+			struct refs_volume *vol = NULL;
+			int st;
+
+			memcpy(c->scratch, w->img, w->isz);
+			KUNIT_ASSERT_EQ(test, refs_wdev_replay(c->wd, k, c->scratch,
+							       w->isz), 0);
+			st = classify_n(c, c->scratch, WFX_TX_ROWS, 3);
+			KUNIT_EXPECT_NE(test, st, ST_BAD);
+			if (k >= n0)
+				KUNIT_EXPECT_EQ(test, st, ST_NEW);
+			/* clean exactly once the first dismount checkpoint is in */
+			KUNIT_ASSERT_EQ(test, refs_memdev_create(c->scratch, w->isz,
+								 &d), 0);
+			KUNIT_ASSERT_EQ(test, refs_volume_open(d, NULL, &vol), 0);
+			if (k >= n0 + 2)
+				KUNIT_EXPECT_FALSE(test, vol->ck.unclean);
+			refs_volume_close(vol);
+			refs_dev_put(d);
+		}
+		cenv_close(c);
+
+		/* a write error in the sequence poisons; the volume reads whole */
+		for (k = 0; k < 5; k++) {
+			c = cenv_open(test, l, false);
+			w = c->w;
+			KUNIT_ASSERT_EQ(test, run(c, WFX_TX_ROWS), 0);
+			n0 = refs_wdev_nevents(c->wd);
+			refs_wdev_fail_at(c->wd, n0 + k);
+			KUNIT_EXPECT_EQ(test, refs_wtx_dismount(&w->tx, dm_usn), -EIO);
+			KUNIT_EXPECT_EQ(test, w->tx.state, REFS_WTX_FAILED);
+			KUNIT_EXPECT_EQ(test, w->al.npoison, k ? 1 : 0);
+			KUNIT_EXPECT_EQ(test, refs_wtx_dismount(&w->tx, dm_usn), -EIO);
+			KUNIT_EXPECT_EQ(test, refs_wdev_nevents(c->wd), n0 + k);
+			wfx_read_all(w, c->scratch);
+			KUNIT_EXPECT_EQ(test, classify_n(c, c->scratch, WFX_TX_ROWS, 3),
+					ST_NEW);
+			cenv_close(c);
+		}
+	}
+}
+
+/*
+ * The poison path (2.1: 034 FR-036, 037 FR-009, 038 FR-006): an error after
+ * an operation's first change drops the open transaction, nothing is
+ * written, every later change and the dismount fail with -EIO, a new
+ * handle on the allocator is refused, and the volume reads as committed
+ * before, not clean
+ */
+static void wcommit_poison(struct kunit *test)
+{
+	int l;
+
+	for (l = 0; l < NLAYOUT; l++) {
+		struct cenv *c = cenv_open(test, l, false);
+		struct wfx *w = c->w;
+		struct refs_wtx tx2;
+		u32 n0;
+
+		w->opts.payload = REFS_WCKPT_PL_NONE;
+		KUNIT_ASSERT_EQ(test, run(c, WFX_TX_ROWS), 0);
+		/* the next operation changes pages, then fails */
+		KUNIT_ASSERT_EQ(test, wfx_next(w), 0);
+		wfx_touch_required(w);
+		KUNIT_ASSERT_TRUE(test, w->tx.ndirty > 0);
+		n0 = refs_wdev_nevents(c->wd);
+		KUNIT_EXPECT_EQ(test, refs_wtx_poison(&w->tx, -EBADMSG), -EBADMSG);
+		KUNIT_EXPECT_EQ(test, w->tx.state, REFS_WTX_FAILED);
+		KUNIT_EXPECT_EQ(test, w->tx.ndirty, 0);
+		KUNIT_EXPECT_EQ(test, w->al.naborts, 1);
+		KUNIT_EXPECT_EQ(test, w->al.npoison, 1);
+		/* sticky: the first error stays, nothing more is written */
+		KUNIT_EXPECT_EQ(test, refs_wtx_poison(&w->tx, -ENOSPC), -EBADMSG);
+		KUNIT_EXPECT_EQ(test, refs_wtx_commit(&w->tx, true), -EIO);
+		KUNIT_EXPECT_EQ(test, refs_wtx_next(&w->tx), -EIO);
+		KUNIT_EXPECT_EQ(test, refs_wtx_dismount(&w->tx, dm_usn), -EIO);
+		KUNIT_EXPECT_EQ(test, refs_wtx_begin(&tx2, &w->vol->pc,
+						     &w->vol->cmap, &w->vol->sb,
+						     &wfx_alloc_ops, &w->al, NULL),
+				-EIO);
+		refs_wtx_release(&tx2);
+		KUNIT_EXPECT_EQ(test, refs_wdev_nevents(c->wd), n0);
+		/* reads go on from the last commit; the volume is not clean */
+		wfx_read_all(w, c->scratch);
+		KUNIT_EXPECT_EQ(test, classify(c, c->scratch, WFX_TX_ROWS), ST_NEW);
+		{
+			struct refs_dev *d = NULL;
+			struct refs_volume *vol = NULL;
+
+			KUNIT_ASSERT_EQ(test, refs_memdev_create(c->scratch, w->isz,
+								 &d), 0);
+			KUNIT_ASSERT_EQ(test, refs_volume_open(d, NULL, &vol), 0);
+			KUNIT_EXPECT_TRUE(test, vol->ck.unclean);
+			refs_volume_close(vol);
+			refs_dev_put(d);
+		}
+		/* a committed handle poisons the same way; 0 means -EIO */
+		cenv_close(c);
+		c = cenv_open(test, l, false);
+		KUNIT_ASSERT_EQ(test, run(c, WFX_TX_OBJ), 0);
+		KUNIT_EXPECT_EQ(test, refs_wtx_poison(&c->w->tx, 0), -EIO);
+		KUNIT_EXPECT_EQ(test, c->w->al.naborts, 0);
+		KUNIT_EXPECT_EQ(test, c->w->al.npoison, 1);
+		KUNIT_EXPECT_EQ(test, refs_wtx_dismount(&c->w->tx, NULL), -EIO);
+		cenv_close(c);
+	}
+}
+
 static struct kunit_case refs_wcommit_test_cases[] = {
 	KUNIT_CASE(wcommit_events),
 	KUNIT_CASE(wcommit_flush_rules),
@@ -895,6 +1154,9 @@ static struct kunit_case refs_wcommit_test_cases[] = {
 	KUNIT_CASE(wcommit_torn),
 	KUNIT_CASE(wcommit_untouched),
 	KUNIT_CASE(wcommit_strict),
+	KUNIT_CASE(wcommit_dismount),
+	KUNIT_CASE(wcommit_dismount_cuts),
+	KUNIT_CASE(wcommit_poison),
 	{}
 };
 

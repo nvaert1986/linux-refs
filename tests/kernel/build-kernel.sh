@@ -9,7 +9,10 @@
 # modules for the module variant) from tinyconfig plus the fragments in
 # tests/kernel/config/. Low priority. Everything on /mnt/vm.
 #
-# Usage: tests/kernel/build-kernel.sh VERSION [builtin|module|kasan|fuzz|perf]
+# Usage: tests/kernel/build-kernel.sh VERSION
+#        [builtin|module|kasan|fuzz|perf|lockdep|nowrite]
+# nowrite (spec 038 T028, FR-021): the module variant without the writer
+# (CONFIG_REFS_FS_WRITE not set), the read-only driver of 1.x.
 # Prints the path of the bzImage on success.
 #
 # With SSPACES_DIR set (a linux-storage-spaces checkout, spec 020 T001) the
@@ -17,7 +20,7 @@
 # build/VERSION-VARIANT-dm, and linux-storage-spaces' dm-sspaces.ko is built
 # out of tree against it (a copy of its dm/ in the build folder).
 set -euo pipefail
-ver=${1:?usage: build-kernel.sh VERSION [builtin|module|kasan|fuzz|perf]}
+ver=${1:?usage: build-kernel.sh VERSION [builtin|module|kasan|fuzz|perf|lockdep|nowrite]}
 variant=${2:-builtin}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 K=${REFS_KERNEL_DIR:-/mnt/vm/linux-refs-kernels}
@@ -34,10 +37,12 @@ log() { echo "build-kernel: $*" >&2; }
 
 case $variant in
 builtin) frags=() ;;
-module | kasan | perf) frags=("$repo/tests/kernel/config/$variant.config") ;;
+module | kasan | perf | lockdep) frags=("$repo/tests/kernel/config/$variant.config") ;;
 # the KASAN kernel with checksum mismatches accepted (spec 010 T001)
 fuzz) frags=("$repo/tests/kernel/config/kasan.config"
 	     "$repo/tests/kernel/config/fuzz.config") ;;
+nowrite) frags=("$repo/tests/kernel/config/module.config"
+		"$repo/tests/kernel/config/nowrite.config") ;;
 *) log "unknown variant $variant"; exit 2 ;;
 esac
 if [[ -n $sspaces ]]; then
@@ -108,7 +113,8 @@ if [[ -s $out/.config.missing ]]; then
 	exit 1
 fi
 targets=bzImage
-[[ $variant == module || -n $sspaces ]] && targets="bzImage modules"
+[[ $variant == module || $variant == nowrite || -n $sspaces ]] &&
+	targets="bzImage modules"
 log "building $ver-$variant ($targets) with -j$jobs"
 nice -n 19 ionice -c3 make -s -C "$tree" O="$out" -j"$jobs" $targets \
 	KCFLAGS=-Werror >&2

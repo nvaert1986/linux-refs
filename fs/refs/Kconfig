@@ -9,8 +9,10 @@ config REFS_FS
 	help
 	  Read-only support for Microsoft ReFS 3.x volumes (Windows Server
 	  2016, 2019, 2022 and 2025, Windows 11 Dev Drives; ReFS 3.1 and
-	  3.4 to 3.14), also volumes upgraded in place. Mounts are always
-	  read-only; nothing is ever written to the device. Data checksums
+	  3.4 to 3.14), also volumes upgraded in place. Mounts are
+	  read-only and nothing is written to the device, unless the
+	  experimental writer (REFS_FS_WRITE) is asked for with
+	  "-o rw,experimental_write". Data checksums
 	  (integrity streams) are verified, and compressed data (LZ4 and
 	  ZSTD) is decompressed with the kernel's own decompressors; files
 	  the driver cannot read correctly fail with an error instead of
@@ -20,6 +22,22 @@ config REFS_FS
 	  called refs.
 
 	  If unsure, say N.
+
+config REFS_FS_WRITE
+	bool "ReFS: experimental write support"
+	depends on REFS_FS
+	default y
+	help
+	  The ReFS writer (release 2.1, experimental): a volume may be
+	  mounted read-write only with "-o rw,experimental_write", and only
+	  when it passes the writer's checks (versions 3.4, 3.7 and 3.14,
+	  cleanly shut down, nothing on it the writer does not know). Every
+	  other mount stays read-only as before.
+
+	  Say N to build the read-only driver only: the writer is left out
+	  and "experimental_write" is refused with a message.
+
+	  If unsure, say Y.
 
 config REFS_FS_KUNIT_TEST
 	bool "KUnit tests for ReFS" if !KUNIT_ALL_TESTS

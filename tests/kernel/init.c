@@ -25,7 +25,17 @@
  * kernel have already run during boot. Built with gcc -static; no
  * busybox (owner decision). Storage Spaces (spec 020): with /spaces.txt,
  * each space is set up through dm-sspaces and walked like a disk (see
- * walk_spaces()).
+ * walk_spaces()). Disks with a serial starting "rw" (spec 038, run.sh
+ * ::rw: attached writable, a whole ReFS volume) get the write checks
+ * (write_checks()) after the walk, one after the other; the caller checks
+ * the image after the VM; a serial starting "rwstep" runs its step file
+ * instead (step_disk()); "rwfrz", "rwfill" and "rwint" run the freeze,
+ * fill and integrity checks (freeze_checks(), fill_checks(),
+ * intg_checks()); "rwcopy" is the target of a freeze check's copy;
+ * "rwpend" waits to be killed with a pending delete (pend_checks());
+ * "rwusn" runs the F-USN-010 sequences on a journal image (usn_checks());
+ * "rwgate" and "rwgatero" must be refused read-write (gate_checks());
+ * "rwsoak" disks run the soak commands, all at once (soak_disk()).
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -43,6 +53,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -200,6 +211,1111 @@ static void mount_checks(const char *dev)
 	if (!r)
 		umount("/mnt");
 	option_checks(dev);
+}
+
+/* Write @len bytes of pattern @seed ((offset * seed + 3) & 0xff) at @off */
+static int wpattern_fd(int fd, off_t off, size_t len, int seed)
+{
+	static unsigned char buf[1 << 16];
+	int ok = fd >= 0;
+
+	while (ok && len) {
+		size_t n = len < sizeof(buf) ? len : sizeof(buf), i;
+
+		for (i = 0; i < n; i++)
+			buf[i] = (unsigned char)((off + i) * seed + 3);
+		ok = pwrite(fd, buf, n, off) == (ssize_t)n;
+		off += n;
+		len -= n;
+	}
+	return ok;
+}
+
+/* The same through @path, opened with @flags */
+static int wpattern(const char *path, int flags, off_t off, size_t len, int seed)
+{
+	int fd = open(path, O_WRONLY | flags, 0644), ok;
+
+	ok = wpattern_fd(fd, off, len, seed);
+	if (fd >= 0 && close(fd))
+		ok = 0;
+	return ok;
+}
+
+/* Is [@off, @off + @len) of @path pattern @seed (0: zeros) */
+static int wcheck(const char *path, off_t off, size_t len, int seed)
+{
+	static unsigned char buf[1 << 16];
+	int fd = open(path, O_RDONLY), ok = fd >= 0;
+
+	while (ok && len) {
+		size_t n = len < sizeof(buf) ? len : sizeof(buf), i;
+
+		ok = pread(fd, buf, n, off) == (ssize_t)n;
+		for (i = 0; ok && i < n; i++)
+			ok = buf[i] == (seed ? (unsigned char)((off + i) * seed + 3) : 0);
+		off += n;
+		len -= n;
+	}
+	if (fd >= 0)
+		close(fd);
+	return ok;
+}
+
+/*
+ * /mx: 12 separate extents, 4096 bytes of seed 31 every 128 KiB (one
+ * cluster with a hole after it at 4 and 64 KiB), so that its stream table
+ * has a page below the record on 3.4 and 3.7 (F-WR-118); moved to /c it
+ * is read back after the remount (3.4: the pages take /c's table ID,
+ * F-REC-008)
+ */
+#define MX_EXTENTS	12
+#define MX_STRIDE	(128 << 10)
+#define MX_SIZE		((MX_EXTENTS - 1) * MX_STRIDE + 4096)
+
+static int mx_write(const char *path)
+{
+	int i, ok = 1;
+
+	for (i = 0; ok && i < MX_EXTENTS; i++)
+		ok = wpattern(path, i ? 0 : O_CREAT | O_EXCL,
+			      (off_t)i * MX_STRIDE, 4096, 31);
+	return ok;
+}
+
+static int mx_check(const char *path)
+{
+	struct stat st;
+	int i, ok = stat(path, &st) == 0 && st.st_size == MX_SIZE;
+
+	for (i = 0; ok && i < MX_EXTENTS; i++)
+		ok = wcheck(path, (off_t)i * MX_STRIDE, 4096, 31) &&
+		     (i == MX_EXTENTS - 1 ||
+		      wcheck(path, (off_t)i * MX_STRIDE + 4096,
+			     MX_STRIDE - 4096, 0));
+	return ok;
+}
+
+static void drop_caches(void);
+
+/*
+ * The write checks of spec 038 on writable disk @dev (serial @serial):
+ * the opt-in mounts read-write, the refusals of FR-001 and FR-002, statfs,
+ * sync, the remount rules, unmount. Nothing is changed on the volume, so
+ * the caller expects the image unchanged (FR-003, F-WR-011).
+ */
+static void write_checks(const char *dev, const char *serial)
+{
+	const char *mnt = "/wmnt";
+	struct statfs sf;
+	char name[160], err[160];
+	const char *l;
+	int r, fd, ufd;
+
+	mkdir(mnt, 0755);
+#define WCHECK(what, ok, detail) do { \
+		snprintf(name, sizeof(name), "%s: %s", serial, what); \
+		check(name, ok, detail); \
+	} while (0)
+	r = mount(dev, mnt, "refs", 0, "commit=0,experimental_write");
+	WCHECK("commit=0 refused", r == -1 && errno == EINVAL,
+	       r ? strerror(errno) : "mounted");
+	if (!r)
+		umount(mnt);
+	r = mount(dev, mnt, "refs", 0, "nocsum,experimental_write");
+	WCHECK("nocsum with writing refused", r == -1 && errno == EROFS,
+	       r ? strerror(errno) : "mounted");
+	if (!r)
+		umount(mnt);
+	r = mount(dev, mnt, "refs", MS_RDONLY, "experimental_write");
+	snprintf(err, sizeof(err), "%s", strerror(errno));
+	WCHECK("opt-in with ro mounts read-only", !r &&
+	       strstr(mount_line(mnt), " refs ro,"), r ? err : mount_line(mnt));
+	if (!r)
+		umount(mnt);
+	r = mount(dev, mnt, "refs", 0, "experimental_write,commit=7");
+	snprintf(err, sizeof(err), "%s", strerror(errno));
+	WCHECK("mount read-write", r == 0, err);
+	if (r)
+		return;
+	l = mount_line(mnt);
+	printf("REFS-INFO: %s", l);
+	WCHECK("mounted read-write", strstr(l, " refs rw,") &&
+	       strstr(l, "experimental_write") && strstr(l, "commit=7"), l);
+	WCHECK("statfs free space", statfs(mnt, &sf) == 0 && sf.f_bfree > 0 &&
+	       sf.f_bfree <= sf.f_blocks && sf.f_bavail == sf.f_bfree,
+	       "f_bfree");
+	/* T019: the host compares it with refs-fuse on the same image */
+	printf("REFS-INFO: %s: statfs %llu %llu %llu\n", serial,
+	       (unsigned long long)sf.f_bsize, (unsigned long long)sf.f_blocks,
+	       (unsigned long long)sf.f_bfree);
+	fd = open(mnt, O_RDONLY | O_DIRECTORY);
+	WCHECK("fsync of the root", fd >= 0 && fsync(fd) == 0, strerror(errno));
+	WCHECK("syncfs", fd >= 0 && syncfs(fd) == 0, strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	r = mount(NULL, mnt, NULL, MS_REMOUNT | MS_RDONLY, NULL);
+	WCHECK("remount read-only", r == 0 &&
+	       strstr(mount_line(mnt), " refs ro,"), r ? strerror(errno) : mount_line(mnt));
+	r = mount(NULL, mnt, NULL, MS_REMOUNT, "experimental_write");
+	WCHECK("remount read-write", r == 0 &&
+	       strstr(mount_line(mnt), " refs rw,"), r ? strerror(errno) : mount_line(mnt));
+	r = mount(NULL, mnt, NULL, MS_REMOUNT, "commit=3");
+	WCHECK("remount commit=3", r == 0 && strstr(mount_line(mnt), "commit=3"),
+	       r ? strerror(errno) : mount_line(mnt));
+	/* the plan's remount table: nocsum or force_version with rw */
+	r = mount(NULL, mnt, NULL, MS_REMOUNT, "nocsum");
+	WCHECK("remount rw with nocsum refused", r == -1 && errno == EROFS &&
+	       strstr(mount_line(mnt), " refs rw,"), r ? strerror(errno) : "accepted");
+	r = mount(NULL, mnt, NULL, MS_REMOUNT, "force_version");
+	WCHECK("remount rw with force_version refused", r == -1 && errno == EROFS,
+	       r ? strerror(errno) : "accepted");
+	r = mount(NULL, mnt, NULL, MS_REMOUNT | MS_RDONLY, NULL);
+	WCHECK("remount read-only again", r == 0, strerror(errno));
+	r = mount(NULL, mnt, NULL, MS_REMOUNT, "experimental_write,nocsum");
+	WCHECK("remount ro to rw with nocsum refused", r == -1 && errno == EROFS &&
+	       strstr(mount_line(mnt), " refs ro,"), r ? strerror(errno) : "accepted");
+	WCHECK("umount", umount(mnt) == 0, strerror(errno));
+	r = mount(dev, mnt, "refs", 0, NULL);
+	WCHECK("without the opt-in read-only", !r &&
+	       strstr(mount_line(mnt), " refs ro,"), r ? strerror(errno) : mount_line(mnt));
+	if (!r) {
+		r = mount(NULL, mnt, NULL, MS_REMOUNT, NULL);
+		WCHECK("remount rw without the opt-in refused",
+		       r == -1 && errno == EROFS, r ? strerror(errno) : "accepted");
+		umount(mnt);
+	}
+	if (!strncmp(serial, "rwkeep", 6))
+		return;
+	/*
+	 * Namespace changes (T008); the host checks the result with
+	 * refs-extract: /a with the empty file f4, /c
+	 */
+	r = mount(dev, mnt, "refs", 0, "experimental_write");
+	WCHECK("mount for changes", r == 0, strerror(errno));
+	if (r)
+		return;
+	WCHECK("mkdir /a", mkdir("/wmnt/a", 0755) == 0, strerror(errno));
+	WCHECK("mkdir /a/b", mkdir("/wmnt/a/b", 0755) == 0, strerror(errno));
+	fd = open("/wmnt/a/f1", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	WCHECK("create /a/f1", fd >= 0, strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	fd = open("/wmnt/f2", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	WCHECK("create /f2", fd >= 0, strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	WCHECK("create /f2 again refused", open("/wmnt/f2", O_CREAT | O_EXCL |
+	       O_WRONLY, 0644) == -1 && errno == EEXIST, strerror(errno));
+	WCHECK("rename /a/f1 /a/f4", rename("/wmnt/a/f1", "/wmnt/a/f4") == 0,
+	       strerror(errno));
+	/* a move between folders (3.4 too since the pages below follow) */
+	r = rename("/wmnt/f2", "/wmnt/a/f3");
+	WCHECK("move /f2 /a/f3", r == 0, strerror(errno));
+	WCHECK("unlink of the moved file", unlink(r ? "/wmnt/f2" : "/wmnt/a/f3") == 0,
+	       strerror(errno));
+	WCHECK("rmdir /a/b", rmdir("/wmnt/a/b") == 0, strerror(errno));
+	WCHECK("rmdir of a non-empty folder refused", rmdir("/wmnt/a") == -1 &&
+	       errno == ENOTEMPTY, strerror(errno));
+	WCHECK("mkdir /c", mkdir("/wmnt/c", 0755) == 0, strerror(errno));
+	{
+		struct stat st;
+
+		WCHECK("stat /a/f4", stat("/wmnt/a/f4", &st) == 0 &&
+		       S_ISREG(st.st_mode) && st.st_size == 0, strerror(errno));
+		WCHECK("old names gone", stat("/wmnt/a/f1", &st) == -1 &&
+		       stat("/wmnt/f2", &st) == -1 && stat("/wmnt/a/b", &st) == -1,
+		       "a name is still there");
+	}
+	{
+		DIR *dir = opendir("/wmnt/a");
+		struct dirent *de;
+		int names = 0, f4 = 0;
+
+		while (dir && (de = readdir(dir))) {
+			if (de->d_name[0] == '.')
+				continue;
+			names++;
+			f4 += !strcmp(de->d_name, "f4");
+		}
+		if (dir)
+			closedir(dir);
+		WCHECK("listing of /a", names == 1 && f4 == 1, "not just f4");
+	}
+	/*
+	 * File data (T011 to T014): f4 10000 bytes (seed 7), fsynced; big
+	 * 300 KiB (seed 11), 5000 bytes at 100000 (seed 13), cut to 200000;
+	 * sparse: 1 MiB long, 4096 bytes at 512 KiB (seed 17)
+	 */
+	WCHECK("write /a/f4", wpattern("/wmnt/a/f4", 0, 0, 10000, 7), strerror(errno));
+	fd = open("/wmnt/a/f4", O_RDONLY);
+	WCHECK("fsync /a/f4", fd >= 0 && fsync(fd) == 0, strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	WCHECK("write /c/big", wpattern("/wmnt/c/big", O_CREAT, 0, 300 << 10, 11) &&
+	       wpattern("/wmnt/c/big", 0, 100000, 5000, 13) &&
+	       truncate("/wmnt/c/big", 200000) == 0, strerror(errno));
+	WCHECK("write /c/sparse", truncate("/wmnt/a/f4", 10000) == 0 &&
+	       wpattern("/wmnt/c/sparse", O_CREAT, 0, 0, 1) &&
+	       truncate("/wmnt/c/sparse", 1 << 20) == 0 &&
+	       wpattern("/wmnt/c/sparse", 0, 512 << 10, 4096, 17), strerror(errno));
+	WCHECK("read back", wcheck("/wmnt/a/f4", 0, 10000, 7) &&
+	       wcheck("/wmnt/c/big", 0, 100000, 11) &&
+	       wcheck("/wmnt/c/big", 100000, 5000, 13) &&
+	       wcheck("/wmnt/c/big", 105000, 95000, 11) &&
+	       wcheck("/wmnt/c/sparse", 0, 512 << 10, 0) &&
+	       wcheck("/wmnt/c/sparse", 512 << 10, 4096, 17), "content");
+	WCHECK("write /mx", mx_write("/wmnt/mx"), strerror(errno));
+	WCHECK("move /mx /c/mx", rename("/wmnt/mx", "/wmnt/c/mx") == 0,
+	       strerror(errno));
+	WCHECK("read back /c/mx", mx_check("/wmnt/c/mx"), "content");
+	/*
+	 * F-WR-123, F-WR-124: back home under a new name (3.4: the name form
+	 * again, the pages take the root's ID), over a new /c/mx in another
+	 * folder, back home over /mxr, over a new /c/mx again; /c/mx ends
+	 * with the 12 extents
+	 */
+	WCHECK("move /c/mx back home as /mxb",
+	       rename("/wmnt/c/mx", "/wmnt/mxb") == 0 && mx_check("/wmnt/mxb"),
+	       strerror(errno));
+	WCHECK("move /mxb over a new /c/mx",
+	       wpattern("/wmnt/c/mx", O_CREAT | O_EXCL, 0, 1000, 37) &&
+	       rename("/wmnt/mxb", "/wmnt/c/mx") == 0 && mx_check("/wmnt/c/mx"),
+	       strerror(errno));
+	WCHECK("move /c/mx back home over /mxr",
+	       wpattern("/wmnt/mxr", O_CREAT | O_EXCL, 0, 1000, 41) &&
+	       rename("/wmnt/c/mx", "/wmnt/mxr") == 0 && mx_check("/wmnt/mxr"),
+	       strerror(errno));
+	WCHECK("move /mxr over a new /c/mx",
+	       wpattern("/wmnt/c/mx", O_CREAT | O_EXCL, 0, 1000, 37) &&
+	       rename("/wmnt/mxr", "/wmnt/c/mx") == 0 && mx_check("/wmnt/c/mx"),
+	       strerror(errno));
+	{
+		struct stat st;
+
+		WCHECK("moved and replaced names gone",
+		       stat("/wmnt/mxb", &st) == -1 && stat("/wmnt/mxr", &st) == -1 &&
+		       stat("/wmnt/mx", &st) == -1, "a name is still there");
+	}
+	/*
+	 * inode numbers (as refs-fuse, 037 "Stable inode numbers"): on 3.4 a
+	 * move changes only the moved flag of the file ID (F-REC-023), and
+	 * the file keeps its st_ino for the mount, also when its inode was
+	 * evicted between (caches dropped twice) and after a move back home;
+	 * on 3.7 and 3.14 the record moves, the number is printed only
+	 */
+	{
+		struct stat s0, s1, s2;
+		char why[160];
+		bool v34 = false;
+		int ok;
+
+		ok = wpattern("/wmnt/in", O_CREAT | O_EXCL, 0, 3000, 79) &&
+		     stat("/wmnt/in", &s0) == 0 &&
+		     rename("/wmnt/in", "/wmnt/c/in") == 0 &&
+		     (drop_caches(), drop_caches(), stat("/wmnt/c/in", &s1) == 0) &&
+		     rename("/wmnt/c/in", "/wmnt/in") == 0 &&
+		     (drop_caches(), drop_caches(), stat("/wmnt/in", &s2) == 0) &&
+		     wcheck("/wmnt/in", 0, 3000, 79);
+		snprintf(why, sizeof(why), "st_ino %llx, moved %llx, home %llx (%s)",
+			 (unsigned long long)s0.st_ino,
+			 (unsigned long long)s1.st_ino,
+			 (unsigned long long)s2.st_ino, strerror(errno));
+		printf("REFS-INFO: %s: inode numbers: %s\n", serial, why);
+		/* 3.4 refuses hard links (EPERM): the version without a probe */
+		v34 = !link("/wmnt/in", "/wmnt/in.l") ? (unlink("/wmnt/in.l"), false) :
+		      errno == EPERM;
+		WCHECK("move and back home, caches dropped", ok, why);
+		if (v34)
+			WCHECK("3.4: st_ino kept across a move and back home",
+			       ok && s0.st_ino == s1.st_ino && s1.st_ino == s2.st_ino,
+			       why);
+		WCHECK("unlink /in", unlink("/wmnt/in") == 0, strerror(errno));
+	}
+	/*
+	 * a target that keeps another name (3.7, 3.14; 3.4 refuses links):
+	 * the inode is addressed by that name afterwards, writes through it
+	 * land in the right file
+	 */
+	if (wpattern("/wmnt/c/h", O_CREAT | O_EXCL, 0, 2000, 43) &&
+	    link("/wmnt/c/h", "/wmnt/c/h2") == 0) {
+		struct stat st;
+
+		WCHECK("move /hs over /c/h, a name of a linked file",
+		       wpattern("/wmnt/hs", O_CREAT | O_EXCL, 0, 3000, 47) &&
+		       rename("/wmnt/hs", "/wmnt/c/h") == 0 &&
+		       wcheck("/wmnt/c/h", 0, 3000, 47) &&
+		       stat("/wmnt/c/h2", &st) == 0 && st.st_nlink == 1 &&
+		       wcheck("/wmnt/c/h2", 0, 2000, 43), strerror(errno));
+		WCHECK("write through the remaining name",
+		       wpattern("/wmnt/c/h2", 0, 0, 100, 53) &&
+		       wcheck("/wmnt/c/h2", 0, 100, 53) &&
+		       wcheck("/wmnt/c/h", 0, 3000, 47), "content");
+		WCHECK("unlink /c/h /c/h2", unlink("/wmnt/c/h") == 0 &&
+		       unlink("/wmnt/c/h2") == 0, strerror(errno));
+		/* again with the caches dropped: no alias of the other name */
+		WCHECK("move over a linked name, caches dropped",
+		       wpattern("/wmnt/c/k", O_CREAT | O_EXCL, 0, 2000, 59) &&
+		       link("/wmnt/c/k", "/wmnt/c/k2") == 0 &&
+		       wpattern("/wmnt/ks", O_CREAT | O_EXCL, 0, 3000, 61) &&
+		       (drop_caches(), rename("/wmnt/ks", "/wmnt/c/k") == 0) &&
+		       wpattern("/wmnt/c/k2", 0, 0, 100, 67) &&
+		       wcheck("/wmnt/c/k2", 0, 100, 67) &&
+		       wcheck("/wmnt/c/k", 0, 3000, 61) &&
+		       unlink("/wmnt/c/k") == 0 && unlink("/wmnt/c/k2") == 0,
+		       strerror(errno));
+		/*
+		 * the name an open file was found by unlinked, its other
+		 * name not cached: the inode is addressed by the name its
+		 * record lists (refs-fuse: fuse-fuzz seed 4373). The caches
+		 * dropped twice (one pass may only age a recent dentry), so
+		 * the inode comes back found by the second name only.
+		 */
+		ufd = -1;
+		WCHECK("unlink of an open file's name, caches dropped",
+		       wpattern("/wmnt/c/u", O_CREAT | O_EXCL, 0, 2000, 71) &&
+		       link("/wmnt/c/u", "/wmnt/c/u2") == 0 &&
+		       (drop_caches(), drop_caches(),
+			(ufd = open("/wmnt/c/u2", O_WRONLY)) >= 0) &&
+		       unlink("/wmnt/c/u2") == 0 &&
+		       wpattern_fd(ufd, 0, 100, 73) && fsync(ufd) == 0 &&
+		       wcheck("/wmnt/c/u", 0, 100, 73) &&
+		       wcheck("/wmnt/c/u", 100, 1900, 71), strerror(errno));
+		if (ufd >= 0)
+			close(ufd);
+		WCHECK("unlink /c/u", unlink("/wmnt/c/u") == 0, strerror(errno));
+	} else {
+		WCHECK("link refused on 3.4", errno == EPERM &&
+		       unlink("/wmnt/c/h") == 0, strerror(errno));
+	}
+	/*
+	 * Pending deletes (T010, FR-017): /c/p (8192 bytes, seed 19) unlinked
+	 * while open: the name is hidden, the data stay readable through the
+	 * descriptor, the name is refused to a new file (EBUSY) until the
+	 * last close deletes it. A rename over an open file is EBUSY.
+	 */
+	{
+		unsigned char b[8192];
+		struct stat st;
+		DIR *dir;
+		struct dirent *de;
+		int pfd, p = 0, q;
+
+		WCHECK("write /c/p", wpattern("/wmnt/c/p", O_CREAT, 0, 8192, 19),
+		       strerror(errno));
+		pfd = open("/wmnt/c/p", O_RDWR);
+		WCHECK("unlink of an open file", pfd >= 0 &&
+		       unlink("/wmnt/c/p") == 0, strerror(errno));
+		WCHECK("its name hidden", stat("/wmnt/c/p", &st) == -1 &&
+		       errno == ENOENT, "still there");
+		dir = opendir("/wmnt/c");
+		while (dir && (de = readdir(dir)))
+			p += !strcmp(de->d_name, "p");
+		if (dir)
+			closedir(dir);
+		WCHECK("its name not listed", dir && !p, "listed");
+		q = open("/wmnt/c/p", O_CREAT | O_EXCL | O_WRONLY, 0644);
+		WCHECK("its name refused to a new file", q == -1 &&
+		       errno == EBUSY, strerror(errno));
+		if (q >= 0)
+			close(q);
+		WCHECK("read and fsync through the descriptor", pfd >= 0 &&
+		       pread(pfd, b, sizeof(b), 0) == sizeof(b) &&
+		       pwrite(pfd, b, 100, 8192) == 100 && fsync(pfd) == 0 &&
+		       fstat(pfd, &st) == 0 && st.st_size == 8292 &&
+		       st.st_nlink == 0, strerror(errno));
+		if (pfd >= 0)
+			close(pfd);
+		WCHECK("the last close deletes it", stat("/wmnt/c/p", &st) == -1 &&
+		       errno == ENOENT, "still there");
+		q = open("/wmnt/c/p", O_CREAT | O_EXCL | O_WRONLY, 0644);
+		WCHECK("its name free again", q >= 0, strerror(errno));
+		if (q >= 0)
+			close(q);
+		q = open("/wmnt/c/q", O_CREAT | O_EXCL | O_RDWR, 0644);
+		WCHECK("rename over an open file refused", q >= 0 &&
+		       rename("/wmnt/c/p", "/wmnt/c/q") == -1 && errno == EBUSY,
+		       strerror(errno));
+		if (q >= 0)
+			close(q);
+		WCHECK("rename over it after the close", rename("/wmnt/c/p",
+		       "/wmnt/c/q") == 0 && unlink("/wmnt/c/q") == 0,
+		       strerror(errno));
+	}
+	/*
+	 * Named streams through user.<stream> and the attribute xattrs (T009),
+	 * chmod a-w as the read-only attribute (037 FR-014); f4 ends as it
+	 * was (the host compares its tree)
+	 */
+	{
+		char v[16];
+		unsigned char da = 0, db = 0;
+		struct stat st;
+		int wfd;
+
+		WCHECK("setxattr user.s1", setxattr("/wmnt/a/f4", "user.s1",
+		       "hello", 5, 0) == 0, strerror(errno));
+		WCHECK("getxattr user.s1", getxattr("/wmnt/a/f4", "user.s1", v,
+		       sizeof(v)) == 5 && !memcmp(v, "hello", 5), strerror(errno));
+		WCHECK("XATTR_CREATE of an existing one refused",
+		       setxattr("/wmnt/a/f4", "user.s1", "x", 1, XATTR_CREATE) ==
+		       -1 && errno == EEXIST, strerror(errno));
+		WCHECK("XATTR_REPLACE of a missing one refused",
+		       setxattr("/wmnt/a/f4", "user.s2", "x", 1, XATTR_REPLACE) ==
+		       -1 && errno == ENODATA, strerror(errno));
+		WCHECK("replace user.s1", setxattr("/wmnt/a/f4", "user.s1",
+		       "world!", 6, XATTR_REPLACE) == 0 &&
+		       getxattr("/wmnt/a/f4", "user.s1", v, sizeof(v)) == 6 &&
+		       !memcmp(v, "world!", 6), strerror(errno));
+		WCHECK("listxattr has user.s1", listxattr("/wmnt/a/f4", v,
+		       sizeof(v)) == 8 && !strcmp(v, "user.s1"), strerror(errno));
+		WCHECK("removexattr user.s1", removexattr("/wmnt/a/f4",
+		       "user.s1") == 0 && getxattr("/wmnt/a/f4", "user.s1", v,
+		       sizeof(v)) == -1 && errno == ENODATA, strerror(errno));
+		WCHECK("removexattr of a missing one ENODATA",
+		       removexattr("/wmnt/a/f4", "user.s1") == -1 &&
+		       errno == ENODATA, strerror(errno));
+		WCHECK("system.dos_attrib written as read",
+		       getxattr("/wmnt/a/f4", "system.dos_attrib", &da, 1) == 1 &&
+		       setxattr("/wmnt/a/f4", "system.dos_attrib", &da, 1, 0) ==
+		       0, strerror(errno));
+		wfd = open("/wmnt/a/f4", O_WRONLY);
+		WCHECK("chmod a-w sets the read-only attribute",
+		       chmod("/wmnt/a/f4", 0444) == 0 &&
+		       stat("/wmnt/a/f4", &st) == 0 && !(st.st_mode & 0222) &&
+		       getxattr("/wmnt/a/f4", "system.dos_attrib", &db, 1) == 1 &&
+		       (db & 1), strerror(errno));
+		WCHECK("chmod of other bits refused", chmod("/wmnt/a/f4", 0555) ==
+		       -1 && errno == EPERM, strerror(errno));
+		/*
+		 * the read-only attribute (owner 2026-12-07): no change by
+		 * anyone, root included, until u+w; f4 stays as it was
+		 */
+		{
+			struct timespec ts[2] = { { 100000000, 0 },
+						  { 100000000, 0 } };
+			int o = open("/wmnt/a/rox", O_CREAT | O_EXCL | O_WRONLY,
+				     0644);
+
+			if (o >= 0)
+				close(o);
+			WCHECK("ro: open for writing EPERM (root)",
+			       open("/wmnt/a/f4", O_WRONLY) == -1 &&
+			       errno == EPERM, strerror(errno));
+			WCHECK("ro: write through an earlier descriptor EPERM",
+			       wfd >= 0 && write(wfd, "x", 1) == -1 &&
+			       errno == EPERM, strerror(errno));
+			WCHECK("ro: truncate EPERM", truncate("/wmnt/a/f4", 0) ==
+			       -1 && errno == EPERM, strerror(errno));
+			WCHECK("ro: times EPERM", utimensat(AT_FDCWD,
+			       "/wmnt/a/f4", ts, 0) == -1 && errno == EPERM,
+			       strerror(errno));
+			WCHECK("ro: user.* EPERM", setxattr("/wmnt/a/f4",
+			       "user.s9", "x", 1, 0) == -1 && errno == EPERM,
+			       strerror(errno));
+			WCHECK("ro: unlink EPERM", unlink("/wmnt/a/f4") == -1 &&
+			       errno == EPERM, strerror(errno));
+			/* F-WR-120: rename and move allowed, the attribute kept */
+			WCHECK("ro: rename of it allowed, still read-only",
+			       rename("/wmnt/a/f4", "/wmnt/a/f4x") == 0 &&
+			       stat("/wmnt/a/f4x", &st) == 0 &&
+			       !(st.st_mode & 0222) &&
+			       rename("/wmnt/a/f4x", "/wmnt/a/f4") == 0,
+			       strerror(errno));
+			/* still open: EPERM comes before EBUSY */
+			WCHECK("ro: rename over it EPERM", o >= 0 &&
+			       rename("/wmnt/a/rox", "/wmnt/a/f4") == -1 &&
+			       errno == EPERM, strerror(errno));
+			WCHECK("ro: the other file deleted",
+			       unlink("/wmnt/a/rox") == 0, strerror(errno));
+			if (wfd >= 0)
+				close(wfd);
+		}
+		WCHECK("chmod u+w clears it", chmod("/wmnt/a/f4", 0644) == 0 &&
+		       getxattr("/wmnt/a/f4", "system.dos_attrib", &db, 1) == 1 &&
+		       db == da, strerror(errno));
+		/*
+		 * F-WR-120: the rmdir of a read-only folder is refused
+		 * (refs_kns_ro_del()); the writer does not set attributes on
+		 * folders (refs_wns_setattr()), so only a folder
+		 * Windows marked has it: here the refusal to mark one
+		 */
+		{
+			unsigned char dd = 0x11;
+			char why[96];
+			int r1, e1, r2, e2;
+
+			mkdir("/wmnt/a/rod", 0755);
+			r1 = setxattr("/wmnt/a/rod", "system.dos_attrib", &dd, 1,
+				      0);
+			e1 = errno;
+			r2 = rmdir("/wmnt/a/rod");
+			e2 = errno;
+			snprintf(why, sizeof(why), "setxattr %d (%s), rmdir %d (%s)",
+				 r1, strerror(e1), r2, strerror(e2));
+			/* the core answers EINVAL for 0x10 in the value */
+			WCHECK("ro: attribute on a folder refused, rmdir works",
+			       r1 == -1 && (e1 == EPERM || e1 == EINVAL) &&
+			       r2 == 0, why);
+		}
+	}
+	/* fallocate (T016): mode 0 past the end sets the size, others refused */
+	{
+		struct stat st;
+		int ffd = open("/wmnt/c/fa", O_CREAT | O_EXCL | O_RDWR, 0644);
+
+		WCHECK("fallocate mode 0", ffd >= 0 &&
+		       fallocate(ffd, 0, 0, 10000) == 0 &&
+		       fstat(ffd, &st) == 0 && st.st_size == 10000 &&
+		       fallocate(ffd, 0, 0, 100) == 0 &&
+		       fstat(ffd, &st) == 0 && st.st_size == 10000,
+		       strerror(errno));
+		WCHECK("fallocate keep size refused", ffd >= 0 &&
+		       fallocate(ffd, FALLOC_FL_KEEP_SIZE, 0, 20000) == -1 &&
+		       errno == EOPNOTSUPP, strerror(errno));
+		if (ffd >= 0)
+			close(ffd);
+		WCHECK("fallocated file reads zeros", wcheck("/wmnt/c/fa", 0,
+		       10000, 0) && unlink("/wmnt/c/fa") == 0, strerror(errno));
+	}
+	/*
+	 * A shared writable mapping (T015): /c/mm 8192 bytes (seed 23),
+	 * [1000, 4000) written through the mapping (seed 29); checked after
+	 * the remount and on the host
+	 */
+	{
+		unsigned char *m = MAP_FAILED;
+		int mfd, i;
+
+		WCHECK("write /c/mm", wpattern("/wmnt/c/mm", O_CREAT, 0, 8192, 23),
+		       strerror(errno));
+		mfd = open("/wmnt/c/mm", O_RDWR);
+		if (mfd >= 0)
+			m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED,
+				 mfd, 0);
+		if (m != MAP_FAILED) {
+			for (i = 1000; i < 4000; i++)
+				m[i] = (unsigned char)(i * 29 + 3);
+		}
+		WCHECK("shared mmap write", m != MAP_FAILED &&
+		       msync(m, 8192, MS_SYNC) == 0 && munmap(m, 8192) == 0,
+		       strerror(errno));
+		if (mfd >= 0)
+			close(mfd);
+		WCHECK("mmap write read back", wcheck("/wmnt/c/mm", 0, 1000, 23) &&
+		       wcheck("/wmnt/c/mm", 1000, 3000, 29) &&
+		       wcheck("/wmnt/c/mm", 4000, 4192, 23), "content");
+	}
+	sync();
+	WCHECK("umount after changes", umount(mnt) == 0, strerror(errno));
+	r = mount(dev, mnt, "refs", MS_RDONLY, NULL);
+	WCHECK("read-only mount after changes", r == 0, strerror(errno));
+	if (!r) {
+		struct stat st;
+
+		WCHECK("changes there after a remount",
+		       stat("/wmnt/a/f4", &st) == 0 && st.st_size == 10000 &&
+		       stat("/wmnt/c", &st) == 0 &&
+		       stat("/wmnt/a/b", &st) == -1 &&
+		       stat("/wmnt/c/p", &st) == -1, "missing or extra");
+		WCHECK("data after a remount", wcheck("/wmnt/a/f4", 0, 10000, 7) &&
+		       stat("/wmnt/c/big", &st) == 0 && st.st_size == 200000 &&
+		       wcheck("/wmnt/c/big", 100000, 5000, 13) &&
+		       wcheck("/wmnt/c/big", 105000, 95000, 11) &&
+		       stat("/wmnt/c/sparse", &st) == 0 && st.st_size == 1 << 20 &&
+		       wcheck("/wmnt/c/sparse", 512 << 10, 4096, 17) &&
+		       wcheck("/wmnt/c/sparse", 528384, 520192, 0) &&
+		       wcheck("/wmnt/c/mm", 0, 1000, 23) &&
+		       wcheck("/wmnt/c/mm", 1000, 3000, 29) &&
+		       wcheck("/wmnt/c/mm", 4000, 4192, 23), "content");
+		WCHECK("moved /c/mx after a remount", mx_check("/wmnt/c/mx"),
+		       "content");
+		umount(mnt);
+	}
+#undef WCHECK
+}
+
+/*
+ * The 029 step executor for the kernel (spec 038 write itest): runs
+ * /steps/<serial>.ops (tests/kernel/step-flat.py) below @mnt as
+ * tests/lab/w20/run-step.py does, and writes one JSON line per operation
+ * to the output disk: {"step": serial, "index": i, "result": ok,
+ * unsupported, or the errno number}. Content: the lab content stream, byte o of (seed, key) is
+ * byte o % 32 of SHA256("linux-refs-lab-v1\0" seed "\0" key "\0" o/32).
+ */
+/* defined below: the output disk and the watchdog's counter */
+static FILE *listing;
+static volatile unsigned long *progress;
+
+static void lab_bytes(const char *seed, const char *key, unsigned long long off,
+		      unsigned char *out, size_t len)
+{
+	unsigned long long block = off / 32;
+	size_t skip = off % 32, done = 0;
+
+	while (done < len) {
+		struct refs_sha256 c;
+		u8 dig[32];
+		char num[24];
+		size_t n;
+
+		refs_sha256_init(&c);
+		refs_sha256_update(&c, "linux-refs-lab-v1", 18);
+		refs_sha256_update(&c, seed, strlen(seed) + 1);
+		refs_sha256_update(&c, key, strlen(key) + 1);
+		snprintf(num, sizeof(num), "%llu", block);
+		refs_sha256_update(&c, num, strlen(num));
+		refs_sha256_final(&c, dig);
+		n = 32 - skip < len - done ? 32 - skip : len - done;
+		memcpy(out + done, dig + skip, n);
+		done += n;
+		skip = 0;
+		block++;
+	}
+}
+
+/* Write @len bytes of the content of (@seed, @path) at @off to @fd */
+static int lab_write(int fd, const char *seed, const char *path,
+		     unsigned long long off, unsigned long long len, int append)
+{
+	static unsigned char buf[1 << 20];
+
+	while (len) {
+		size_t n = len < sizeof(buf) ? len : sizeof(buf);
+		ssize_t w;
+
+		lab_bytes(seed, path + 1, off, buf, n);
+		w = append ? write(fd, buf, n) : pwrite(fd, buf, n, off);
+		if (w < 0)
+			return -1;
+		/* a short write: the next call names the error (ENOSPC) */
+		if (!w)
+			return errno = EIO, -1;
+		off += w;
+		len -= w;
+	}
+	return 0;
+}
+
+/* rmr: one entry of a tree being deleted, deepest first */
+static int rmr_one(const char *path, const struct stat *st, int flag,
+		   struct FTW *ftw)
+{
+	(void)st;
+	(void)ftw;
+	return flag == FTW_DP ? rmdir(path) : unlink(path);
+}
+
+/* put: a new file with the bytes of @hex */
+static int put_hex(const char *path, const char *hex)
+{
+	static unsigned char buf[1 << 16];
+	size_t n = strlen(hex) / 2, i, k;
+	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644), r = 0;
+
+	if (fd < 0)
+		return -1;
+	for (i = 0; !r && i < n; i += k) {
+		for (k = 0; k < sizeof(buf) && i + k < n; k++) {
+			unsigned int b;
+
+			if (sscanf(hex + 2 * (i + k), "%2x", &b) != 1) {
+				close(fd);
+				errno = EINVAL;
+				return -1;
+			}
+			buf[k] = (unsigned char)b;
+		}
+		r = write(fd, buf, k) != (ssize_t)k;
+	}
+	return close(fd) || r ? -1 : 0;
+}
+
+static int step_one(char **f, int nf, const char *mnt)
+{
+	char a[512], b[512];
+	struct stat st;
+	int fd, r = 0;
+
+	if (nf > 1)
+		snprintf(a, sizeof(a), "%s%s", mnt, f[1]);
+	if (nf > 2)
+		snprintf(b, sizeof(b), "%s%s", mnt, f[2]);
+	if (!strcmp(f[0], "unsupported"))
+		return 1;
+	if (!strcmp(f[0], "mkdir"))
+		return mkdir(a, 0755);
+	/* the tool sequences (tool-seq-itest.sh): put, rmr, xval */
+	if (!strcmp(f[0], "put") && nf == 3)
+		return put_hex(a, f[2]);
+	if (!strcmp(f[0], "rmr") && nf == 2)
+		return nftw(a, rmr_one, 16, FTW_DEPTH | FTW_PHYS);
+	if (!strcmp(f[0], "xval") && nf == 4) {
+		char xn[300];
+
+		snprintf(xn, sizeof(xn), "user.%s", f[2]);
+		return setxattr(a, xn, f[3], strlen(f[3]), 0);
+	}
+	if (!strcmp(f[0], "create") && nf == 4) {
+		fd = open(a, O_WRONLY | O_CREAT | O_EXCL, 0644);
+		if (fd < 0)
+			return -1;
+		r = lab_write(fd, f[3], f[1], 0, strtoull(f[2], NULL, 10), 0);
+		if (r && errno == ENOSPC) {
+			/*
+			 * refused for space (spec 038 T027, the fill): the
+			 * file goes again, so the step model, which has no
+			 * file for a refused create, still holds
+			 */
+			close(fd);
+			unlink(a);
+			return errno = ENOSPC, -1;
+		}
+		return close(fd) || r ? -1 : 0;
+	}
+	/* open with O_TRUNC, the new content (a shell's ">") */
+	if (!strcmp(f[0], "overwrite") && nf == 4) {
+		fd = open(a, O_WRONLY | O_TRUNC);
+		if (fd < 0)
+			return -1;
+		r = lab_write(fd, f[3], f[1], 0, strtoull(f[2], NULL, 10), 0);
+		return close(fd) || r ? -1 : 0;
+	}
+	if (!strcmp(f[0], "write") && nf == 5) {
+		fd = open(a, O_WRONLY);
+		if (fd < 0)
+			return -1;
+		r = lab_write(fd, f[4], f[1], strtoull(f[2], NULL, 10),
+			      strtoull(f[3], NULL, 10), 0);
+		return close(fd) || r ? -1 : 0;
+	}
+	if (!strcmp(f[0], "append") && nf == 4) {
+		fd = open(a, O_WRONLY | O_APPEND);
+		if (fd < 0)
+			return -1;
+		r = fstat(fd, &st) ? -1 :
+		    lab_write(fd, f[3], f[1], st.st_size, strtoull(f[2], NULL, 10), 1);
+		return close(fd) || r ? -1 : 0;
+	}
+	if (!strcmp(f[0], "trunc") && nf == 3)
+		return truncate(a, strtoll(f[2], NULL, 10));
+	if (!strcmp(f[0], "rename") && nf == 3)
+		return rename(a, b);
+	if (!strcmp(f[0], "link") && nf == 3)
+		return link(a, b);
+	if (!strcmp(f[0], "sparse") && nf == 5) {
+		static unsigned char zero[1 << 16];
+		long long size = strtoll(f[2], NULL, 10);
+		int exists = !lstat(a, &st);
+		char *z = f[4];
+
+		fd = open(a, O_WRONLY | (exists ? 0 : O_CREAT | O_EXCL), 0644);
+		if (fd < 0)
+			return -1;
+		r = exists ? ftruncate(fd, size) : lab_write(fd, f[3], f[1], 0, size, 0);
+		/* no punch hole in 2.1: zeros written, as run-step.py's fallback */
+		while (!r && strcmp(z, "-") && *z) {
+			unsigned long long off = strtoull(z, &z, 10), len;
+
+			len = *z == ',' ? strtoull(z + 1, &z, 10) : 0;
+			while (!r && len) {
+				size_t n = len < sizeof(zero) ? len : sizeof(zero);
+
+				r = pwrite(fd, zero, n, off) == (ssize_t)n ? 0 : -1;
+				off += n;
+				len -= n;
+			}
+			if (*z == ';')
+				z++;
+		}
+		return close(fd) || r ? -1 : 0;
+	}
+	/* named streams as user.<stream> (run-step.py --streams xattr) */
+	if (!strcmp(f[0], "xset") && nf == 5) {
+		static unsigned char xv[65536];
+		unsigned long long n = strtoull(f[3], NULL, 10);
+		char key[600], xn[300];
+
+		if (n > sizeof(xv))
+			return 1;
+		snprintf(key, sizeof(key), "%s:%s", f[1] + 1, f[2]);
+		snprintf(xn, sizeof(xn), "user.%s", f[2]);
+		lab_bytes(f[4], key, 0, xv, n);
+		return setxattr(a, xn, xv, n, 0);
+	}
+	if (!strcmp(f[0], "xdel") && nf == 3) {
+		char xn[300];
+
+		snprintf(xn, sizeof(xn), "user.%s", f[2]);
+		return removexattr(a, xn);
+	}
+	if (!strcmp(f[0], "setattr") && nf == 3) {
+		if (stat(a, &st))
+			return -1;
+		return chmod(a, atoi(f[2]) ? st.st_mode & 07555 : (st.st_mode & 07777) | 0200);
+	}
+	if (!strcmp(f[0], "settime") && nf == 4) {
+		struct timespec ts[2];
+
+		if (stat(a, &st))
+			return -1;
+		if (!S_ISDIR(st.st_mode) && !(st.st_mode & 0222))
+			return errno = EACCES, -1;
+		ts[0] = st.st_atim;
+		ts[1] = st.st_mtim;
+		if (strcmp(f[2], "-")) {
+			long long t = strtoll(f[2], NULL, 10);
+
+			ts[0].tv_sec = t / 1000000000;
+			ts[0].tv_nsec = t % 1000000000;
+		}
+		if (strcmp(f[3], "-")) {
+			long long t = strtoll(f[3], NULL, 10);
+
+			ts[1].tv_sec = t / 1000000000;
+			ts[1].tv_nsec = t % 1000000000;
+		}
+		return utimensat(AT_FDCWD, a, ts, 0);
+	}
+	if (!strcmp(f[0], "delete"))
+		return unlink(a);
+	if (!strcmp(f[0], "rmdir"))
+		return rmdir(a);
+	if (!strcmp(f[0], "fsync")) {
+		fd = open(a, O_RDONLY);
+		if (fd < 0)
+			return -1;
+		r = fsync(fd);
+		return close(fd) || r ? -1 : 0;
+	}
+	if (!strcmp(f[0], "sync")) {
+		sync();
+		return 0;
+	}
+	return errno = EINVAL, -1;
+}
+
+static int step_reads, step_errs;
+
+static int step_read_one(const char *path, const struct stat *st, int flag,
+			 struct FTW *ftw)
+{
+	static char buf[1 << 16];
+	int fd;
+	ssize_t n;
+
+	(void)ftw;
+	if (flag != FTW_F || !S_ISREG(st->st_mode))
+		return 0;
+	step_reads++;
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		step_errs++;
+		return 0;
+	}
+	while ((n = read(fd, buf, sizeof(buf))) > 0)
+		;
+	step_errs += n < 0;
+	close(fd);
+	return 0;
+}
+
+/*
+ * The soak runs (specs 037, 038; tests/soak/kernel-soak.sh): the disk is
+ * mounted read-write at /soak-<serial>, the folders soak and soak/fio made,
+ * then every line of /soak/cmds runs in turn (tab-separated argv, "@D" in
+ * an argument replaced by the mount point; the programs are the host's
+ * stress-ng and fio with their libraries in /soak/lib), its output in
+ * /soaklog-<serial>-<k>. Results go to /soakres-<serial> (JSON lines and
+ * the logs, the caller copies them to the output disk); then the unmount.
+ * Runs in a child of its own, at the same time as the other soak disks.
+ */
+static int soak_disk(const char *dev, const char *serial)
+{
+	static char line[4096];
+	char mnt[64], path[128], name[128], *argv[64];
+	int k = 0, r, bad = 0;
+	FILE *cmds, *res, *lf;
+
+	snprintf(path, sizeof(path), "/soakres-%s", serial);
+	res = fopen(path, "w");
+	cmds = fopen("/soak/cmds", "r");
+	snprintf(name, sizeof(name), "%s: soak commands", serial);
+	check(name, cmds && res, "/soak/cmds");
+	if (!cmds || !res)
+		return 1;
+	snprintf(mnt, sizeof(mnt), "/soak-%s", serial);
+	mkdir(mnt, 0755);
+	r = mount(dev, mnt, "refs", 0, "experimental_write,commit=5");
+	snprintf(name, sizeof(name), "%s: soak mount", serial);
+	check(name, r == 0, strerror(errno));
+	if (r)
+		return 1;
+	snprintf(path, sizeof(path), "%s/soak", mnt);
+	mkdir(path, 0755);
+	snprintf(path, sizeof(path), "%s/soak/fio", mnt);
+	mkdir(path, 0755);
+	while (fgets(line, sizeof(line), cmds)) {
+		static char args[64][256];
+		int na = 0, st = 0;
+		char *p = line, *t;
+		pid_t pid;
+
+		line[strcspn(line, "\n")] = 0;
+		if (!line[0])
+			continue;
+		while (na < 63 && p) {
+			t = strchr(p, '\t');
+			if (t)
+				*t++ = 0;
+			if (!strncmp(p, "@D", 2))
+				snprintf(args[na], sizeof(args[na]), "%s%s", mnt,
+					 p + 2);
+			else if (strstr(p, "=@D"))
+				snprintf(args[na], sizeof(args[na]), "%.*s%s%s",
+					 (int)(strstr(p, "=@D") - p + 1), p, mnt,
+					 strstr(p, "=@D") + 3);
+			else
+				snprintf(args[na], sizeof(args[na]), "%s", p);
+			argv[na] = args[na];
+			na++;
+			p = t;
+		}
+		argv[na] = NULL;
+		snprintf(path, sizeof(path), "/soaklog-%s-%d", serial, k);
+		fflush(stdout);
+		pid = fork();
+		if (pid == 0) {
+			int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+
+			if (fd >= 0) {
+				dup2(fd, 1);
+				dup2(fd, 2);
+				close(fd);
+			}
+			if (chdir(mnt))
+				_exit(126);
+			setenv("LD_LIBRARY_PATH", "/soak/lib", 1);
+			execv(argv[0], argv);
+			_exit(127);
+		}
+		/*
+		 * the program runs for minutes: the watchdog sees progress
+		 * while it runs (a hang shows as the VM timeout, the kernel's
+		 * hung-task reports and the missing end lines)
+		 */
+		for (;;) {
+			pid_t w = pid < 0 ? -1 : waitpid(pid, &st, WNOHANG);
+
+			if (w != 0) {
+				if (w < 0)
+					st = -1;
+				break;
+			}
+			if (progress)
+				(*progress)++;
+			sleep(1);
+		}
+		fprintf(res, "{\"soak\":\"%s\",\"cmd\":%d,\"prog\":\"%s\",\"status\":%d}\n",
+			serial, k, argv[0], WIFEXITED(st) ? WEXITSTATUS(st) :
+			1000 + WTERMSIG(st));
+		lf = fopen(path, "r");
+		while (lf && fgets(line, sizeof(line), lf))
+			fprintf(res, "SOAKLOG %s %d: %s", serial, k, line);
+		if (lf)
+			fclose(lf);
+		unlink(path);
+		k++;
+	}
+	fclose(cmds);
+	r = umount(mnt);
+	snprintf(name, sizeof(name), "%s: soak unmount", serial);
+	check(name, r == 0, strerror(errno));
+	bad |= r != 0;
+	fprintf(res, "{\"soak\":\"%s\",\"umount\":%d}\n", serial, r);
+	fclose(res);
+	return bad;
+}
+
+static void step_disk(const char *dev, const char *serial)
+{
+	static char *line;
+	static size_t cap;
+	const char *mnt = "/smnt";
+	char path[96], name[128], *f[8];
+	int index = 0, r, e;
+	struct timespec t0, t1;
+	FILE *ops;
+
+	snprintf(path, sizeof(path), "/steps/%s.ops", serial);
+	ops = fopen(path, "r");
+	snprintf(name, sizeof(name), "%s: step file", serial);
+	check(name, ops != NULL, path);
+	if (!ops)
+		return;
+	mkdir(mnt, 0755);
+	r = mount(dev, mnt, "refs", 0, "experimental_write,commit=5");
+	snprintf(name, sizeof(name), "%s: step mount", serial);
+	check(name, r == 0, strerror(errno));
+	if (r) {
+		fclose(ops);
+		return;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (getline(&line, &cap, ops) > 0) {
+		int nf = 0;
+		char *p = line;
+
+		line[strcspn(line, "\n")] = 0;
+		while (nf < 8 && p) {
+			f[nf++] = p;
+			p = strchr(p, '\t');
+			if (p)
+				*p++ = 0;
+		}
+		errno = 0;
+		r = step_one(f, nf, mnt);
+		e = errno;
+		/* on the output disk: console lines mix with kernel messages */
+		if (r > 0)
+			fprintf(listing, "{\"step\":\"%s\",\"index\":%d,\"result\":\"unsupported\"}\n",
+				serial, index);
+		else if (r == 0)
+			fprintf(listing, "{\"step\":\"%s\",\"index\":%d,\"result\":\"ok\"}\n",
+				serial, index);
+		else
+			fprintf(listing, "{\"step\":\"%s\",\"index\":%d,\"result\":\"%d\"}\n",
+				serial, index, e);
+		/*
+		 * and on the console at once: the crash harness stamps each
+		 * line with the host's clock as it arrives (never earlier
+		 * than the operation returned; kernel-crash.sh)
+		 */
+		printf("REFS-OP: %s %d %s%d\n", serial, index,
+		       r > 0 ? "u" : r == 0 ? "ok" : "e", r < 0 ? e : 0);
+		fflush(stdout);
+		index++;
+		if (progress)
+			(*progress)++;	/* the watchdog */
+	}
+	fclose(ops);
+	/* the time the operations took (write performance, 2.1 baseline) */
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	printf("REFS-INFO: %s: %d operations in %ld ms\n", serial, index,
+	       (long)((t1.tv_sec - t0.tv_sec) * 1000 +
+		      (t1.tv_nsec - t0.tv_nsec) / 1000000));
+	/*
+	 * every file read back through the mount (spec 038 T007: after the
+	 * mount turned read-only reads go on); the errors are counted
+	 */
+	step_reads = step_errs = 0;
+	r = nftw(mnt, step_read_one, 16, FTW_PHYS);
+	printf("REFS-INFO: %s: read back %d files, %d errors\n", serial,
+	       step_reads, step_errs);
+	snprintf(name, sizeof(name), "%s: read back after the steps", serial);
+	check(name, r == 0, "walk failed");
+	snprintf(name, sizeof(name), "%s: step umount", serial);
+	check(name, umount(mnt) == 0, strerror(errno));
 }
 
 /* The serial QEMU gave disk @d (run.sh: img<N> or zero), or the name */
@@ -1119,6 +2235,18 @@ static pid_t space_child(char *line, int idx)
 		check(name, nftw(mnt, walk_one, 64, FTW_PHYS) == 0,
 		      "walk failed");
 		check(name, umount(mnt) == 0, strerror(errno));
+		/*
+		 * spec 034 FR-034, 039 FR-005: writing to a space is
+		 * refused, also with the opt-in (the members are attached
+		 * read-only, so nothing can change them either way)
+		 */
+		if (!mount(pdev, mnt, "refs", 0, "experimental_write")) {
+			check(name, 0, "rw,experimental_write mount not refused");
+			umount(mnt);
+		} else {
+			printf("REFS-INFO: %s rw,experimental_write refused: %s\n",
+			       name, strerror(errno));
+		}
 	}
 	dm_remove(part);
 	argv[0] = "/sspaces-setup";
@@ -1153,6 +2281,510 @@ static int walk_spaces(int *running)
 			(*running)++;
 	}
 	return n;
+}
+
+/*
+ * Spec 038 T022: fsfreeze. On disk @dev (serial rwfrz<N>): files written,
+ * FIFREEZE, the whole device copied to the next disk (serial
+ * rwcopy<N+1>, all-zero MiB chunks skipped: the host made it sparse),
+ * FITHAW, one more file. The host checks the copy: a clean volume with
+ * the files of before the freeze.
+ */
+#ifndef FIFREEZE
+#define FIFREEZE	_IOWR('X', 119, int)
+#define FITHAW		_IOWR('X', 120, int)
+#endif
+static void freeze_checks(const char *dev, const char *serial)
+{
+	static unsigned char buf[CHUNK];
+	const char *mnt = "/fmnt";
+	char name[160], copy[32], cdev[32];
+	int r, fd, in, out, ok = 1;
+	off_t off = 0;
+	ssize_t n;
+
+#define FCHECK(what, cond, detail) do { \
+		snprintf(name, sizeof(name), "%s: %s", serial, what); \
+		check(name, cond, detail); \
+	} while (0)
+	mkdir(mnt, 0755);
+	snprintf(copy, sizeof(copy), "rwcopy%d", atoi(serial + 5) + 1);
+	r = disk_by_serial(copy, cdev, sizeof(cdev));
+	FCHECK("copy disk", r == 0, copy);
+	if (r)
+		return;
+	r = mount(dev, mnt, "refs", 0, "experimental_write");
+	FCHECK("mount", r == 0, strerror(errno));
+	if (r)
+		return;
+	FCHECK("files before the freeze", mkdir("/fmnt/f", 0755) == 0 &&
+	       wpattern("/fmnt/f/a", O_CREAT, 0, 50000, 31) &&
+	       wpattern("/fmnt/f/z", O_CREAT, 0, 300000, 41), strerror(errno));
+	fd = open(mnt, O_RDONLY | O_DIRECTORY);
+	r = fd >= 0 ? ioctl(fd, FIFREEZE, 0) : -1;
+	FCHECK("FIFREEZE", r == 0, strerror(errno));
+	if (!r) {
+		in = open(dev, O_RDONLY);
+		out = open(cdev, O_WRONLY);
+		ok = in >= 0 && out >= 0;
+		while (ok && (n = pread(in, buf, CHUNK, off)) > 0) {
+			ssize_t i;
+
+			for (i = 0; i < n && !buf[i]; i++)
+				;
+			if (i < n)
+				ok = pwrite(out, buf, n, off) == n;
+			off += n;
+		}
+		if (out >= 0 && (fsync(out) || close(out)))
+			ok = 0;
+		if (in >= 0)
+			close(in);
+		FCHECK("device copied while frozen", ok && off > 0, strerror(errno));
+		r = ioctl(fd, FITHAW, 0);
+		FCHECK("FITHAW", r == 0, strerror(errno));
+	}
+	if (fd >= 0)
+		close(fd);
+	FCHECK("a file after the thaw", wpattern("/fmnt/f/b", O_CREAT, 0, 7000, 37) &&
+	       wcheck("/fmnt/f/a", 0, 50000, 31), strerror(errno));
+	FCHECK("umount", umount(mnt) == 0, strerror(errno));
+#undef FCHECK
+}
+
+/*
+ * Spec 038 T018: a volume filled to ENOSPC through write(2) (serial
+ * rwfill<N>): the write that does not fit fails at the call, the data
+ * accepted before all reach the volume (fsync returns 0: no writeback
+ * error), deletes work and free the space again.
+ */
+static void fill_checks(const char *dev, const char *serial)
+{
+	static unsigned char buf[CHUNK];
+	const char *mnt = "/lmnt";
+	char name[160], detail[160];
+	unsigned long long total = 0;
+	struct statfs sf;
+	int r, fd, err = 0;
+	ssize_t n;
+
+#define LCHECK(what, cond, d) do { \
+		snprintf(name, sizeof(name), "%s: %s", serial, what); \
+		check(name, cond, d); \
+	} while (0)
+	mkdir(mnt, 0755);
+	r = mount(dev, mnt, "refs", 0, "experimental_write");
+	LCHECK("mount", r == 0, strerror(errno));
+	if (r)
+		return;
+	memset(buf, 0x5a, sizeof(buf));
+	fd = open("/lmnt/big", O_WRONLY | O_CREAT | O_EXCL, 0644);
+	LCHECK("create", fd >= 0, strerror(errno));
+	if (fd < 0) {
+		umount(mnt);
+		return;
+	}
+	for (;;) {
+		n = write(fd, buf, sizeof(buf));
+		if (n > 0)
+			total += n;
+		if (n != (ssize_t)sizeof(buf)) {
+			if (n < 0)
+				err = errno;
+			else
+				err = write(fd, buf, sizeof(buf)) < 0 ? errno : 0;
+			break;
+		}
+		if (progress)
+			(*progress)++;	/* the watchdog */
+	}
+	snprintf(detail, sizeof(detail), "errno %d after %llu bytes", err, total);
+	printf("REFS-INFO: %s: filled: %s\n", serial, detail);
+	LCHECK("ENOSPC at the write", err == ENOSPC && total > (64ULL << 20), detail);
+	LCHECK("fsync after ENOSPC (no writeback error)", fsync(fd) == 0,
+	       strerror(errno));
+	LCHECK("close", close(fd) == 0, strerror(errno));
+	LCHECK("statfs on a full volume", statfs(mnt, &sf) == 0, strerror(errno));
+	printf("REFS-INFO: %s: f_bfree %llu of %llu\n", serial,
+	       (unsigned long long)sf.f_bfree, (unsigned long long)sf.f_blocks);
+	LCHECK("delete on a full volume", unlink("/lmnt/big") == 0,
+	       strerror(errno));
+	fd = open(mnt, O_RDONLY | O_DIRECTORY);
+	LCHECK("syncfs after the delete", fd >= 0 && syncfs(fd) == 0,
+	       strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	LCHECK("a file after the delete", wpattern("/lmnt/after", O_CREAT, 0,
+						   1 << 20, 43), strerror(errno));
+	LCHECK("umount", umount(mnt) == 0, strerror(errno));
+#undef LCHECK
+}
+
+/*
+ * Spec 038 T017 (F-WR-052): on a copy of the lab's data-digest image (one
+ * byte of the first unit of \int\a1k changed; serial rwint<N>) writes
+ * into the bad unit fail with EIO at the call, also one that covers the
+ * whole page; nothing is written (the host compares the image).
+ */
+static void intg_checks(const char *dev, const char *serial)
+{
+	static unsigned char buf[4096];
+	const char *mnt = "/imnt";
+	char name[160];
+	int r, fd;
+	ssize_t n;
+
+#define ICHECK(what, cond, d) do { \
+		snprintf(name, sizeof(name), "%s: %s", serial, what); \
+		check(name, cond, d); \
+	} while (0)
+	mkdir(mnt, 0755);
+	r = mount(dev, mnt, "refs", 0, "experimental_write");
+	ICHECK("mount", r == 0, strerror(errno));
+	if (r)
+		return;
+	memset(buf, 0x61, sizeof(buf));
+	fd = open("/imnt/int/a1k", O_WRONLY);
+	ICHECK("open", fd >= 0, strerror(errno));
+	if (fd >= 0) {
+		n = pwrite(fd, buf, 100, 500);
+		ICHECK("100 bytes at 500: EIO", n < 0 && errno == EIO,
+		       n < 0 ? strerror(errno) : "written");
+		n = pwrite(fd, buf, 1024, 0);
+		ICHECK("1024 bytes at 0: EIO", n < 0 && errno == EIO,
+		       n < 0 ? strerror(errno) : "written");
+		n = pwrite(fd, buf, 4096, 0);
+		ICHECK("a whole page at 0: EIO", n < 0 && errno == EIO,
+		       n < 0 ? strerror(errno) : "written");
+		ICHECK("fsync", fsync(fd) == 0, strerror(errno));
+		close(fd);
+	}
+	ICHECK("umount", umount(mnt) == 0, strerror(errno));
+#undef ICHECK
+}
+
+/*
+ * Spec 038 T010 (F-WR-082): a crash before the last close of a file
+ * unlinked while open (serial rwpend<N>, kernel-crash.sh --pending):
+ * /p/held written and synced, opened, unlinked, the volume synced (the
+ * hidden state committed), then "REFS-KILLME" on the console and the
+ * init waits: the host kills QEMU. The file must come back.
+ */
+static void pend_checks(const char *dev, const char *serial)
+{
+	const char *mnt = "/pmnt";
+	char name[160];
+	int r, fd, dfd;
+
+	mkdir(mnt, 0755);
+	r = mount(dev, mnt, "refs", 0, "experimental_write");
+	snprintf(name, sizeof(name), "%s: mount", serial);
+	check(name, r == 0, strerror(errno));
+	if (r)
+		return;
+	r = mkdir("/pmnt/p", 0755) || !wpattern("/pmnt/p/held", O_CREAT, 0, 20000, 47) ||
+	    !wpattern("/pmnt/p/kept", O_CREAT, 0, 3000, 53);
+	dfd = open(mnt, O_RDONLY | O_DIRECTORY);
+	r = r || dfd < 0 || syncfs(dfd);
+	fd = open("/pmnt/p/held", O_RDWR);
+	r = r || fd < 0 || unlink("/pmnt/p/held") ||
+	    pwrite(fd, "x", 1, 0) != 1 || fsync(fd) || syncfs(dfd);
+	snprintf(name, sizeof(name), "%s: open, unlink, sync", serial);
+	check(name, !r, strerror(errno));
+	printf("REFS-KILLME: %s\n", serial);
+	fflush(stdout);
+	for (;;)
+		pause();
+}
+
+/*
+ * F-USN-010 (Q-104 parts 3 and 4): names deleted while a file is open,
+ * on a copy of a lab step image with the change journal (serial
+ * rwusn7x<N> for a 3.7 volume, rwusn14x<N> for 3.14; the host reads
+ * the records with refs-usn). In \tm: on 3.7 the names held by open
+ * files go at their close; on 3.14 the unlink is a POSIX delete.
+ */
+static int usn_mk(const char *path, const char *data)
+{
+	int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	int r = fd < 0 || write(fd, data, strlen(data)) != (ssize_t)strlen(data);
+
+	if (fd >= 0)
+		r |= close(fd);
+	return r;
+}
+
+/*
+ * Per-handle reasons (F-WR-032, F-WR-060 part 2, F-USN-008), the same on
+ * 3.7 and 3.14, in \tm under names starting with w (the host's list in
+ * write-itest.sh): a create written twice with an fsync between, a
+ * rewrite (O_TRUNC, two writes), an append, an overwrite in place, an
+ * overwrite past the end, a truncate through the file and one by path, a
+ * mapped write, a fallocate past the end. Each handle closes before its
+ * data are written back (commit= is 5 s): the records are the handle's.
+ */
+static int usn_wr(const char *path, int flags, off_t at, const char *a,
+		  const char *b, bool sync)
+{
+	int fd = open(path, flags, 0644);
+	int r = fd < 0;
+
+	if (!r && a)
+		r = (at < 0 ? write(fd, a, strlen(a)) :
+		     pwrite(fd, a, strlen(a), at)) != (ssize_t)strlen(a);
+	if (!r && sync)
+		r = fsync(fd);
+	if (!r && b)
+		r = write(fd, b, strlen(b)) != (ssize_t)strlen(b);
+	if (fd >= 0)
+		r |= close(fd);
+	return r;
+}
+
+static int usn_handles(void)
+{
+	const char *w = "/umnt/tm/";
+	char p[64];
+	int r, fd;
+	char *m;
+
+	snprintf(p, sizeof(p), "%swc1", w);
+	r = usn_wr(p, O_CREAT | O_WRONLY | O_TRUNC, -1, "first", "second", true);
+	snprintf(p, sizeof(p), "%swt1", w);
+	r = r || usn_mk(p, "a longer content");
+	r = r || usn_wr(p, O_WRONLY | O_TRUNC, -1, "new", "er", false);
+	snprintf(p, sizeof(p), "%swa1", w);
+	r = r || usn_mk(p, "base");
+	r = r || usn_wr(p, O_WRONLY | O_APPEND, -1, "+one", "+two", false);
+	snprintf(p, sizeof(p), "%swo1", w);
+	r = r || usn_mk(p, "0123456789");
+	r = r || usn_wr(p, O_WRONLY, 2, "ab", NULL, false);
+	snprintf(p, sizeof(p), "%swe1", w);
+	r = r || usn_mk(p, "0123456789");
+	r = r || usn_wr(p, O_WRONLY, 8, "abcd", NULL, false);
+	snprintf(p, sizeof(p), "%swf1", w);
+	r = r || usn_mk(p, "0123456789");
+	fd = open(p, O_RDWR);
+	r = r || fd < 0 || ftruncate(fd, 4) || close(fd);
+	snprintf(p, sizeof(p), "%swp1", w);
+	r = r || usn_mk(p, "0123456789") || truncate(p, 3);
+	snprintf(p, sizeof(p), "%swm1", w);
+	r = r || usn_mk(p, "0123456789");
+	fd = r ? -1 : open(p, O_RDWR);
+	m = fd < 0 ? MAP_FAILED :
+	    mmap(NULL, 10, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	r = r || m == MAP_FAILED;
+	if (!r) {
+		m[1] = 'M';
+		r = munmap(m, 10);
+	}
+	r |= fd >= 0 && close(fd);
+	snprintf(p, sizeof(p), "%swx1", w);
+	r = r || usn_mk(p, "0123456789");
+	fd = r ? -1 : open(p, O_RDWR);
+	r = r || fd < 0 || fallocate(fd, 0, 0, 8192) || close(fd);
+	return r;
+}
+
+/*
+ * Files open across the end of a write session (038 IMPL-NOTES,
+ * 2026-12-09): a freeze and a thaw, a remount to read-only and back. On
+ * 3.7 the open periods of F-USN-010 (and a name deleted while held) must
+ * live on into the new session: the close used to read the old one's
+ * freed list (KASAN). Names start with q (not in the host's lists).
+ */
+static int usn_sess_freeze(void)
+{
+	int fd, dfd, r;
+	char buf[8] = "";
+
+	r = usn_mk("/umnt/tm/qf1", "frozen");
+	fd = r ? -1 : open("/umnt/tm/qf1", O_RDWR);
+	dfd = open("/umnt", O_RDONLY | O_DIRECTORY);
+	r = r || fd < 0 || dfd < 0 || ioctl(dfd, FIFREEZE, 0) ||
+	    ioctl(dfd, FITHAW, 0) || pwrite(fd, "F", 1, 0) != 1;
+	if (fd >= 0)
+		r |= close(fd);
+	if (dfd >= 0)
+		r |= close(dfd);
+	fd = r ? -1 : open("/umnt/tm/qf1", O_RDONLY);
+	r = r || fd < 0 || read(fd, buf, 6) != 6 || memcmp(buf, "Frozen", 6);
+	if (fd >= 0)
+		r |= close(fd);
+	return r;
+}
+
+static int usn_sess_remount(bool v7)
+{
+	struct stat st;
+	int a, b = -1, r;
+
+	r = usn_mk("/umnt/tm/qr1", "remount") ||
+	    usn_mk("/umnt/tm/qa1", "held");
+	a = r ? -1 : open("/umnt/tm/qr1", O_RDONLY);
+	/* 3.7: a name of a file with two deleted while held */
+	r = r || a < 0 || link("/umnt/tm/qa1", "/umnt/tm/qb1");
+	b = r || !v7 ? -1 : open("/umnt/tm/qa1", O_RDONLY);
+	r = r || (v7 && (b < 0 || unlink("/umnt/tm/qa1")));
+	r = r || mount(NULL, "/umnt", NULL, MS_REMOUNT | MS_RDONLY, NULL) ||
+	    mount(NULL, "/umnt", NULL, MS_REMOUNT, "experimental_write");
+	if (a >= 0)
+		r |= close(a);
+	if (b >= 0)
+		r |= close(b);
+	/* the held name went at its close, in the new session */
+	r = r || (v7 && (!access("/umnt/tm/qa1", F_OK) ||
+			 stat("/umnt/tm/qb1", &st) || st.st_nlink != 1));
+	return r || usn_mk("/umnt/tm/qn1", "after");
+}
+
+static void usn_checks(const char *dev, const char *serial)
+{
+	const char *mnt = "/umnt";
+	char name[160];
+	struct stat st;
+	int r, a, b;
+	bool v7;
+
+#define UCHECK(what, cond) do { \
+		snprintf(name, sizeof(name), "%s: %s", serial, what); \
+		check(name, cond, strerror(errno)); \
+	} while (0)
+	mkdir(mnt, 0755);
+	r = mount(dev, mnt, "refs", 0, "experimental_write");
+	UCHECK("mount", r == 0);
+	if (r)
+		return;
+	v7 = !strncmp(serial, "rwusn7x", 7);
+	/* first: 3.14's nameless delete stays the last record */
+	if (!access("/umnt/tm", F_OK))
+		UCHECK("per-handle reasons", !usn_handles());
+	if (!access("/umnt/tm", F_OK)) {
+		UCHECK("open across a freeze", !usn_sess_freeze());
+		UCHECK("open across a remount ro and rw",
+		       !usn_sess_remount(v7));
+	}
+	if (!access("/umnt/tm", F_OK) && v7) {
+		/* one handle through the deleted name: both at its close */
+		r = usn_mk("/umnt/tm/ka1", "one");
+		a = open("/umnt/tm/ka1", O_RDONLY);
+		r = r || a < 0 || link("/umnt/tm/ka1", "/umnt/tm/kb1") ||
+		    link("/umnt/tm/ka1", "/umnt/tm/kc1") ||
+		    unlink("/umnt/tm/ka1") || !access("/umnt/tm/ka1", F_OK);
+		UCHECK("3.7 held name hidden", !r);
+		UCHECK("3.7 close", a >= 0 && !close(a));
+		/* the handle on a name that stays */
+		r = usn_mk("/umnt/tm/kd1", "two");
+		a = open("/umnt/tm/kd1", O_RDONLY);
+		r = r || a < 0 || link("/umnt/tm/kd1", "/umnt/tm/ke1") ||
+		    unlink("/umnt/tm/ke1");
+		UCHECK("3.7 other name", !r);
+		UCHECK("3.7 close 2", a >= 0 && !close(a));
+		/* q104d: two names, a handle through each, both deleted */
+		r = usn_mk("/umnt/tm/ky1", "three");
+		r = r || link("/umnt/tm/ky1", "/umnt/tm/kz1");
+		a = open("/umnt/tm/ky1", O_RDONLY);
+		b = open("/umnt/tm/kz1", O_RDONLY);
+		r = r || a < 0 || b < 0 || unlink("/umnt/tm/ky1") ||
+		    unlink("/umnt/tm/kz1");
+		UCHECK("3.7 both held", !r);
+		UCHECK("3.7 close y, z", a >= 0 && b >= 0 && !close(a) &&
+		       !close(b));
+		/* one name */
+		r = usn_mk("/umnt/tm/kp1", "four");
+		a = open("/umnt/tm/kp1", O_RDONLY);
+		r = r || a < 0 || unlink("/umnt/tm/kp1");
+		UCHECK("3.7 one name", !r);
+		UCHECK("3.7 close 4", a >= 0 && !close(a));
+		/* a handle through a name of a file with two */
+		a = open("/umnt/tm/kb1", O_RDONLY);
+		r = a < 0 || unlink("/umnt/tm/kb1") ||
+		    !access("/umnt/tm/kb1", F_OK) || stat("/umnt/tm/kc1", &st);
+		UCHECK("3.7 two names, one held", !r);
+		UCHECK("3.7 close 5", a >= 0 && !close(a));
+		UCHECK("3.7 names after", access("/umnt/tm/kb1", F_OK) &&
+		       !stat("/umnt/tm/kc1", &st) && st.st_nlink == 1);
+	} else if (!access("/umnt/tm", F_OK)) {
+		/* 3.14: a name of an open file with others goes at once */
+		r = usn_mk("/umnt/tm/ja1", "one");
+		a = open("/umnt/tm/ja1", O_RDONLY);
+		r = r || a < 0 || link("/umnt/tm/ja1", "/umnt/tm/jb1") ||
+		    unlink("/umnt/tm/ja1");
+		UCHECK("3.14 one of two", !r);
+		UCHECK("3.14 close", a >= 0 && !close(a));
+		/* both names deleted while one is open */
+		r = usn_mk("/umnt/tm/jy1", "two");
+		r = r || link("/umnt/tm/jy1", "/umnt/tm/jz1");
+		a = open("/umnt/tm/jz1", O_RDONLY);
+		r = r || a < 0 || unlink("/umnt/tm/jy1") ||
+		    unlink("/umnt/tm/jz1");
+		UCHECK("3.14 both names", !r);
+		UCHECK("3.14 close 2", a >= 0 && !close(a));
+	} else {
+		UCHECK("the folder tm", 0);
+	}
+	UCHECK("umount", umount(mnt) == 0);
+#undef UCHECK
+}
+
+/*
+ * Spec 038 T003: a volume the gates refuse (serial rwgate<N>, attached
+ * writable; rwgatero<N>: attached read-only). The ReFS volume (the
+ * whole disk or a partition) must mount read-only, the remount to
+ * read-write (reconfigure) must be refused with the mount staying
+ * read-only and readable, and the read-write mount (fill_super) must be
+ * refused; the reason is the kernel's log line of each (the host checks
+ * both and that the image did not change).
+ */
+static void gate_checks(const char *dev, const char *serial)
+{
+	const char *mnt = "/gmnt";
+	char name[160], cand[40], info[64];
+	int i, r = -1, e;
+
+	mkdir(mnt, 0755);
+	for (i = 0; i <= 4 && r; i++) {
+		if (i)
+			snprintf(cand, sizeof(cand), "%s%d", dev, i);
+		else
+			snprintf(cand, sizeof(cand), "%s", dev);
+		r = mount(cand, mnt, "refs", MS_RDONLY, NULL);
+	}
+	snprintf(name, sizeof(name), "%s: mounts read-only", serial);
+	check(name, r == 0, cand);
+	if (r)
+		return;
+	/* the remount to read-write (reconfigure) is refused the same way */
+	r = mount(cand, mnt, "refs", MS_REMOUNT, "experimental_write");
+	e = errno;
+	printf("REFS-INFO: %s: %s remount read-write: %s\n", serial, cand,
+	       r ? strerror(e) : "mounted");
+	snprintf(info, sizeof(info), "%s", r ? strerror(e) : "mounted");
+	snprintf(name, sizeof(name), "%s: remount read-write refused", serial);
+	check(name, r == -1 && (e == EROFS || (!strncmp(serial, "rwgatero", 8) &&
+					       e == EACCES)), info);
+	{
+		struct statfs sf;
+		DIR *dh = opendir(mnt);
+
+		snprintf(name, sizeof(name), "%s: still read-only and readable",
+			 serial);
+		check(name, !statfs(mnt, &sf) && (sf.f_flags & ST_RDONLY) &&
+		      dh && readdir(dh), strerror(errno));
+		if (dh)
+			closedir(dh);
+	}
+	umount(mnt);
+	r = mount(cand, mnt, "refs", 0, "experimental_write");
+	e = errno;
+	if (!r)
+		umount(mnt);
+	printf("REFS-INFO: %s: %s read-write: %s\n", serial, cand,
+	       r ? strerror(e) : "mounted");
+	snprintf(info, sizeof(info), "%s", r ? strerror(e) : "mounted");
+	snprintf(name, sizeof(name), "%s: read-write refused", serial);
+	check(name, r == -1 && (e == EROFS || (!strncmp(serial, "rwgatero", 8) &&
+					       e == EACCES)), info);
 }
 
 static void walk_disks(void)
@@ -1197,6 +2829,8 @@ static void walk_disks(void)
 			continue;	/* timed alone, below */
 		if (!strncmp(serial, "member", 6))
 			continue;	/* a Storage Spaces member, below */
+		if (!strncmp(serial, "rw", 2))
+			continue;	/* the write checks, below */
 		if (!first[0] && strncmp(serial, "hostile", 7))
 			snprintf(first, sizeof(first), "%s", d);
 		while (running >= WALKERS)
@@ -1215,6 +2849,65 @@ static void walk_disks(void)
 		disk_serial(d, serial, sizeof(serial));
 		if (!strncmp(serial, "bench-", 6))
 			bench_disk(d, serial);
+	}
+	/* the soak disks, all at once in children of their own */
+	fflush(stdout);
+	for (i = 0; i < n; i++) {
+		pid_t sp;
+
+		snprintf(d, sizeof(d), "vd%c", 'a' + i);
+		snprintf(dev, sizeof(dev), "/dev/%s", d);
+		disk_serial(d, serial, sizeof(serial));
+		if (strncmp(serial, "rwsoak", 6))
+			continue;
+		sp = fork();
+		if (sp == 0) {
+			int rc = soak_disk(dev, serial);
+
+			fflush(stdout);
+			_exit(rc);
+		}
+		if (sp > 0)
+			running++;
+	}
+	while (running)
+		walk_wait(&running);
+	for (i = 0; i < n; i++) {
+		snprintf(d, sizeof(d), "vd%c", 'a' + i);
+		disk_serial(d, serial, sizeof(serial));
+		snprintf(path, sizeof(path), "/soakres-%s", serial);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		while ((c = getc(f)) != EOF)
+			putc(c, listing);
+		fclose(f);
+		unlink(path);
+	}
+	/* the writable disks (spec 038), one at a time */
+	for (i = 0; i < n; i++) {
+		snprintf(d, sizeof(d), "vd%c", 'a' + i);
+		snprintf(dev, sizeof(dev), "/dev/%s", d);
+		disk_serial(d, serial, sizeof(serial));
+		if (!strncmp(serial, "rwstep", 6))
+			step_disk(dev, serial);
+		else if (!strncmp(serial, "rwfrz", 5))
+			freeze_checks(dev, serial);
+		else if (!strncmp(serial, "rwfill", 6))
+			fill_checks(dev, serial);
+		else if (!strncmp(serial, "rwint", 5))
+			intg_checks(dev, serial);
+		else if (!strncmp(serial, "rwpend", 6))
+			pend_checks(dev, serial);
+		else if (!strncmp(serial, "rwusn", 5))
+			usn_checks(dev, serial);
+		else if (!strncmp(serial, "rwgate", 6))
+			gate_checks(dev, serial);
+		else if (!strncmp(serial, "rwcopy", 6) ||
+			 !strncmp(serial, "rwsoak", 6))
+			;	/* freeze_checks() writes it; soaked above */
+		else if (!strncmp(serial, "rw", 2))
+			write_checks(dev, serial);
 	}
 	/* the listings in disk order */
 	for (i = 0; i < n; i++) {

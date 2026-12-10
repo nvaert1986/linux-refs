@@ -1596,6 +1596,122 @@ static void wedit_name_seps(struct kunit *test)
 	}
 }
 
+/* --- Q-107 (3): records of the old schema in 0x520 ------------------------ */
+
+#define K520_N		4
+#define K520_VLEN	640
+
+static const char * const k520_names[K520_N] = {
+	"Change Journal", "Reparse Index", "Security Descriptor Stream",
+	"Volume Direct IO File",
+};
+
+static u16 k520_key(const char *name, u8 *k)
+{
+	u16 i, n = strlen(name);
+
+	refs_put_le16(k, 0x30);
+	refs_put_le16(k + 2, 1);
+	for (i = 0; i < n; i++)
+		refs_put_le16(k + 4 + 2 * i, (u8)name[i]);
+	return 4 + 2 * n;
+}
+
+/* A record value: an embedded root of @schema, the rest a pattern */
+static void k520_val(u8 *v, u32 len, u32 schema, u8 seed)
+{
+	u32 i;
+
+	for (i = 0; i < len; i++)
+		v[i] = (u8)(seed + 7 * i);
+	refs_put_le32(v + REFS_IROOT_IHDR_OFF, REFS_IROOT_MIN_FIXED + 8);
+	refs_put_le16(v + REFS_IROOT_FIXED_SIZE_OFF, REFS_IROOT_MIN_FIXED);
+	refs_put_le32(v + REFS_IROOT_SCHEMA_OFF, schema);
+}
+
+struct k520_seen {
+	const u8 (*want)[K520_VLEN];
+	u32 found, same;
+};
+
+static int k520_row(void *ctx, const struct refs_row *row)
+{
+	struct k520_seen *c = ctx;
+	struct refs_iroot ir;
+	u8 k[64];
+	u32 i;
+
+	for (i = 1; i < K520_N; i++) {
+		u16 kl = k520_key(k520_names[i], k);
+
+		if (row->key_len != kl || memcmp(row->key, k, kl))
+			continue;
+		c->found++;
+		if (row->val_len == K520_VLEN && !row->flags &&
+		    !memcmp(row->val, c->want[i], K520_VLEN) &&
+		    !refs_iroot_parse(row->val, row->val_len, &ir) &&
+		    ir.schema == 0x180)
+			c->same++;
+	}
+	return 0;
+}
+
+/*
+ * Server 2025 leaves Reparse Index, Security Descriptor Stream and Volume
+ * Direct IO File in 0x520 at 3.4's schema 0x180 and never converts them; a
+ * writer copies them unchanged when it rewrites the table (F-WR-125
+ * Q-107 (3)): the Change Journal row updated, enough other rows inserted
+ * and deleted again that every leaf splits and merges, the three rows
+ * keep their bytes
+ */
+static void wedit_sys520_kept(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < NLAY; i++) {
+		static struct wh h;
+		static u8 want[K520_N][K520_VLEN];
+		struct k520_seen seen = { .want = want };
+		struct refs_tree t;
+		u8 k[64], *nv;
+		u16 kl;
+		u32 j, n;
+
+		wh_open(test, &h, i, WK_NAME, 0x130, 12);
+		for (j = 0; j < K520_N; j++) {
+			k520_val(want[j], K520_VLEN, j ? 0x180 : 0x1E0, j);
+			kl = k520_key(k520_names[j], k);
+			KUNIT_ASSERT_EQ(test, refs_wtree_insert(&h.wt, k, kl, want[j],
+								K520_VLEN, 0), 0);
+			st_commit(&h);
+		}
+		for (n = 0; n < 2000 && h.wt.pages_below < 4; n++) {
+			kl = mkkey(&h, 1000 + n, k);
+			memset(h.vbuf, n, 300);
+			KUNIT_ASSERT_EQ(test, refs_wtree_insert(&h.wt, k, kl, h.vbuf,
+								300, 0), 0);
+			st_commit(&h);
+		}
+		KUNIT_EXPECT_GE(test, h.wt.pages_below, 4);
+		nv = h.vbuf;
+		k520_val(nv, K520_VLEN + 64, 0x1E0, 0x55);
+		kl = k520_key(k520_names[0], k);
+		KUNIT_ASSERT_EQ(test, refs_wtree_update(&h.wt, k, kl, nv,
+							K520_VLEN + 64, 0), 0);
+		st_commit(&h);
+		for (j = 0; j < n; j += 2) {
+			kl = mkkey(&h, 1000 + j, k);
+			KUNIT_ASSERT_EQ(test, refs_wtree_delete(&h.wt, k, kl), 0);
+			st_commit(&h);
+		}
+		wh_view(&h, &t);
+		KUNIT_ASSERT_FALSE(test, refs_tree_iter(&t, k520_row, &seen, NULL) < 0);
+		KUNIT_EXPECT_EQ(test, seen.found, 3u);
+		KUNIT_EXPECT_EQ(test, seen.same, 3u);
+		wh_close(&h);
+	}
+}
+
 /* --- a failed store call fails the handle and leaves the old tree ------------ */
 
 static void wedit_fail(struct kunit *test)
@@ -1668,6 +1784,7 @@ static struct kunit_case refs_wedit_test_cases[] = {
 	KUNIT_CASE(wedit_merge),
 	KUNIT_CASE(wedit_every_second),
 	KUNIT_CASE(wedit_name_seps),
+	KUNIT_CASE(wedit_sys520_kept),
 	KUNIT_CASE(wedit_fail),
 	{}
 };

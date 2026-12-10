@@ -102,7 +102,15 @@ static int run_suite(struct kunit_suite *s, int number)
 	printf("    KTAP version 1\n    # Subtest: %s\n    1..%d\n", s->name,
 	       total);
 	for (c = s->test_cases; c->run_case; c++) {
-		bool bad = run_case(c);
+		const char *only = getenv("REFS_TEST_CASES");
+		bool bad;
+
+		/* REFS_TEST_CASES: only the cases whose name starts with it */
+		if (only && strncmp(c->name, only, strlen(only))) {
+			printf("    ok %d %s # SKIP not selected\n", ++i, c->name);
+			continue;
+		}
+		bad = run_case(c);
 
 		if (current_test.skip_reason && !bad)
 			printf("    ok %d %s # SKIP %s\n", ++i, c->name,

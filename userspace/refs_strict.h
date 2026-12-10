@@ -44,6 +44,9 @@ struct refs_strict_finding {
  * @pages: pages read (each read counted)
  * @alloc_rows: allocator rows checked
  * @alloc_free: free clusters by table 0x21's rows
+ * @reserve: Total Reserved (F-WR-096, refs_alloc_reserve()) in clusters,
+ *	when @have_reserve
+ * @have_reserve: the allocator opened and the reserve is known
  * @counters: directories whose file number counter was read (S13)
  * @last_id: the last object ID the object table roots keep (3.7, 3.14)
  */
@@ -60,6 +63,8 @@ struct refs_strict_report {
 	u64 pages;
 	u64 alloc_rows;
 	u64 alloc_free;
+	u64 reserve;
+	bool have_reserve;
 	u64 counters;
 	u64 last_id;
 };

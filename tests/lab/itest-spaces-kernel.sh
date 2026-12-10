@@ -19,7 +19,7 @@ cd "$(dirname "$0")/../.." || exit 1
 ss=${SSPACES_DIR:-$HOME/Projects/linux-storage-spaces}
 dir=${SSPACES_CACHE:-/mnt/vm/linux-storage-spaces/cache}/spaces
 work=${SSPACES_WORK:-/mnt/vm/linux-storage-spaces/work}/refs-kernel
-kernels=/mnt/vm/linux-refs-kernels/build
+kernels=${REFS_KERNEL_DIR:-/mnt/vm/linux-refs-kernels}/build
 sock=$(mktemp -u "${XDG_RUNTIME_DIR:-/tmp}/refs-spaces-XXXXXX.sock")
 variants=("$@")
 [ ${#variants[@]} -eq 0 ] &&

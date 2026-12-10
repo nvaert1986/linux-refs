@@ -17,6 +17,7 @@
 #include "refs_ns.h"
 #include "refs_stream.h"
 #include "refs_volume.h"
+#include "refs_wpend.h"
 
 #define REFS_SUPER_MAGIC	0x52654653	/* "ReFS" */
 #define REFS_RA_BUF		(256 * 1024)	/* readahead chunk (refs_file.c) */
@@ -34,6 +35,8 @@
  * @sdir: streamdir=, or NULL for the default name (kmalloc'd)
  * @cache_mb: cache_mb=, the verified-page cache in MiB (spec 012 T007)
  * @wsl: wsl, owner, group and permission bits from WSL's EAs (spec 015)
+ * @exp_write: experimental_write, the writer's opt-in (spec 034 FR-033)
+ * @commit_s: commit= seconds of a read-write mount (spec 038 FR-001)
  */
 struct refs_mount_opts {
 	kuid_t uid;
@@ -47,6 +50,8 @@ struct refs_mount_opts {
 	char *sdir;
 	unsigned int cache_mb;
 	bool wsl;
+	bool exp_write;
+	unsigned int commit_s;
 };
 
 /**
@@ -62,7 +67,20 @@ struct refs_mount_opts {
  * @ino_map: inode numbers of file IDs that do not fit refs_ino_of()'s
  *	scheme, per mount (under @lock; spec 010 FR-021)
  * @ino_next: the counter behind them
+ * @ino_over: @ino_map has entries for file IDs refs_ino_of() would
+ *	compute a number for (a 3.4 move kept the inode's number, spec 038);
+ *	while false computed numbers skip the table
+ * @kwr: the writer of a read-write mount (spec 038), or NULL
+ * @kept: the pending deletes and open periods (F-USN-010) between two
+ *	writers: a freeze or a remount to read-only ends the writer while
+ *	files stay open; the next writer takes them over (refs_kwr_start())
+ * @kreload: a writer committed and ended (its clean dismount is newer
+ *	than @vol): the volume opens again before the next writer
+ *	(refs_kwr_reload())
+ * @vgen: counts the volume reopens of the writer's commits: streams and
+ *	listings opened before one are opened again (spec 038)
  */
+struct refs_kwr;
 struct refs_sb_info {
 	struct mutex lock;	/* around every core call */
 	struct refs_dev *dev;
@@ -74,6 +92,12 @@ struct refs_sb_info {
 	bool sdir_shown;
 	struct rb_root ino_map;
 	u64 ino_next;
+	bool ino_over;
+	struct refs_kwr *kwr;
+	struct refs_wpend kept;
+	bool kreload;
+	u64 vgen;
+	u16 *upcase;	/* the volume's upcase table, for the dcache (below) */
 };
 
 /*
@@ -116,6 +140,20 @@ static inline struct refs_sb_info *REFS_SB(struct super_block *sb)
  *	open and shared by later ones (the volume does not change while
  *	mounted; spec 012 T008, review finding 4); freed with the inode. Set
  *	under the volume lock.
+ * @wpdir: the directory the writer addresses a REFS_K_REAL inode in (its
+ *	parent as the last lookup found it; 0: @e.dir_id), spec 038
+ * @wnew: refs_sb_info.vgen + 1 when the inode was made in the open
+ *	transaction (create, mkdir): nothing of it is stored yet
+ * @wtx: refs_sb_info.vgen + 1 when the inode (a file's record or data, a
+ *	directory's names) was changed in the open transaction: reads of its
+ *	streams and listings commit first (refs_kns_changed(), spec 038)
+ * @sgen: refs_sb_info.vgen when @stream was opened
+ * @mgen: refs_sb_info.vgen when @mirror was built
+ * @nopen: open files of a REFS_K_REAL file (spec 038 T010)
+ * @pending: its last name was unlinked while open: the name is hidden and
+ *	deleted when the inode is evicted (FR-017, 034 FR-027)
+ * @intg: its data stream carried data checksums at the last open (spec
+ *	038 T017: writes check the units they carry over first)
  * @vfs_inode: the VFS inode
  */
 struct refs_inode_info {
@@ -128,6 +166,14 @@ struct refs_inode_info {
 	u8 *sname;
 	u16 slen;
 	struct refs_dirlist *mirror;
+	u64 wpdir;
+	u64 wnew;
+	u64 wtx;
+	u64 sgen;
+	u64 mgen;
+	atomic_t nopen;
+	bool pending;
+	bool intg;
 	struct inode vfs_inode;
 };
 
@@ -174,6 +220,49 @@ int refs_getattr(struct mnt_idmap *idmap, const struct path *path,
 void refs_file_evict(struct inode *inode);
 int refs_link_target(struct inode *inode, u32 depth, char **out);
 u32 refs_dentry_depth(struct dentry *dentry);
+#ifdef REFS_FS_WRITE
+/* refs_kns.c (spec 038 T008) */
+void refs_kns_settle(struct inode *inode);
+bool refs_kns_changed(struct inode *inode);
+int refs_kns_lookup(struct inode *dir, const u8 *n16, u16 units,
+		    struct refs_entry *e, u8 *stored, bool *changed);
+void refs_kns_mark(struct inode *inode);
+void refs_kns_set_entry(struct inode *inode, const struct refs_entry *e);
+void refs_ino_rekey(struct inode *inode, const struct refs_entry *e);
+void refs_kns_refresh(struct inode *inode);
+int refs_kns_create(struct mnt_idmap *idmap, struct inode *dir,
+		    struct dentry *dentry, umode_t mode, bool excl);
+struct dentry *refs_kns_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+			      struct dentry *dentry, umode_t mode);
+int refs_kns_unlink(struct inode *dir, struct dentry *dentry);
+void refs_kns_evict(struct inode *inode);
+int refs_kns_open(struct inode *inode, struct file *file);
+void refs_kns_release(struct inode *inode, struct file *file);
+int refs_kns_create_open(struct inode *dir, struct dentry *dentry,
+			 struct file *file);
+int refs_kns_unote(struct file *file, u32 reason);
+int refs_kns_wnote(struct file *file, loff_t pos, size_t len);
+void refs_kns_prepare_read(struct inode *inode);
+long refs_kns_fallocate(struct file *file, int mode, loff_t off, loff_t len);
+int refs_kns_stream_set(struct inode *inode, const char *sname,
+			const void *value, size_t size, int flags);
+int refs_kns_attrib_set(struct inode *inode, int a, const void *value,
+			size_t size);
+bool refs_kns_hidden(struct refs_sb_info *sbi, u64 dir_id, const u8 *name,
+		     u16 units);
+int refs_kns_rmdir(struct inode *dir, struct dentry *dentry);
+int refs_kns_rename(struct mnt_idmap *idmap, struct inode *odir,
+		    struct dentry *odentry, struct inode *ndir,
+		    struct dentry *ndentry, unsigned int flags);
+int refs_kns_link(struct dentry *old, struct inode *dir, struct dentry *dentry);
+int refs_kns_space(struct super_block *sb, u64 bytes);
+int refs_kns_write(struct inode *inode, loff_t pos, const void *data, u32 len);
+int refs_kns_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+		     struct iattr *attr);
+bool refs_kns_ro(struct inode *inode);
+int refs_kns_permission(struct mnt_idmap *idmap, struct inode *inode,
+			int mask);
+#endif
 
 /* refs_dir.c: listings, shared with refs_sdir.c */
 #define NAME_BYTES	(3 * 2 * REFS_NS_NAME_MAX + 8)
@@ -187,6 +276,7 @@ struct refs_dirent;
  * @max: room in @d
  * @buf: NAME_BYTES bytes for building a name
  * @sbi: the volume (for inode numbers)
+ * @dir_id: the directory listed (pending deletes are skipped, spec 038)
  * @ref: references (open files and a mirror inode); not changed once
  *	built
  */
@@ -195,6 +285,7 @@ struct refs_dirlist {
 	size_t n, max;
 	char *buf;
 	struct refs_sb_info *sbi;
+	u64 dir_id;
 	refcount_t ref;
 };
 

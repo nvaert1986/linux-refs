@@ -35,6 +35,8 @@
  * @list: --partitions
  * @img: how to open the image (--raw, --parent; spec 021)
  * @older_ckpt: --checkpoint older (release 1.5 F1)
+ * @rw: open the image for writing, exclusively, raw images only
+ *	(refs-fuse -o rw,experimental_write, spec 037 FR-002)
  */
 struct refs_tool {
 	const char *name;
@@ -46,6 +48,7 @@ struct refs_tool {
 	bool list;
 	struct refs_img_opts img;
 	bool older_ckpt;
+	bool rw;
 };
 
 /**

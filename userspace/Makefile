@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 2.0.0-beta1
+VERSION ?= 2.0.0-beta2
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -58,12 +58,27 @@ CORE_SRC += $(CORE)/refs_wckpt.c $(CORE)/refs_wtx.c $(CORE)/refs_wcommit.c
 # objects and IDs (spec 033)
 CORE_SRC += $(CORE)/refs_wpolicy_obj.c $(CORE)/refs_wids.c $(CORE)/refs_wobj.c \
 	    $(CORE)/refs_wpc.c $(CORE)/refs_wobjroot.c $(CORE)/refs_wfmt.c
+# namespace groundwork and the mount gates (spec 034 part A)
+CORE_SRC += $(CORE)/refs_wpolicy_ns.c $(CORE)/refs_wpolicy_allow.c \
+	    $(CORE)/refs_wgate.c $(CORE)/refs_wname.c $(CORE)/refs_wrec.c $(CORE)/refs_wdirrow.c \
+	    $(CORE)/refs_wpend.c $(CORE)/refs_wns.c $(CORE)/refs_wsd.c
+# file data (spec 035)
+CORE_SRC += $(CORE)/refs_wpolicy_data.c $(CORE)/refs_wext.c $(CORE)/refs_wintg.c \
+	    $(CORE)/refs_wdata.c $(CORE)/refs_wres.c
+# the change journal writer (spec 036)
+CORE_SRC += $(CORE)/refs_wusn.c
+# the writer session of one mount (refs-fuse and the kernel, spec 038)
+CORE_SRC += $(CORE)/refs_wsess.c
 LIB_EXTRA_W := refs_wdev.c
 # mkfs.refs (spec 040): the format writer of the core and the tool's parts
 CORE_SRC += $(CORE)/refs_wformat.c
 LIB_EXTRA_W += refs_mkfs_opt.c refs_mkfs_dev.c refs_mkfs_layout.c \
 	       refs_mkfs_content.c refs_mkfs_rand.c refs_mkfs_build.c \
 	       refs_mkfs_rec.c refs_mkfs_tbl.c
+# the crashlog build (spec 029 T024: B=build/crashlog, CFLAGS with
+# -DREFS_TEST_WRITE_LOG) writes the crash harness' write log; no other build
+# has the writer
+LIB_EXTRA_W += $(if $(findstring REFS_TEST_WRITE_LOG,$(CFLAGS)),refs_wlog.c)
 LIB_SRC  := $(CORE_SRC) refs_user.c refs_pcache.c refs_codec.c refs_sha256.c refs_part.c refs_tool.c \
 	    refs_img.c refs_vhdx.c refs_vhd.c refs_qcow2.c refs_recover.c refs_log.c refs_usn.c refs_strict.c $(LIB_EXTRA_W) \
 	    $(if $(EFS_OK),efs/refs_efs_key.c)
@@ -93,7 +108,7 @@ TEST_SRC += $(CORE)/tests/refs_wchk.c $(CORE)/tests/refs_wnode_test.c \
 	    $(CORE)/tests/refs_wsplit_test.c $(CORE)/tests/refs_wtree_test.c \
 	    $(CORE)/tests/refs_wedit_test.c \
 	    tests/refs_wnode_grid_test.c
-TEST_SRC += $(CORE)/tests/refs_wbulk_test.c tests/refs_wtree_tx_test.c \
+TEST_SRC += $(CORE)/tests/refs_wbulk_test.c $(CORE)/tests/refs_wemb_test.c tests/refs_wtree_tx_test.c \
 	    tests/refs_wtree_lab_test.c tests/refs_wbulk_lab_test.c
 TEST_SRC += $(CORE)/tests/refs_wfix.c $(CORE)/tests/refs_wtx_test.c $(CORE)/tests/refs_wckpt_test.c
 # the model test of the tree writer (spec 032 T040, T041)
@@ -101,6 +116,12 @@ TEST_SRC += tests/refs_wmodel.c tests/refs_wtree_model_test.c
 TEST_SRC += $(CORE)/tests/refs_wids_test.c $(CORE)/tests/refs_wobj_test.c \
 	    $(CORE)/tests/refs_wpc_test.c $(CORE)/tests/refs_wfmt_test.c \
 	    tests/refs_wobj_grid_test.c tests/refs_wobj_model_test.c
+TEST_SRC += $(CORE)/tests/refs_wgate_test.c tests/refs_wgate_grid_test.c
+TEST_SRC += $(CORE)/tests/refs_wname_test.c $(CORE)/tests/refs_wrec_test.c \
+	    $(CORE)/tests/refs_wpend_test.c $(CORE)/tests/refs_wsd_test.c \
+	    tests/refs_wns_grid_test.c
+TEST_SRC += $(CORE)/tests/refs_wdata_test.c tests/refs_wdata_grid_test.c tests/refs_wdata_steps_test.c
+TEST_SRC += $(CORE)/tests/refs_wusn_test.c tests/refs_wusn_grid_test.c
 TEST_SRC += $(CORE)/tests/refs_alloc_cls_test.c $(CORE)/tests/refs_alloc_hold_test.c \
 	    $(CORE)/tests/refs_alloc_fixed_test.c $(CORE)/tests/refs_alloc_load_test.c \
 	    $(CORE)/tests/refs_alloc_sum_test.c $(CORE)/tests/refs_alloc_fmt_test.c
@@ -139,9 +160,10 @@ tools: $(B)/refs-info $(B)/refs-ls $(B)/refs-cat $(B)/refs-extract $(B)/refs-rec
 fuse-missing:
 	@echo "refs-fuse: libfuse 3.10 or later not found (pkg-config fuse3); not built"
 
-$(B)/refs-fuse: fuse/refs-fuse.c $(B)/librefs.a $(wildcard $(CORE)/*.h) \
-		refs_user.h refs_utf.h refs_tool.h
-	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) $(FUSE_CFLAGS) -o $@ fuse/refs-fuse.c $(B)/librefs.a \
+$(B)/refs-fuse: fuse/refs-fuse.c fuse/refs-fuse-wr.c fuse/refs-fuse-wr.h $(B)/librefs.a \
+		$(wildcard $(CORE)/*.h) refs_user.h refs_utf.h refs_tool.h
+	$(CC) $(ALLCFLAGS) -Ifuse $(LDFLAGS) $(LDFLAGS) $(FUSE_CFLAGS) -o $@ fuse/refs-fuse.c \
+		fuse/refs-fuse-wr.c $(B)/librefs.a \
 		$(FUSE_LIBS) -lpthread $(CODEC_LIBS)
 
 # mkfs.refs (spec 040): the shipped tool, and a test build that links
@@ -192,9 +214,9 @@ FUSE_ASAN_FLAGS := -std=gnu11 -D_GNU_SOURCE -DREFS_VERSION='"$(VERSION)"' -g -O1
 .PHONY: fuse-asan
 fuse-asan: $(B)/refs-fuse-asan
 
-$(B)/refs-fuse-asan: fuse/refs-fuse.c $(LIB_SRC) $(wildcard $(CORE)/*.h) \
-		refs_user.h refs_utf.h refs_tool.h
-	$(CLANG) $(FUSE_ASAN_FLAGS) $(FUSE_CFLAGS) -o $@ fuse/refs-fuse.c \
+$(B)/refs-fuse-asan: fuse/refs-fuse.c fuse/refs-fuse-wr.c fuse/refs-fuse-wr.h $(LIB_SRC) \
+		$(wildcard $(CORE)/*.h) refs_user.h refs_utf.h refs_tool.h
+	$(CLANG) $(FUSE_ASAN_FLAGS) -Ifuse $(FUSE_CFLAGS) -o $@ fuse/refs-fuse.c fuse/refs-fuse-wr.c \
 		$(LIB_SRC) $(FUSE_LIBS) -lpthread $(CODEC_LIBS)
 
 # kernel campaign helper (spec 010 T002): a fuzz_open input as a disk image
@@ -246,6 +268,9 @@ FUZZ_EXTRA := $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/
 # the tree writer (spec 032 T042): the model harness and the checker of the
 # writer tests come along
 FUZZERS += fuzz_wtree
+FUZZERS += fuzz_wdata
+FUZZERS += fuzz_wns
+FUZZERS += fuzz_wusn
 $(B)/fuzz_wtree: FUZZ_EXTRA += tests/refs_wmodel.c $(CORE)/tests/refs_wchk.c
 $(B)/fuzz_wtree: tests/refs_wmodel.c tests/refs_wmodel.h $(CORE)/tests/refs_wchk.c
 

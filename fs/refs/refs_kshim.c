@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * refs_kshim.c - kernel back end of the shim: memory, logging, the
- * block-device reader (spec 008 T002) and the decompressors (spec 013).
+ * block-device reader (spec 008 T002) and writer (spec 038 T004) and the
+ * decompressors (spec 013).
  */
 #include <linux/blkdev.h>
 #include <linux/highmem.h>
@@ -187,6 +188,62 @@ static int refs_bdev_read(struct refs_dev *dev, u64 off, void *buf,
 	return 0;
 }
 
+#ifdef REFS_FS_WRITE
+/*
+ * Writes go through the same page cache of the block device as the reads
+ * (spec 038 T004), so a read after a write sees it: each folio is read
+ * (when not up to date), changed, marked dirty. Nothing is durable before
+ * refs_bdev_flush(), which 030 calls between the pages and the
+ * checkpoint and after the checkpoint (F-WR-040): it writes back every
+ * dirty folio of the device, waits for them, then flushes the device's
+ * cache. Dirty folios may reach the device earlier (writeback); the core
+ * never relies on a write not being durable.
+ */
+static int refs_bdev_write(struct refs_dev *dev, u64 off, const void *buf,
+			   size_t len)
+{
+	struct block_device *bdev = dev->priv;
+	struct address_space *mapping = bdev->bd_mapping;
+	const char *from = buf;
+
+	while (len) {
+		struct folio *folio;
+		size_t in, n;
+
+		folio = read_mapping_folio(mapping, off >> PAGE_SHIFT, NULL);
+		if (IS_ERR(folio))
+			return -EIO;
+		in = offset_in_folio(folio, off);
+		n = min_t(size_t, len, folio_size(folio) - in);
+		folio_lock(folio);
+		if (folio->mapping != mapping) {	/* not for a block device */
+			folio_unlock(folio);
+			folio_put(folio);
+			return -EIO;
+		}
+		memcpy_to_folio(folio, in, from, n);
+		folio_mark_dirty(folio);
+		folio_unlock(folio);
+		folio_put(folio);
+		from += n;
+		off += n;
+		len -= n;
+	}
+	return 0;
+}
+
+static int refs_bdev_flush(struct refs_dev *dev)
+{
+	struct block_device *bdev = dev->priv;
+	int ret;
+
+	ret = sync_blockdev(bdev);
+	if (!ret)
+		ret = blkdev_issue_flush(bdev);
+	return ret ? -EIO : 0;
+}
+#endif
+
 static void refs_bdev_release(struct refs_dev *dev)
 {
 	kfree(dev);		/* the block device belongs to the superblock */
@@ -194,6 +251,10 @@ static void refs_bdev_release(struct refs_dev *dev)
 
 static const struct refs_dev_ops refs_bdev_ops = {
 	.read = refs_bdev_read,
+#ifdef REFS_FS_WRITE
+	.write = refs_bdev_write,
+	.flush = refs_bdev_flush,
+#endif
 	.release = refs_bdev_release,
 };
 
@@ -201,6 +262,9 @@ static const struct refs_dev_ops refs_bdev_ops = {
  * refs_bdev_create() - create a device that reads from a block device
  * @bdev: the block device (not owned; it must outlive the device)
  * @out: receives the device; release it with refs_dev_put()
+ *
+ * The device is not writable; the writer (spec 038) sets
+ * &refs_dev.writable once the mount gates passed on a read-write mount.
  *
  * Context: may sleep.
  * Return: 0, or -ENOMEM.

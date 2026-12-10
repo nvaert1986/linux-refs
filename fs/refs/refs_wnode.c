@@ -22,9 +22,10 @@
  *    refused with -E2BIG when it is added;
  *  - a node may hold more rows than a page takes (used above the capacity)
  *    while a split is worked out; only refs_wnode_emit() fails then;
- *  - compact rows (F-BTREE-049), pages of ReFS 1.x, an embedded root and a
- *    root whose fixed area is not 0x28 bytes are refused at load, as the
- *    page builder writes none of them;
+ *  - pages of ReFS 1.x and a root whose fixed area is not 0x28 bytes are
+ *    refused at load, as the page builder writes none of them; compact
+ *    rows (F-BTREE-049) are held in leaves of stream tables only, the
+ *    whole row as the value (2.1, spec 035);
  *  - no more than REFS_WNODE_MAX_ROWS rows, and no row whose key and value
  *    together exceed a page.
  */
@@ -194,6 +195,8 @@ int refs_wnode_clone(struct refs_wnode *dst, const struct refs_wnode *src)
 	dst->has_ref = src->has_ref;
 	dst->dead_rows = src->dead_rows;
 	dst->dead_bytes = src->dead_bytes;
+	dst->delta = src->delta;
+	dst->base = src->base;
 	if (!src->nrows)
 		return 0;
 	dst->rows = refs_zalloc(sizeof(*dst->rows) * src->nrows);
@@ -365,6 +368,11 @@ static bool inkey_form(const struct refs_wnode *n, const u8 *key, u16 klen,
 static u32 size_of(const struct refs_wnode *n, const u8 *key, u16 klen,
 		   const u8 *val, u32 vlen, u16 flags, bool *inkey)
 {
+	/* a compact row: its length rounded up to 8 (F-BTREE-069) */
+	if (flags & REFS_ROW_FLAG_COMPACT) {
+		*inkey = false;
+		return (vlen + 7) & ~7U;
+	}
 	*inkey = inkey_form(n, key, klen, val, vlen, flags);
 	if (*inkey)
 		return refs_wpage_row_size(klen, 0);
@@ -454,8 +462,21 @@ static int row_check(const struct refs_wnode *n, const u8 *key, u16 klen,
 {
 	if ((klen && !key) || (vlen && !val))
 		return -EINVAL;
-	if (flags & REFS_ROW_FLAG_COMPACT)
-		return -EOPNOTSUPP;
+	if (flags & REFS_ROW_FLAG_COMPACT) {
+		/* leaves of stream tables only (F-BTREE-054, F-REC-005) */
+		if (n->level || (n->schema != 0x1A0 && n->schema != 0x200))
+			return -EOPNOTSUPP;
+		/* the whole row is the value, its key at +0x0C (F-BTREE-049) */
+		if ((flags & REFS_CROW_REJECT) || vlen < REFS_CROW_MIN ||
+		    vlen > 0xFFFF || refs_le16(val + REFS_ROW_FLAGS_OFF) != flags ||
+		    refs_le16(val + REFS_CROW_LEN_OFF) != vlen ||
+		    klen != REFS_CROW_KEY_LEN ||
+		    memcmp(key, val + REFS_CROW_KEY_OFF, REFS_CROW_KEY_LEN))
+			return -EINVAL;
+		*size = size_of(n, key, klen, val, vlen, flags, inkey);
+		return (u64)*size + REFS_WNODE_SLOT > refs_wnode_cap(n) ?
+		       -E2BIG : 0;
+	}
 	if (n->level) {
 		struct refs_pageref ref;
 
@@ -813,7 +834,8 @@ int refs_wnode_mark_last(struct refs_wnode *n)
  * refs_wnode_args() - the page builder's arguments for a node
  * @n: the node
  * @a: cleared, then filled with the geometry, table, schema, level, root
- *	counters as loaded, table-specific area and comparator of the node;
+ *	counters as loaded, table-specific area, comparator and key index
+ *	form (@n->delta, @n->base) of the node;
  *	the caller still sets @a->volsig, @a->clock, @a->lcns and, on a root,
  *	the counters it keeps
  */
@@ -827,6 +849,8 @@ void refs_wnode_args(const struct refs_wnode *n, struct refs_wpage_args *a)
 	a->root = n->root;
 	a->cmp = n->cmp;
 	a->cmp_ctx = n->cmp_ctx;
+	a->delta_keys = n->delta;
+	a->base_key = n->delta ? n->base : 0;
 	if (n->root) {
 		a->vol_value = n->vol_value;
 		a->root16 = n->root16;
@@ -878,6 +902,10 @@ static void count_dead(struct refs_wnode *n, const struct refs_page *pg)
 	while (off + REFS_ROW_HDR_SIZE <= end) {
 		u32 size = refs_le32(h + off + REFS_ROW_SIZE_OFF);
 
+		/* a compact row: its length at +0x0A, padded to 8 */
+		if (refs_le16(h + off + REFS_ROW_FLAGS_OFF) & REFS_ROW_FLAG_COMPACT)
+			size = (refs_le16(h + off + REFS_CROW_LEN_OFF) + 7) & ~7U;
+
 		if (size < REFS_ROW_HDR_SIZE || size % 8 || size > end - off)
 			return;
 		if (refs_le16(h + off + REFS_ROW_FLAGS_OFF) & REFS_ROW_FLAG_DEAD) {
@@ -926,11 +954,17 @@ static int load_check(const struct refs_wnode *n, u32 i, u32 total)
  * dropped (F-WR-073). A root's table-specific area, volume value and
  * counters are kept; the node flags of the page are not (a node that is
  * written again comes out plain: node flag 0x08 clear, base key 0,
- * F-WR-077). Release with refs_wnode_release().
+ * F-WR-077, unless the writer sets @n->delta). Release with
+ * refs_wnode_release().
  *
- * Return: 0, -EOPNOTSUPP for a 1.x page, a compact row or a root whose
- * fixed area is not 0x28 bytes (also an embedded root), -REFS_EFSCORRUPTED for a keyed row whose
- * value does not start with its key or rows out of order, -ENOMEM, or an error of
+ * An embedded root (refs_node_embedded(), the index root at the start of a
+ * row value, F-REC-002) loads the same way; its node's space is the
+ * value's own room behind the index header, not a page's (F-WR-095).
+ *
+ * Return: 0, -EOPNOTSUPP for a 1.x page, a compact row outside a stream
+ * table's leaf or a root whose fixed area is not 0x28 bytes,
+ * -REFS_EFSCORRUPTED for a keyed row whose value does not start with its
+ * key or rows out of order, -ENOMEM, or an error of
  * refs_wnode_init() or refs_wnode_add().
  */
 int refs_wnode_load(struct refs_wnode *n, const struct refs_vbr *v,
@@ -944,14 +978,18 @@ int refs_wnode_load(struct refs_wnode *n, const struct refs_vbr *v,
 
 	if (!n || !pg || !pg->data)
 		return -EINVAL;
-	if (pg->v1x || pg->borrowed)
+	if (pg->v1x || (pg->borrowed && !pg->root))
 		return -EOPNOTSUPP;
 	if (pg->root) {
-		ir = pg->data + REFS_HDR_SIZE;
+		/* an embedded root is the index root at the value's start */
+		u32 head = pg->borrowed ? 0 : REFS_HDR_SIZE;
+
+		ir = pg->data + head;
 		if (refs_le16(ir + REFS_IROOT_FIXED_SIZE_OFF) !=
-		    REFS_IROOT_MIN_FIXED)
+		    REFS_IROOT_MIN_FIXED ||
+		    pg->ihdr < head + REFS_IROOT_MIN_FIXED)
 			return -EOPNOTSUPP;
-		tsa_len = pg->ihdr - REFS_HDR_SIZE - REFS_IROOT_MIN_FIXED;
+		tsa_len = pg->ihdr - head - REFS_IROOT_MIN_FIXED;
 		sch = pg->schema;
 	}
 	ret = refs_wnode_init(n, v, pg->table_id, sch, pg->level, pg->root,
@@ -959,7 +997,14 @@ int refs_wnode_load(struct refs_wnode *n, const struct refs_vbr *v,
 			      cmp, cmp_ctx);
 	if (ret)
 		return ret;
-	if (n->page_size != pg->size) {
+	if (pg->borrowed) {
+		/* the room of the value as it is; the tree writer may widen it */
+		if (pg->size < pg->ihdr + REFS_WNODE_IHDR) {
+			ret = -REFS_EFSCORRUPTED;
+			goto fail;
+		}
+		n->space = pg->size - pg->ihdr;
+	} else if (n->page_size != pg->size) {
 		ret = -EINVAL;
 		goto fail;
 	}
@@ -976,10 +1021,6 @@ int refs_wnode_load(struct refs_wnode *n, const struct refs_vbr *v,
 		bool inkey;
 
 		refs_page_row(pg, i, &row);
-		if (row.flags & REFS_ROW_FLAG_COMPACT) {
-			ret = -EOPNOTSUPP;
-			goto fail;
-		}
 		if (n->keyed && (row.val_len < row.key_len ||
 				 (row.key_len &&
 				  memcmp(row.key, row.val, row.key_len)))) {
@@ -1007,4 +1048,20 @@ int refs_wnode_load(struct refs_wnode *n, const struct refs_vbr *v,
 fail:
 	refs_wnode_release(n);
 	return ret;
+}
+
+/**
+ * refs_wnode_keep_form() - take a page's key index form for its copy
+ * @n: the node loaded from @pg (refs_wnode_load()), its keys unchanged
+ * @pg: the page
+ *
+ * A page that is only copied (another place or table ID, the same rows)
+ * keeps delta keys and their base (node flag 0x08, F-BTREE-034,
+ * F-BTREE-060) instead of coming out plain.
+ */
+void refs_wnode_keep_form(struct refs_wnode *n, const struct refs_page *pg)
+{
+	n->delta = pg->node_flags & REFS_NODE_DELTA;
+	n->base = n->delta ? refs_le64(pg->data + pg->ihdr +
+				       REFS_IHDR_BASE_KEY_OFF) : 0;
 }

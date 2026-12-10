@@ -63,6 +63,7 @@ $script:Ops['create'] = New-OpSpec @('path') @(@('size', 'int', $true), @('patte
 $script:Ops['write'] = New-OpSpec @('path') @(@('off', 'int', $true), @('len', 'int', $true), @('seed', 'int', $false))
 $script:Ops['append'] = New-OpSpec @('path') @(@('len', 'int', $true), @('seed', 'int', $false))
 $script:Ops['trunc'] = New-OpSpec @('path') @(, @('size', 'int', $true))
+$script:Ops['overwrite'] = New-OpSpec @('path') @(@('size', 'int', $true), @('seed', 'int', $false))
 $script:Ops['rename'] = New-OpSpec @('path', 'dst') @()
 $script:Ops['link'] = New-OpSpec @('path', 'dst') @()
 $script:Ops['stream'] = New-OpSpec @('path') @(@('size', 'int', $true), @('seed', 'int', $false))
@@ -391,6 +392,12 @@ function Invoke-StepOp {
                 $off = $fs.Seek(0, [IO.SeekOrigin]::End)
                 Write-StepContent $fs $seed $key $off ([long]$Op['len'])
             } finally { $fs.Dispose() }
+        }
+        'overwrite' {
+            # open with truncate (TRUNCATE_EXISTING), then the new content
+            Assert-StepFile $full
+            $fs = Open-StepFile $full ([IO.FileMode]::Truncate) ([IO.FileAccess]::Write)
+            try { Write-StepContent $fs $seed $key 0 ([long]$Op['size']) } finally { $fs.Dispose() }
         }
         'trunc' {
             Assert-StepFile $full

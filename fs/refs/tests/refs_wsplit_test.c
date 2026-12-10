@@ -800,7 +800,11 @@ static void wsep_dispatch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_wsep_key(REFS_WSEP_LAST, NULL, NULL, NULL, l,
 					    16, r, 16, out, 8, &ol), -ENOSPC);
 
-	/* stream tables: the right first VCN less one, then 1 (F-WR-054) */
+	/*
+	 * stream tables: the last VCN the left page covers, then 1
+	 * (F-WR-118, F-BTREE-063); a key that is not a 12-byte extent key
+	 * covers its first VCN
+	 */
 	memset(l, 0, 16);
 	memset(r, 0, 16);
 	refs_put_le64(l, 100);
@@ -811,12 +815,41 @@ static void wsep_dispatch(struct kunit *test)
 					    refs_cmp_u64_pair, NULL, l, 16, r, 16,
 					    out, sizeof(out), &ol), 0);
 	KUNIT_EXPECT_EQ(test, ol, REFS_WSEP_VCN_KEY_LEN);
-	KUNIT_EXPECT_EQ(test, refs_le64(out), 163);
+	KUNIT_EXPECT_EQ(test, refs_le64(out), 100);
 	KUNIT_EXPECT_EQ(test, refs_le64(out + 8), 1);
 	KUNIT_ASSERT_EQ(test, refs_cmp_u64_pair(NULL, l, 16, out, ol, &c), 0);
 	KUNIT_EXPECT_LE(test, c, 0);
 	KUNIT_ASSERT_EQ(test, refs_cmp_u64_pair(NULL, out, ol, r, 16, &c), 0);
 	KUNIT_EXPECT_LT(test, c, 0);
+	/* an extent key (VCN 0xF70, 1 cluster): exactly its VCN (F-WR-118) */
+	memset(e, 0, 16);
+	refs_put_le64(e, 0xF70);
+	refs_put_le32(e + 8, 1);
+	refs_put_le64(r, 0xF80);
+	KUNIT_ASSERT_EQ(test, refs_wsep_key(REFS_WSEP_VCN, NULL,
+					    refs_cmp_extent_key, NULL, e,
+					    REFS_WSEP_EXT_KEY_LEN, r, 12, out,
+					    sizeof(out), &ol), 0);
+	KUNIT_EXPECT_EQ(test, refs_le64(out), 0xF70);
+	KUNIT_EXPECT_EQ(test, refs_le64(out + 8), 1);
+	/* a run of 4 clusters: its last VCN */
+	refs_put_le32(e + 8, 4);
+	KUNIT_ASSERT_EQ(test, refs_wsep_key(REFS_WSEP_VCN, NULL,
+					    refs_cmp_extent_key, NULL, e,
+					    REFS_WSEP_EXT_KEY_LEN, r, 12, out,
+					    sizeof(out), &ol), 0);
+	KUNIT_EXPECT_EQ(test, refs_le64(out), 0xF73);
+	KUNIT_EXPECT_EQ(test, refs_wsep_vcn_last(e, REFS_WSEP_EXT_KEY_LEN),
+			0xF73);
+	KUNIT_EXPECT_EQ(test, refs_wsep_vcn_last(e, 16), 0xF70);
+	/* a run reaching the right key: the right first VCN less one */
+	refs_put_le32(e + 8, 0x20);
+	KUNIT_ASSERT_EQ(test, refs_wsep_key(REFS_WSEP_VCN, NULL,
+					    refs_cmp_extent_key, NULL, e,
+					    REFS_WSEP_EXT_KEY_LEN, r, 12, out,
+					    sizeof(out), &ol), 0);
+	KUNIT_EXPECT_EQ(test, refs_le64(out), 0xF7F);
+	refs_put_le64(r, 164);
 	/* a left key right below: the separator may equal it */
 	refs_put_le64(r, 101);
 	KUNIT_ASSERT_EQ(test, refs_wsep_key(REFS_WSEP_VCN, NULL,

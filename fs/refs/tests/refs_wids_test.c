@@ -280,6 +280,50 @@ static void wids_files_edges(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, number, 2ULL);
 }
 
+/*
+ * F-WR-125 (Q-109): the counter's number is the key of a 0x20 row (a
+ * moved-out file's form-1 row): the new file goes above every key, and
+ * the counter stored follows the version's rule for that number
+ */
+static void wids_files_above(struct kunit *test)
+{
+	const struct refs_wobj_policy *p;
+	u64 number = 0, out = 0;
+	unsigned int i;
+
+	/* 3.4: counter 12 = n1's form-1 row 12, rows up to 13 */
+	p = pol_of(test, 4);
+	KUNIT_ASSERT_EQ(test, refs_wids_next_file(p, 12, &number, &out), 0);
+	KUNIT_EXPECT_EQ(test, number, 12ULL);
+	KUNIT_ASSERT_EQ(test, refs_wids_above(p, 13, &number, &out), 0);
+	KUNIT_EXPECT_EQ(test, number, 14ULL);
+	KUNIT_EXPECT_EQ(test, out, 15ULL);
+	/* the next create follows from the stored counter, above the keys */
+	KUNIT_ASSERT_EQ(test, refs_wids_next_file(p, out, &number, &out), 0);
+	KUNIT_EXPECT_EQ(test, number, 15ULL);
+	/* 3.7, 3.14 (and 3.4 upgraded): the counter is the last number */
+	for (i = 1; i < ARRAY_SIZE(minors); i++) {
+		p = pol_of(test, minors[i]);
+		KUNIT_ASSERT_EQ(test, refs_wids_above(p, 13, &number, &out), 0);
+		KUNIT_EXPECT_EQ(test, number, 14ULL);
+		KUNIT_EXPECT_EQ(test, out, 14ULL);
+		KUNIT_ASSERT_EQ(test, refs_wids_next_file(p, out, &number,
+							  &out), 0);
+		KUNIT_EXPECT_EQ(test, number, 15ULL);
+	}
+	/* no number above the largest key */
+	number = 7;
+	KUNIT_EXPECT_EQ(test, refs_wids_above(p, U64_MAX, &number, &out),
+			-ENOSPC);
+	KUNIT_EXPECT_EQ(test, number, 7ULL);
+	KUNIT_ASSERT_EQ(test, refs_wids_above(p, U64_MAX - 1, &number, &out),
+			0);
+	KUNIT_EXPECT_EQ(test, number, U64_MAX);
+	p = pol_of(test, 4);
+	KUNIT_EXPECT_EQ(test, refs_wids_above(p, U64_MAX - 1, &number, &out),
+			-ENOSPC);
+}
+
 static struct kunit_case refs_wids_test_cases[] = {
 	KUNIT_CASE(wids_policy),
 	KUNIT_CASE(wids_stored),
@@ -290,6 +334,7 @@ static struct kunit_case refs_wids_test_cases[] = {
 	KUNIT_CASE(wids_reuse_3_4_h_only_after_remount),
 	KUNIT_CASE(wids_files),
 	KUNIT_CASE(wids_files_edges),
+	KUNIT_CASE(wids_files_above),
 	{}
 };
 

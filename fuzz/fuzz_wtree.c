@@ -6,8 +6,8 @@
  * model test after every operation, and a variant that edits a tree whose
  * pages were corrupted on the device.
  *
- * Input: byte 0 selects the volume (bits 0-2 mod 6: values 6 and 7 give
- * layouts 0 and 1 again), name
+ * Input: byte 0 selects the volume (bits 0-2: 0 to 5); the values 6 and 7
+ * select the embedded variant instead (below), name
  * keys (bit 3), a bulk build first (bit 4), the corrupted variant (bit 5)
  * and the commit interval (bits 6-7); byte 1 the name length and the size
  * of the start tree. Then operations of 4 bytes: kind, two bytes of a key
@@ -19,6 +19,13 @@
  * leaked. Injected store failures (a refused take, a failed page write)
  * must fail the edit and the handle and leave the committed tree as it
  * was; the harness then goes back to it. Any mismatch aborts the run.
+ *
+ * Embedded variant (spec 032 T035, 2.1): byte 0 bits 0-2 are 6 or 7, bits
+ * 3-5 mod 6 the volume; a stream table whose root is embedded in a row
+ * value (wm_open_emb()), filled from byte 1 as the start tree and then
+ * edited by the same operations, so that it grows into pages below and
+ * shrinks again; the model checks as above, and on 3.14 an edit past the
+ * value's room must be refused with nothing changed (F-WR-095, F-WR-114).
  *
  * Corrupted mode: a start tree is built and committed, then patches (one
  * byte count, then per patch a page index, a u16 offset, a length byte and
@@ -169,7 +176,11 @@ static void start_tree(u8 sel, u8 size)
 		return;
 	}
 	for (i = 0; i < n; i++) {
-		FUZZ_ASSERT(!wm_insert(&h, ids[i], 0, plen_of(size)));
+		int ret = wm_insert(&h, ids[i], 0, plen_of(size));
+
+		/* a 3.14 embedded root refuses to grow past its room */
+		FUZZ_ASSERT(!ret || (h.emb && h.v.minor == 14 &&
+				     ret == -EOPNOTSUPP));
 		if (i % 8 == 7)
 			commit_checked(false);
 	}
@@ -211,7 +222,7 @@ static size_t corrupt(const u8 *data, size_t size, size_t i)
 int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 {
 	u32 lay, every, since = 0, nops = 0;
-	bool names, bad = false;
+	bool names, bad = false, emb;
 	size_t i;
 	u8 sel;
 
@@ -219,9 +230,10 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 		return 0;
 	refs_user_set_log_quiet(true);
 	sel = data[0];
-	lay = sel % 8 % NLAY;
-	names = sel & 0x08;
-	bad = sel & 0x20;
+	emb = sel % 8 >= NLAY;
+	lay = emb ? (sel >> 3) % 8 % NLAY : sel % 8;
+	names = !emb && (sel & 0x08);
+	bad = !emb && (sel & 0x20);
 	every = 1 + (sel >> 6) * 5;
 	if (!devs[lay]) {
 		u8 *zero = refs_zalloc(rb_bytes(&fbp[lay]));
@@ -232,9 +244,14 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 		refs_free(zero);
 	}
 	/* no page cache in the corrupted variant: pages change in place */
-	FUZZ_ASSERT(!wm_open(&h, &fbp[lay], devs[lay], names,
-			     8 + data[1] % (WM_NAME_MAX - 7), CAPM, !bad));
-	start_tree(sel, bad ? data[1] % 64 + 8 : data[1] % 32);
+	if (emb)
+		FUZZ_ASSERT(!wm_open_emb(&h, &fbp[lay], devs[lay], CAPM));
+	else
+		FUZZ_ASSERT(!wm_open(&h, &fbp[lay], devs[lay], names,
+				     8 + data[1] % (WM_NAME_MAX - 7), CAPM,
+				     !bad));
+	start_tree(emb ? sel & ~0x10 : sel,
+		   bad ? data[1] % 64 + 8 : data[1] % 32);
 	must_check();
 	i = 2;
 	if (bad) {

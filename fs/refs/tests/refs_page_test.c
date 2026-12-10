@@ -145,6 +145,42 @@ static void page_header_refusals(struct kunit *test)
 	}
 }
 
+/*
+ * Pages below a record on an upgraded 3.4 volume: with REFS_PAGE_ANY_DIR
+ * any directory's table ID is accepted, nothing else (F-REC-008
+ * exception, F-WR-125; F-OBJ-022, F-OBJ-023)
+ */
+static void page_any_dir_table_id(struct kunit *test)
+{
+	static const struct { u64 hi, lo; int any, strict; } c[] = {
+		{ 0, TID, 0, -REFS_EFSCORRUPTED },
+		{ 0, 0x600, 0, -REFS_EFSCORRUPTED },
+		{ 0, 0x701, 0, -REFS_EFSCORRUPTED },
+		{ 0, 0x704, 0, 0 },
+		{ 0, 0x700, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
+		{ 0, 0x520, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
+		{ 0, 0, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
+		{ 1, TID, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
+	};
+	struct refs_page *pg;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		pg = build(test, &l314, true);
+		KUNIT_ASSERT_NOT_NULL(test, pg);
+		rb_put64(pg->data + REFS_HDR_TABLE_HI_OFF, c[i].hi);
+		rb_put64(pg->data + REFS_HDR_TABLE_LO_OFF, c[i].lo);
+		/* the tree's own ID: 0x704, the folder now holding the record */
+		KUNIT_EXPECT_EQ(test, refs_page_parse(pg, plcns, RB_VOLSIG, 0x704,
+						      REFS_PAGE_ROOT |
+						      REFS_PAGE_ANY_DIR),
+				c[i].any);
+		KUNIT_EXPECT_EQ(test, refs_page_parse(pg, plcns, RB_VOLSIG, 0x704,
+						      REFS_PAGE_ROOT),
+				c[i].strict);
+	}
+}
+
 /* Index root and index header offset (F-BTREE-014, F-BTREE-016, -017) */
 static void page_index_root_refusals(struct kunit *test)
 {
@@ -639,6 +675,7 @@ static struct kunit_case refs_page_test_cases[] = {
 	KUNIT_CASE(page_valid),
 	KUNIT_CASE(page_nonroot_and_root_flag),
 	KUNIT_CASE(page_header_refusals),
+	KUNIT_CASE(page_any_dir_table_id),
 	KUNIT_CASE(page_index_root_refusals),
 	KUNIT_CASE(page_ihdr_refusals),
 	KUNIT_CASE(page_level_refusals),

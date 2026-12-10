@@ -11,8 +11,9 @@
 #
 # Usage: manifest-check.py [--dir-time-slack SECONDS] MANIFEST.json LISTING.json
 # --dir-time-slack: a directory's last write, change or last access time on
-# disk may be up to SECONDS later than the manifest's (an online scan taken
-# before Windows wrote the directory's last time update, F-WR-113); used by
+# disk may differ from the manifest's by up to SECONDS in either direction
+# (F-WR-113: Windows can update a directory's times after its online scan,
+# later on disk, and a folder rename was seen 8 ms earlier on disk); used by
 # the Windows check runner only, never for the lab images' manifests.
 # Exit status: 0 equal, 1 differences (printed), 2 usage.
 
@@ -118,15 +119,15 @@ def main():
         for mk, hk in TIME_KEYS:
             if h["times"][hk] != w["times"][mk]:
                 ahead = h["times"][hk] - w["times"][mk]
-                if is_dir and mk != "creation" and 0 < ahead <= slack:
-                    late.append(f"{path}: {mk} +{ahead / 1e7:.3f} s")
+                if is_dir and mk != "creation" and abs(ahead) <= slack:
+                    late.append(f"{path}: {mk} {ahead / 1e7:+.3f} s")
                     continue
                 diff("time " + mk, path, w["times"][mk], h["times"][hk])
 
     n = len(want)
     if late:
-        print(f"manifest-check: {len(late)} directory times later on disk "
-              "than the scan, within the slack (F-WR-113)")
+        print(f"manifest-check: {len(late)} directory times differ from the "
+              "scan, within the slack (F-WR-113)")
         for line in late[:5]:
             print(f"    {line}")
     if not diffs:

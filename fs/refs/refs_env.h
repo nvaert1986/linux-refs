@@ -23,6 +23,7 @@
 #include <linux/limits.h>
 #include <linux/overflow.h>
 #include <linux/string.h>
+#include <linux/sprintf.h>
 
 #else /* userspace */
 
@@ -30,6 +31,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 
 typedef uint8_t u8;

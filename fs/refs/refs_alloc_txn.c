@@ -419,9 +419,9 @@ int refs_atxn_rollback(struct refs_alloc *al, u32 mark)
 /**
  * refs_atxn_open() - open a transaction
  * @al: the allocator
- * @snapshot: keep the container counters (3.4; on 3.7 and 3.14 they never
- *	change) for abort; a call that is its own transaction and rolls back
- *	by itself passes false
+ * @snapshot: keep the container rows (the 3.4 counters, the state word of
+ *	3.7 and 3.14 data containers, set at the settle) for abort; a call
+ *	that is its own transaction and rolls back by itself passes false
  *
  * Return: 0, -EBUSY when one is open, -EIO after refs_alloc_poison(),
  * -ENOMEM.
@@ -434,8 +434,8 @@ int refs_atxn_open(struct refs_alloc *al, bool snapshot)
 		return -EBUSY;
 	if (al->poisoned)
 		return -EIO;
-	/* only the 3.4 counters change in a transaction (F-WR-078) */
-	if (snapshot && al->ncont && al->minor == 4) {
+	/* the 3.4 counters and the 3.7/3.14 data states change (F-WR-078) */
+	if (snapshot && al->ncont) {
 		tx->cont = refs_alloc(al->ncont * sizeof(*tx->cont));
 		if (!tx->cont)
 			return -ENOMEM;

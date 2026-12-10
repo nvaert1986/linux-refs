@@ -36,7 +36,12 @@ struct refs_wdirty {
 
 /**
  * struct refs_wfix - a row slot that holds a reference to a dirty page
- * @e: the dirty page that holds the row
+ * @e: the dirty page that holds the row; NULL once that page was dropped
+ *	(emptied by a merge or collapse: the row moved to another page of
+ *	the same table and level, fix_follow() finds it at the commit)
+ * @table_id: the table of that page
+ * @real: its LCNs are real
+ * @level: its level
  * @key: key of the row (allocated)
  * @klen: its length
  * @voff: offset of the 0x30-byte reference inside the row value
@@ -45,6 +50,9 @@ struct refs_wdirty {
  */
 struct refs_wfix {
 	struct refs_wdirty *e;
+	u64 table_id;
+	bool real;
+	u8 level;
 	u8 *key;
 	u16 klen;
 	u32 voff;

@@ -252,10 +252,8 @@ static void lab_begin(struct kunit *test)
 		wbump_init(&b, 0, 0, 0);
 		ret = refs_wtx_begin(&tx, &pc, &vol->cmap, &vol->sb, &refs_wbump_ops,
 				     &b, NULL);
-		/* 64 KiB 3.4 and 3.7 are refused on an existing volume, the rest start */
-		if (vol->vbr.cluster_size == 65536 && vol->vbr.minor != 14) {
-			KUNIT_EXPECT_EQ(test, ret, -EOPNOTSUPP);
-		} else if (ret == -REFS_EFSCORRUPTED) {
+		/* every version and cluster size starts (64 KiB: F-WR-115) */
+		if (ret == -REFS_EFSCORRUPTED) {
 			/* a capture not shut down cleanly: refused as it should be */
 			KUNIT_EXPECT_TRUE(test, vol->ck.unclean);
 		} else {

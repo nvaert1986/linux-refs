@@ -552,10 +552,49 @@ void refs_img_print(FILE *out, const char *image,
 	fprintf(out, "\n");
 }
 
+/*
+ * @t->rw (refs-fuse -o rw, spec 037 FR-002): the file opened for writing
+ * and exclusively (030 FR-002); only raw images, the other formats' readers
+ * stay read-only
+ */
+static int open_image_rw(const struct refs_tool *t, const char *image,
+			 struct refs_dev **file, struct refs_img_info *info)
+{
+	struct refs_dev *f;
+	int ret;
+
+	memset(info, 0, sizeof(*info));
+	ret = refs_filedev_open_rw(image, &f);
+	if (ret) {
+		fprintf(stderr, "%s: %s: cannot open for writing: %s (%d)\n",
+			t->name, image, ret == -EBUSY ?
+			"in use by another writer" : strerror(-ret), ret);
+		return ret;
+	}
+	ret = refs_img_open_dev(f, image, &t->img, file, info);
+	if (ret) {
+		fprintf(stderr, "%s: %s: cannot open: %s (%d)\n", t->name,
+			image, info->msg[0] ? info->msg : strerror(-ret), ret);
+		return ret;
+	}
+	if (info->format != REFS_IMG_RAW || !(*file)->writable) {
+		fprintf(stderr, "%s: %s: not supported yet: rw on %s images\n",
+			t->name, image, refs_img_format_name(info->format));
+		refs_dev_put(*file);
+		*file = NULL;
+		return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
 static int open_image(const struct refs_tool *t, const char *image,
 		      struct refs_dev **file, struct refs_img_info *info)
 {
-	int ret = refs_img_open(image, &t->img, file, info);
+	int ret;
+
+	if (t->rw)
+		return open_image_rw(t, image, file, info);
+	ret = refs_img_open(image, &t->img, file, info);
 
 	if (ret)
 		fprintf(stderr, "%s: %s: cannot open: %s (%d)\n", t->name,

@@ -18,7 +18,20 @@
 # fault-injected volume: mounted and walked, no manifest; only a kernel
 # report, hang or write counts), nocsum (mounted with nocsum: with damaged=,
 # that file must read, only its content differs; spec 009 FR-041),
-# bench=refs or bench=ntfs3 (spec 012 T003: timed by the init with that
+# rw (spec 038: the image is attached writable, serial rw<N>; the init
+# runs its write checks and namespace changes on it, no listing; the
+# caller checks the image after the VM), rw=keep (the same, serial
+# rwkeep<N>: no change made, the image must stay as it was), rw=step
+# (serial rwstep<N>: the init runs REFS_STEP_DIR/rwstep<N>.ops, see
+# write-step-itest.sh), rw=frz with rw=copy right after it (the freeze
+# check and the disk it copies to), rw=fill (filled to ENOSPC), rw=int
+# (writes into a bad integrity unit), rw=usn7 and rw=usn14 (F-USN-010 on
+# a journal image of that version), rw=pend (killed with a pending
+# delete, kernel-crash.sh --pending), rw=gate and rw=gatero (the gates
+# must refuse read-write; gatero attached read-only), rw=soak (serial
+# rwsoak<N>: the soak commands of REFS_SOAK_ROOT run on it, all soak disks
+# at once; tests/soak/kernel-soak.sh), nbd (with rw=...: IMAGE is the
+# unix socket of an NBD server, tests/crash/logdev), bench=refs or bench=ntfs3 (spec 012 T003: timed by the init with that
 # file system, no manifest; the records are in the listing,
 # LOGDIR/vm-<kernel>.log.listing, as {"bench":...} lines).
 # REFS_NO_KUNIT=1: no KUnit results expected (campaign boots, spec 010).
@@ -28,6 +41,9 @@
 # build-kernel.sh, SSPACES_DIR), sets each space up with sspaces-setup
 # (built static from SSPACES_DIR) and walks its ReFS volume; the listing
 # named NAME is compared with MANIFEST.
+# REFS_SOAK_ROOT=DIR: a folder copied into the initramfs as it is (the
+# soak programs, their libraries and /soak/cmds). REFS_VM_MEM: the guest's
+# memory in MiB (default 2048).
 # REFS_MODULE=FILE: the driver as a module (the module variant), loaded
 # and unloaded by the init; REFS_APPEND: more kernel arguments (the KASAN
 # variant: panic_on_warn=1).
@@ -60,6 +76,23 @@ for arg in "$@"; do
 	[[ $arg == *::wsl* ]] && serial=img${i}wsl
 	[[ $arg == *::bench=refs* ]] && serial=bench-refs$i
 	[[ $arg == *::bench=ntfs3* ]] && serial=bench-ntfs3$i
+	ro=on
+	if [[ $arg == *::rw* ]]; then
+		serial=rw$i
+		[[ $arg == *::rw=keep* ]] && serial=rwkeep$i
+		[[ $arg == *::rw=step* ]] && serial=rwstep$i
+		[[ $arg == *::rw=frz* ]] && serial=rwfrz$i
+		[[ $arg == *::rw=copy* ]] && serial=rwcopy$i
+		[[ $arg == *::rw=fill* ]] && serial=rwfill$i
+		[[ $arg == *::rw=int* ]] && serial=rwint$i
+		[[ $arg == *::rw=pend* ]] && serial=rwpend$i
+		[[ $arg == *::rw=usn7* ]] && serial=rwusn7x$i
+		[[ $arg == *::rw=usn14* ]] && serial=rwusn14x$i
+		[[ $arg == *::rw=soak* ]] && serial=rwsoak$i
+		ro=off
+		[[ $arg == *::rw=gate* ]] && serial=rwgate$i
+		[[ $arg == *::rw=gatero* ]] && { serial=rwgatero$i; ro=on; }
+	fi
 	serials[i]=$serial
 	if [[ $img == ZERO ]]; then
 		img=$work/zero.img
@@ -71,7 +104,13 @@ for arg in "$@"; do
 	dev="virtio-blk-pci,drive=d$i,serial=$serial"
 	# 4096-byte logical sectors (F-VBR-008)
 	[[ $img == */4kn/* ]] && dev+=",logical_block_size=4096,physical_block_size=4096"
-	disks+=(-drive "file=$img,format=$fmt,if=none,id=d$i,readonly=on" -device "$dev")
+	if [[ $arg == *::nbd* ]]; then
+		# IMAGE is the unix socket of an NBD server (tests/crash/logdev)
+		disks+=(-drive "driver=nbd,server.type=unix,server.path=$img,if=none,id=d$i,cache=none"
+			-device "$dev")
+	else
+		disks+=(-drive "file=$img,format=$fmt,if=none,id=d$i,readonly=$ro" -device "$dev")
+	fi
 	i=$((i + 1))
 done
 # Storage Spaces: their members, after the images
@@ -103,6 +142,17 @@ log=$logdir/vm-$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$bz")")")
 gcc -static -O2 -I"$repo/fs/refs" -I"$repo/userspace" -o "$work/root/init" \
 	"$repo/tests/kernel/init.c" "$repo/userspace/refs_sha256.c" ||
 	{ echo "run: cannot build init"; exit 1; }
+# step files for ::rw=step disks (spec 038, write-step-itest.sh)
+if [[ -n ${REFS_STEP_DIR:-} ]]; then
+	mkdir -p "$work/root/steps"
+	cp "$REFS_STEP_DIR"/*.ops "$work/root/steps/" ||
+		{ echo "run: no step files in $REFS_STEP_DIR"; exit 1; }
+fi
+# the soak programs (tests/soak/kernel-soak.sh)
+if [[ -n ${REFS_SOAK_ROOT:-} ]]; then
+	cp -a "$REFS_SOAK_ROOT"/. "$work/root/" ||
+		{ echo "run: cannot copy $REFS_SOAK_ROOT"; exit 1; }
+fi
 if [[ -n ${REFS_MODULE:-} ]]; then
 	cp "$REFS_MODULE" "$work/root/refs.ko" ||
 		{ echo "run: no module $REFS_MODULE"; exit 1; }
@@ -149,7 +199,7 @@ accel=(-accel tcg)
 # with their siblings; REFS_VM_CPUS for another list, for example
 # 0,2,4,6,8,10: every P-core without its hyperthread sibling); the init
 # walks up to four disks at once; 2 GiB for four walkers
-qemu=(taskset -c "${REFS_VM_CPUS:-0-7}" qemu-system-x86_64 -m 2048 -smp 4 -nographic -no-reboot
+qemu=(taskset -c "${REFS_VM_CPUS:-0-7}" qemu-system-x86_64 -m "${REFS_VM_MEM:-2048}" -smp 4 -nographic -no-reboot
 	-kernel "$bz" -initrd "$work/initramfs.cpio"
 	-append "console=ttyS0 panic=-1 oops=panic refs.test_any_container_size=1 ${REFS_APPEND:-}"
 	-serial "file:$log" -monitor none "${disks[@]}")
@@ -176,9 +226,9 @@ if grep -q '^REFS-TEST: FAIL' "$log"; then
 	fail=1
 fi
 ((tests)) && echo "run: $tests init checks passed"
-if grep -qE 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only' "$log"; then
+if grep -qE 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only|possible (circular|recursive) locking|inconsistent lock state|sleeping function called' "$log"; then
 	echo "run: kernel report:"
-	grep -E -m5 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only' "$log"
+	grep -E -m5 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only|possible (circular|recursive) locking|inconsistent lock state|sleeping function called' "$log"
 	fail=1
 fi
 suites=$(grep -cE '^\[ *[0-9.]+\] ok [0-9]+ refs_' "$log")
@@ -201,7 +251,8 @@ for arg in "$@"; do
 	d=${serials[i]}
 	i=$((i + 1))
 	img=${arg%%::*}
-	[[ $img == ZERO || $arg == *::hostile* || $arg == *::bench=* ]] &&
+	[[ $img == ZERO || $arg == *::hostile* || $arg == *::bench=* ||
+		$arg == *::rw* ]] &&
 		continue
 	man=${img%.*}.manifest.json
 	extra=()

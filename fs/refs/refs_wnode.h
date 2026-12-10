@@ -77,6 +77,11 @@ struct refs_wrow {
  * @has_ref: @ref is set
  * @dead_rows: dead rows (flag 0x4) seen at load, not copied (F-WR-073)
  * @dead_bytes: their size
+ * @delta: write the key index with delta keys (node flag 0x08,
+ *	F-BTREE-060) and @base; set by the writer right before the node is
+ *	written (the tree writer's stream tables, F-WR-118), false after
+ *	init and load (a loaded node comes out plain unless the writer says)
+ * @base: the base key of @delta (index header +0x18, F-BTREE-034)
  */
 struct refs_wnode {
 	struct refs_wrow *rows;
@@ -104,6 +109,8 @@ struct refs_wnode {
 	bool has_ref;
 	u32 dead_rows;
 	u32 dead_bytes;
+	bool delta;
+	u64 base;
 };
 
 int refs_wnode_geometry(const struct refs_vbr *v, bool root, u32 tsa_len,
@@ -115,6 +122,7 @@ int refs_wnode_init(struct refs_wnode *n, const struct refs_vbr *v,
 int refs_wnode_load(struct refs_wnode *n, const struct refs_vbr *v,
 		    const struct refs_page *pg, u32 schema, refs_key_cmp cmp,
 		    const void *cmp_ctx);
+void refs_wnode_keep_form(struct refs_wnode *n, const struct refs_page *pg);
 void refs_wnode_release(struct refs_wnode *n);
 int refs_wnode_clone(struct refs_wnode *dst, const struct refs_wnode *src);
 u32 refs_wnode_row_size(const struct refs_wnode *n, u16 key_len, u32 val_len);

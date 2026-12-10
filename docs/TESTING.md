@@ -587,6 +587,8 @@ How to run the tests for them:
 | The strict checker on the lab image sets: clean images give no error and no warning, every must-find image an error of its check | `tests/lab/strict-check.sh BUILD_DIR [CACHE_DIR]` |
 | Integration tests on the lab images | `make itest` (`tests/lab/itest.sh`) |
 | The Windows check of a volume (the version's own Windows mounts it, writes to it and checks it) | `tests/lab/w20/wincheck.sh IMAGE [--step FILE] [--out DIR]` |
+| The crash harness without a VM: write log, `logdev` (NBD, also against `qemu-io`), the crashlog build (`B=build/crashlog`) recording `mkfs.refs`, cuts with seeded loss, the operation states | `tests/crash/test-crash.sh` (part of `make test`) |
+| Power cuts of a recorded run: cut points, strict checker, reader and per-operation old/new state per cut | `tests/crash/crash-run.sh --image SEED --log LOG --out DIR [--step S --ops OPS.json --version V]` |
 
 The two `tests/mkfs` scripts take the build directory that holds
 `mkfs.refs.test` (default `userspace/build`; `make test` builds it there and
@@ -614,3 +616,81 @@ volume as Windows left it. Exit status 0 only when every stage passed and
 Windows reported no ReFS error. The lab and its images are not published.
 Windows acceptance of volumes made by the shipped tool is pending (spec 040
 part J); since Q-100 the shipped tool makes 3.4, 3.7 and 3.14 volumes.
+
+### The writer in the release gate (spec 039, release 2.1, in development)
+
+`scripts/release-gate.sh write` runs after `checks` (it uses the kernels
+`checks` builds, now with `6.18.64-lockdep`) and before the fuzzing
+segments; `all` runs checks, spaces, write, segments 1 to 4, and `status`
+lists `write`. It is never carried over with `--fuzz-from`. Its steps:
+
+- refs-fuse read-write: every step file of the round-trip set (`--rset`,
+  default `/mnt/vm/linux-refs-w21/roundtrip-2`) `--rsteps` times through
+  `tests/lab/w21/fuse-e2e.sh` (strict checker, reader, live view and step
+  model; since 039 T012 also no more leaked-cluster warnings, F-WR-038,
+  than the seed), three long sequences per version, `fuse-fuzz.sh` for 30 minutes,
+  the crash runs of `fuse-crash.sh` (`--cuts` logged-device cuts and a
+  process kill per version) and `tests/soak/fuse-soak.sh`;
+- the crash steps (refs-fuse and kernel) run through
+  `tests/lab/w21/cut-accept.sh`: they pass when every cut's strict
+  checker, reader and replay are clean, the tool reports no failure of
+  its own and no cut is "lost" or "other"; "prefix" cuts (data of a
+  write no fsync or sync covered, not written back yet: 037 Open 2) are
+  counted in the step log, not failed;
+- the journal: `tests/lab/w21/journal-run.sh` on the lab's journal step
+  images (3.7 exp233, 3.14 exp234): a generated step file through
+  `fuse-e2e.sh` (the journal still walks and grew), then a loop of
+  create, write, rename and unlink until the 32 MiB journal wrapped; after
+  the unmount the strict checker, the walk from a First USN above 0 and
+  every whole loop iteration's records (036 T020, T021, the Linux side;
+  about 30 s each);
+- the fault classes (SC-001): `tests/lab/w21/fault-check.sh` builds the
+  tools four times with one fault each (`REFS_TEST_FAULT` 1 to 4: a wrong
+  reference row, a checkpoint without its flush, a missing journal
+  record, a leaked cluster; never in a normal build) and runs the step
+  that must find it (fuse step, fuse crash cuts, journal wrap, fuse
+  step); each must fail (about 1 minute after the builds);
+- the kernel: `write-itest.sh`, `write-gate-itest.sh` and
+  `write-step-itest.sh` on the 6.18.64 module and on the KASAN and lockdep
+  kernels (`panic_on_warn`), `tests/lab/w21/kernel-crash.sh` (cuts and a
+  QEMU kill per version) and `tests/soak/kernel-soak.sh` on KASAN; the test
+  VMs take the lab VM lock (`run.sh`); the three write itests boot with
+  every KUnit suite and default to `VM_TIMEOUT=900` (KASAN alone needs
+  more than run.sh's 300 s on a busy machine); `checks` runs
+  `write-itest.sh` on every other kernel it builds too; long kernel
+  sequences: the 3000-operation steps of `--kseq` (default
+  `/mnt/vm/linux-refs-w21/kseq-1208n`, 038 T025) through
+  `write-step-itest.sh` on KASAN (not with `--quick`);
+- the write speed: `tests/perf/wbench.sh` (sequential write, small files,
+  a rename and unlink storm, an fsync loop; refs-fuse, then with
+  `--kernel` the same benchmarks in one test VM per image on the 6.18.64
+  module kernel, `tests/perf/wbench-vm.c` run as a `::rw=soak` command)
+  stores
+  `tests/perf/baseline/2.1-write.json` with its records and machine file on
+  a clean full run (`tests/perf/save-baseline.sh --write --replace 2.1
+  DIR`: only a run that `compare.py --write` reads, with records of both
+  drivers and no pathology). 2.1 has no regression threshold; only the
+  pathology bounds of `tests/perf/write-bounds.txt` fail (10 minutes per
+  benchmark, 60 s per call). `compare.py --write --baseline
+  tests/perf/baseline/2.1-write.json RECORDS` prints a run against it
+  (2.2's 10 % rule: exit 1 for a benchmark more than `--margin` and
+  `--floor-ms` slower). The read speed check (`perf` in `checks`) never
+  takes a `*-write.json` as its baseline.
+
+Every report line carries the step's run time in seconds, and the console
+shows each step's start time. `release-gate.sh --help` prints the options
+and the defaults in force (the adopted sizes: `--rsteps 1 --cuts 200
+--wsample 10`). `REFS_KERNEL_DIR` (default `/mnt/vm/linux-refs-kernels`,
+as for `build-kernel.sh`) moves the kernels the gate builds and uses, for
+example for a trial run beside another session's kernels. The `spaces`
+part's `itest-spaces-dm.sh` also tries a `rw,experimental_write` mount of
+every space and needs it refused (FR-005; the members are attached
+read-only).
+
+The Windows round trips (029 B to D) of the step runs and the Windows
+sample of the cut images (`--wsample`, percent) are a manual step in the
+RE lab; the report names them. The writer fuzz harnesses `fuzz_wns`,
+`fuzz_wdata` and `fuzz_wusn` run first in segments 1 to 3 with the
+write-path time (`--wtime`). `--dry-run` prints every step's command
+without running it (reports under the gate folder's `dry-run/`, no part
+marked passed).

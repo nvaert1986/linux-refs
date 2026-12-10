@@ -22,10 +22,13 @@
  *    the images is), bytes behind that are refused;
  *  - the reserve flags 0x5 and 0x9 (H, F-WR-016) pin the row: nothing takes
  *    from it or changes it;
- *  - a bitmap row is never collapsed back to a row without bitmap, and a
- *    free into a used row without bitmap or into a 3.4 range with no 0x21 row
- *    is refused (-EOPNOTSUPP, REFS_AQ_FREE_USED and REFS_AQ_FREE_ROWLESS):
- *    F-WR-100 does not say how bits and +0x16 are set up again;
+ *  - the rows of a 3.7 or 3.14 data container take the forms of F-WR-100
+ *    (full: a used row without bitmap; all free: an all-free row without
+ *    bitmap; see refs_alloc_map.c); other bitmap rows are never collapsed,
+ *    and a free into another used row without bitmap or into a 3.4 range
+ *    with no 0x21 row is refused (-EOPNOTSUPP, REFS_AQ_FREE_USED and
+ *    REFS_AQ_FREE_ROWLESS): +0x16 of the bitmap row it would become is not
+ *    stated for those;
  *  - an all-free row without bitmap that is longer than a container (the
  *    rest of the volume) is split on its first allocation: the container
  *    sized piece that holds the clusters becomes a row of its own (then a
@@ -55,16 +58,19 @@
  *    from; the rows that cover a container together own it (table 0x20's
  *    range is in two rows, F-WR-017), a row shorter than a quarter
  *    container inside it (the 12 cluster row of table 0x22) is ignored (H);
- *  - pages go to the first metadata container; when it has no run the
- *    search stops with -EOPNOTSUPP (REFS_AQ_NEXT_META) because the general
- *    "next container" rule is H (Q-097 (1)); al->next_meta switches on the
- *    next metadata container in key order, then -ENOSPC;
+ *  - pages go to the first metadata container; when it has no run they go
+ *    on into the next table 0x21 row with room in key order, data
+ *    containers included (F-WR-117, al->next_meta, set at the open);
+ *    without al->next_meta the search stops with -EOPNOTSUPP
+ *    (REFS_AQ_NEXT_META);
  *  - data never goes into a metadata container (Windows does so in the
- *    format-time one on 3.7 and 3.14, F-WR-100) nor into a container in
- *    state 0x2000 (-EOPNOTSUPP, REFS_AQ_EMPTY_CONT: Windows rewrites the
- *    container row, this allocator never does on 3.7 and 3.14); a free of
+ *    format-time one on 3.7 and 3.14, F-WR-100); a container in state
+ *    0x2000 takes data and its state word follows its bitmap at the
+ *    commit (F-WR-078, F-WR-100, refs_alloc_cls.c); a full data container
+ *    row that holds pages keeps its bitmap (refs_alloc_map.c); a free of
  *    data is allowed in a metadata container, a free of a page only in a
- *    metadata container, of a table 0x20/0x21 page only in a 0x20 range, of
+ *    metadata container (or a data container with al->next_meta,
+ *    F-WR-117), of a table 0x20/0x21 page only in a 0x20 range, of
  *    a container table page only in a 0x22 range (and the live pages in
  *    the 0x22 row at 0x24, which clear in table 0x22 only);
  *  - pages and data are refused (-ENOSPC) when they would dig into the
@@ -115,8 +121,6 @@ static const char * const refs_aq_text[REFS_AQ_COUNT] = {
 		"Q-new (031 plan, unbuildable item 5): a long all-free row that is not aligned to the container size cannot be split for its first allocation",
 	[REFS_AQ_NEXT_META] =
 		"Q-097 (1): which container Windows names after the first metadata container is not known (H)",
-	[REFS_AQ_EMPTY_CONT] =
-		"Q-new (031 plan, unbuildable item 4): data into a container in state 0x2000 needs a container row change that is not made",
 	[REFS_AQ_RESERVE] =
 		"F-WR-096: the reserve (Total Reserved) is not known at this cluster size, so no data or page may be taken",
 	[REFS_AQ_FORMAT_CS] =

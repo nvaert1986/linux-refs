@@ -13,6 +13,8 @@
 #define REFS_WCKPT_ALLOC_CLOCK_OFF	0x68
 /* Bytes of a clean payload: four USN values (F-CKPT-048, F-USN-004) */
 #define REFS_WCKPT_PAYLOAD_LEN		0x20
+/* The four u64 of the payload: First, Next, W, E (F-USN-004, F-USN-005) */
+#define REFS_WCKPT_USN_COUNT		4
 /* Checkpoint flag 0x2000: the 0x48-byte extra area (F-CKPT-017, F-CKPT-028) */
 #define REFS_WCKPT_FLAG_EXTRA		0x2000
 /* Dev Drive, 3.14 only (F-WR-072) */
@@ -83,6 +85,9 @@ struct refs_wckpt_ver {
  * @roots: the new references where @changed has the bit; the digest must
  *	be final
  * @payload: the payload to write
+ * @usn: with REFS_WCKPT_PL_CLEAN, the four USN values of the payload in
+ *	their order (First USN, Next USN, W, E; F-USN-004, F-USN-005); NULL
+ *	writes four zeros (a volume without a USN journal, F-CKPT-048)
  * @log_floor: the log control area's LSN, one past the newest log entry
  *	(F-WR-009), or 0 when the caller has not read the log; with it the
  *	log position must lie in [@log_floor, @log_floor + 0x100] (F-WR-003)
@@ -98,12 +103,19 @@ struct refs_wckpt_in {
 	u32 changed;
 	const struct refs_pageref *roots;
 	enum refs_wckpt_payload payload;
+	const u64 *usn;
 	u64 log_floor;
 	unsigned int flags;
 };
 
 /* Do not demand that the roots F-WR-022 lists as changing every step did */
 #define REFS_WCKPT_F_NO_REQUIRED	0x1
+/*
+ * A checkpoint of the clean dismount sequence (F-WR-010): no root changes
+ * (the two copies differ only in the clocks, the self LCN and the self
+ * checksum) and the clean payload
+ */
+#define REFS_WCKPT_F_DISMOUNT		0x2
 
 /**
  * struct refs_wckpt_fmt - what refs_wckpt_format() needs (a new volume has no

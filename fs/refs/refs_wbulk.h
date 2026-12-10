@@ -62,5 +62,7 @@ int refs_wtree_bulk(const struct refs_wbulk *a, const struct refs_row *rows,
 		    u64 *tree_rows);
 int refs_wbulk_embedded(const struct refs_wbulk *a, const struct refs_row *rows,
 			u32 n, u8 *out, u32 outmax, u32 *len);
+int refs_wnode_emit_emb(const struct refs_wnode *n, u8 *out, u32 outmax,
+			u32 *len);
 
 #endif /* REFS_WBULK_H */

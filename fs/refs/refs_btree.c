@@ -135,10 +135,28 @@ static int inner_child(const struct refs_tree *t, const struct refs_page *pg,
 	return 0;
 }
 
+/*
+ * On every ReFS 3.x volume whose boot sector flag 0x20 is clear (plain
+ * 3.4 and older, and 3.1 to 3.4 volumes upgraded to 3.7 or 3.14), a
+ * record moved to another folder keeps the pages below it (an embedded
+ * table: a multi-level record or a stream table inside one) with the old
+ * folder's table ID, and pages written after the move get the new
+ * folder's, so one table can mix them (F-REC-008 exception, F-WR-125).
+ * Volumes with the flag set keep the exact check.
+ */
+static bool any_dir_below_record(const struct refs_tree *t)
+{
+	const struct refs_vbr *v = t->pc->v;
+
+	return t->emb && !v->v1x && v->major == 3 &&
+	       !(v->flags & REFS_VBR_FLAG_LINKS);
+}
+
 static unsigned int page_flags(const struct refs_tree *t)
 {
 	return (t->compact ? REFS_PAGE_COMPACT : 0) |
-	       (t->pc->v->v1x ? REFS_PAGE_V1X : 0);
+	       (t->pc->v->v1x ? REFS_PAGE_V1X : 0) |
+	       (any_dir_below_record(t) ? REFS_PAGE_ANY_DIR : 0);
 }
 
 /*
@@ -243,7 +261,7 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 	u16 last_len = 0;
 	bool have_last = false;
 	struct vset vs = {};
-	u64 max_pages, tree_rows;
+	u64 max_pages;
 	int sp = 0, ret;
 
 	ret = read_root(t, &root);
@@ -252,13 +270,8 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 	ti.schema = root->schema;
 	ti.root_level = root->level;
 	max_pages = root->pages_below + 1;
-	tree_rows = root->tree_rows;
-	/*
-	 * 1.x: the root's row count is not kept (0 in the upcase stream's
-	 * table, F-V1X-042) and never checked (F-V1X-034): no bound
-	 */
-	if (t->pc->v->v1x)
-		tree_rows = U64_MAX;
+	/* 1.x does not keep the count (F-V1X-042, F-V1X-034) */
+	ti.root_rows = t->pc->v->v1x ? 0 : root->tree_rows;
 	ret = vset_init(&vs);
 	if (!ret && t->cmp) {
 		last_key = refs_zalloc(t->pc->v->page_size);
@@ -309,10 +322,7 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 			}
 			if (ret)
 				break;
-			if (++ti.rows > tree_rows) {
-				ret = tree_bad(t, "more rows than counted");
-				break;
-			}
+			ti.rows++;
 			if (t->cmp) {
 				memcpy(last_key, row.key, row.key_len);
 				last_len = row.key_len;
@@ -367,13 +377,16 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 	if (ret == REFS_ITER_STOP)
 		ret = 0;
 	/*
-	 * The root's row count is an upper bound, not an exact count: Windows
-	 * leaves it above the rows (root 11 of Server 2016, 3.4 stream
-	 * tables, empty files given EAs on 3.10) and never checks it; a count
-	 * below the rows walked was never seen (F-BTREE-024, Q-039)
+	 * The root's row count is not a bound: Windows leaves it above the
+	 * rows (root 11 of Server 2016, 3.4 stream tables, empty files given
+	 * EAs on 3.10) and, after Server 2025's failed renames and moves on
+	 * an upgraded volume, above or below them (F-BTREE-024, Q-039,
+	 * F-WR-125 Q-111), and never checks it. The rows are taken as found;
+	 * the walk stays bounded by the pages below (F-BTREE-023), each read
+	 * once, and the rows a page holds.
 	 */
-	else if (!ret && (ti.pages != max_pages || ti.rows > tree_rows))
-		ret = tree_bad(t, "page or row counter mismatch");
+	else if (!ret && ti.pages != max_pages)
+		ret = tree_bad(t, "page counter mismatch");
 out:
 	refs_free(last_key);
 	refs_free(vs.slot);

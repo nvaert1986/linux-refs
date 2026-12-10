@@ -57,6 +57,7 @@ OPS = {
                           "seed": ("int", False)}),
     "append": (("path",), {"len": ("int", True), "seed": ("int", False)}),
     "trunc": (("path",), {"size": ("int", True)}),
+    "overwrite": (("path",), {"size": ("int", True), "seed": ("int", False)}),
     "rename": (("path", "dst"), {}),
     "link": (("path", "dst"), {}),
     "stream": (("path",), {"size": ("int", True), "seed": ("int", False)}),
@@ -348,6 +349,8 @@ class WindowsRules(Rules):
             self._src_parent = self.parent(model, op["path"])
         if op["op"] == "sparse":
             self._sparse_new = not model._exists(op["path"])
+        if op["op"] == "overwrite":
+            self._old_size = model.lookup(op["path"]).blob.size
 
     def after(self, model, op):
         k, path = op["op"], op.get("path")
@@ -364,6 +367,11 @@ class WindowsRules(Rules):
             touch(model.lookup(op["dst"]), ["change"])
         elif k in ("write", "append", "trunc"):
             touch(model.lookup(path), data)
+        elif k == "overwrite":
+            # an empty file opened with truncate and left empty: not
+            # covered (refs-fuse leaves it as it is)
+            touch(model.lookup(path), data,
+                  "set" if self._old_size or op["size"] else "any")
         elif k == "settime":
             node = model.lookup(path)
             for f, key in (("access", "atime"), ("write", "mtime")):
@@ -401,6 +409,11 @@ class WindowsRules(Rules):
                          ["DATA_EXTEND", "FILE_CREATE", "CLOSE"]])
         if k == "append" and op["len"] > 0:
             return recs([["DATA_EXTEND"], ["DATA_EXTEND", "CLOSE"]])
+        if k == "overwrite" and op["size"] > 0 and model.rules._old_size:
+            # "rewrite (open with truncate, write)"
+            return recs([["DATA_TRUNCATION"],
+                         ["DATA_EXTEND", "DATA_TRUNCATION"],
+                         ["DATA_EXTEND", "DATA_TRUNCATION", "CLOSE"]])
         if k == "rename" and (path.rpartition("/")[0] ==
                               op["dst"].rpartition("/")[0]):
             new = op["dst"].rpartition("/")[2]
@@ -535,6 +548,11 @@ class Model:
     def op_trunc(self, op):
         self.writable_file(op["path"]).blob.resize(op["size"])
 
+    def op_overwrite(self, op):
+        # open with O_TRUNC, write the new content: no old byte stays
+        self.writable_file(op["path"]).blob = Blob(bytearray(stream_bytes(
+            op["seed"], op["path"], 0, op["size"])))
+
     def op_sparse(self, op):
         size = op["size"]
         for off, length in op["zero"]:
@@ -574,6 +592,8 @@ class Model:
         if sname not in sparent.children:
             raise ModelError("no such path: %s" % src)
         node = sparent.children[sname]
+        # a read-only file may be renamed and moved, the attribute kept;
+        # a read-only target is not replaced (F-WR-120)
         if node.kind == "dir" and dst.startswith(src + "/"):
             raise ModelError("cannot move a directory into itself")
         dparent, dname = self.split(dst)
@@ -801,12 +821,13 @@ def load_manifest(path, rules=None):
 WEIGHTS = (("mkdir", 8), ("create", 18), ("write", 14), ("append", 8),
            ("trunc", 7), ("rename", 8), ("link", 6), ("stream", 6),
            ("sparse", 5), ("setattr", 4), ("settime", 4), ("delete", 8),
-           ("rmdir", 3), ("fsync", 4), ("sync", 2))
+           ("rmdir", 3), ("fsync", 4), ("sync", 2), ("overwrite", 6))
 MAX_DEPTH = 3
 
 
 class Generator:
-    def __init__(self, seed, version, max_size):
+    def __init__(self, seed, version, max_size, overwrite=True):
+        self.overwrite = overwrite
         self.rng = random.Random(seed)
         self.seed = seed
         self.max_size = max_size
@@ -860,7 +881,8 @@ class Generator:
             return {"op": "create", "path": self.new_path("f"),
                     "size": self.size(), "pattern": "lab",
                     "seed": self.content_seed()}
-        if kind in ("write", "append", "trunc", "stream", "setattr"):
+        if kind in ("write", "append", "trunc", "overwrite", "stream",
+                    "setattr"):
             files = self.files(writable=(kind != "setattr"))
             path = self.pick(files)
             if path is None:
@@ -886,6 +908,9 @@ class Generator:
             if kind == "trunc":
                 return {"op": "trunc", "path": path,
                         "size": self.size(size * 2 + 4096)}
+            if kind == "overwrite":
+                return {"op": "overwrite", "path": path, "size": self.size(),
+                        "seed": self.content_seed()}
             if kind == "stream":
                 return {"op": "stream", "path": path,
                         "stream": "s%d" % rng.randrange(1, 4),
@@ -957,7 +982,8 @@ class Generator:
 
     def run(self, count):
         kinds = [k for k, w in WEIGHTS for _ in range(w)
-                 if k != "link" or self.model.rules.hard_links]
+                 if (k != "link" or self.model.rules.hard_links) and
+                 (k != "overwrite" or self.overwrite)]
         ops = []
         for _ in range(count * 200):
             if len(ops) == count:
@@ -975,12 +1001,15 @@ class Generator:
         return {"seed": self.seed, "ops": ops}
 
 
-def gen_step(seed, count, version, max_size=1 << 20, prefix=None):
+def gen_step(seed, count, version, max_size=1 << 20, prefix=None,
+             overwrite=True):
     """A random valid step. With @prefix (a folder name) every path lies
     below "/<prefix>", which the step creates first: steps of a sequence
     then never meet each other's names, and the model of a volume whose
-    older files it cannot regenerate still holds (they are not touched)."""
-    step = Generator(seed, version, max_size).run(count)
+    older files it cannot regenerate still holds (they are not touched).
+    Without @overwrite a seed gives the step it gave before the overwrite
+    operation was added (the fuzz corpus replays those)."""
+    step = Generator(seed, version, max_size, overwrite).run(count)
     if not prefix:
         return step
     if "/" in prefix or prefix in (".", "..") or not prefix:
@@ -1016,6 +1045,9 @@ def main(argv=None):
     g.add_argument("--version", choices=VERSIONS, required=True)
     g.add_argument("--max-size", type=int, default=1 << 20)
     g.add_argument("--prefix", help="every path below this new top folder")
+    g.add_argument("--no-overwrite", action="store_true",
+                   help="no overwrite operation: a seed's step as before "
+                        "it was added (the fuzz corpus)")
     m = sub.add_parser("model", help="expected manifest after a step")
     m.add_argument("manifest_before")
     m.add_argument("stepfile")
@@ -1031,7 +1063,7 @@ def main(argv=None):
         elif args.cmd == "gen":
             sys.stdout.write(format_step(
                 gen_step(args.seed, args.ops, args.version, args.max_size,
-                         args.prefix)))
+                         args.prefix, not args.no_overwrite)))
         else:
             step = read_step(args.stepfile)
             model = load_manifest(args.manifest_before, RULES[args.version]())

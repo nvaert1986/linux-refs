@@ -246,8 +246,6 @@ static void limit_attempt(struct kunit *test, const struct image *im,
 	KUNIT_ASSERT_EQ(test, refs_alloc_open(vol, NULL, al), 0);
 	lcn0 = vol->ck.lcn;
 	refs_alloc_walloc_ops(&ops);
-	if (im->cluster_size == 65536 && im->minor != 14)
-		opts.flags = REFS_WTX_FORMAT;
 	KUNIT_ASSERT_EQ(test, refs_wtx_begin(tx, &vol->pc, &vol->cmap, &vol->sb,
 					     &ops, al, &opts), 0);
 	n0 = dump_alloc(al, d1, 1 << 20);
@@ -305,8 +303,6 @@ static int commit_once(struct kunit *test, struct refs_dev *dev,
 	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
 	KUNIT_ASSERT_EQ(test, refs_alloc_open(vol, NULL, al), 0);
 	refs_alloc_walloc_ops(&ops);
-	if (im->cluster_size == 65536 && im->minor != 14)
-		opts.flags = REFS_WTX_FORMAT;
 	KUNIT_ASSERT_EQ(test, refs_wtx_begin(tx, &vol->pc, &vol->cmap, &vol->sb,
 					     &ops, al, &opts), 0);
 	KUNIT_ASSERT_EQ(test, touch_object(vol, tx), 0);
@@ -354,8 +350,6 @@ static u32 inject_one(struct kunit *test, const struct image *im, u32 fail,
 	lcn0 = vol->ck.lcn;
 	clock0 = vol->ck.clock;
 	refs_alloc_walloc_ops(&ops);
-	if (im->cluster_size == 65536 && im->minor != 14)
-		opts.flags = REFS_WTX_FORMAT;
 	KUNIT_ASSERT_EQ(test, refs_wtx_begin(tx, &vol->pc, &vol->cmap, &vol->sb,
 					     &ops, al, &opts), 0);
 	n0 = dump_alloc(al, d1, 1 << 20);
@@ -409,6 +403,127 @@ static void inject_failures(struct kunit *test, const struct image *im,
 	       name, n, tried);
 }
 
+/*
+ * F-WR-100 on 3.7 and 3.14: data into a container in state 0x2000, then a
+ * partial free, then the rest freed, one commit each from a fresh open; the
+ * state word the settle writes (F-WR-078) and the row forms are read back.
+ * @step: 0 take a whole container, 1 free its first quarter, 2 free the rest
+ */
+static int data_commit(struct kunit *test, struct refs_dev *dev,
+		       const struct refs_ver_rules *vr, int step, u64 *where,
+		       u32 *cl, u32 *before)
+{
+	struct refs_volume *vol = NULL;
+	struct refs_alloc *al = calloc(1, sizeof(*al));
+	struct refs_wtx *tx = calloc(1, sizeof(*tx));
+	struct refs_walloc_ops ops;
+	struct refs_wtx_opts opts = {};
+	struct refs_walloc_place pl;
+	int ret;
+
+	KUNIT_ASSERT_TRUE(test, al && tx);
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+	KUNIT_ASSERT_EQ(test, refs_alloc_open(vol, NULL, al), 0);
+	refs_alloc_walloc_ops(&ops);
+	KUNIT_ASSERT_EQ(test, refs_wtx_begin(tx, &vol->pc, &vol->cmap, &vol->sb,
+					     &ops, al, &opts), 0);
+	*cl = (u32)al->cont_clusters;
+	if (step == 0) {
+		ret = refs_alloc_take(al, REFS_WA_DATA, *cl, &pl);
+		if (!ret) {
+			*where = pl.lcn;
+			*before = al->cont[refs_acont_lower(al, pl.lcn)].flags;
+		}
+	} else if (step == 1) {
+		ret = refs_alloc_free_at(al, REFS_WA_DATA, *where, *cl / 4);
+	} else {
+		ret = refs_alloc_free_at(al, REFS_WA_DATA, *where + *cl / 4,
+					 *cl - *cl / 4);
+	}
+	if (!ret)
+		ret = touch_object(vol, tx);
+	if (!ret)
+		ret = touch_other(vol, tx, vr);
+	if (!ret)
+		ret = refs_wtx_commit(tx, true);
+	else
+		refs_wtx_abort(tx);
+	if (!ret)
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(al, NULL), 0);
+	refs_wtx_release(tx);
+	refs_volume_close(vol);
+	refs_alloc_release(al);
+	free(al);
+	free(tx);
+	return ret;
+}
+
+static void data_states(struct kunit *test, const struct image *im,
+			const char *name)
+{
+	static const u32 want[3] = { REFS_CF_FULL, REFS_CF_DATA, REFS_CF_EMPTY };
+	const struct refs_ver_rules *vr = refs_ver_rules(im->minor);
+	struct refs_dev *dev = NULL;
+	struct refs_volume *vol = NULL;
+	u32 e0, s0, e1, s1, cl = 0, before = 0;
+	u64 where = 0;
+	char tmp[4200];
+	int step;
+
+	KUNIT_ASSERT_EQ(test, copy_image(im->path, tmp, sizeof(tmp)), 0);
+	KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(tmp, &dev), 0);
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+	strict_counts(test, vol, &e0, &s0, "before data", name);
+	refs_volume_close(vol);
+	for (step = 0; step < 3; step++) {
+		struct refs_alloc *al = calloc(1, sizeof(*al));
+		struct refs_atable *t;
+		int ret, k, i;
+
+		ret = data_commit(test, dev, vr, step, &where, &cl, &before);
+		if (ret)
+			printf("        # %s: data step %d: %d\n", name, step, ret);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_ASSERT_NOT_NULL(test, al);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+		KUNIT_ASSERT_EQ(test, refs_alloc_open(vol, NULL, al), 0);
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(al, NULL), 0);
+		k = (int)refs_acont_lower(al, where);
+		KUNIT_ASSERT_TRUE(test, k < (int)al->ncont);
+		KUNIT_EXPECT_EQ(test, al->cont[k].flags, want[step]);
+		t = &al->t[REFS_AT_MEDIUM];
+		i = refs_atable_lookup(t, where);
+		KUNIT_ASSERT_TRUE(test, i >= 0);
+		KUNIT_EXPECT_EQ(test, t->rows[i].start, where);
+		KUNIT_EXPECT_EQ(test, t->rows[i].len, (u64)cl);
+		if (step == 1) {
+			KUNIT_EXPECT_NOT_NULL(test, t->rows[i].bm);
+			KUNIT_EXPECT_EQ(test, t->rows[i].free, cl / 4);
+			KUNIT_EXPECT_EQ(test, t->rows[i].nc, 0);
+		} else {
+			KUNIT_EXPECT_NULL(test, t->rows[i].bm);
+			KUNIT_EXPECT_EQ(test, t->rows[i].free, step ? cl : 0);
+			KUNIT_EXPECT_EQ(test, t->rows[i].nc,
+					step ? 0 : REFS_AROW_NC_USED);
+		}
+		refs_alloc_release(al);
+		free(al);
+		if (step < 2) {
+			refs_volume_close(vol);
+			continue;
+		}
+		/* every cluster given back: the checker as before the data */
+		strict_counts(test, vol, &e1, &s1, "after data", name);
+		KUNIT_EXPECT_EQ(test, e1, e0);
+		KUNIT_EXPECT_EQ(test, s1, 0);
+		refs_volume_close(vol);
+	}
+	printf("        # %s: data container 0x%llx: 0x%x then 0x4000, 0x0, 0x2000\n",
+	       name, (unsigned long long)where, before);
+	refs_dev_put(dev);
+	unlink(tmp);
+}
+
 static void one_image(struct kunit *test, const struct image *im)
 {
 	const struct refs_ver_rules *vr = refs_ver_rules(im->minor);
@@ -429,6 +544,8 @@ static void one_image(struct kunit *test, const struct image *im)
 	KUNIT_ASSERT_NOT_NULL(test, vr);
 	limit_attempt(test, im, name);
 	inject_failures(test, im, name);
+	if (im->minor != 4)
+		data_states(test, im, name);
 	al = calloc(1, sizeof(*al));
 	al2 = calloc(1, sizeof(*al2));
 	tx = calloc(1, sizeof(*tx));
@@ -442,8 +559,6 @@ static void one_image(struct kunit *test, const struct image *im)
 	KUNIT_ASSERT_EQ(test, refs_alloc_open(vol, NULL, al), 0);
 	memcpy(old_roots, vol->ck.roots, sizeof(old_roots));
 	refs_alloc_walloc_ops(&ops);
-	if (im->cluster_size == 65536 && im->minor != 14)
-		opts.flags = REFS_WTX_FORMAT;
 	KUNIT_ASSERT_EQ(test, refs_wtx_begin(tx, &vol->pc, &vol->cmap, &vol->sb,
 					     &ops, al, &opts), 0);
 	KUNIT_ASSERT_EQ(test, touch_object(vol, tx), 0);

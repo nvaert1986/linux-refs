@@ -17,16 +17,17 @@
  *  - the last container, which holds the backup superblocks, has its own
  *    class TAIL and is never allocated from;
  *  - pages go to the first metadata container (F-WR-041 (1)); when it has
- *    no room the search stops with -EOPNOTSUPP and REFS_AQ_NEXT_META unless
- *    al->next_meta says Windows' rule for the next container is known
- *    (Q-097 (1) is H); with it set the next metadata container in key
- *    order is tried, then -ENOSPC;
- *  - 3.7 and 3.14 containers in state 0x2000 (empty now, F-WR-100) are not
- *    offered for data: Windows rewrites the container row when it uses one,
- *    this allocator never changes container rows on these versions
- *    (-EOPNOTSUPP with REFS_AQ_EMPTY_CONT); data is never put into a
- *    metadata container, although Windows does so in the format-time one
- *    on 3.7 and 3.14 (F-WR-100);
+ *    no room they go to the next table 0x21 row in key order with room,
+ *    a metadata or a data container, never a reserved one (F-WR-117,
+ *    al->next_meta, set at the open); without al->next_meta (the tests of
+ *    the old rule) the search stops with -EOPNOTSUPP and REFS_AQ_NEXT_META;
+ *  - 3.7 and 3.14 data containers in state 0x2000 (empty now) are written
+ *    into directly, as Windows does (F-WR-100); the settle of the commit
+ *    sets the state word of every data container the transaction touched
+ *    exactly from its bitmap: 0x2000 all free, 0x4000 full, else neither
+ *    (F-WR-078 writer rule, F-WR-100), in both container table copies;
+ *    data is never put into a metadata container, although Windows does so
+ *    in the format-time one on 3.7 and 3.14 (F-WR-100);
  *  - a free of data is allowed in a metadata container (a Windows volume
  *    can hold data there), a free of a page only in a metadata container,
  *    of a page of tables 0x20/0x21 only in a 0x20 range and of a container
@@ -47,6 +48,11 @@
  *    write) every change refuses with -EIO: the volume is reopened;
  *  - the free space figure counts the free clusters of data containers
  *    less the held ones (F-WR-042, FR-008);
+ *  - the writer's margin (037 FR-015, owner 2026-12-06) is left free by
+ *    every page and data take of a create or a data write, and may be used
+ *    by deletes, renames and truncates (refs_alloc_margin_use()); it is a
+ *    policy of ours on top of Total Reserved, which nothing takes
+ *    (F-WR-042, F-WR-096);
  *  - the reserve guard counts net growth (see the list in refs_alloc_row.c),
  *    a long all-free row is found and split (refs_alloc_map.c), a volume
  *    without a log table takes and frees nothing.
@@ -251,6 +257,37 @@ enum refs_acls refs_alloc_class(const struct refs_alloc *al,
 	return tail ? REFS_ACLS_TAIL : REFS_ACLS_META;
 }
 
+/**
+ * refs_alloc_data_state() - the state word a data container gets from its
+ *	bitmap (3.7, 3.14)
+ * @al: the allocator
+ * @k: index of the container in @al->cont
+ * @state: the state word: 0x2000 when table 0x21 has every cluster of the
+ *	container free, 0x4000 when it has none free, else 0 (F-WR-078 writer
+ *	rule: "set 0x2000 or 0x4000 only exactly from the bitmap"; F-WR-100:
+ *	the states Windows leaves after every step)
+ *
+ * Return: true for a container of class DATA on 3.7 or 3.14 (its state is
+ * one of 0x0000, 0x2000 and 0x4000, F-WR-042); false otherwise, @state
+ * untouched: 3.4 keeps 0x0000 throughout (F-WR-100) and other classes keep
+ * their word.
+ */
+bool refs_alloc_data_state(const struct refs_alloc *al, u32 k, u32 *state)
+{
+	const struct refs_acont *c;
+	u64 alloc;
+
+	if (al->minor == 4 || k >= al->ncont)
+		return false;
+	c = &al->cont[k];
+	if (refs_alloc_class(al, c) != REFS_ACLS_DATA)
+		return false;
+	alloc = refs_alloc_cont_alloc(al, c->start, c->len);
+	*state = !alloc ? REFS_CF_EMPTY : alloc == c->len ? REFS_CF_FULL :
+							   REFS_CF_DATA;
+	return true;
+}
+
 static enum refs_acls kind_class(enum refs_walloc_kind k)
 {
 	switch (k) {
@@ -382,7 +419,6 @@ int refs_alloc_find(struct refs_alloc *al, enum refs_walloc_kind k, u32 n,
 {
 	enum refs_acls want;
 	enum refs_atab tbl;
-	bool skipped_empty = false;
 	u32 i;
 	int ret;
 
@@ -393,29 +429,87 @@ int refs_alloc_find(struct refs_alloc *al, enum refs_walloc_kind k, u32 n,
 	tbl = kind_table(k);
 	for (i = 0; i < al->ncont; i++) {
 		const struct refs_acont *c = &al->cont[i];
+		enum refs_acls cls = refs_alloc_class(al, c);
 
-		if (refs_alloc_class(al, c) != want)
+		/*
+		 * F-WR-117: pages go on into the next table 0x21 row in key
+		 * order that has room, a data container included (the first
+		 * container of the all-free run row splits as any first take
+		 * does, its state word follows its bitmap at the commit)
+		 */
+		if (cls != want && !(k == REFS_WA_PAGE && al->next_meta &&
+				     cls == REFS_ACLS_DATA))
 			continue;
-		if (k == REFS_WA_DATA && c->flags == REFS_CF_EMPTY) {
-			skipped_empty = true;
-			continue;
-		}
 		ret = find_in(al, c, tbl, n, lcn);
 		if (!ret)
 			return 0;
 		if (ret != -ENOSPC)
 			return ret;
 		if (k == REFS_WA_PAGE && !al->next_meta) {
-			/* the first metadata container is full (Q-097 (1)) */
+			/* without F-WR-117's rule: stop at the first one */
 			al->why = REFS_AQ_NEXT_META;
 			return -EOPNOTSUPP;
 		}
 	}
-	if (skipped_empty) {
-		al->why = REFS_AQ_EMPTY_CONT;
-		return -EOPNOTSUPP;
-	}
 	return -ENOSPC;
+}
+
+/**
+ * refs_alloc_meta_room() - pages the first metadata container still holds
+ * @al: the allocator
+ * @n: clusters per page
+ * @want: stop counting at this many pages
+ *
+ * Without Windows' rule for the next metadata container (al->next_meta,
+ * Q-097 (1)) a page take fails once the first one is full, after the
+ * change began (refs_alloc_find()); the writers ask this before a change
+ * that adds data or names, so that it is refused before anything changes.
+ * Counts the free runs of @n clusters as refs_alloc_find() takes them
+ * (not held, not fixed, not pinned), at most @want.
+ *
+ * Return: pages, at most @want; @want when the next container's rule is
+ * known (the budget then covers it).
+ */
+u64 refs_alloc_meta_room(struct refs_alloc *al, u32 n, u64 want)
+{
+	const struct refs_atable *t = &al->t[kind_table(REFS_WA_PAGE)];
+	u64 got = 0;
+	u32 i, j;
+
+	if (al->next_meta || !n)
+		return want;
+	for (j = 0; j < al->ncont; j++) {
+		const struct refs_acont *c = &al->cont[j];
+		u64 cend = c->start + c->len;
+
+		if (refs_alloc_class(al, c) != REFS_ACLS_META)
+			continue;
+		for (i = refs_atable_lower(t, c->start);
+		     i < t->n && t->rows[i].start < cend && got < want; i++) {
+			const struct refs_arow *r = &t->rows[i];
+			u64 from = r->start > c->start ? r->start : c->start;
+
+			while (from < cend && got < want) {
+				u64 at, e1 = 0, e2 = 0;
+				bool h, x;
+
+				if (row_run(al, r, n, from, &at) ||
+				    at + n > cend)
+					break;
+				h = refs_hold_overlaps(&al->hold, at, n, &e1);
+				x = refs_fixed_overlaps(&al->fixed, at, n, &e2);
+				if (h || x) {
+					from = e1 > e2 ? e1 : e2;
+					continue;
+				}
+				got++;
+				from = at + n;
+			}
+		}
+		break;	/* the first metadata container only */
+	}
+	al->why = REFS_AQ_NONE;
+	return got;
 }
 
 /**
@@ -501,6 +595,9 @@ static int reserve_guard(struct refs_alloc *al, enum refs_walloc_kind k, u32 n)
 		      refs_hold_clusters(&al->hold));
 	if (k == REFS_WA_PAGE)
 		avail += (s64)al->txn.freed;
+	/* the writer's margin: only deletes, renames, truncates (037 FR-015) */
+	if (!al->margin_open)
+		avail -= (s64)al->margin;
 	return (s64)n > avail ? -ENOSPC : 0;
 }
 
@@ -520,8 +617,7 @@ static int reserve_guard(struct refs_alloc *al, enum refs_walloc_kind k, u32 n)
  * Return: 0; -EROFS while the hold is not known; -EINVAL for a wrong class,
  * the fixed set or a cluster already allocated; -EBUSY for a held cluster;
  * -EPERM for a pinned row; -ENOENT when no container holds the run;
- * -EOPNOTSUPP (REFS_AQ_EMPTY_CONT) for a data run in a container flagged
- * 0x2000; -ENOSPC when the take would dig into the reserve (pages and data,
+ * -ENOSPC when the take would dig into the reserve (pages and data,
  * F-WR-042); the errors of refs_atable_set().
  */
 int refs_alloc_take_at(struct refs_alloc *al, enum refs_walloc_kind k,
@@ -546,12 +642,10 @@ int refs_alloc_take_at(struct refs_alloc *al, enum refs_walloc_kind k,
 	if (!c)
 		return -ENOENT;
 	cls = refs_alloc_class(al, c);
-	if (cls != kind_class(k))
+	/* a page may go into a data container (F-WR-117) */
+	if (cls != kind_class(k) && !(k == REFS_WA_PAGE && al->next_meta &&
+				      cls == REFS_ACLS_DATA))
 		return -EINVAL;
-	if (k == REFS_WA_DATA && c->flags == REFS_CF_EMPTY) {
-		al->why = REFS_AQ_EMPTY_CONT;
-		return -EOPNOTSUPP;
-	}
 	if (refs_fixed_overlaps(&al->fixed, lcn, n, NULL))
 		return -EINVAL;
 	if (refs_hold_overlaps(&al->hold, lcn, n, NULL))
@@ -605,10 +699,14 @@ int refs_alloc_take(struct refs_alloc *al, enum refs_walloc_kind k, u32 n,
 }
 
 /* May a run of kind @k be freed in a container of class @cls */
-static bool free_class_ok(enum refs_walloc_kind k, enum refs_acls cls)
+static bool free_class_ok(const struct refs_alloc *al,
+			  enum refs_walloc_kind k, enum refs_acls cls)
 {
 	if (k == REFS_WA_DATA)
 		return cls == REFS_ACLS_DATA || cls == REFS_ACLS_META;
+	/* pages may sit in a data container too (F-WR-117) */
+	if (k == REFS_WA_PAGE && al->next_meta && cls == REFS_ACLS_DATA)
+		return true;
 	return cls == kind_class(k);
 }
 
@@ -661,7 +759,7 @@ int refs_alloc_free_at(struct refs_alloc *al, enum refs_walloc_kind k,
 		c = cont_of(al, lcn, n);
 		if (!c)
 			return -ENOENT;
-		if (!free_class_ok(k, refs_alloc_class(al, c)))
+		if (!free_class_ok(al, k, refs_alloc_class(al, c)))
 			return -EINVAL;
 	}
 	/* a held cluster has its bit clear: freeing it again is a double free */
@@ -845,6 +943,73 @@ void refs_alloc_walloc_ops(struct refs_walloc_ops *ops)
 }
 
 /**
+ * refs_wmargin_pages() - the writer's margin in pages (037 FR-015)
+ * @depth: per table a delete or a rename touches (directory tables, the
+ *	object table pair, the parent-child table, the allocators, root 6), its
+ *	depth: the levels of its tree (1 for a root leaf)
+ * @n: entries in @depth
+ *
+ * REFS_WMARGIN_OPS operations, each (depth + 1) pages for every table it
+ * touches (a copy-on-write path and one split), at least
+ * REFS_WMARGIN_MIN_PAGES pages (proposal adopted 2026-12-06). Our own
+ * policy: the facts state only that Windows refuses metadata growth once
+ * the free count is used up (F-WR-042).
+ *
+ * Return: pages.
+ */
+u64 refs_wmargin_pages(const u8 *depth, u32 n)
+{
+	u64 pages = 0;
+	u32 i;
+
+	for (i = 0; depth && i < n; i++)
+		pages += (u64)depth[i] + 1;
+	pages *= REFS_WMARGIN_OPS;
+	return pages < REFS_WMARGIN_MIN_PAGES ? REFS_WMARGIN_MIN_PAGES : pages;
+}
+
+/**
+ * refs_alloc_set_margin() - set the writer's margin
+ * @al: the allocator
+ * @clusters: the margin in clusters: refs_wmargin_pages() times the
+ *	clusters of a page (4 at 4 KiB, 1 at 64 KiB, FR-006); 0 for none
+ *
+ * Computed at mount (037 FR-015). Page and data takes refuse with -ENOSPC
+ * what would cut into it, unless refs_alloc_margin_use() opened it.
+ */
+void refs_alloc_set_margin(struct refs_alloc *al, u64 clusters)
+{
+	al->margin = clusters;
+}
+
+/**
+ * refs_alloc_margin_use() - may the operation in progress use the margin
+ * @al: the allocator
+ * @open: true for a delete, a rename or a truncate (037 FR-015, 038
+ *	FR-014); false again when it is done
+ */
+void refs_alloc_margin_use(struct refs_alloc *al, bool open)
+{
+	al->margin_open = open;
+}
+
+/**
+ * refs_alloc_free_avail() - the free space statfs reports (037 FR-015)
+ * @al: the allocator
+ *
+ * refs_alloc_free_data() (data containers, held clusters left out, Total
+ * Reserved never counted, F-WR-042, F-WR-096) less the writer's margin.
+ *
+ * Return: clusters, 0 when the margin takes all.
+ */
+u64 refs_alloc_free_avail(const struct refs_alloc *al)
+{
+	u64 f = refs_alloc_free_data(al);
+
+	return f > al->margin ? f - al->margin : 0;
+}
+
+/**
  * refs_alloc_free_data() - the free space as reported (F-WR-042)
  * @al: the allocator
  *
@@ -960,7 +1125,8 @@ int refs_alloc_reserve(const struct refs_alloc *al, u64 *reserve)
  *
  * The free count less Total Reserved and less the clusters on the hold
  * list (F-WR-042, F-WR-051: freed clusters are not free space until
- * released). 0 when the reserve is not known or is not left.
+ * released), and less the writer's margin unless the operation may use
+ * it (037 FR-015). 0 when the reserve is not known or is not left.
  *
  * Return: clusters.
  */
@@ -968,10 +1134,11 @@ u64 refs_alloc_budget(const struct refs_alloc *al)
 {
 	u64 res, held = refs_hold_clusters(&al->hold);
 	u64 free = al->sum[REFS_AT_MEDIUM].free;
+	u64 margin = al->margin_open ? 0 : al->margin;
 
 	if (refs_alloc_reserve(al, &res))
 		return 0;
-	if (free < res + held)
+	if (free < res + held + margin)
 		return 0;
-	return free - res - held;
+	return free - res - held - margin;
 }
