@@ -142,6 +142,114 @@ def mapping(want, got, sgot, excl, diff, skip=frozenset()):
     return n
 
 
+# ---------- 1.6 (specs 090, 093, 094); the fields only 1.6's init.c lists ----------
+
+FS_COMPR_FL = 0x4
+KNOWN_SHARED = ("3.4", "3.7", "3.14")   # F-WR-025, F-WR-046
+
+
+def check_markers(p, w, g, diff, refused_ok, dedup_vol):
+    """lsattr c, FIEMAP encoded and system.refs_compressed agree. A file
+    refused as not supported (--refused; EFS-encrypted data) does not
+    open, so it has no markers either: refs-ls --markers gives it
+    markers_error -95 too. The dedup files of the manifest (F-FEAT-020):
+    unique.bin shares nothing (its data is unique), half-shared.bin at
+    least half (Q-113: counted in full), the others the whole file; on a
+    volume with dedup files every other file shares nothing (as
+    tests/lab/markers-check.sh)"""
+    errs = [g[k] for k in ("flags_errno", "fiemap_errno", "markers_errno")
+            if k in g]
+    if errs:
+        if (refused_ok and g.get("read_errno") == errno.EOPNOTSUPP and
+                all(e == errno.EOPNOTSUPP for e in errs)):
+            return
+        diff("markers", p, "errno " + str(errs[0]))
+        return
+    fm = g["fiemap"]
+    comp = bool(g["flags"] & FS_COMPR_FL)
+    if comp != (fm["encoded"] > 0):
+        diff("markers", p, f"lsattr c {comp}, FIEMAP encoded {fm['encoded']}")
+    if g.get("x_compressed") != str(fm["encoded"]):
+        diff("markers", p, f"system.refs_compressed {g.get('x_compressed')}"
+             f", FIEMAP encoded {fm['encoded']}")
+    xs = g.get("x_shared")
+    if not isinstance(xs, str):
+        return
+    s, size = int(xs), g["size"]
+    if s > fm["shared"]:
+        diff("markers", p, f"system.refs_shared {xs} above FIEMAP "
+             f"shared {fm['shared']}")
+    name = p.rsplit("/", 1)[-1]
+    if "dedup" not in (w.get("features") or []):
+        ok, want = not dedup_vol or s == 0, "0"
+    elif name == "unique.bin":
+        ok, want = s == 0, "0 (unique data)"
+    elif name == "half-shared.bin":
+        ok, want = size // 2 <= s <= size, "at least half (Q-113)"
+    else:
+        ok, want = size <= s <= size + 65536, "the whole file"
+    if not ok:
+        diff("markers", p, f"system.refs_shared {s}, want {want}")
+
+
+def check_handles(man, got, cold, diff):
+    """every entry's handle opens it at once; after drop_caches files
+    still do, directories where the parent-child table is known"""
+    if not any("fh" in g for g in got.values()):
+        return
+    for p, g in sorted(got.items()):
+        if g.get("fh", 0) != 0:
+            diff("handle", p, f"result {g['fh']}")
+    known = (man.get("volume") or {}).get("refs_version") in KNOWN_SHARED
+    for r in cold:
+        p, res = r["cold"], r["fh"]
+        if res == 0:
+            continue
+        # stream folder entries: handles only while cached
+        if p == SDIR or p.startswith(SDIR + "/"):
+            if res != -errno.ESTALE:
+                diff("cold handle", p, f"result {res}")
+            continue
+        if r["type"] == "d" and not known and res == -errno.ESTALE:
+            continue
+        diff("cold handle", p, f"result {res}")
+
+
+def check_volinfo(man, got, vi, diff):
+    """spec 095: the label Windows gave, an 8-byte UUID; spec 096: every
+    entry has a descriptor on 3.4, 3.7 and 3.14, none elsewhere"""
+    if vi is None:
+        return
+    vol = man.get("volume") or {}
+    known = vol.get("refs_version") in KNOWN_SHARED
+    want = vol.get("label") if known else ""
+    if want is not None and vi["label"] != want:
+        diff("label", "-", f"{vi['label']!r}, Windows {want!r}")
+    if not isinstance(vi["uuid"], str) or len(vi["uuid"]) != 16:
+        diff("uuid", "-", f"{vi['uuid']!r}")
+    for p, g in sorted(got.items()):
+        if "sd" not in g:
+            continue
+        if known and not isinstance(g["sd"], str):
+            diff("security", p, f"result {g['sd']}")
+        elif not known and g["sd"] != -errno.ENODATA:
+            diff("security", p, f"result {g['sd']} on {vol.get('refs_version')}")
+
+
+def check_fs_errors(a, fs_errors, diff):
+    """FAN_FS_ERROR: some on a damaged copy read with checksums, none on
+    a clean disk"""
+    if fs_errors is None:
+        return
+    if fs_errors < 0:
+        diff("fanotify", "-", "no FAN_FS_ERROR watch")
+    elif a.damaged and not a.nocsum:
+        if not fs_errors:
+            diff("fanotify", a.damaged, "no error event for the damage")
+    elif fs_errors:
+        diff("fanotify", "-", f"{fs_errors} error events on a clean disk")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--disk", required=True)
@@ -150,14 +258,22 @@ def main():
     ap.add_argument("--extra-hashes")
     ap.add_argument("--nocsum", action="store_true")
     ap.add_argument("--wsl", action="store_true")
+    ap.add_argument("--refs-version")
     ap.add_argument("manifest")
     ap.add_argument("listing")
     a = ap.parse_args()
     man = json.load(open(a.manifest, encoding="utf-8-sig"))
+    # the image's own version (its meta file) where the manifest is of
+    # another stage: an upgraded copy compared with the before manifest
+    if a.refs_version:
+        man.setdefault("volume", {})["refs_version"] = a.refs_version
     excl = set(man.get("excluded", []))
     want = {e["path"]: e for e in normalize(man["entries"])
             if e["path"].split("/")[0] not in excl}
     got = {}
+    cold = []                   # 1.6: handles opened after drop_caches
+    fs_errors = None            # 1.6: FAN_FS_ERROR events of the mount
+    volinfo = None              # 1.6: label and UUID of the mount
     ended = False
     for line in open(a.listing, encoding="utf-8", errors="replace"):
         line = line.strip()
@@ -169,7 +285,16 @@ def main():
             continue
         if r.get("end"):
             ended = True
-        if r.get("disk") == a.disk and r["path"].split("/")[0] not in excl:
+        if r.get("disk") != a.disk:
+            continue
+        if "fs_errors" in r:
+            fs_errors = r["fs_errors"]
+        elif "label" in r and "uuid" in r:
+            volinfo = r
+        elif "cold" in r:
+            if r["cold"].split("/")[0] not in excl:
+                cold.append(r)
+        elif r["path"].split("/")[0] not in excl:
             got[r["path"]] = r
     sgot = {p[len(SDIR) + 1:]: r for p, r in got.items()
             if p.startswith(SDIR + "/")}
@@ -183,6 +308,8 @@ def main():
     if not ended:
         diff("listing", "-", "incomplete (no end marker)")
     groups = {}
+    dedup_vol = any("dedup" in (w.get("features") or [])
+                    for w in want.values())
     owner = {}                  # inode number -> the file it stands for
     refused = sparse = 0
     for p, w in sorted(want.items()):
@@ -248,6 +375,9 @@ def main():
             if g.get("hole_nonzero"):
                 diff("hole", p, "a hole does not read as zeros")
             sparse += g.get("hole_bytes", 0) > 0
+        if t == "f" and any(k in g for k in ("flags", "flags_errno",
+                                              "markers_errno")):
+            check_markers(p, w, g, diff, a.refused is not None, dedup_vol)
         if t == "l":
             tw = want_target(p, w["link_substitute"], w.get("link_relative"))
             if "link_errno" in g:
@@ -283,6 +413,9 @@ def main():
         diff("damaged", a.damaged, "not in the manifest")
     if a.refused not in (None, "any") and refused != int(a.refused):
         diff("refused", "-", f"{refused} files refused, want {a.refused}")
+    check_handles(man, got, cold, diff)
+    check_volinfo(man, got, volinfo, diff)
+    check_fs_errors(a, fs_errors, diff)
     if not diffs:
         extra = f", {refused} refused" if a.refused is not None else ""
         extra += (f", {a.damaged} read with nocsum" if a.nocsum else

@@ -20,8 +20,10 @@
 #      and walked, no report, oops, hang or write (spec 008 SC-004)
 #   k  ReFS 1.1 and 1.2 (spec 016 T012): cache/refs-1.1, cache/refs-1.2,
 #      cache/move1x (VBR 1.1 with 1.2 checkpoints among them)
+#   o  1.6 (spec 091): the six 3.x captures of cache/unclean mounted with
+#      checkpoint=older, compared with the tools' view of that checkpoint
 #
-# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g k c d e f h j)
+# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g k o c d e f h j)
 # A batch holds at most 25 images (with the output disk, vda to vdz).
 # Cache from REFS_CACHE (default ~/Projects/linux-refs-images/cache);
 # damaged copies in /mnt/vm/linux-refs-work, made on first use.
@@ -48,6 +50,10 @@ meta_opts() {
 	[[ -n $n ]] && printf '::refused=%s' "$n"
 	jq -e '.extra_hashes' "$meta" >/dev/null 2>&1 &&
 		printf '::extra_hashes=%s' "$meta"
+	# the image's own version: an upgraded copy (capped/*_after) may
+	# carry the manifest of its stage before the upgrade
+	n=$(jq -r '.refs_version // empty' "$meta")
+	[[ -n $n ]] && printf '::refs_version=%s' "$n"
 	return 0
 }
 
@@ -103,6 +109,12 @@ for r in "$C"/refs-1.1/*.vhd "$C"/refs-1.2/*.vhd "$C"/move1x/*.raw; do
 done
 
 # shellcheck disable=SC2034 # used through the nameref below
+o=()
+for r in "$C"/unclean/exp04[456]_*.raw; do
+	[[ -f $r ]] && o+=("$r::older")
+done
+
+# shellcheck disable=SC2034 # used through the nameref below
 c=("$C"/large/*.raw)
 
 d=()
@@ -144,7 +156,7 @@ for m in v11 v12 v12-badsupb v12-badckpt v12-badobj v12-badcsum v12-baddir \
 done
 
 fail=0
-for x in "${@:-a b g k c d e f h j}"; do
+for x in "${@:-a b g k o c d e f h j}"; do
 	for y in $x; do
 		declare -n arr=$y
 		t=900

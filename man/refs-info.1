@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-INFO 1 2026-12-10 "linux-refs 1.5.3" "User Commands"
+.TH REFS-INFO 1 2026-12-10 "linux-refs 1.6.0" "User Commands"
 .nh
 .SH NAME
 refs-info \- show what a ReFS volume holds and check its metadata
@@ -20,7 +20,10 @@ reads the boot record, the superblocks, the checkpoints and the global
 tables of a ReFS volume (versions 1.1 and 1.2: Windows Server 2012 and
 2012 R2; 3.1 to 3.14: Windows Server 2016, 2019, 2022 and 2025, Windows 10
 and Windows 11) and prints the volume's version, geometry, checkpoints and
-table roots.
+table roots, and (new in 1.6, ReFS 3.4, 3.7 and 3.14) the label Windows
+gave the volume
+.RB ( label
+in the JSON output).
 On ReFS 1.x the metadata is in 16 KiB blocks named by block number, there
 are no containers and six global tables; the output shows the metadata
 block size and count instead of a container size, block numbers instead

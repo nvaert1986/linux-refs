@@ -9,25 +9,6 @@
 #include "refs_ref.h"
 #include "refs_util.h"
 
-/**
- * refs_pageref_parse() - parse and check a page reference
- * @p: start of the reference
- * @avail: bytes available from @p
- * @ref_size: size of the reference as given by the containing structure
- *	(superblock +0x7C, checkpoint +0x5C, 0x30 in rows; F-CSUM-008)
- * @nlcns: number of clusters of the referenced page (1 to 4), or 0 for
- *	the 0x18-byte reference of ReFS 1.x, whose block number is given in
- *	@ref->lcn[0] (F-V1X-006)
- * @ref: result
- *
- * Accepts checksum type 1 with a 4-byte digest and type 2 with an 8-byte
- * digest, both at digest offset 8 (FR-040); the other types the driver
- * knows (F-CSUM-004) are refused. LCN slots after @nlcns must be zero
- * (F-CSUM-002).
- *
- * Return: 0, -EOPNOTSUPP for another checksum layout, or
- * -REFS_EFSCORRUPTED when the reference does not fit or is inconsistent.
- */
 /*
  * ReFS 1.x (spec 016 T002, F-V1X-006, F-V1X-030): 0x18 bytes, block number
  * at +0x00, the checksum type at +0x0A, its offset from +0x08 at +0x0B
@@ -60,6 +41,25 @@ static int pageref_parse_v1x(const u8 *p, size_t avail, size_t ref_size,
 	return 0;
 }
 
+/**
+ * refs_pageref_parse() - parse and check a page reference
+ * @p: start of the reference
+ * @avail: bytes available from @p
+ * @ref_size: size of the reference as given by the containing structure
+ *	(superblock +0x7C, checkpoint +0x5C, 0x30 in rows; F-CSUM-008)
+ * @nlcns: number of clusters of the referenced page (1 to 4), or 0 for
+ *	the 0x18-byte reference of ReFS 1.x, whose block number is given in
+ *	@ref->lcn[0] (F-V1X-006)
+ * @ref: result
+ *
+ * Accepts checksum type 1 with a 4-byte digest and type 2 with an 8-byte
+ * digest, both at digest offset 8 (FR-040); the other types the driver
+ * knows (F-CSUM-004) are refused. LCN slots after @nlcns must be zero
+ * (F-CSUM-002).
+ *
+ * Return: 0, -EOPNOTSUPP for another checksum layout, or
+ * -REFS_EFSCORRUPTED when the reference does not fit or is inconsistent.
+ */
 int refs_pageref_parse(const u8 *p, size_t avail, size_t ref_size,
 		       unsigned int nlcns, struct refs_pageref *ref)
 {

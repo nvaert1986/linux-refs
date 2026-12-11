@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <syslog.h>
@@ -36,6 +37,7 @@
 #include "refs_user.h"
 #include "refs_utf.h"
 #include "refs_volume.h"
+#include "refs_volinfo.h"
 
 #define NAME_BYTES	(3 * 2 * REFS_NS_NAME_MAX + 8)
 #define HASH_SIZE	65536
@@ -1371,6 +1373,55 @@ static int read_small(const struct refs_entry *e, const struct sfind *f,
 	return 0;
 }
 
+/* A node whose data a marker walk can read (spec 090): files and streams */
+static bool has_markers(const struct node *n)
+{
+	if (n->kind == NK_SFILE || n->kind == NK_SNAPFILE)
+		return true;
+	return n->kind == NK_REAL && !n->e.is_dir && !is_link(n) && !is_sock(n);
+}
+
+/* The marker totals of @s; caller holds the lock */
+static int markers_of(struct refs_stream *s, bool shared,
+		      struct refs_markers *m)
+{
+	u64 off = 0;
+
+	refs_stream_markers_init(s, m, shared);
+	return refs_stream_markers_step(s, m, &off, 0);
+}
+
+/*
+ * system.refs_compressed and system.refs_shared (spec 090 FR-007): bytes of
+ * the data in compressed containers or in clusters other files name too,
+ * in decimal; read by name, not listed (as the attribute xattrs). Caller
+ * holds the lock.
+ */
+static int marker_xattr(struct node *n, bool shared, u8 **val, size_t *len)
+{
+	struct refs_markers m;
+	struct refs_stream *s;
+	int ret;
+
+	if (n->kind != NK_REAL || !has_markers(n))
+		return -ENODATA;
+	ret = refs_stream_open(fs.ns, &n->e, REFS_S_DATA, NULL, 0, &s);
+	if (ret)
+		return ret;
+	ret = markers_of(s, shared, &m);
+	refs_stream_close(s);
+	if (ret)
+		return ret;
+	if (shared && !m.shared_known)
+		return -ENODATA;
+	*val = malloc(24);
+	if (!*val)
+		return -ENOMEM;
+	*len = snprintf((char *)*val, 24, "%llu",
+			(unsigned long long)(shared ? m.shared : m.compressed));
+	return 0;
+}
+
 static void op_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 			size_t size)
 {
@@ -1437,6 +1488,22 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 		if (!ret)
 			ret = read_small(&n->e, &f, &val);
 		len = f.size;
+		v = val;
+	} else if (!strcmp(name, "system.ntfs_security")) {
+		/* spec 096: the Windows security descriptor (F-WR-044) */
+		u32 sdlen = 0;
+
+		val = malloc(REFS_SD_MAX);
+		ret = val ? refs_security_get(fs.vol, n->e.rec.sec_hash,
+					      n->e.rec.sec_index, val,
+					      REFS_SD_MAX, &sdlen) : -ENOMEM;
+		if (ret == -EOPNOTSUPP || n->e.rec_err)
+			ret = -ENODATA;
+		len = sdlen;
+		v = val;
+	} else if (!strcmp(name, "system.refs_compressed") ||
+		   !strcmp(name, "system.refs_shared")) {
+		ret = marker_xattr(n, name[12] == 's', &val, &len);
 		v = val;
 	} else {
 		ret = -ENODATA;
@@ -1536,6 +1603,69 @@ static void op_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size)
 	free(x.buf);
 }
 
+/*
+ * lsattr (spec 090 FR-008): FS_IOC_GETFLAGS gives c on a file with data in
+ * a compressed container, 0 elsewhere; the kernel opens the file for it
+ * (a fileh for files and streams). FS_IOC_GETFSLABEL (spec 095): the
+ * volume label. Every other ioctl: ENOTTY.
+ */
+static void op_ioctl(fuse_req_t req, fuse_ino_t ino, unsigned int cmd,
+		     void *arg, struct fuse_file_info *fi, unsigned int flags,
+		     const void *in_buf, size_t in_bufsz, size_t out_bufsz)
+{
+	unsigned int fl = 0;
+	struct refs_markers m;
+	struct fileh *h;
+	struct node *n;
+	int ret = 0;
+
+	(void)arg;
+	(void)flags;
+	(void)in_buf;
+	(void)in_bufsz;
+	if (cmd == (unsigned int)FS_IOC_GETFSLABEL) {	/* spec 095 */
+		char label[FSLABEL_MAX];	/* the loop is multi-threaded */
+		u8 l16[2 * REFS_LABEL_MAX_UNITS];
+		u32 units = 0;
+
+		if (out_bufsz < sizeof(label)) {
+			fuse_reply_err(req, EINVAL);
+			return;
+		}
+		pthread_mutex_lock(&fs.lock);
+		memset(label, 0, sizeof(label));
+		if (!refs_volume_label(fs.vol, l16, &units))
+			refs_utf16_to_display(l16, units, label,
+					      sizeof(label));
+		pthread_mutex_unlock(&fs.lock);
+		fuse_reply_ioctl(req, 0, label, sizeof(label));
+		return;
+	}
+	if (cmd != (unsigned int)FS_IOC_GETFLAGS) {
+		fuse_reply_err(req, ENOTTY);
+		return;
+	}
+	if (out_bufsz < sizeof(fl)) {
+		fuse_reply_err(req, EINVAL);
+		return;
+	}
+	pthread_mutex_lock(&fs.lock);
+	n = node_by_ino(ino);
+	if (!n) {
+		ret = -ENOENT;
+	} else if (has_markers(n) && fi && fi->fh) {
+		h = (struct fileh *)(uintptr_t)fi->fh;
+		ret = markers_of(h->s, false, &m);
+		if (!ret && m.compressed)
+			fl = FS_COMPR_FL;
+	}
+	pthread_mutex_unlock(&fs.lock);
+	if (ret)
+		fuse_reply_err(req, fuse_err(ret));
+	else
+		fuse_reply_ioctl(req, 0, &fl, sizeof(fl));
+}
+
 static const struct fuse_lowlevel_ops ops = {
 	.init = op_init,
 	.lookup = op_lookup,
@@ -1566,6 +1696,7 @@ static const struct fuse_lowlevel_ops ops = {
 	.removexattr = op_removexattr,
 	.fallocate = op_fallocate,
 	.getxattr = op_getxattr,
+	.ioctl = op_ioctl,
 	.listxattr = op_listxattr,
 #if FUSE_MAJOR_VERSION == 3 && FUSE_MINOR_VERSION >= 18
 	.statx = op_statx,

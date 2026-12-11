@@ -15,8 +15,8 @@ files off them, without Windows. It comes as:
 
 All three share the same core code, so they see a volume the same way.
 
-**Status:** release 1.5.3 (fixes to 1.5.2): forensics tools, disk images and more read
-support; the completed read-only version. 1.5 is the long-term-support
+**Status:** release 1.6.0 (1.5.3 plus kernel and interface additions): forensics tools, disk images and more read
+support; still read-only. 1.5 is the long-term-support
 series (security fixes for 1.5.x, [SECURITY.md](SECURITY.md)). Release
 gate: passed ([docs/TESTING.md](docs/TESTING.md), sections 14 and 15).
 

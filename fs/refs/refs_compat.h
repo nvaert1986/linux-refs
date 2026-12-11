@@ -9,6 +9,11 @@
 #define REFS_COMPAT_H
 
 #include <linux/fs.h>
+#ifdef REFS_HAVE_FSERROR
+#include <linux/fserror.h>
+#else
+#include <linux/fsnotify.h>
+#endif
 
 /*
  * The inode state: a plain field up to 6.18.63, read through
@@ -21,6 +26,25 @@ static inline bool refs_inode_is_new(struct inode *inode)
 	return inode_state_read_once(inode) & I_NEW;
 #else
 	return READ_ONCE(inode->i_state) & I_NEW;
+#endif
+}
+
+/*
+ * A file system error for fanotify's FAN_FS_ERROR (spec 093): @err is a
+ * positive errno, EUCLEAN for damaged metadata, EIO for a read error or a
+ * data checksum mismatch. Up to 6.18 fsnotify_sb_error() reports it at
+ * once; from 7.0 fserror_report() (<linux/fserror.h>, REFS_HAVE_FSERROR)
+ * queues it to a worker, which needs an allocation: GFP_NOFS, as callers
+ * may hold the core lock.
+ */
+static inline void refs_fs_error(struct super_block *sb, struct inode *inode,
+				 int err)
+{
+#ifdef REFS_HAVE_FSERROR
+	fserror_report(sb, inode, err == EUCLEAN ? FSERR_METADATA :
+		       FSERR_BUFFERED_READ, 0, 0, -err, GFP_NOFS);
+#else
+	fsnotify_sb_error(sb, inode, err);
 #endif
 }
 

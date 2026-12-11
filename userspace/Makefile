@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 1.5.3
+VERSION ?= 1.6.0
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -39,7 +39,7 @@ CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_crc.c $(CORE)/refs_ref.c \
 	    $(CORE)/refs_obj.c $(CORE)/refs_volume.c $(CORE)/refs_record.c \
 	    $(CORE)/refs_upcase.c $(CORE)/refs_ns.c $(CORE)/refs_attr.c \
 	    $(CORE)/refs_stream.c $(CORE)/refs_reparse.c $(CORE)/refs_name.c \
-	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_ea.c \
+	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_refcount.c $(CORE)/refs_volinfo.c $(CORE)/refs_ea.c \
 	    $(CORE)/refs_efs.c
 LIB_SRC  := $(CORE_SRC) refs_user.c refs_pcache.c refs_codec.c refs_sha256.c refs_part.c refs_tool.c \
 	    refs_img.c refs_vhdx.c refs_vhd.c refs_qcow2.c refs_recover.c refs_log.c refs_usn.c \
@@ -57,7 +57,7 @@ TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_stream_test.c $(CORE)/tests/refs_reparse_test.c \
 	    $(CORE)/tests/refs_name_test.c $(CORE)/tests/refs_map_test.c \
 	    $(CORE)/tests/refs_ea_test.c $(CORE)/tests/refs_efs_test.c \
-	    $(CORE)/tests/refs_v1x_test.c \
+	    $(CORE)/tests/refs_v1x_test.c $(CORE)/tests/refs_refcount_test.c $(CORE)/tests/refs_nsparent_test.c \
 	    tests/refs_user_test.c tests/refs_part_test.c tests/refs_img_test.c tests/refs_lab_test.c \
 	    tests/refs_recover_test.c tests/refs_usn_test.c \
 	    $(if $(EFS_OK),tests/refs_efs_key_test.c)
@@ -171,7 +171,7 @@ FUZZFLAGS := -std=gnu11 -D_GNU_SOURCE -DREFS_FUZZING -g -O1 -I$(CORE) -I. $(CODE
 	     -I../fuzz -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_TIME ?= 10
 FUZZERS := fuzz_img fuzz_recover fuzz_log fuzz_usn fuzz_dev fuzz_vbr fuzz_supb fuzz_ckpt fuzz_page fuzz_btree fuzz_open fuzz_ns fuzz_data \
-	   fuzz_part fuzz_compress fuzz_ea fuzz_efs
+	   fuzz_part fuzz_compress fuzz_ea fuzz_efs fuzz_globals
 FUZZ_EXTRA := $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/tests/refs_overlay.c
 
 $(B)/fuzz_%: ../fuzz/fuzz_%.c $(LIB_SRC) $(FUZZ_EXTRA) $(wildcard $(CORE)/*.h) \

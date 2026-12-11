@@ -13,13 +13,15 @@ ccflags-$(CONFIG_REFS_FS_FUZZ) += -DREFS_FUZZING
 # kernel differences (refs_compat.h), detected from the kernel's headers
 ccflags-y += $(if $(shell grep -s inode_state_read_once \
 	$(srctree)/include/linux/fs.h),-DREFS_HAVE_INODE_STATE_READ)
+ccflags-y += $(if $(shell grep -s fserror_report \
+	$(srctree)/include/linux/fserror.h),-DREFS_HAVE_FSERROR)
 
 refs-y := refs_dev.o refs_crc.o refs_ref.o refs_vbr.o refs_supb.o \
-	refs_ckpt.o refs_page.o refs_cont.o refs_compress.o refs_btree.o refs_obj.o \
+	refs_ckpt.o refs_page.o refs_cont.o refs_compress.o refs_refcount.o refs_volinfo.o refs_btree.o refs_obj.o \
 	refs_volume.o refs_record.o refs_upcase.o refs_ns.o refs_attr.o refs_stream.o \
 	refs_reparse.o refs_ea.o refs_efs.o refs_name.o refs_kshim.o refs_super.o refs_inode.o \
 	refs_dir.o refs_file.o refs_map.o refs_sdir.o refs_xattr.o refs_kpcache.o \
-	refs_module.o
+	refs_module.o refs_export.o
 refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT)) += \
 	tests/refs_dev_test.o tests/refs_util_test.o tests/refs_crc_test.o \
 	tests/refs_build.o tests/refs_build_v1x.o tests/refs_ref_test.o tests/refs_vbr_test.o \
@@ -30,7 +32,7 @@ refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT
 	tests/refs_ns_test.o tests/refs_attr_test.o tests/refs_stream_test.o \
 	tests/refs_reparse_test.o tests/refs_name_test.o tests/refs_ino_test.o \
 	tests/refs_kpcache_test.o tests/refs_ea_test.o tests/refs_efs_test.o \
-	tests/refs_v1x_test.o
+	tests/refs_v1x_test.o tests/refs_refcount_test.o tests/refs_nsparent_test.o
 
 # the driver's own functions stay below 1024 bytes of stack (spec 010
 # T006); the KUnit test code and KASAN builds (redzones) are not held to it

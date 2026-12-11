@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-FUSE 1 2026-12-10 "linux-refs 1.5.3" "User Commands"
+.TH REFS-FUSE 1 2026-12-10 "linux-refs 1.6.0" "User Commands"
 .nh
 .SH NAME
 refs-fuse \- mount a ReFS volume read-only with FUSE
@@ -100,6 +100,25 @@ does not list them.
 An entry with a reparse point other than a link shows as a normal file or
 directory, its raw reparse data in
 .BR system.refs_reparse .
+New in 1.6:
+.BR lsattr (1)
+shows
+.B c
+for a file with data in a compressed container, and the extended
+attributes
+.B system.refs_compressed
+and
+.B system.refs_shared
+give how many bytes of a file's data are compressed, or in clusters that
+other files name too (deduplicated files and block-cloned copies; ReFS
+3.4, 3.7 and 3.14 only), in decimal. Like the attribute xattrs they are
+read by name and not listed.
+So is
+.BR system.ntfs_security :
+the entry's Windows security descriptor, self-relative, as ntfs3 gives it
+(ReFS 3.4, 3.7 and 3.14).
+.B FS_IOC_GETFSLABEL
+gives the volume label.
 Extended attributes (ReFS 3.8 and later) are listed as
 .BI system.refs_ea. NAME
 with the name as stored (upper case; a lookup ignores case).

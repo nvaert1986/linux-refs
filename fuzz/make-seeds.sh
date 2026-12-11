@@ -287,6 +287,26 @@ put("fuzz_compress", "codec-lz4", bytes([12, 0]) + struct.pack("<H", 2) +
     bytes([0x80]) + b"refs-lz4")
 put("fuzz_compress", "codec-zstd", bytes([14, 0]) + struct.pack("<H", 2) +
     bytes([0x28, 0xB5, 0x2F, 0xFD, 0x20, 8, 0x41, 0, 0]) + b"refs-zst")
+# fuzz_globals (1.6): a root 6 row (F-WR-046) and parent-child rows
+# (F-WR-025) as the KUnit tests build them, then queries
+def rc_row(start, shared):
+    key = struct.pack("<QQ", start, 0x400)
+    val = bytearray(2080)
+    val[0:16] = key
+    struct.pack_into("<II", val, 16, 1, 1)
+    for i in shared:
+        struct.pack_into("<H", val, 0x1C + 2 * i, 1)
+    return struct.pack("<HH", 16, 2080) + key + bytes(val)
+def pc_row(parent, child):
+    k = struct.pack("<QQQQ", 0, parent, 0, child)
+    return struct.pack("<HH", 32, 32) + k + k
+def query(vlcn, count, d):
+    return struct.pack("<QIQ", vlcn, count, d)
+for l in range(NL):
+    put("fuzz_globals", "l%d" % l, bytes([l, 0x21]) +
+        rc_row(0x800, range(16)) + pc_row(0x600, 0x701) + pc_row(0x701, 0x702) +
+        query(0x7F0, 0x40, 0x702) + query(0x800, 0x400, 0x701) +
+        query(0, 0x100, 0x600))
 PY
 find "$out" -type f | wc -l
 du -sh "$out" | cut -f1

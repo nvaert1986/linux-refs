@@ -68,9 +68,9 @@ read-only: a `rw` mount or a remount to `rw` is refused, and nothing is
 ever written to the device. Options: `uid=`, `gid=`, `umask=`, `fmask=`,
 `dmask=` (owner and modes), `driveletter=X` (absolute link targets on that
 drive point into the mount), `force_version` (try a 3.x version outside 3.1
-to 3.14; logged), `streams=`, `streamdir=` and `nocsum` (below), and
+to 3.14; logged), `streams=`, `streamdir=` and `nocsum` (below),
 `cache_mb=N` (the cache of verified metadata pages, 64 MiB by default, 0
-for none). What `ls`, `cp`, `rsync`, `tar` and `find` see is the
+for none) and `checkpoint=older` (new in 1.6, below). What `ls`, `cp`, `rsync`, `tar` and `find` see is the
 same as through `refs-fuse`: names with Windows' case rules, sizes, times
 with the creation time as the birth time (`statx`), hard links as one
 inode, symlinks and junctions, sparse files with `SEEK_DATA`/`SEEK_HOLE`.
@@ -78,6 +78,22 @@ A file that cannot be read correctly fails with `EIO` or `EOPNOTSUPP` for
 that file only, with a rate-limited kernel log line naming it. For an
 image file, use a loop device (`losetup -rP`) or, for VHDX, VHD and qcow2,
 `qemu-nbd --read-only` (the tools and `refs-fuse` read those directly).
+
+New in 1.6, for the kernel driver:
+- **Idmapped mounts:** a bind mount with mapped owners works, for
+  containers (`mount --bind -o X-mount.idmap=... /mnt/refs /srv/ct`,
+  util-linux 2.39 or later).
+- **Errors to fanotify:** damaged metadata (`EUCLEAN`) and read errors,
+  data checksum mismatches included (`EIO`), are also reported as
+  `FAN_FS_ERROR` events, as ext4 and XFS do, for monitoring tools that
+  watch the mount (`fanotify_mark(FAN_MARK_FILESYSTEM, FAN_FS_ERROR)`).
+- **NFS export (read-only):** a kernel mount can be exported, for example
+  `/mnt/refs *(ro,no_subtree_check,fsid=...)` in `/etc/exports`. File
+  handles hold the volume's own IDs, so they stay valid across a remount
+  of an unchanged volume. Entries of the `.refs-streams` folder have
+  handles only while they are cached on the server; on ReFS versions
+  other than 3.4, 3.7 and 3.14 a directory that left the server's cache
+  can give `ESTALE`.
 
 ## Streams and Windows attributes
 
@@ -100,6 +116,41 @@ volume has a real top-level entry of that name), and `nocsum` (recovery:
 data checksums are not verified, damaged units read as stored; metadata
 is always checked; logged). `refs-extract --streams` writes the same
 layout.
+
+**Compressed and shared data (new in 1.6).** Compressed files (ReFS
+compression, LZ4 and ZSTD) and files that share clusters with others
+(deduplicated files and block-cloned copies, which look the same on disk)
+read like any file. To see which they are:
+- `lsattr FILE` shows `c` for a file with data in a compressed container
+  (both drivers);
+- `filefrag -v FILE` (kernel driver) lists each piece of the data with
+  its place on the disk; pieces in a compressed container are `encoded`
+  (no plain disk address), pieces whose clusters another file names too
+  are `shared`, data kept in the file record is `inline`;
+- `getfattr -n system.refs_compressed FILE` and `-n system.refs_shared`
+  (both drivers) give how many bytes of the data are compressed or shared,
+  in decimal; like the attribute xattrs they are read by name, not listed;
+- `refs-ls --json --markers` adds `compressed_bytes` and `shared_bytes`
+  per file.
+
+**Label, UUID and Windows permissions (new in 1.6, ReFS 3.4, 3.7 and
+3.14).** `refs-info` shows the volume label Windows gave the volume; on a
+kernel mount programs get it with `FS_IOC_GETFSLABEL` (refs-fuse too), and
+the UUID (`FS_IOC_GETFSUUID`, the volume serial number). Each file's and
+folder's Windows security descriptor, self-relative as Windows stores it,
+is the xattr `system.ntfs_security` (both drivers, as ntfs3 names it; read
+by name, not listed) and `refs-ls --json --security` prints it as hex.
+Mapping it to Linux owners or permissions is not done.
+
+Shared bytes are known on ReFS 3.4, 3.7 and 3.14 (`system.refs_shared`
+gives `ENODATA` elsewhere, `shared_bytes` is `null`). `statx` reports the
+compressed attribute once one of the above has looked at the file (a
+plain `stat` reads nothing more). After `lsattr` or `filefrag` on a big
+fragmented file, expect a short delay: they walk the file's whole data
+map.
+
+An EFS-encrypted file gets no markers: opening it is refused (see
+[SUPPORT.md](SUPPORT.md)), so nothing is read from its data.
 
 A file with stream snapshots (ReFS 3.7 and later; Windows takes them with
 FSCTL_STREAMS_SNAPSHOT) has a folder `:snapshots` in its stream folder,
@@ -286,8 +337,8 @@ refs-log disk.vhdx
 ## The older checkpoint
 
 A ReFS volume keeps two checkpoints, and the tools read the newest. With
-`--checkpoint older` (`-o checkpoint=older` for `refs-fuse`) they read the
-volume as of the older one, the state Windows recorded one step before
+`--checkpoint older` (`-o checkpoint=older` for `refs-fuse` and, new in
+1.6, for the kernel driver) they read the volume as of the older one, the state Windows recorded one step before
 (new in 1.5, ReFS 3.1 to 3.4, 3.7 and 3.14). On a volume that was shut down cleanly both
 show the same files. On one that was cut off while being written to, the
 older checkpoint can show files as they were some seconds earlier, and
@@ -299,7 +350,15 @@ both clocks:
 ```
 refs-info --checkpoint older disk.vhdx | grep -A2 Checkpoint
 refs-extract --checkpoint older disk.vhdx /Data /srv/earlier
+mount -t refs -o ro,checkpoint=older /dev/sdb2 /mnt/earlier
 ```
+
+The kernel driver logs the copy and both clocks when it mounts this way,
+and refuses the mount wherever the tools refuse the option.
+
+If the volume has no older copy to read, a `checkpoint=older` mount fails
+with `ENOENT` ("No such file or directory"); the kernel log (`dmesg`)
+names the reason.
 
 ## Deleted files (refs-recover)
 

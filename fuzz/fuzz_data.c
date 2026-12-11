@@ -93,6 +93,37 @@ static int count_ent(void *ctx, const struct refs_stream_ent *se)
 }
 
 /* Open one stream and read it within the cap; check what comes back */
+/*
+ * 1.6, spec 090: the pieces of refs_stream_extent() tile the stream (each
+ * at least one byte, none past the size), a compressed or resident piece
+ * has no disk address, and the marker totals stay within the size
+ */
+static void check_extents(struct refs_stream *s,
+			  const struct refs_stream_info *si)
+{
+	struct refs_markers m;
+	struct refs_extent x;
+	u64 off = 0;
+	u32 n = 0;
+
+	while (off < si->size && n++ < 4096) {
+		if (refs_stream_extent(s, off, &x))
+			return;
+		FUZZ_ASSERT(x.len && x.len <= si->size - off);
+		if (x.compressed || x.resident)
+			FUZZ_ASSERT(x.lcn == U64_MAX && x.mapped);
+		if (x.resident)
+			FUZZ_ASSERT(x.vlcn == U64_MAX && !x.compressed);
+		if (!x.mapped)
+			FUZZ_ASSERT(x.lcn == U64_MAX && x.vlcn == U64_MAX);
+		off += x.len;
+	}
+	if (off >= si->size)
+		FUZZ_ASSERT(refs_stream_extent(s, si->size, &x) == -ENXIO);
+	if (si->size < (64ULL << 20) && !refs_stream_markers(s, &m))
+		FUZZ_ASSERT(m.compressed <= si->size && m.shared <= si->size);
+}
+
 static void read_stream(struct refs_volume *vol, const struct refs_recval *rv,
 			enum refs_stream_kind kind, const char *ascii)
 {
@@ -124,6 +155,7 @@ static void read_stream(struct refs_volume *vol, const struct refs_recval *rv,
 	if (si.size && !refs_stream_map(s, si.size / 2, &st, &len, &mapped))
 		FUZZ_ASSERT(len && st == si.size / 2 &&
 			    len <= si.size - si.size / 2);
+	check_extents(s, &si);
 	refs_stream_close(s);
 }
 

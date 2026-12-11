@@ -1454,7 +1454,15 @@ u8 *rb_volume_ex(const struct refs_bparams *bp, const struct rb_vol_opts *o)
 		page = refs_zalloc(rb_page_size(bp));
 		if (!page)
 			goto fail;
-		if (i == REFS_ROOT_COMPRESSION && cz) {
+		if (i == RB_ROOT_REFCOUNT && o->rc_rows) {
+			ir.rows = o->rc_n;
+			rb_page(page, bp, lcns, g->table_id, 0, &ir, o->rc_rows,
+				o->rc_n);
+		} else if (i == RB_ROOT_PARENT && o->pc_rows) {
+			ir.rows = o->pc_n;
+			rb_page(page, bp, lcns, g->table_id, 0, &ir, o->pc_rows,
+				o->pc_n);
+		} else if (i == REFS_ROOT_COMPRESSION && cz) {
 			struct rb_row *rows;
 			u8 b5[sizeof(cz->bval)];
 
@@ -2311,17 +2319,6 @@ out:
 	return len;
 }
 
-/**
- * rb_ea_list() - an EA list (0xE0 value) and its EA information (0xD0
- * value), F-FEAT-054 to F-FEAT-056: 12-byte value headers, entries padded
- * to 4 bytes
- * @in: the EAs
- * @n: their number
- * @list: the 0xE0 value (needs 12 + the padded entries)
- * @info: the 0xD0 value (RB_EA_INFO_LEN bytes)
- *
- * Return: the length of @list.
- */
 /*
  * A $EFS value (F-FEAT-043; spec 017): value header, body header (version
  * 2, invented +0x10 bytes), the DDF list with one entry: credential block
@@ -2359,6 +2356,17 @@ u32 rb_efs_value(u8 *v, const u8 *thumb, const u8 *wrapped, u32 wrapped_len)
 	return RB_EFS_VAL_LEN(wrapped_len);
 }
 
+/**
+ * rb_ea_list() - an EA list (0xE0 value) and its EA information (0xD0
+ * value), F-FEAT-054 to F-FEAT-056: 12-byte value headers, entries padded
+ * to 4 bytes
+ * @in: the EAs
+ * @n: their number
+ * @list: the 0xE0 value (needs 12 + the padded entries)
+ * @info: the 0xD0 value (RB_EA_INFO_LEN bytes)
+ *
+ * Return: the length of @list.
+ */
 u32 rb_ea_list(const struct rb_ea *in, u32 n, u8 *list, u8 *info)
 {
 	u32 pos = 12, packed = 0, need = 0, i;

@@ -322,6 +322,8 @@
 #define REFS_SI_ACCESS_OFF		0x18	/* F-REC-013 */
 #define REFS_SI_ATTR_OFF		0x20	/* F-REC-014, u32 */
 #define REFS_SI_FLAGS_OFF		0x24	/* F-REC-015, u32, meaning H */
+#define REFS_SI_SEC_HASH_OFF		0x28	/* F-REC-016, u32 (1.6 spec 096) */
+#define REFS_SI_SEC_INDEX_OFF		0x2C	/* F-REC-016, u32 */
 #define REFS_SI_SIZE_OFF		0x30	/* F-REC-017, u64 */
 #define REFS_SI_ALLOC_OFF		0x38	/* F-REC-018, u64 */
 #define REFS_SI_REPARSE_OFF		0x54	/* F-REC-021, u32 */

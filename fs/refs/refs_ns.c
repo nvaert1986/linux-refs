@@ -6,6 +6,7 @@
  * F-NS-005). Only key type 0x30 rows are entries; metadata always comes
  * from records, not from the copies in references (F-NS-018).
  */
+#include "refs_ckpt.h"
 #include "refs_le.h"
 #include "refs_ns.h"
 #include "refs_obj.h"
@@ -1066,4 +1067,82 @@ void refs_recval_free(struct refs_recval *rv)
 	refs_free(rv->val);
 	rv->val = NULL;
 	rv->len = 0;
+}
+
+/* ---------- a directory's parent (spec 094: NFS export) ---------- */
+
+#define PC_ROOT		4	/* parent-child table (F-CKPT-033) */
+#define PC_ROW		32	/* key = value: 0, parent, 0, child (F-WR-025) */
+
+struct parent_ctx {
+	u64 child;
+	u64 parent;
+	bool found;
+	int err;
+};
+
+static int parent_row(void *ctx, const struct refs_row *row)
+{
+	struct parent_ctx *pc = ctx;
+
+	if (row->key_len != PC_ROW || row->val_len != PC_ROW ||
+	    memcmp(row->key, row->val, PC_ROW)) {
+		refs_err_ratelimited("parent-child table (root 4): row of another form");
+		pc->err = -REFS_EFSCORRUPTED;
+		return pc->err;
+	}
+	if (refs_le64(row->key + 24) != pc->child)
+		return 0;
+	pc->parent = refs_le64(row->key + 8);
+	pc->found = true;
+	return REFS_ITER_STOP;
+}
+
+/**
+ * refs_ns_parent() - the parent of a directory, from the parent-child
+ *	table (F-CKPT-033; rows F-WR-025: one per directory, key and value
+ *	the same 32 bytes: u64 0, u64 parent object ID, u64 0, u64 child)
+ * @ns: the namespace
+ * @dir_id: the directory's object ID
+ * @parent: set to its parent's object ID (the root's is the root)
+ *
+ * The rows are in parent order, so the whole table is walked; NFS asks
+ * this only to reconnect a directory that left the dentry cache.
+ *
+ * Return: 0, -ENOENT when no row names the directory, -EOPNOTSUPP on a
+ * version without a verified row layout (all but 3.4, 3.7 and 3.14), or a
+ * negative errno.
+ */
+int refs_ns_parent(struct refs_ns *ns, u64 dir_id, u64 *parent)
+{
+	const struct refs_vbr *v = &ns->vol->vbr;
+	const struct refs_global_root *g = &refs_global_roots[PC_ROOT];
+	struct refs_tree t = { .pc = &ns->vol->pc, .cmap = &ns->vol->cmap,
+			       .root = &ns->vol->ck.roots[PC_ROOT],
+			       .table_id = g->table_id };
+	struct parent_ctx pc = { .child = dir_id };
+	struct refs_tree_info info = {};
+	int ret;
+
+	if (dir_id == REFS_NS_ROOT) {
+		*parent = REFS_NS_ROOT;
+		return 0;
+	}
+	if (v->v1x || v->major != 3 ||
+	    (v->minor != 4 && v->minor != 7 && v->minor != 14))
+		return -EOPNOTSUPP;
+	ret = refs_tree_iter(&t, parent_row, &pc, &info);
+	if (pc.err)
+		return pc.err;
+	if (ret)
+		return ret;
+	if (info.schema != g->schema) {
+		refs_err_ratelimited("parent-child table (root 4): schema 0x%x",
+				     info.schema);
+		return -REFS_EFSCORRUPTED;
+	}
+	if (!pc.found)
+		return -ENOENT;
+	*parent = pc.parent;
+	return 0;
 }

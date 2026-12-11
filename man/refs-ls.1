@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-LS 1 2026-12-10 "linux-refs 1.5.3" "User Commands"
+.TH REFS-LS 1 2026-12-10 "linux-refs 1.6.0" "User Commands"
 .nh
 .SH NAME
 refs-ls \- list directories of a ReFS volume
@@ -7,7 +7,9 @@ refs-ls \- list directories of a ReFS volume
 .B refs-ls
 .RB [ \-l ]
 .RB [ \-R ]
-.RB [ \-\-json ]
+.RB [ \-\-json
+.RB [ \-\-markers ]
+.RB [ \-\-security ]]
 .RB [ \-\-offset
 .IR BYTES " | " \fB\-\-partition\fP " " N ]
 .I IMAGE
@@ -113,6 +115,29 @@ link count, reparse tag, the four times as Windows FILETIME values,
 and
 .B streams
 (name, size, snapshot).
+.TP
+.B \-\-markers
+With
+.BR \-\-json :
+for each file also
+.B compressed_bytes
+(bytes of its data in compressed containers) and
+.B shared_bytes
+(bytes in clusters that other files name too: deduplicated files and
+block-cloned copies; whole clusters;
+.B null
+on ReFS versions other than 3.4, 3.7 and 3.14). This reads each file's
+data map, so it is slower on big trees. New in 1.6.
+.TP
+.B \-\-security
+With
+.BR \-\-json :
+each entry's Windows security descriptor, self-relative as Windows stores
+it, as hex
+.RB ( security ),
+or the error
+.RB ( security_error );
+ReFS 3.4, 3.7 and 3.14 only. New in 1.6.
 .TP
 .BI \-\-offset " BYTES" "\fR, \fP" \-\-partition " N" "\fR, \fP" \-\-partitions "\fR, \fP" \-\-cache\-mb " N"
 As in

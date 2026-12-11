@@ -1,6 +1,6 @@
-# What linux-refs 1.5 supports
+# What linux-refs 1.6 supports
 
-This is the exact list of what release 1.5.3 reads, what it refuses and
+This is the exact list of what release 1.6.0 reads, what it refuses and
 what it does not do. "Tested" means: on volumes made by Windows, every
 file compared byte for byte with what Windows recorded
 ([TESTING.md](TESTING.md)).
@@ -49,7 +49,7 @@ Insider (preview) builds of Windows are not followed.
 |---|---|
 | Shut down cleanly | Yes |
 | Not shut down cleanly | Yes, read as of the last checkpoint: changes of about the last 30 seconds before the crash are not visible |
-| The older checkpoint | **Yes** (new in 1.5), in the tools and `refs-fuse` with `--checkpoint older` (`-o checkpoint=older`): the state one checkpoint before the newest, on ReFS 3.1 to 3.4, 3.7 and 3.14; tested on the base volumes (same files) and on six volumes cut off while writing (every file one state the writer confirmed) |
+| The older checkpoint | **Yes** (new in 1.5), in the tools and `refs-fuse` with `--checkpoint older` (`-o checkpoint=older`), and from 1.6 in the kernel driver (`-o checkpoint=older`): the state one checkpoint before the newest, on ReFS 3.1 to 3.4, 3.7 and 3.14; tested on the base volumes (same files) and on six volumes cut off while writing (every file one state the writer confirmed) |
 | Upgraded in place by Windows, also with an upgrade still pending | Yes |
 | Damaged metadata with a good second copy | Yes, the second copy is used |
 | Damaged metadata without a good copy | Refused (the volume, or the part of the tree it holds) |
@@ -92,10 +92,11 @@ Insider (preview) builds of Windows are not followed.
 | Named streams (alternate data streams) | listed, read (`refs-cat --stream`), extracted (`refs-extract --streams`) | files in `.refs-streams`; up to 64 KiB also `user.*` xattrs | the same |
 | Stream snapshots | read (`refs-cat --snapshot`), extracted (`refs-extract --snapshots`) | files in `.refs-streams/<path>/:snapshots/` | the same |
 | Windows attributes (read-only, hidden, system, ...) | letters in `refs-ls -l` | `system.dos_attrib`, `system.ntfs_attrib`, `system.ntfs_attrib_be` | the same |
-| EFS-encrypted files | refused per file; from 1.3 decrypted with your key (`--pfx`), see below | refused per file; from 1.3 decrypted with your key (`-o pfx=`), see below | refused per file (the kernel never decrypts; names, sizes, times and attributes are still listed) |
+| EFS-encrypted files | refused per file; from 1.3 decrypted with your key (`--pfx`), see below | refused per file; from 1.3 decrypted with your key (`-o pfx=`), see below | refused per file (the kernel never decrypts; names, sizes, times and attributes are still listed). An encrypted file gets no compressed or shared markers: opening it is refused, so nothing is read from its data |
 | Compressed files (LZ4, ZSTD) | Yes (liblz4, libzstd; each optional) | Yes (the same) | Yes (the kernel's decompressors) |
+| Compressed and shared markers (from 1.6) | `refs-ls --json --markers`: `compressed_bytes`, `shared_bytes` | `lsattr` `c`; xattrs `system.refs_compressed`, `system.refs_shared` | `lsattr` `c`, statx compressed, FIEMAP (`filefrag -v`: `encoded`, `shared`, `inline`); the same xattrs. Shared bytes on ReFS 3.4, 3.7 and 3.14 only |
 | Extended attributes (ReFS 3.8 and later) | counted by `refs-ls -l`, listed by `refs-ls --json`; written as `user.refs_ea.<NAME>` by `refs-extract --xattrs` | `system.refs_ea.<NAME>` (read-only) | the same |
-| Owners, ACLs, security descriptors | No; `refs-extract --wsl` takes owner, group and mode from WSL's EAs | No; owner and modes from `uid=`, `gid=`, `umask=`, `fmask=`, `dmask=`, or with `-o wsl` from WSL's EAs | the same (`wsl`) |
+| Owners, ACLs, security descriptors | Not mapped to Linux owners or permissions. From 1.6 the raw security descriptor is readable (`refs-ls --json --security`; ReFS 3.4, 3.7 and 3.14); `refs-extract --wsl` takes owner, group and mode from WSL's EAs | The raw descriptor as `system.ntfs_security` (from 1.6); owner and modes from `uid=`, `gid=`, `umask=`, `fmask=`, `dmask=`, or with `-o wsl` from WSL's EAs | the same (`wsl`) |
 | File names Linux cannot show (`/` or NUL in the name; Windows does not create them, so only on damaged or crafted volumes) | not tested | hidden, logged | hidden, logged |
 
 ## EFS-encrypted files (from 1.3)
@@ -142,7 +143,11 @@ refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
 | Reading | Yes |
 | Writing, deleting, renaming, changing anything | No: every mount is read-only, every change fails with `EROFS` |
 | `fsck`, repair, formatting, labelling | No |
-| NFS export of a kernel mount | No |
+| NFS export of a kernel mount | **Yes, read-only** (new in 1.6): handles of the volume's own IDs, valid across remounts of an unchanged volume; `.refs-streams` entries only while cached; reconnecting an uncached directory needs ReFS 3.4, 3.7 or 3.14 (`ESTALE` elsewhere) |
+| Idmapped mounts (kernel driver) | **Yes** (new in 1.6) |
+| Volume label and UUID | **Yes** (new in 1.6): `refs-info`, `FS_IOC_GETFSLABEL` (kernel, refs-fuse), `FS_IOC_GETFSUUID` (kernel, the volume serial); the label on ReFS 3.4, 3.7 and 3.14 |
+| Windows security descriptors | **Read** (new in 1.6): the raw descriptor as `system.ntfs_security` (both drivers) and `refs-ls --json --security`, ReFS 3.4, 3.7 and 3.14; not mapped to Linux permissions |
+| Errors reported to fanotify (`FAN_FS_ERROR`, kernel driver) | **Yes** (new in 1.6): damaged metadata (`EUCLEAN`) and read errors, data checksum mismatches included (`EIO`) |
 
 ## Platforms
 

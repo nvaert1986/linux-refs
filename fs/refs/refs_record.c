@@ -132,6 +132,9 @@ int refs_record_parse_ex(const u8 *val, u32 len, enum refs_rec_kind kind,
 		return -REFS_EFSCORRUPTED;
 	r->reparse_tag = refs_le32(si + REFS_SI_REPARSE_OFF);
 	r->link_count = refs_le32(si + REFS_SI_LINKS_OFF);
+	/* the record's security descriptor row (F-REC-016; spec 096) */
+	r->sec_hash = refs_le32(si + REFS_SI_SEC_HASH_OFF);
+	r->sec_index = refs_le32(si + REFS_SI_SEC_INDEX_OFF);
 	if (!r->is_dir) {
 		r->file_number = refs_le64(si + REFS_SI_FILENO_OFF);
 		/* 0 except in files moved on 3.4 (F-REC-023, F-NS-042) */

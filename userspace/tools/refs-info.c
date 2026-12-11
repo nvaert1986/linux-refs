@@ -22,6 +22,8 @@
 #include "refs_tool.h"
 #include "refs_user.h"
 #include "refs_util.h"
+#include "refs_volinfo.h"
+#include "refs_name.h"
 
 /* Result of walking one tree */
 struct walk {
@@ -332,6 +334,25 @@ static int hexlen(u64 v)
 	return n;
 }
 
+/*
+ * The volume label (1.6, spec 095) in display form; "" without a label,
+ * NULL where it cannot be read or the version has no verified facts
+ */
+static const char *label_of(struct refs_volume *vol)
+{
+	static char out[4 * REFS_LABEL_MAX_UNITS + 1];
+	u8 l16[2 * REFS_LABEL_MAX_UNITS];
+	u32 units;
+	int ret = refs_volume_label(vol, l16, &units);
+
+	if (ret == -ENOENT)
+		return "";
+	if (ret)
+		return NULL;
+	refs_utf16_to_display(l16, units, out, sizeof(out));
+	return out;
+}
+
 static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 		       const struct check *c)
 {
@@ -349,6 +370,9 @@ static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 	       " bytes, %" PRIu64 " clusters\n", v->sectors,
 	       v->sectors * v->sector_size, v->clusters);
 	printf("  Serial number:      0x%016" PRIx64 "\n", v->serial);
+	if (label_of(vol))
+		printf("  Label:              %s\n",
+		       refs_tool_text(label_of(vol)));
 	if (v->v1x)		/* spec 016 T013 */
 		printf("  Metadata blocks:    %u bytes, %" PRIu64
 		       " (no containers)\n", v->page_size, v->v1x_blocks);
@@ -445,6 +469,20 @@ static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
 	jnum("sectors", v->sectors);
 	jnum("clusters", v->clusters);
 	jstr("serial", "0x%016" PRIx64, v->serial);
+	if (label_of(vol)) {
+		const char *l = label_of(vol);
+
+		jkey("label");
+		putchar('"');
+		for (; *l; l++)
+			if (*l == '"' || *l == '\\')
+				printf("\\%c", *l);
+			else if ((unsigned char)*l < 0x20)
+				printf("\\u%04x", *l);
+			else
+				putchar(*l);
+		putchar('"');
+	}
 	jnum("container_size", v->container_size);
 	if (v->cont_size_default)	/* spec 011 FR-004 */
 		jbool("container_size_default", true);

@@ -1,4 +1,47 @@
-# linux-refs 1.5.3 release notes
+# linux-refs 1.6.0 release notes
+
+Release date: 2026-12-11. Release gate: passed on 7f47747 on
+2026-12-11 (checks, the Storage Spaces part and fuzzing segments 1 to 4
+at the 1.1 budget: 15 minutes per harness, 20,000 volumes per kernel
+campaign); the later commits change only documentation and the packaging
+versions.
+A read-only release on top of 1.5.3; 1.5 stays the long-term-support
+series. Nothing changes in how volumes are read: every lab volume reads as
+in 1.5.3 (tests/lab/compare-release.sh --data: 1,856 outputs on 464 lab
+volumes; every listing and all file data identical; refs-info and
+refs-info --check differ only by the new Label line on the 390 volumes
+that have a label).
+
+New:
+- **See which files are compressed or share their data.** `lsattr` shows
+  `c` for a file with data in a compressed container (kernel driver and
+  refs-fuse). The kernel driver supports FIEMAP: `filefrag -v` lists each
+  piece of a file with its place on the disk, `encoded` for compressed
+  pieces and `shared` for clusters that other files name too
+  (deduplicated files and block-cloned copies, which look the same on
+  disk). Both drivers give the totals in the xattrs
+  `system.refs_compressed` and `system.refs_shared` (read by name), and
+  `refs-ls --json --markers` per file. Shared data is known on ReFS 3.4,
+  3.7 and 3.14.
+- **The older checkpoint in the kernel driver:** `mount -o
+  ro,checkpoint=older`, as refs-fuse and the tools have had since 1.5.
+- **Idmapped mounts** in the kernel driver (containers).
+- **Errors reported to fanotify** (`FAN_FS_ERROR`): damaged metadata and
+  read errors, data checksum mismatches included, for monitoring tools.
+- **Read-only NFS export** of a kernel mount, with file handles that stay
+  valid across remounts of an unchanged volume.
+- **Volume label and UUID:** `refs-info` shows the label; programs get it
+  with `FS_IOC_GETFSLABEL` (kernel driver and refs-fuse) and the UUID with
+  `FS_IOC_GETFSUUID` (kernel driver, the volume serial number).
+- **Windows permissions, raw:** each file's security descriptor as the
+  xattr `system.ntfs_security` (as ntfs3) and in `refs-ls --json
+  --security`, on ReFS 3.4, 3.7 and 3.14.
+
+Good to know:
+- An EFS-encrypted file gets no markers: opening it is refused, as before.
+- A `checkpoint=older` mount of a volume with no older copy fails with
+  `ENOENT` ("No such file or directory"); the reason is in `dmesg`.
+
 
 Release date: 2026-12-10. Release gate: passed on 8b63aae on
 2026-12-10 (checks, the Storage Spaces part and fuzzing segments 1 to 4

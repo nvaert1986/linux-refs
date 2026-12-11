@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <sched.h>
 #include <signal.h>
 #include <dirent.h>
 #include <sys/ioctl.h>
@@ -50,11 +51,31 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/dm-ioctl.h>
+#include <linux/fanotify.h>
+#include <linux/fiemap.h>
+#include <sys/fanotify.h>
 
 #include "refs_sha256.h"
 
 #define REFS_MAGIC	0x52654653
 #define CHUNK		(1 << 20)
+/* <linux/fs.h> clashes with <sys/mount.h>: the two values (uapi) */
+#ifndef FS_IOC_GETFLAGS
+#define FS_IOC_GETFLAGS	_IOR('f', 1, long)
+#endif
+#ifndef FS_IOC_FIEMAP
+#define FS_IOC_FIEMAP	_IOWR('f', 11, struct fiemap)
+#endif
+#ifndef FS_IOC_GETFSLABEL
+#define FS_IOC_GETFSLABEL	_IOR(0x94, 49, char[256])
+#endif
+struct refs_fsuuid2 {			/* <linux/fs.h> struct fsuuid2 */
+	__u8 len;
+	__u8 uuid[16];
+};
+#ifndef FS_IOC_GETFSUUID
+#define FS_IOC_GETFSUUID	_IOR(0x15, 0, struct refs_fsuuid2)
+#endif
 
 static int fails;
 
@@ -123,6 +144,157 @@ static void option_check(const char *dev, const char *opts, const char *dir,
 	umount("/mnt");
 }
 
+/*
+ * 1.6, spec 091: checkpoint=older mounts and is shown, or is refused:
+ * EOPNOTSUPP on ReFS 1.x and the versions without F-CKPT-049, ENOENT when
+ * the volume has no older copy (one valid copy or both with the same
+ * clock, spec 023 story 2; the tools say "not found" there too);
+ * checkpoint=bogus is refused
+ */
+static void ckpt_checks(const char *dev)
+{
+	int r = mount(dev, "/mnt", "refs", MS_RDONLY, "checkpoint=older");
+
+	if (r) {
+		check("checkpoint=older: mounted or refused (not supported, no older copy)",
+		      errno == EOPNOTSUPP || errno == ENOENT, strerror(errno));
+	} else {
+		check("checkpoint=older: shown",
+		      strstr(mount_line("/mnt"), "checkpoint=older") != NULL,
+		      mount_line("/mnt"));
+		DIR *dp = opendir("/mnt");
+
+		check("checkpoint=older: root lists", dp != NULL,
+		      strerror(errno));
+		if (dp)
+			closedir(dp);
+		umount("/mnt");
+	}
+	r = mount(dev, "/mnt", "refs", MS_RDONLY, "checkpoint=bogus");
+	check("checkpoint=bogus refused", r == -1, "accepted");
+	if (!r)
+		umount("/mnt");
+}
+
+/*
+ * 1.6, spec 092: an idmapped bind mount (a user namespace mapping 0 to
+ * 1000) shows the volume's owner 0 as 1000; the plain mount keeps 0. With
+ * umask=077 (the root folder 0700) a process of uid 1000 may enter the
+ * idmapped mount and not the plain one.
+ */
+/* uid 1000 enters the idmapped root (0700, mapped owner) only */
+static void idmap_access(void)
+{
+	pid_t pid;
+	int st;
+
+	fflush(stdout);
+	pid = fork();
+	if (!pid) {
+		if (setgid(1000) || setuid(1000))
+			_exit(3);
+		if (access("/mnt-idmap", R_OK | X_OK))
+			_exit(1);
+		if (!access("/mnt", X_OK) || errno != EACCES)
+			_exit(2);
+		_exit(0);
+	}
+	st = -1;
+	if (pid > 0)
+		waitpid(pid, &st, 0);
+	check("idmap: uid 1000 enters the idmapped mount only",
+	      WIFEXITED(st) && WEXITSTATUS(st) == 0,
+	      !WIFEXITED(st) ? "child failed" : WEXITSTATUS(st) == 1 ?
+	      "no access through the idmapped mount" : WEXITSTATUS(st) == 2 ?
+	      "access to the plain mount" : "setuid failed");
+}
+
+static void idmap_check(const char *dev)
+{
+	struct mount_attr {
+		__u64 attr_set, attr_clr, propagation, userns_fd;
+	} attr = {};
+	int pfd[2], tree = -1, ns = -1, r;
+	char path[64];
+	struct stat st;
+	pid_t pid;
+
+	if (mount(dev, "/mnt", "refs", MS_RDONLY, "umask=077")) {
+		check("idmap: mount", 0, strerror(errno));
+		return;
+	}
+	mkdir("/mnt-idmap", 0755);
+	if (pipe(pfd)) {
+		check("idmap: pipe", 0, strerror(errno));
+		goto out;
+	}
+	pid = fork();
+	if (!pid) {		/* holds the namespace until the pipe closes */
+		char c;
+
+		close(pfd[1]);
+		if (unshare(CLONE_NEWUSER))
+			_exit(1);
+		if (read(pfd[0], &c, 1) < 0)
+			_exit(1);
+		_exit(0);
+	}
+	close(pfd[0]);
+	usleep(200000);
+	snprintf(path, sizeof(path), "/proc/%d/uid_map", (int)pid);
+	r = open(path, O_WRONLY);
+	if (r < 0 || write(r, "0 1000 1", 8) != 8)
+		check("idmap: uid_map", 0, strerror(errno));
+	if (r >= 0)
+		close(r);
+	snprintf(path, sizeof(path), "/proc/%d/gid_map", (int)pid);
+	r = open(path, O_WRONLY);
+	if (r < 0 || write(r, "0 1000 1", 8) != 8)
+		check("idmap: gid_map", 0, strerror(errno));
+	if (r >= 0)
+		close(r);
+	snprintf(path, sizeof(path), "/proc/%d/ns/user", (int)pid);
+	ns = open(path, O_RDONLY);
+	tree = syscall(SYS_open_tree, AT_FDCWD, "/mnt", 1 /* OPEN_TREE_CLONE */ |
+		       O_CLOEXEC);
+	attr.attr_set = 0x00100000;	/* MOUNT_ATTR_IDMAP */
+	attr.userns_fd = ns;
+	r = ns < 0 || tree < 0 ? -1 :
+	    syscall(SYS_mount_setattr, tree, "", 0x1000 /* AT_EMPTY_PATH */,
+		    &attr, sizeof(attr));
+	check("idmap: mount_setattr MOUNT_ATTR_IDMAP", r == 0, strerror(errno));
+	if (!r) {
+		r = syscall(SYS_move_mount, tree, "", AT_FDCWD, "/mnt-idmap",
+			    0x4 /* MOVE_MOUNT_F_EMPTY_PATH */);
+		check("idmap: move_mount", r == 0, strerror(errno));
+		/*
+		 * the open_tree() file holds the mount: closed before the
+		 * umount, or that fails with EBUSY and the volume stays
+		 * mounted (the module cannot be unloaded)
+		 */
+		close(tree);
+		tree = -1;
+		if (!r) {
+			check("idmap: owner mapped",
+			      stat("/mnt-idmap", &st) == 0 && st.st_uid == 1000 &&
+			      st.st_gid == 1000, "owner not 1000:1000");
+			check("idmap: plain mount unchanged",
+			      stat("/mnt", &st) == 0 && st.st_uid == 0, "owner");
+			idmap_access();
+			check("idmap: umount", umount("/mnt-idmap") == 0,
+			      strerror(errno));
+		}
+	}
+	close(pfd[1]);
+	waitpid(pid, NULL, 0);
+out:
+	if (tree >= 0)
+		close(tree);
+	if (ns >= 0)
+		close(ns);
+	umount("/mnt");
+}
+
 /* Spec 009: streams=, streamdir=, nocsum */
 static void option_checks(const char *dev)
 {
@@ -145,6 +317,8 @@ static void option_checks(const char *dev)
 	check("unverified=crc64 refused", r == -1, "accepted");
 	if (!r)
 		umount("/mnt");
+	ckpt_checks(dev);
+	idmap_check(dev);
 }
 
 static void mount_checks(const char *dev)
@@ -420,6 +594,227 @@ static void xattrs(const char *path)
 		}
 	}
 	fputc(']', listing);
+	/* 1.6, spec 096: the Windows security descriptor, as SHA-256 */
+	v = lgetxattr(path, "system.ntfs_security", chunk, CHUNK);
+	if (v < 0) {
+		fprintf(listing, ",\"sd\":%d", -errno);
+	} else {
+		refs_sha256_init(&c);
+		refs_sha256_update(&c, chunk, v);
+		refs_sha256_final(&c, dig);
+		refs_sha256_hex(dig, hx);
+		fprintf(listing, ",\"sd\":\"%s\"", hx);
+	}
+}
+
+/*
+ * 1.6, spec 090: the file's flags (lsattr), a FIEMAP summary and the two
+ * marker xattrs, compared on the host (listing-check.py)
+ */
+#define FM_EXT	256
+
+static void markers(const char *path)
+{
+	static char fbuf[sizeof(struct fiemap) +
+			 FM_EXT * sizeof(struct fiemap_extent)];
+	struct fiemap *fm = (struct fiemap *)fbuf;
+	unsigned long long ext = 0, enc = 0, shr = 0, inl = 0, start = 0;
+	static const char * const mx[] = { "system.refs_compressed",
+					   "system.refs_shared" };
+	int fd = open(path, O_RDONLY | O_NOFOLLOW), fl = 0, last = 0, k;
+	unsigned int i;
+	char v[32];
+	ssize_t n;
+
+	if (fd < 0) {
+		fprintf(listing, ",\"markers_errno\":%d", errno);
+		return;
+	}
+	if (ioctl(fd, FS_IOC_GETFLAGS, &fl))
+		fprintf(listing, ",\"flags_errno\":%d", errno);
+	else
+		fprintf(listing, ",\"flags\":%d", fl);
+	while (!last) {
+		memset(fm, 0, sizeof(*fm));
+		fm->fm_start = start;
+		fm->fm_length = ~0ULL;
+		fm->fm_extent_count = FM_EXT;
+		if (ioctl(fd, FS_IOC_FIEMAP, fm)) {
+			fprintf(listing, ",\"fiemap_errno\":%d", errno);
+			break;
+		}
+		if (!fm->fm_mapped_extents)
+			break;
+		for (i = 0; i < fm->fm_mapped_extents; i++) {
+			const struct fiemap_extent *e = &fm->fm_extents[i];
+
+			ext++;
+			if (e->fe_flags & FIEMAP_EXTENT_ENCODED)
+				enc += e->fe_length;
+			if (e->fe_flags & FIEMAP_EXTENT_SHARED)
+				shr += e->fe_length;
+			if (e->fe_flags & FIEMAP_EXTENT_DATA_INLINE)
+				inl += e->fe_length;
+			if (e->fe_flags & FIEMAP_EXTENT_LAST)
+				last = 1;
+			start = e->fe_logical + e->fe_length;
+		}
+	}
+	fprintf(listing, ",\"fiemap\":{\"extents\":%llu,\"encoded\":%llu,"
+		"\"shared\":%llu,\"inline\":%llu}", ext, enc, shr, inl);
+	close(fd);
+	for (k = 0; k < 2; k++) {
+		n = lgetxattr(path, mx[k], v, sizeof(v) - 1);
+		fprintf(listing, ",\"%s\":", k ? "x_shared" : "x_compressed");
+		if (n < 0) {
+			fprintf(listing, "%d", -errno);
+		} else {
+			v[n] = 0;
+			fprintf(listing, "\"%s\"", v);
+		}
+	}
+}
+
+/*
+ * 1.6, spec 094: every entry's file handle opens the same inode at once
+ * ("fh"), and a sample of them again after the caches were dropped
+ * ("cold" lines after the walk): the NFS export path without nfsd
+ */
+#define FH_SAMPLE	2000
+
+static void drop_caches(void);
+
+static int walk_mfd = -1;
+static struct {
+	struct file_handle *h;
+	unsigned long long ino;
+	char type;
+	char *path;
+} fh_keep[FH_SAMPLE];
+static unsigned int fh_n;
+
+static void handle(const char *path, unsigned long long ino, char type)
+{
+	struct file_handle *h = malloc(sizeof(*h) + MAX_HANDLE_SZ);
+	struct stat st;
+	int mid, fd;
+
+	if (!h)
+		return;
+	h->handle_bytes = MAX_HANDLE_SZ;
+	if (name_to_handle_at(AT_FDCWD, path, h, &mid, 0)) {
+		fprintf(listing, ",\"fh\":%d", -errno);
+		free(h);
+		return;
+	}
+	fd = open_by_handle_at(walk_mfd, h, O_PATH | O_NOFOLLOW);
+	if (fd < 0) {
+		fprintf(listing, ",\"fh\":%d", -errno);
+		free(h);
+		return;
+	}
+	fprintf(listing, ",\"fh\":%d",
+		fstat(fd, &st) ? -errno : st.st_ino == ino ? 0 : -1);
+	close(fd);
+	if (fh_n < FH_SAMPLE) {
+		fh_keep[fh_n].h = h;
+		fh_keep[fh_n].ino = ino;
+		fh_keep[fh_n].type = type;
+		fh_keep[fh_n].path = strdup(path + walk_root + 1);
+		fh_n++;
+	} else {
+		free(h);
+	}
+}
+
+/* The kept handles after drop_caches: one JSON line each */
+static void handles_cold(void)
+{
+	struct stat st;
+	unsigned int i;
+	int fd, r;
+
+	drop_caches();
+	for (i = 0; i < fh_n; i++) {
+		fd = open_by_handle_at(walk_mfd, fh_keep[i].h,
+				       O_PATH | O_NOFOLLOW);
+		r = fd < 0 ? -errno : fstat(fd, &st) ? -errno :
+		    st.st_ino == fh_keep[i].ino ? 0 : -1;
+		if (fd >= 0)
+			close(fd);
+		fprintf(listing, "{\"disk\":\"%s\",\"cold\":", walk_disk);
+		json_str(listing, fh_keep[i].path ? fh_keep[i].path : "");
+		fprintf(listing, ",\"type\":\"%c\",\"fh\":%d}\n",
+			fh_keep[i].type, r);
+		free(fh_keep[i].h);
+		free(fh_keep[i].path);
+	}
+	fh_n = 0;
+}
+
+/*
+ * 1.6, spec 093: FAN_FS_ERROR events of the walked mount, one JSON line
+ * per disk; damaged copies must have some, clean disks none
+ */
+static int fan_open(const char *mnt)
+{
+	int fd = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK,
+			       O_RDONLY);
+
+	if (fd < 0)
+		return -1;
+	if (fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_FS_ERROR,
+			  AT_FDCWD, mnt)) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* 1.6, spec 095: the label and UUID of the walked mount, one JSON line */
+static void volinfo_report(void)
+{
+	struct refs_fsuuid2 u = { .len = 0 };
+	char label[256] = "";
+	int i;
+
+	fprintf(listing, "{\"disk\":\"%s\",\"label\":", walk_disk);
+	if (ioctl(walk_mfd, FS_IOC_GETFSLABEL, label))
+		fprintf(listing, "%d", -errno);
+	else
+		json_str(listing, label);
+	fputs(",\"uuid\":", listing);
+	if (ioctl(walk_mfd, FS_IOC_GETFSUUID, &u)) {
+		fprintf(listing, "%d}\n", -errno);
+		return;
+	}
+	fputc('"', listing);
+	for (i = 0; i < u.len && i < 16; i++)
+		fprintf(listing, "%02x", u.uuid[i]);
+	fputs("\"}\n", listing);
+}
+
+static void fan_report(int fd)
+{
+	static char buf[8192];
+	unsigned int events = 0;
+	ssize_t n;
+
+	if (fd < 0) {
+		fprintf(listing, "{\"disk\":\"%s\",\"fs_errors\":-1}\n",
+			walk_disk);
+		return;
+	}
+	while ((n = read(fd, buf, sizeof(buf))) > 0) {
+		struct fanotify_event_metadata *m = (void *)buf;
+
+		for (; FAN_EVENT_OK(m, n); m = FAN_EVENT_NEXT(m, n))
+			if (m->mask & FAN_FS_ERROR)
+				events++;
+	}
+	close(fd);
+	fprintf(listing, "{\"disk\":\"%s\",\"fs_errors\":%u}\n", walk_disk,
+		events);
 }
 
 static int walk_one(const char *path, const struct stat *st, int flag,
@@ -455,7 +850,9 @@ static int walk_one(const char *path, const struct stat *st, int flag,
 	ts(listing, "ctime", sx.stx_ctime);
 	ts(listing, "btime", sx.stx_btime);
 	xattrs(path);
+	handle(path, sx.stx_ino, type);
 	if (type == 'f') {
+		markers(path);
 		file_content(path, sx.stx_size);
 	} else if (type == 'l') {
 		static char target[4097];
@@ -476,7 +873,8 @@ static int walk_one(const char *path, const struct stat *st, int flag,
 /*
  * Mount disk @d (its partitions first, then the whole disk) at @mnt; a disk
  * whose serial ends in "nocsum" with that option (spec 009 FR-041), one
- * whose serial ends in "wsl" with that option (spec 015 T004)
+ * whose serial ends in "wsl" with that option (spec 015 T004), one whose
+ * serial ends in "older" with checkpoint=older (1.6, spec 091)
  */
 static int mount_disk(const char *d, char *dev, size_t size, const char *mnt)
 {
@@ -486,7 +884,9 @@ static int mount_disk(const char *d, char *dev, size_t size, const char *mnt)
 
 	disk_serial(d, serial, sizeof(serial));
 	opts = strstr(serial, "nocsum") ? "driveletter=D,nocsum" :
-	       strstr(serial, "wsl") ? "driveletter=D,wsl" : "driveletter=D";
+	       strstr(serial, "wsl") ? "driveletter=D,wsl" :
+	       strstr(serial, "older") ? "driveletter=D,checkpoint=older" :
+	       "driveletter=D";
 	for (i = 1; i <= 8; i++) {
 		snprintf(dev, size, "/dev/%s%d", d, i);
 		if (access(dev, F_OK) == 0 &&
@@ -840,10 +1240,18 @@ static pid_t walk_child(const char *d, const char *serial)
 		} else {
 			printf("REFS-INFO: %s (%s) mounted from %s\n", serial, d,
 			       dev);
+			int fan = fan_open(mnt);
+
 			walk_disk = serial;
 			walk_root = strlen(mnt);
+			walk_mfd = open(mnt, O_RDONLY | O_DIRECTORY);
 			check(serial, nftw(mnt, walk_one, 64, FTW_PHYS) == 0,
 			      "walk failed");
+			handles_cold();
+			volinfo_report();
+			fan_report(fan);
+			close(walk_mfd);
+			walk_mfd = -1;
 			umount(mnt);
 		}
 	}
@@ -1116,8 +1524,13 @@ static pid_t space_child(char *line, int idx)
 		       space);
 		walk_disk = name;
 		walk_root = strlen(mnt);
+		/* open_by_handle_at() needs a descriptor of this mount */
+		walk_mfd = open(mnt, O_RDONLY | O_DIRECTORY);
 		check(name, nftw(mnt, walk_one, 64, FTW_PHYS) == 0,
 		      "walk failed");
+		handles_cold();
+		close(walk_mfd);
+		walk_mfd = -1;
 		check(name, umount(mnt) == 0, strerror(errno));
 	}
 	dm_remove(part);
@@ -1297,10 +1710,20 @@ static void module_load(void)
 
 static void module_unload(void)
 {
+	char ref[32] = "?";
+	FILE *f;
 	int r;
 
 	if (!have_module)
 		return;
+	/* the module's users: 0 when every volume is unmounted */
+	f = fopen("/sys/module/refs/refcnt", "r");
+	if (f) {
+		if (fgets(ref, sizeof(ref), f))
+			ref[strcspn(ref, "\n")] = 0;
+		fclose(f);
+	}
+	printf("REFS-INFO: refs module refcount before unload: %s\n", ref);
 	r = syscall(SYS_delete_module, "refs", O_NONBLOCK) ? errno : 0;
 	check("module unload", !r, strerror(r));
 }

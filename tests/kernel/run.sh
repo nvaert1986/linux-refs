@@ -14,10 +14,13 @@
 # image's manifest. OPT: manifest=FILE (another manifest), refused=N
 # (exactly N files refused as not supported), damaged=PATH (that file
 # must fail with EIO, every other file read), extra_hashes=META (files
-# the manifest lacks, named in META with their SHA-256), hostile (a
-# fault-injected volume: mounted and walked, no manifest; only a kernel
-# report, hang or write counts), nocsum (mounted with nocsum: with damaged=,
+# the manifest lacks, named in META with their SHA-256), refs_version=V
+# (the image's ReFS version, when the manifest is of another stage),
+# hostile (a fault-injected volume: mounted and walked, no manifest; only
+# a kernel report, hang or write counts), nocsum (mounted with nocsum: with damaged=,
 # that file must read, only its content differs; spec 009 FR-041),
+# older (1.6, spec 091: mounted with checkpoint=older, compared by
+# older-check.py with the tools' view of that checkpoint, no manifest),
 # bench=refs or bench=ntfs3 (spec 012 T003: timed by the init with that
 # file system, no manifest; the records are in the listing,
 # LOGDIR/vm-<kernel>.log.listing, as {"bench":...} lines).
@@ -58,6 +61,7 @@ for arg in "$@"; do
 	[[ $arg == *::hostile* ]] && serial=hostile$i
 	[[ $arg == *::nocsum* ]] && serial=img${i}nocsum
 	[[ $arg == *::wsl* ]] && serial=img${i}wsl
+	[[ $arg == *::older* ]] && serial=img${i}older
 	[[ $arg == *::bench=refs* ]] && serial=bench-refs$i
 	[[ $arg == *::bench=ntfs3* ]] && serial=bench-ntfs3$i
 	serials[i]=$serial
@@ -176,6 +180,14 @@ if grep -q '^REFS-TEST: FAIL' "$log"; then
 	fail=1
 fi
 ((tests)) && echo "run: $tests init checks passed"
+# the init's own count: kernel lines on the same console can split a
+# check's line, so a FAIL may not start a line (the counts above vary
+# for the same reason)
+nfail=$(sed -n 's/^.*REFS-INIT: done, \([0-9]*\) failed.*$/\1/p' "$log" | tail -1)
+if [[ -n $nfail && $nfail != 0 ]]; then
+	echo "run: the init counted $nfail failed checks"
+	fail=1
+fi
 if grep -qE 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only' "$log"; then
 	echo "run: kernel report:"
 	grep -E -m5 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only' "$log"
@@ -203,6 +215,17 @@ for arg in "$@"; do
 	img=${arg%%::*}
 	[[ $img == ZERO || $arg == *::hostile* || $arg == *::bench=* ]] &&
 		continue
+	if [[ $arg == *::older* ]]; then
+		if ! python3 -I "$repo/tests/kernel/older-check.py" --disk "$d" \
+			"$repo/userspace/build" "$img" "$log.listing" >"$work/lc" 2>&1; then
+			echo "run: FAIL $d ($(basename "$img"), older):"
+			sed 's/^/    /' "$work/lc" | head -10
+			fail=1
+		else
+			echo "run: $d ($(basename "$img"), older): $(cat "$work/lc")"
+		fi
+		continue
+	fi
 	man=${img%.*}.manifest.json
 	extra=()
 	rest=${arg#"$img"}
@@ -214,6 +237,7 @@ for arg in "$@"; do
 		manifest=*) man=${opt#manifest=} ;;
 		refused=* | damaged=*) extra+=("--${opt%%=*}" "${opt#*=}") ;;
 		extra_hashes=*) extra+=(--extra-hashes "${opt#*=}") ;;
+		refs_version=*) extra+=(--refs-version "${opt#*=}") ;;
 		nocsum) extra+=(--nocsum) ;;
 		wsl) extra+=(--wsl) ;;
 		*) echo "run: unknown option $opt"; exit 1 ;;

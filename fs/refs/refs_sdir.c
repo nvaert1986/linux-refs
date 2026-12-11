@@ -333,6 +333,7 @@ static int refs_sdir_open(struct inode *inode, struct file *file)
 	mutex_unlock(&sbi->lock);
 	if (ret) {
 		refs_dirlist_free(l);
+		refs_report_err(inode, ret);
 		return ret == -EUCLEAN ? -EIO : ret;
 	}
 	file->private_data = l;

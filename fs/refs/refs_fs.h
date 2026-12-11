@@ -34,6 +34,7 @@
  * @sdir: streamdir=, or NULL for the default name (kmalloc'd)
  * @cache_mb: cache_mb=, the verified-page cache in MiB (spec 012 T007)
  * @wsl: wsl, owner, group and permission bits from WSL's EAs (spec 015)
+ * @older_ckpt: checkpoint=older, the older checkpoint copy (spec 091)
  */
 struct refs_mount_opts {
 	kuid_t uid;
@@ -47,6 +48,7 @@ struct refs_mount_opts {
 	char *sdir;
 	unsigned int cache_mb;
 	bool wsl;
+	bool older_ckpt;
 };
 
 /**
@@ -62,6 +64,7 @@ struct refs_mount_opts {
  * @ino_map: inode numbers of file IDs that do not fit refs_ino_of()'s
  *	scheme, per mount (under @lock; spec 010 FR-021)
  * @ino_next: the counter behind them
+ * @label: the volume label in display form, "" if none (spec 095)
  */
 struct refs_sb_info {
 	struct mutex lock;	/* around every core call */
@@ -74,6 +77,7 @@ struct refs_sb_info {
 	bool sdir_shown;
 	struct rb_root ino_map;
 	u64 ino_next;
+	char label[4 * 32 + 1];
 };
 
 /*
@@ -116,6 +120,10 @@ static inline struct refs_sb_info *REFS_SB(struct super_block *sb)
  *	open and shared by later ones (the volume does not change while
  *	mounted; spec 012 T008, review finding 4); freed with the inode. Set
  *	under the volume lock.
+ * @cz_known: @cz is known (a marker walk ran, spec 090 FR-005)
+ * @cz: the file has data in a compressed container
+ * @pdir: a file's directory where a name of it was looked up, 0 before
+ *	any (spec 094: the NFS file handle names it)
  * @vfs_inode: the VFS inode
  */
 struct refs_inode_info {
@@ -128,6 +136,9 @@ struct refs_inode_info {
 	u8 *sname;
 	u16 slen;
 	struct refs_dirlist *mirror;
+	bool cz_known;
+	bool cz;
+	u64 pdir;
 	struct inode vfs_inode;
 };
 
@@ -137,6 +148,8 @@ static inline struct refs_inode_info *REFS_I(struct inode *inode)
 }
 
 extern struct file_system_type refs_fs_type;
+extern const struct export_operations refs_export_ops;
+int refs_dir_depth(struct refs_sb_info *sbi, u64 dir, u32 *depth);
 extern const struct dentry_operations refs_dentry_ops;
 bool refs_display_eq(const u16 *upcase, bool ci, const char *a, size_t alen,
 		     const char *b, size_t blen);
@@ -167,6 +180,7 @@ struct inode *refs_iget_virt(struct super_block *sb, u8 kind,
 u64 refs_virt_ino(u8 kind, const struct refs_entry *owner, const u8 *sname,
 		  u16 slen);
 void refs_ft_ts(u64 ft, struct timespec64 *ts);
+void refs_report_err(struct inode *inode, int ret);
 int refs_getattr(struct mnt_idmap *idmap, const struct path *path,
 		 struct kstat *stat, u32 request_mask, unsigned int flags);
 
@@ -215,5 +229,10 @@ int refs_find_stream(struct refs_sb_info *sbi, const struct refs_entry *e,
 
 /* refs_xattr.c */
 ssize_t refs_listxattr(struct dentry *dentry, char *buf, size_t size);
+struct file_kattr;
+int refs_file_markers(struct inode *inode, struct refs_markers *m,
+		      bool shared);
+int refs_fileattr_get(struct dentry *dentry, struct file_kattr *fa);
+long refs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 
 #endif /* REFS_FS_H */

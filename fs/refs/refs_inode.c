@@ -56,6 +56,9 @@ struct inode *refs_alloc_inode(struct super_block *sb)
 	ri->sname = NULL;
 	ri->slen = 0;
 	ri->mirror = NULL;
+	ri->cz_known = false;	/* spec 090 */
+	ri->cz = false;
+	ri->pdir = 0;		/* spec 094 */
 	return &ri->vfs_inode;
 }
 
@@ -304,14 +307,41 @@ static void refs_set_times(struct inode *inode, const struct refs_record *r)
 	inode_set_ctime_to_ts(inode, ts);
 }
 
+/**
+ * refs_report_err() - report damage and read errors to fanotify
+ *	(FAN_FS_ERROR, spec 093), as ext4 and XFS do
+ * @inode: the inode concerned
+ * @ret: the core's result: -EUCLEAN (damaged metadata) and -EIO (a data
+ *	checksum mismatch or a device read error) are reported; refusals,
+ *	missing entries and the rest are not
+ *
+ * The errno the caller returns does not change.
+ */
+void refs_report_err(struct inode *inode, int ret)
+{
+	if (ret == -EUCLEAN || ret == -EIO)
+		refs_fs_error(inode->i_sb, inode, -ret);
+}
+
 int refs_getattr(struct mnt_idmap *idmap, const struct path *path,
 		 struct kstat *stat, u32 request_mask, unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
+	struct refs_inode_info *ri = REFS_I(inode);
 
 	generic_fillattr(idmap, request_mask, inode, stat);
+	/*
+	 * Compressed (spec 090 FR-005): only once a marker walk told it, so a
+	 * plain stat reads nothing more; until then the bit stays out of the
+	 * mask ("not known")
+	 */
+	if (S_ISREG(inode->i_mode) && READ_ONCE(ri->cz_known)) {
+		stat->attributes_mask |= STATX_ATTR_COMPRESSED;
+		if (READ_ONCE(ri->cz))
+			stat->attributes |= STATX_ATTR_COMPRESSED;
+	}
 	if (request_mask & STATX_BTIME) {
-		refs_ft_ts(REFS_I(inode)->e.rec.t.creation, &stat->btime);
+		refs_ft_ts(ri->e.rec.t.creation, &stat->btime);
 		stat->result_mask |= STATX_BTIME;
 	}
 	return 0;

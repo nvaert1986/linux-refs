@@ -18,6 +18,7 @@
 #include <linux/statfs.h>
 
 #include "refs_fs.h"
+#include "refs_volinfo.h"
 #include "refs_kernel.h"
 #include "refs_name.h"
 
@@ -27,7 +28,7 @@
 enum {
 	OPT_UID, OPT_GID, OPT_UMASK, OPT_FMASK, OPT_DMASK, OPT_FORCE_VERSION,
 	OPT_DRIVELETTER, OPT_NOCSUM, OPT_STREAMS, OPT_STREAMDIR,
-	OPT_CACHE_MB, OPT_WSL,
+	OPT_CACHE_MB, OPT_WSL, OPT_CHECKPOINT,
 };
 
 /* streams= (spec 009 clarification 4) */
@@ -35,6 +36,13 @@ static const struct constant_table refs_streams_modes[] = {
 	{ "folder", REFS_MAP_FOLDER },
 	{ "xattr", REFS_MAP_XATTR },
 	{ "none", REFS_MAP_NONE },
+	{}
+};
+
+/* checkpoint= (spec 091): the newest (default) or the older copy */
+static const struct constant_table refs_ckpt_modes[] = {
+	{ "newest", 0 },
+	{ "older", 1 },
 	{}
 };
 
@@ -51,6 +59,7 @@ static const struct fs_parameter_spec refs_param_spec[] = {
 	fsparam_string("streamdir", OPT_STREAMDIR),
 	fsparam_u32("cache_mb", OPT_CACHE_MB),
 	fsparam_flag("wsl", OPT_WSL),
+	fsparam_enum("checkpoint", OPT_CHECKPOINT, refs_ckpt_modes),
 	{}
 };
 
@@ -98,6 +107,9 @@ static int refs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		break;
 	case OPT_STREAMS:
 		o->mode = result.uint_32;
+		break;
+	case OPT_CHECKPOINT:	/* spec 091 */
+		o->older_ckpt = result.uint_32;
 		break;
 	case OPT_CACHE_MB:	/* spec 012 T007 */
 		if (result.uint_32 > REFS_KPCACHE_MAX_MB)
@@ -153,6 +165,8 @@ static int refs_show_options(struct seq_file *m, struct dentry *root)
 		seq_puts(m, ",nocsum");
 	if (o->wsl)
 		seq_puts(m, ",wsl");
+	if (o->older_ckpt)
+		seq_puts(m, ",checkpoint=older");
 	if (o->mode != REFS_MAP_FOLDER)
 		seq_printf(m, ",streams=%s",
 			   o->mode == REFS_MAP_XATTR ? "xattr" : "none");
@@ -187,11 +201,35 @@ static void refs_free_sbi(struct refs_sb_info *sbi)
 static int refs_sdir_check(struct super_block *sb,
 			   const struct refs_entry *root);
 
+/*
+ * Spec 095: the volume label for FS_IOC_GETFSLABEL (3.4, 3.7, 3.14; ""
+ * elsewhere or when it cannot be read, logged by the core) and the UUID
+ * for FS_IOC_GETFSUUID: the volume serial number (F-VBR-015), 8 bytes
+ */
+static void refs_mount_volinfo(struct super_block *sb)
+{
+	struct refs_sb_info *sbi = REFS_SB(sb);
+	u8 l16[2 * REFS_LABEL_MAX_UNITS], serial[8];
+	u32 units = 0;
+	int i;
+
+	sbi->label[0] = 0;
+	mutex_lock(&sbi->lock);
+	if (!refs_volume_label(sbi->vol, l16, &units))
+		refs_utf16_to_display(l16, units, sbi->label,
+				      sizeof(sbi->label));
+	mutex_unlock(&sbi->lock);
+	for (i = 0; i < 8; i++)
+		serial[i] = sbi->vol->vbr.serial >> (8 * i);
+	super_set_uuid(sb, serial, sizeof(serial));
+}
+
 static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	struct refs_mount_opts *o = fc->fs_private;
 	struct refs_open_opts oo = { .force_version = o->force_version,
 				     .nocsum = o->nocsum,
+				     .older_ckpt = o->older_ckpt,
 				     .pcache = &refs_kpcache_ops,
 				     .pcache_bytes = (u64)o->cache_mb << 20 };
 	static const u8 none[2];
@@ -217,6 +255,7 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_op = &refs_sops;
 	set_default_d_op(sb, &refs_dentry_ops);
 	sb->s_xattr = refs_xattr_handlers;
+	sb->s_export_op = &refs_export_ops;	/* spec 094 */
 	sb->s_time_gran = 100;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 
@@ -249,6 +288,13 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (sbi->opts.nocsum)
 		pr_warn("refs: %pg: mounted with nocsum: data checksums are not verified\n",
 			sb->s_bdev);
+	refs_mount_volinfo(sb);
+	/* spec 091: the copy and both clocks, as refs-info names them */
+	if (o->older_ckpt)
+		pr_info("refs: %pg: mounted as of the older checkpoint (copy %d, clock %llu; newest clock %llu)\n",
+			sb->s_bdev, sbi->vol->ck.copy,
+			(unsigned long long)sbi->vol->ck.clock,
+			(unsigned long long)sbi->vol->ck.other_clock);
 	return refs_sdir_check(sb, &root);
 }
 
@@ -350,6 +396,7 @@ struct file_system_type refs_fs_type = {
 	.init_fs_context = refs_init_fs_context,
 	.parameters = refs_param_spec,
 	.kill_sb = refs_kill_sb,
-	.fs_flags = FS_REQUIRES_DEV,
+	/* idmapped mounts (spec 092): getattr and permission take the idmap */
+	.fs_flags = FS_REQUIRES_DEV | FS_ALLOW_IDMAP,
 };
 MODULE_ALIAS_FS("refs");

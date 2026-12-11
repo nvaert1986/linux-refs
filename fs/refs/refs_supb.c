@@ -8,21 +8,6 @@
 #include "refs_supb.h"
 #include "refs_util.h"
 
-/**
- * refs_supb_parse() - check one superblock copy
- * @buf: the cluster read from @lcn (v->cluster_size bytes); on 1.x the
- *	16 KiB block (v->page_size bytes)
- * @v: geometry
- * @lcn: where the copy was read (a block number on 1.x)
- * @sb: result
- *
- * Checks: signature and header version (F-SUPB-001, F-BTREE-002), self LCN
- * (F-SUPB-006), self reference inside the cluster and naming @lcn
- * (F-SUPB-012, F-SUPB-013, F-SUPB-015), self checksum (F-CSUM-013), the
- * checkpoint LCN list (F-SUPB-010, F-SUPB-011, F-SUPB-014).
- *
- * Return: 0, -REFS_EFSCORRUPTED, -REFS_EFSBADCRC or -EOPNOTSUPP.
- */
 /*
  * ReFS 1.x (spec 016 T003; F-V1X-007, F-V1X-031): a 16 KiB block, the 3.x
  * layout 0x20 bytes earlier and no signature. Counts when the block holds
@@ -78,6 +63,21 @@ static int supb_parse_v1x(const u8 *buf, const struct refs_vbr *v, u64 block,
 	return 0;
 }
 
+/**
+ * refs_supb_parse() - check one superblock copy
+ * @buf: the cluster read from @lcn (v->cluster_size bytes); on 1.x the
+ *	16 KiB block (v->page_size bytes)
+ * @v: geometry
+ * @lcn: where the copy was read (a block number on 1.x)
+ * @sb: result
+ *
+ * Checks: signature and header version (F-SUPB-001, F-BTREE-002), self LCN
+ * (F-SUPB-006), self reference inside the cluster and naming @lcn
+ * (F-SUPB-012, F-SUPB-013, F-SUPB-015), self checksum (F-CSUM-013), the
+ * checkpoint LCN list (F-SUPB-010, F-SUPB-011, F-SUPB-014).
+ *
+ * Return: 0, -REFS_EFSCORRUPTED, -REFS_EFSBADCRC or -EOPNOTSUPP.
+ */
 int refs_supb_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,
 		    struct refs_supb *sb)
 {
@@ -129,20 +129,6 @@ int refs_supb_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,
 	return 0;
 }
 
-/**
- * refs_supb_read() - find a valid superblock
- * @dev: the volume device
- * @v: geometry from the VBR
- * @sb: result
- *
- * Tries the primary at LCN 30, then the backups at (volume clusters - 2)
- * and (volume clusters - 3) (F-SUPB-002 to F-SUPB-004) and takes the first
- * valid copy (F-SUPB-017). The backups are only tried when the volume is a
- * whole number of clusters, because the rounding rule is not verified
- * (F-SUPB-005).
- *
- * Return: 0, or the primary copy's error when no copy is valid.
- */
 /*
  * 1.x (F-V1X-031): block 0x1E, then N - 2 and N - 3; the copy at 0x1E when
  * it is valid, else the valid backup with the larger key at +0x48 (the
@@ -190,6 +176,20 @@ static int supb_read_v1x(struct refs_dev *dev, const struct refs_vbr *v,
 	return 0;
 }
 
+/**
+ * refs_supb_read() - find a valid superblock
+ * @dev: the volume device
+ * @v: geometry from the VBR
+ * @sb: result
+ *
+ * Tries the primary at LCN 30, then the backups at (volume clusters - 2)
+ * and (volume clusters - 3) (F-SUPB-002 to F-SUPB-004) and takes the first
+ * valid copy (F-SUPB-017). The backups are only tried when the volume is a
+ * whole number of clusters, because the rounding rule is not verified
+ * (F-SUPB-005).
+ *
+ * Return: 0, or the primary copy's error when no copy is valid.
+ */
 int refs_supb_read(struct refs_dev *dev, const struct refs_vbr *v,
 		   struct refs_supb *sb)
 {

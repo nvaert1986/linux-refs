@@ -102,6 +102,7 @@ int refs_ns_row_entry_ex(const struct refs_row *row, u64 dir_id, bool v1x,
 			 struct refs_entry *e);
 void refs_entry_id(const struct refs_entry *e, struct refs_file_id *id);
 int refs_ns_stat_dir(struct refs_ns *ns, u64 dir_id, struct refs_record *r);
+int refs_ns_parent(struct refs_ns *ns, u64 dir_id, u64 *parent);
 int refs_ns_list(struct refs_ns *ns, u64 dir_id, unsigned int flags,
 		 refs_entry_fn fn, void *ctx);
 int refs_ns_link_record(struct refs_ns *ns, u64 file_number, u64 dir_id,

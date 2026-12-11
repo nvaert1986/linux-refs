@@ -58,12 +58,18 @@ static struct dentry *refs_lookup(struct inode *dir, struct dentry *dentry,
 	}
 	if (!ret)
 		inode = refs_iget(dir->i_sb, &e, refs_dentry_depth(dentry));
+	/* spec 094: a directory holding a name of the file, for its handle */
+	if (!ret && !IS_ERR(inode) && !e.is_dir &&
+	    !READ_ONCE(REFS_I(inode)->pdir))
+		WRITE_ONCE(REFS_I(inode)->pdir, REFS_I(dir)->e.dir_id);
 	mutex_unlock(&sbi->lock);
 	kfree(name16);
 	if (ret == -ENOENT)
 		return d_splice_alias(NULL, dentry);
-	if (ret)
+	if (ret) {
+		refs_report_err(dir, ret);	/* spec 093 */
 		return ERR_PTR(ret == -EUCLEAN ? -EIO : ret);
+	}
 	return d_splice_alias(inode, dentry);
 }
 
@@ -71,6 +77,7 @@ const struct inode_operations refs_dir_iops = {
 	.lookup = refs_lookup,
 	.getattr = refs_getattr,
 	.listxattr = refs_listxattr,
+	.fileattr_get = refs_fileattr_get,
 };
 
 /* One listed name: inode number, type, the display name */
@@ -258,6 +265,7 @@ static int refs_dir_open(struct inode *inode, struct file *file)
 	mutex_unlock(&sbi->lock);
 	if (ret) {
 		refs_dirlist_free(l);
+		refs_report_err(inode, ret);
 		return ret == -EUCLEAN ? -EIO : ret;
 	}
 	file->private_data = l;
@@ -289,6 +297,8 @@ int refs_iterate(struct file *file, struct dir_context *ctx)
 
 const struct file_operations refs_dir_fops = {
 	.open = refs_dir_open,
+	.unlocked_ioctl = refs_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 	.release = refs_dir_release,
 	.iterate_shared = refs_iterate,
 	.llseek = generic_file_llseek,

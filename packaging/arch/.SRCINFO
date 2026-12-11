@@ -1,6 +1,6 @@
 pkgbase = linux-refs
 	pkgdesc = Read-only ReFS driver for Linux
-	pkgver = 1.5.3
+	pkgver = 1.6.0
 	pkgrel = 1
 	url = https://github.com/nvaert1986/linux-refs
 	arch = x86_64
@@ -14,7 +14,7 @@ pkgbase = linux-refs
 	makedepends = openssl
 	makedepends = dkms
 	options = !debug
-	source = linux-refs-1.5.3.tar.gz::https://github.com/nvaert1986/linux-refs/archive/refs/tags/v1.5.3.tar.gz
+	source = linux-refs-1.6.0.tar.gz::https://github.com/nvaert1986/linux-refs/archive/refs/tags/v1.6.0.tar.gz
 	source = dkms.conf
 	sha256sums = SKIP
 	sha256sums = SKIP

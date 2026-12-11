@@ -16,6 +16,7 @@
  */
 #include "refs_crc.h"
 #include "refs_le.h"
+#include "refs_refcount.h"
 #include "refs_stream.h"
 #include "refs_util.h"
 #include "refs_efs.h"
@@ -1261,6 +1262,66 @@ int refs_stream_map(struct refs_stream *s, u64 off, u64 *start, u64 *len,
 }
 
 /**
+ * refs_stream_extent() - the piece of a stream that holds a byte offset,
+ *	with its place on the disk (release 1.5 F2; spec 090 FIEMAP and the
+ *	markers)
+ * @s: the stream
+ * @off: the offset, below the size
+ * @x: filled in (struct refs_extent)
+ *
+ * Return: 0, -ENXIO at or past the size, or a negative errno.
+ */
+int refs_stream_extent(struct refs_stream *s, u64 off, struct refs_extent *x)
+{
+	u64 clusters, first, got;
+	struct run r;
+	u32 ci;
+	int ret;
+
+	memset(x, 0, sizeof(*x));
+	x->vlcn = U64_MAX;
+	x->lcn = U64_MAX;
+	x->phys = U64_MAX;
+	if (off >= s->size)
+		return -ENXIO;
+	if (s->resident) {
+		x->len = s->size - off;
+		x->mapped = true;
+		x->resident = true;
+		return 0;
+	}
+	ret = find_run(s, off / s->cs, &r);
+	if (ret)
+		return ret;
+	x->len = run_bytes(s, &r, off, s->size);
+	x->mapped = r.data;
+	x->csum = r.data && r.csum && !s->vol->nocsum;
+	if (!r.data)
+		return 0;
+	x->vlcn = r.lcn;
+	/* 1.x: real blocks inside the volume, no translation (F-V1X-004) */
+	if (s->v1x) {
+		x->lcn = r.lcn;
+		x->phys = r.lcn * s->cs + off % s->cs;	/* 16 KiB blocks */
+		return 0;
+	}
+	clusters = (off % s->cs + x->len + s->cs - 1) / s->cs;
+	ret = refs_vlcn_map(&s->vol->cmap, r.lcn, clusters, &first, &got, &ci);
+	if (ret == REFS_XLAT_COMPRESSED) {
+		/* one extent lies in one container (checked at open) */
+		x->compressed = true;
+		return 0;
+	}
+	if (ret)
+		return ret;
+	if (got < clusters)
+		x->len = got * s->cs - off % s->cs;
+	x->lcn = first;
+	x->phys = first * s->cs + off % s->cs;
+	return 0;
+}
+
+/**
  * refs_stream_map_lcn() - like refs_stream_map(), with the run's place on
  *	the disk (release 1.5 F2: telling reused clusters)
  * @s: the stream
@@ -1279,39 +1340,97 @@ int refs_stream_map(struct refs_stream *s, u64 off, u64 *start, u64 *len,
 int refs_stream_map_lcn(struct refs_stream *s, u64 off, u64 *len,
 			bool *mapped, u64 *lcn, bool *csum)
 {
-	u64 bytes, clusters, first, got;
-	struct run r;
-	u32 ci;
+	struct refs_extent x;
 	int ret;
 
 	*lcn = U64_MAX;
 	*csum = false;
-	if (off >= s->size)
-		return -ENXIO;
-	if (s->resident) {
-		*len = s->size - off;
-		*mapped = true;
-		return 0;
-	}
-	ret = find_run(s, off / s->cs, &r);
+	ret = refs_stream_extent(s, off, &x);
 	if (ret)
 		return ret;
-	bytes = run_bytes(s, &r, off, s->size);
-	*len = bytes;
-	*mapped = r.data;
-	*csum = r.data && r.csum && !s->vol->nocsum;
-	if (!r.data || s->v1x)
-		return 0;
-	clusters = (off % s->cs + bytes + s->cs - 1) / s->cs;
-	ret = refs_vlcn_map(&s->vol->cmap, r.lcn, clusters, &first, &got, &ci);
-	if (ret == REFS_XLAT_COMPRESSED)
-		return 0;
-	if (ret)
-		return ret;
-	if (got < clusters)
-		*len = got * s->cs - off % s->cs;
-	*lcn = first;
+	*len = x.len;
+	*mapped = x.mapped;
+	*csum = x.csum;
+	if (!s->v1x)
+		*lcn = x.lcn;
 	return 0;
+}
+
+/**
+ * refs_stream_markers_init() - set up the totals of a marker walk
+ * @s: the stream
+ * @m: the totals
+ * @shared: count shared bytes too (when the version allows it); without,
+ *	the walk reads no reference counts
+ */
+void refs_stream_markers_init(const struct refs_stream *s,
+			      struct refs_markers *m, bool shared)
+{
+	memset(m, 0, sizeof(*m));
+	m->shared_known = shared && !s->v1x && refs_refcount_known(s->vol);
+}
+
+/**
+ * refs_stream_markers_step() - part of the walk of refs_stream_markers()
+ * @s: the stream
+ * @m: the totals, set up by refs_stream_markers_init()
+ * @off: where to go on; moved past the runs done
+ * @max_runs: runs to do in this call, 0 for all (the kernel lets the
+ *	volume lock go between calls, as for SEEK_DATA)
+ *
+ * Return: 1 when runs remain, 0 when the walk is done, or a negative
+ * errno.
+ */
+int refs_stream_markers_step(struct refs_stream *s, struct refs_markers *m,
+			     u64 *off, u32 max_runs)
+{
+	struct refs_extent x;
+	u32 runs = 0;
+	u64 n;
+	int ret;
+
+	while (*off < s->size) {
+		if (max_runs && runs++ == max_runs)
+			return 1;
+		ret = refs_stream_extent(s, *off, &x);
+		if (ret)
+			return ret;
+		if (!x.len)
+			return st_bad(s, "empty run");
+		if (x.compressed)
+			m->compressed += x.len;
+		/* the facts do not say how root 6 names compressed clusters */
+		if (m->shared_known && x.mapped && !x.resident && !x.compressed) {
+			u64 clusters = (*off % s->cs + x.len + s->cs - 1) / s->cs;
+
+			ret = refs_refcount_shared(s->vol, x.vlcn, clusters, &n);
+			if (ret)
+				return ret;
+			m->shared += min_u64(n * s->cs, x.len);
+		}
+		*off += x.len;
+	}
+	return 0;
+}
+
+/**
+ * refs_stream_markers() - how much of a stream's data is compressed or
+ *	shared with other files (spec 090)
+ * @s: the stream
+ * @m: filled in (struct refs_markers)
+ *
+ * One walk over the runs. Shared bytes count whole clusters of the run
+ * that more than one file names (F-WR-046, F-FEAT-020), never more than
+ * the run; only on the versions refs_refcount_known() accepts.
+ *
+ * Return: 0 or a negative errno.
+ */
+int refs_stream_markers(struct refs_stream *s, struct refs_markers *m)
+{
+	u64 off = 0;
+
+	refs_stream_markers_init(s, m, true);
+	return refs_stream_markers_step(s, m, &off, 0);
 }
 
 struct list_ctx {
