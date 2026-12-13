@@ -11,6 +11,7 @@
 
 #include <errno.h>
 
+#include "refs_replay.h"
 #include "refs_tool.h"
 #include "refs_le.h"
 #include "refs_user.h"
@@ -36,6 +37,12 @@ static const char common_help[] =
 	"  --checkpoint WHICH newest (default) or older: read the volume as\n"
 	"                     of its older checkpoint, the state one step\n"
 	"                     before (ReFS 3.1 to 3.4, 3.7, 3.14)\n"
+	"  --replay           read the volume as Windows shows it after it\n"
+	"                     replays the redo log of a volume that was not\n"
+	"                     shut down cleanly, in memory (R1); the image is\n"
+	"                     not written\n"
+	"  --unverified replay  allow the replay rules the format facts do not\n"
+	"                     verify yet (not tested on real volumes)\n"
 
 	"  --help             show this help and exit\n"
 	"  --version          show the version and exit\n"
@@ -61,6 +68,8 @@ enum {
 	OPT_PARENT,
 	OPT_RAW,
 	OPT_CHECKPOINT,
+	OPT_REPLAY,
+	OPT_UNVERIFIED,
 	OPT_HELP,
 	OPT_VERSION,
 };
@@ -73,6 +82,8 @@ static const struct option common_opts[] = {
 	{ "parent", required_argument, NULL, OPT_PARENT },
 	{ "raw", no_argument, NULL, OPT_RAW },
 	{ "checkpoint", required_argument, NULL, OPT_CHECKPOINT },
+	{ "replay", no_argument, NULL, OPT_REPLAY },
+	{ "unverified", required_argument, NULL, OPT_UNVERIFIED },
 	{ "help", no_argument, NULL, OPT_HELP },
 	{ "version", no_argument, NULL, OPT_VERSION },
 };
@@ -127,6 +138,14 @@ static void common_option(struct refs_tool *t, int opt, const char *arg)
 			t->older_ckpt = false;
 		else
 			refs_tool_usage(t);
+		break;
+	case OPT_REPLAY:	/* spec 041 R1 */
+		t->replay = true;
+		break;
+	case OPT_UNVERIFIED:	/* spec 041 FR-007 */
+		if (strcmp(arg, REFS_REPLAY_UNVERIFIED_NAME))
+			refs_tool_usage(t);
+		t->unverified_replay = true;
 		break;
 	case OPT_HELP:
 		printf("usage: %s\n\n%s%s", t->usage, t->help ? t->help : "",
@@ -578,7 +597,8 @@ static int open_image_rw(const struct refs_tool *t, const char *image,
 		return ret;
 	}
 	if (info->format != REFS_IMG_RAW || !(*file)->writable) {
-		fprintf(stderr, "%s: %s: not supported yet: rw on %s images\n",
+		fprintf(stderr,
+			"%s: %s: read-write refused: not supported yet: rw on %s images; use -o ro to read\n",
 			t->name, image, refs_img_format_name(info->format));
 		refs_dev_put(*file);
 		*file = NULL;
@@ -648,7 +668,7 @@ static int list_partitions(const struct refs_tool *t, const char *image)
 }
 
 /**
- * refs_tool_open() - the device of the ReFS volume in @image
+ * open_dev() - the device of the ReFS volume in @image
  * @t: the run (--offset, --partition)
  * @image: a partition, a disk image or a block device
  * @dev: receives the device; release it with refs_dev_put()
@@ -658,8 +678,8 @@ static int list_partitions(const struct refs_tool *t, const char *image)
  *
  * Return: 0, or a negative errno after a message on stderr.
  */
-int refs_tool_open(const struct refs_tool *t, const char *image,
-		   struct refs_dev **dev)
+static int open_dev(const struct refs_tool *t, const char *image,
+		    struct refs_dev **dev)
 {
 	const struct refs_part *pick = NULL;
 	struct refs_img_info info;
@@ -719,6 +739,83 @@ int refs_tool_open(const struct refs_tool *t, const char *image,
 	}
 	free(d);
 	return ret;
+}
+
+/*
+ * R1 (spec 041 FR-004, FR-042, FR-043): the replay into an overlay that
+ * owns @dev; a refusal ends the tool with exit status 1
+ */
+static int run_r1(const struct refs_tool *t, const char *image,
+		  struct refs_dev **dev)
+{
+	struct refs_replay r;
+	int ret;
+
+	ret = refs_replay_prepare(*dev, NULL, REFS_REPLAY_MEMORY,
+				  REFS_REPLAY_OWN_BASE |
+				  (t->unverified_replay ?
+				   REFS_REPLAY_UNVERIFIED : 0), &r);
+	if (ret == -EROFS) {
+		fprintf(stderr, "%s: %s: log replay refused: %s\n", t->name,
+			image, r.msg);
+		refs_dev_put(*dev);
+		*dev = NULL;
+		exit(REFS_EXIT_SOME);
+	}
+	if (ret) {
+		fprintf(stderr, "%s: %s: log replay failed: %s\n", t->name,
+			image, refs_tool_errtext(ret));
+		refs_dev_put(*dev);
+		*dev = NULL;
+		return ret;
+	}
+	if (!r.dev) {
+		fprintf(stderr,
+			"%s: log replay: not needed, the volume was shut down cleanly\n",
+			t->name);
+		return 0;
+	}
+	if (t->unverified_replay)
+		fprintf(stderr,
+			"%s: log replay with unverified=replay: rules not verified on real volumes\n",
+			t->name);
+	fprintf(stderr,
+		"%s: log replay: window 0x%llx to 0x%llx, %u entries, %u transactions applied, %u skipped\n",
+		t->name, (unsigned long long)r.first_lsn,
+		(unsigned long long)r.last_lsn, r.entries, r.applied,
+		r.skipped);
+	if (r.dropped)
+		fprintf(stderr,
+			"%s: log replay: the entry at LSN 0x%llx is damaged; %u later entries are ignored, as Windows does\n",
+			t->name, (unsigned long long)r.bad_lsn, r.dropped);
+	*dev = r.dev;
+	return 0;
+}
+
+/**
+ * refs_tool_open() - open the volume of a tool run
+ * @t: the run
+ * @image: IMAGE
+ * @dev: set to the volume's device
+ *
+ * As open_dev(); with --replay the device is the replay's overlay (R1,
+ * spec 041): the volume reads as Windows shows it after its replay, and
+ * the image is not written. --replay with --checkpoint older is a usage
+ * error (FR-004); a refused replay ends the tool with exit status 1.
+ *
+ * Return: 0, or a negative errno after a message on stderr.
+ */
+int refs_tool_open(const struct refs_tool *t, const char *image,
+		   struct refs_dev **dev)
+{
+	int ret;
+
+	if (t->replay && t->older_ckpt)
+		refs_tool_usage(t);
+	ret = open_dev(t, image, dev);
+	if (ret || !t->replay)
+		return ret;
+	return run_r1(t, image, dev);
 }
 
 /**

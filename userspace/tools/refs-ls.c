@@ -19,6 +19,7 @@
 #include "refs_ea.h"
 #include "refs_reparse.h"
 #include "refs_stream.h"
+#include "refs_volinfo.h"
 #include "refs_tool.h"
 #include "refs_user.h"
 #include "refs_utf.h"
@@ -26,7 +27,7 @@
 #define MAX_DEPTH	256
 #define PATH_MAX_BYTES	8192
 
-static bool long_fmt, recursive, json;
+static bool long_fmt, recursive, json, markers, security;
 static struct refs_ns *gns;
 static bool first_json = true;
 static int status;
@@ -305,6 +306,58 @@ static void put_target(const char *s)
 }
 
 /*
+ * --security (1.6, spec 096): the entry's Windows security descriptor,
+ * self-relative, as hex (F-WR-044, F-REC-016); "security_error" where it
+ * cannot be read, nothing on versions without verified facts
+ */
+static void json_security(const struct refs_entry *e)
+{
+	static u8 sd[REFS_SD_MAX];
+	u32 len, i;
+	int ret;
+
+	if (!refs_volinfo_known(gns->vol) || e->rec_err)
+		return;
+	ret = refs_security_get(gns->vol, e->rec.sec_hash, e->rec.sec_index,
+				sd, sizeof(sd), &len);
+	if (ret) {
+		printf(",\"security_error\":%d", ret);
+		return;
+	}
+	fputs(",\"security\":\"", stdout);
+	for (i = 0; i < len; i++)
+		printf("%02x", sd[i]);
+	putchar('"');
+}
+
+/*
+ * --markers (spec 090 FR-009): bytes of a file's data in compressed
+ * containers and in clusters other files name too; shared_bytes is null
+ * where the version does not allow telling it
+ */
+static void json_markers(const struct refs_entry *e)
+{
+	struct refs_markers m;
+	struct refs_stream *s;
+	int ret;
+
+	ret = refs_stream_open(gns, e, REFS_S_DATA, NULL, 0, &s);
+	if (!ret) {
+		ret = refs_stream_markers(s, &m);
+		refs_stream_close(s);
+	}
+	if (ret) {
+		printf(",\"markers_error\":%d", ret);
+		return;
+	}
+	printf(",\"compressed_bytes\":%" PRIu64, m.compressed);
+	if (m.shared_known)
+		printf(",\"shared_bytes\":%" PRIu64, m.shared);
+	else
+		printf(",\"shared_bytes\":null");
+}
+
+/*
  * @path: the path as it is (--json)
  * @spath: the same ready for text output and messages (each name escaped
  * by refs_tool_text_name(), see on_entry())
@@ -376,6 +429,10 @@ static void print_entry(const char *path, const char *spath,
 			printf(",\"streams\":[%.*s]", (int)d.list_len,
 			       d.list ? d.list : "");
 			json_eas(&d.eas);
+			if (markers && !e->is_dir && !d.link)
+				json_markers(e);
+			if (security)
+				json_security(e);
 		}
 		putchar('}');
 		goto out;
@@ -506,13 +563,19 @@ static struct refs_tool tool = {
 		"                     (R H S A T O I X P U F L E), s for named\n"
 		"                     streams, links, file ID, link target\n"
 		"  -R                 recurse into subdirectories\n"
-		"  --json             machine-readable output (all details)\n",
+		"  --json             machine-readable output (all details)\n"
+		"  --markers          with --json: compressed_bytes and\n"
+		"                     shared_bytes of each file (walks its data map)\n"
+		"  --security         with --json: each entry's Windows security\n"
+		"                     descriptor as hex (ReFS 3.4, 3.7, 3.14)\n",
 };
 
 int main(int argc, char **argv)
 {
 	static const struct option lopts[] = {
 		{ "json", no_argument, NULL, 'j' },
+		{ "markers", no_argument, NULL, 'm' },
+		{ "security", no_argument, NULL, 's' },
 		{}
 	};
 	struct refs_dev *dev = NULL;
@@ -534,6 +597,12 @@ int main(int argc, char **argv)
 			break;
 		case 'j':
 			json = true;
+			break;
+		case 'm':
+			markers = true;
+			break;
+		case 's':
+			security = true;
 			break;
 		default:
 			refs_tool_usage(&tool);

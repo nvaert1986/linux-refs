@@ -1,3 +1,312 @@
+# linux-refs 2.0.0-beta3 release notes (pre-release)
+
+Release date: 2026-12-13. Release gate: passed (spec 039 with the 2.2
+items of spec 042 FR-024: the Windows round trips and the Windows sample
+of crash cuts, writer fuzzing, soak runs, the stale-view tests, the
+write-speed rule). Every part ran on the release product code; a part
+that passed is carried across later commits that changed only tests,
+fuzz harnesses, the gate script or documentation, and its report lists
+the files changed since:
+
+- checks and write: on ef285bf (the release product code). The write
+  part's three failed steps (a race in the crash-test harness) and every
+  step that uses the changed test code ran again on 082de4b.
+- refs-upgrade: on b10b5f4 (the tool and the code it uses unchanged
+  since).
+- Storage Spaces: again on e38bc00 (its kernel steps use code that
+  changed after b10b5f4).
+- Fuzzing, segments 1 to 4: all kernel campaigns on 082de4b; the
+  userspace harnesses and the writer fuzzer of segment 2 on 082de4b, of
+  segments 1, 3 and 4 on e38bc00 (three findings on 082de4b were faults
+  of the test harnesses, fixed in test code; the harnesses that had not
+  run yet ran in full).
+
+The gate found three product bugs before this release; they are fixed
+(see "Fixed since 2.0.0-beta2").
+
+The release commit is the gated e38bc00 plus one commit with this
+documentation and the stored write-speed baseline; the gate parts are
+carried onto it.
+
+The third pre-release of the 2.x line (release 2.2 of the plan).
+**Which version to use:** the 1.6.x series (or the long-term-support
+1.5.x series) stays the recommended, read-only version. 2.0.x is a beta; writing is **beta** too. Back up the
+volume or image first, use writing only on disks and images you can
+afford to lose, and keep the copy until Windows has mounted the result.
+
+## Safety: plain `rw` replaces the opt-in (spec 042)
+
+- **An explicit `rw` writes; read-only stays the default.** The kernel
+  driver writes when the mount says `rw` (`-o rw`, `-w` or `rw` in fstab
+  with util-linux 2.39 or later, or `rw` in the data of a `mount(2)`
+  call); refs-fuse writes with `-o rw`. A mount that does not ask for
+  writing (no option, `defaults`, `ro`) is read-only and writes nothing,
+  as in 1.x. `ro` always wins.
+- **`experimental_write` is an alias of `rw`.** Every 2.0.0-beta2
+  command line, fstab line and script keeps working; each mount that
+  gives it logs one notice that it is no longer needed. It stays accepted
+  for the whole 2.x line and is never shown in `/proc/mounts`.
+- **Changed: an explicit `rw` that 2.0.0-beta1 and beta2 turned read-only
+  silently now writes, or fails.** A kernel mount with `-o rw` (fstab
+  lines with `rw` included) without the opt-in used to mount read-only
+  without a word; it now writes, or fails with `EROFS` and the reason in
+  the kernel log when the writer refuses the volume (mount(8) does not
+  retry read-only after an explicit `rw`). Check your fstab before you
+  upgrade, and add `nofail` to lines that may be refused.
+- **Changed: refs-fuse through mount(8) or fstab writes unless it says
+  `ro`.** mount(8) passes `rw` to every FUSE helper unless `ro` is given;
+  in 1.x and 2.0.0-beta1 and beta2 such a line failed to start, now it
+  writes. Write `ro` in lines that must stay read-only.
+- **Legacy `mount(2)` callers need the alias.** util-linux before 2.39,
+  mount(8) with `LIBMOUNT_FORCE_MOUNT2=always`, busybox and programs
+  calling `mount(2)` cannot pass `rw`; their mounts are read-only with
+  one kernel log line saying so. Give them `-o experimental_write`.
+- **Every refusal stays.** Everything 2.0.0-beta2 refused at the mount
+  is still refused, now with "read-write refused: not supported yet:
+  ITEM; mount with -o ro to read" (refs-fuse: "use -o ro to read");
+  a request for writing never turns into a read-only mount silently. A
+  module built without `CONFIG_REFS_FS_WRITE` refuses every request for
+  writing ("read-write: built without write support").
+- `/proc/mounts` shows `rw` or `ro` as the mount is and `commit=N` for a
+  read-write mount; a remount that changes other options only keeps
+  `ro` or `rw`; a remount from `ro` to `rw` of a volume that was not shut
+  down cleanly is refused ("unmount it and mount it with -o rw").
+- New manual page `refs(5)`: the kernel driver's mount options, the `rw`
+  rules, fstab and systemd, legacy `mount(2)` callers.
+
+## Log replay: unclean volumes can be written and read (spec 041)
+
+- **A read-write mount replays the log, as Windows does.** A volume that
+  was not shut down cleanly (a power cut, a crash, a disk pulled while
+  mounted) used to be refused for writing; beta2 told you to let Windows
+  mount it first. Now `-o rw` (kernel driver and refs-fuse) replays the
+  redo log first, in the order Windows writes it, and then writes as
+  usual. A power cut during the replay leaves a volume that the next
+  mount replays again. A change journal gets a new ID, as Windows gives
+  it.
+- **R1: look at the replayed state without writing.** `-o ro,replay`
+  (kernel driver), `-o replay` (refs-fuse) and `--replay` (every tool)
+  show the volume as Windows shows it after its replay. Nothing is
+  written to the image or device. `refs-log --replay-plan` lists every
+  transaction of the log with "applied", "skipped" (and why) or the
+  reason it is refused, and `refs-info` says whether a replay is
+  possible.
+- **Checked against Windows.** 24 of the 26 lab images (ReFS 3.4, 3.7 and
+  3.14, cut off in the middle of writing or kept live) give the same
+  listing and the same file data as Windows' own replay, in R1 and in
+  the read-write replay, and the image stays byte for byte the same in
+  R1. The other 2 are refused (see Known limitations). No case replayed
+  wrongly.
+- **Everything the facts do not cover is refused with the reason**, and
+  the volume stays as it is. A record whose rule is known only from the
+  Windows driver needs `unverified=replay` (`--unverified replay`); it is
+  logged, and most logs do not need it.
+- A remount from read-only to read-write of a volume that needs a replay,
+  or of an R1 mount, is refused ("unmount it and mount it with -o rw").
+- Server 2025 ignores such a log and shows the older state; a 3.4 or 3.7
+  volume replayed here shows what its own Windows (Server 2019 or 2022)
+  shows. `refs-usn --replay` shows the change journal empty, as Windows
+  recreates it at the next read-write mount.
+
+## refs-upgrade: upgrade a volume offline (spec 043)
+
+- **New tool `refs-upgrade`** (manual page `refs-upgrade(8)`) upgrades an
+  unmounted volume on an image, partition or block device the way the
+  Windows of the target version does when it mounts it. Three steps, one
+  per run, never chained: 3.4 to 3.7 (as Server 2022), 3.4 to 3.14 and
+  3.7 to 3.14 (as Server 2025). Every other pair is refused with a
+  message that names the steps from the volume's version.
+- `refs-upgrade --check --to 3.14 disk.img` runs every check, prints
+  what would change and writes nothing. A real run asks for
+  confirmation on the terminal (`-y` answers yes), then runs the strict
+  checker on the result.
+- **Crash safe:** the new pages go first, then the boot sector, then the
+  two checkpoints, flushing after each. A cut leaves the volume as it
+  was, as the upgraded volume, or half done; linux-refs reads every such
+  state, the strict checker reports a half-done upgrade as `S-UPG`, and
+  running the tool again finishes it.
+- **Windows mounts all our results cleanly.** Every upgraded volume of
+  the test set was mounted by Windows without a ReFS error.
+- **The upgrade cannot be undone:** afterwards the Windows of the old
+  version cannot mount the volume. Use it on a copy first.
+- Records are not converted by the tool. Windows converts each record
+  when it first opens it, and linux-refs does the same when a change
+  reaches it (next section).
+
+## Writing volumes that Windows or refs-upgrade upgraded (spec 045)
+
+- **Writable now:** 3.4 volumes upgraded to 3.7 (Server 2022), 3.4 volumes
+  upgraded to 3.14 and 3.7 volumes upgraded to 3.14 (Server 2025), whether
+  Windows or `refs-upgrade` did it. In beta2 a 3.7 volume upgraded to 3.14
+  was refused.
+- **Old records are converted when a change reaches them**, field by
+  field, as Windows does when it opens a record. Files nobody touches
+  stay as they are. This works on 4 KiB clusters and on 64 KiB clusters
+  for every upgrade except 3.4 to 3.7.
+- The writer never changes a volume's version. Writing stays refused for
+  volumes upgraded from 3.1 or 3.2, for a volume Windows has marked for
+  its own upgrade (a half-done Windows upgrade), and for what is listed
+  under Known limitations.
+
+## Everything from 1.6.0 (specs 090 to 096)
+
+The features of the 1.6 series are in this beta too, on both drivers where
+the interface allows it. Details are in [docs/USAGE.md](docs/USAGE.md).
+
+- **Markers for compressed and shared data:** `lsattr` shows `c` for a
+  file with compressed data, `filefrag -v` flags `encoded`, `shared` and
+  `inline` extents (kernel driver), and the read-only xattrs
+  `system.refs_compressed` and `system.refs_shared` give the byte counts
+  on both drivers.
+- **`checkpoint=older` in the kernel driver:** the state one checkpoint
+  before the newest, on read-only mounts only. It is refused with
+  writing.
+- **Idmapped mounts** (kernel driver), read-only and read-write.
+- **Errors reported to fanotify** (`FAN_FS_ERROR`): damaged metadata
+  (`EUCLEAN`), read errors and data checksum mismatches (`EIO`); on
+  read-write mounts also a change that fails that way and the stop of
+  writing.
+- **NFS export of a read-only mount.** File handles carry the file's
+  creation time, so a handle never opens another file. They are new
+  handle types: an NFS client of a 1.6 server looks its names up again.
+  A **read-write mount cannot be exported**: while it is writable every
+  handle gives `ESTALE` (logged) until a remount to read-only.
+- **Volume label and UUID** (`refs-info`, `FS_IOC_GETFSLABEL`,
+  `FS_IOC_GETFSUUID`); setting the label is not possible.
+- **Windows security descriptors** as `system.ntfs_security` and
+  `refs-ls --json --security`, read only; setting one is refused
+  (`EOPNOTSUPP`). Files the writer makes get the descriptor Windows
+  would inherit from their folder.
+
+## Stale views after a commit (spec 042 FR-020)
+
+The five cases of the 2.0.0-beta2 known limitation "on a writable mount,
+after a rename, move or hard link in the same mount" are fixed in the
+kernel driver: the `.refs-streams` listing is built again after a
+commit; xattr, reparse and link-target reads take the file's current
+record; the write and readahead paths no longer use state from before a
+commit; and entries of `.refs-streams` find their file again after a
+commit (a stream file opened before its file was renamed, moved or
+linked reads that file's stream, or fails with `ENOENT` once the file is
+gone or moved to another folder, never another file's stream; a path of
+the folder names the file that has that name now). refs-fuse had the
+last case too (a stream file whose file was deleted read the stream of a
+new file of the same name; after a move on 3.4 the old place stayed in
+the folder): fixed. The VM tests (`tests/kernel/stale-views.sh` on the KASAN kernel)
+passed in the gate's checks part on ef285bf (the kernel code is identical
+to 082de4b), including case 6: FIEMAP, markers, `lsattr` and `statx`
+while commits run.
+
+## Fixed since 2.0.0-beta2
+
+Writer bugs found by the new writer fuzzer and by the tests.
+
+- Unlink of an open file that was moved to another folder (3.7 and 3.14)
+  failed with `EBUSY` in refs-fuse; the name is hidden at once and the
+  file deleted at the last close, as for other files.
+- A rename over an open file that was moved (3.4) replaced it in
+  refs-fuse; it fails with `EBUSY` now, as in the kernel driver.
+- A move over an existing name on a volume Windows or `refs-upgrade`
+  upgraded failed the whole change; the checks now run before the old
+  target goes.
+- The two container table copies of an upgraded volume are changed
+  together now.
+- Descriptor rows duplicated on a 3.4 volume upgraded to 3.7; the writer
+  reuses the 3.4 row now.
+- A free of clusters into an allocator row that had no bitmap (Windows
+  leaves such rows) was refused; the writer turns it into a bitmap row as
+  Windows does (also helps the replay).
+- A remount to read-write after a writer session was refused wrongly
+  ("the volume needs its redo log replayed"); fixed.
+- Long replays and long transactions could keep a CPU busy so long that
+  the kernel reported RCU stalls; the loops now yield. The search for a
+  free row slot uses a hash index, which makes the replay about 1.6 times
+  faster.
+- The five stale views after a commit on writable mounts, listed as known
+  limits of 2.0.0-beta2, are fixed (see above).
+- refs-fuse no longer crashes on `lsattr` (`FS_IOC_GETFLAGS`) on a file
+  opened read-write. It came with the port of the 1.6 markers and was
+  never in a release.
+- Kernel driver: a use-after-free in FIEMAP (`filefrag`) when a commit ran
+  during the call on a writable mount. Same origin as above, never in a
+  release.
+- Kernel driver: `symlink` and `mknod` of special files on a writable
+  mount answer `EOPNOTSUPP`, as refs-fuse does; they were `EPERM`.
+
+## The writer fuzzer is part of the release gate (spec 044)
+
+A new fuzzer runs long random sequences of file operations through the
+writer (the core, refs-fuse and the kernel driver), cuts them at the
+points a crash could, and checks every commit with the strict checker and
+the files against a model. The same sequence always gives the same result,
+and failures are cut down to a few operations. It found the writer bugs
+above. Its corpus of cut-down failures runs in the gate.
+
+## Windows acceptance
+
+Round trips of volumes written on Linux and mounted by Windows (including
+volumes `refs-upgrade` made and volumes Windows upgraded), and the sample
+of crash cuts mounted by Windows, all made on the release code:
+
+- Round trips (set 5): 48 of 48 volumes accepted, 24 written by
+  `refs-fuse` and 24 by the kernel driver (ReFS 3.4, 3.7 and 3.14 at
+  4 KiB and 64 KiB clusters, volumes made by `mkfs.refs` and volumes
+  written by random operation sequences, each also after the tools ran).
+  Each mounted on its version's Windows Server (2019, 2022, 2025) with no
+  error events, no repair and no upgrade, `refsutil salvage` found no
+  corruption, `refsutil leak` found no leaked clusters, the content
+  equalled our manifest, and Windows wrote on top and dismounted cleanly.
+  The 16 volumes at 3.14 were also mounted by Windows 11 24H2: all
+  healthy. A health pass of 64 further mounts found every volume healthy
+  and not dirty.
+- Crash cuts: 24 of 24 accepted (5 cuts of a logged run and 1 cut of a
+  killed run for each of 3.4, 3.7, 3.14 at 4 KiB and 3.14 at 64 KiB).
+  Windows mounted each without repair, its scan equalled the expected
+  content, and no synced operation was missing.
+
+The beta2 round trips (48 of 48 passed) are described in its section
+below.
+
+## Not in this beta
+
+- Writing ReFS 3.1 to 3.3 (2.3, 2.0.0-beta4), changes to files that use
+  features the writer cannot write yet (extended attributes, reparse
+  points, snapshots, compression, EFS; 2.4, 2.0.0-beta5), Storage Spaces
+  simple and mirror (2.5), writing ReFS 1.x (2.6), repairs by
+  `fsck.refs` for ReFS 3.x and 1.x (2.7) and Storage Spaces parity and
+  tiers (2.8).
+
+## Known limitations
+
+- **Log replay refuses 2 of the 26 lab cases:**
+  - an unclean volume that Windows had upgraded from 3.4 to 3.14: refused
+    by design;
+  - one layout in which a file's stream table and its record both have
+    pages below them: an implementation gap, not a format question.
+  Both are refused with the reason, and the volume is left as it is: mount
+  it once in Windows.
+- Replay of operation codes known only from the driver's code needs
+  `unverified=replay`.
+- `refs-upgrade` refuses sources with compression, deduplication,
+  extended attributes, EFS or reparse points, and volumes on Storage
+  Spaces; 64 KiB clusters on 4096-byte sectors are refused too. Volumes
+  upgraded from 3.1 or 3.2 stay refused for writing. A 3.7
+  volume that Server 2022 upgraded from 3.4 is not accepted as the source
+  of the step to 3.14.
+- Old-record conversion is not done on 4Kn volumes (4096-byte sectors) and
+  not for 3.4 to 3.7 at 64 KiB clusters. A record whose conversion needs
+  something the converter does not cover (reparse points, EFS, extended
+  attributes, integrity streams, multi-level stream tables) is refused per
+  file with `EOPNOTSUPP`; the rest of the volume stays writable.
+- Clusters flagged as deduplicated stay refused for changes.
+- NFS export of a writable mount is not supported (see above).
+- All limitations of 2.0.0-beta2 that are not listed as fixed above still
+  apply (features the writer cannot write yet, symlinks and special files,
+  speed of large writes in the kernel driver, and so on); see the
+  beta2 notes below.
+
+---
+
 # linux-refs 2.0.0-beta2 release notes (pre-release)
 
 Release date: 2026-12-10. Release gate: passed (spec 039: checks, the

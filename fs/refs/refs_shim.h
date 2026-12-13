@@ -69,6 +69,14 @@ void *refs_zalloc(size_t size);
 void *refs_alloc(size_t size);
 void refs_free(void *ptr);
 
+/*
+ * A point where a long loop of the core lets other tasks run: the kernel's
+ * cond_resched(), nothing in userspace. Only where the core may sleep
+ * anyway: on a path that allocates with refs_zalloc() (GFP_KERNEL), never
+ * under a spinlock or in an RCU walk.
+ */
+void refs_cond_resched(void);
+
 struct refs_pcache_ops;
 /*
  * The environment's verified-page cache for refs_volume_open() (spec 012):

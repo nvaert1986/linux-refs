@@ -89,6 +89,10 @@ struct rb_iroot {
 };
 
 #define RB_NLAYOUTS 8
+/* global root 6, the block reference count table (F-CKPT-035) */
+#define RB_ROOT_REFCOUNT	6
+/* global root 4, the parent-child table (F-CKPT-033) */
+#define RB_ROOT_PARENT		4
 extern const struct refs_bparams rb_layouts[RB_NLAYOUTS];
 #define RB_VOLSIG 0xd3e0b586U	/* XOR of the builder's GUID words */
 
@@ -274,6 +278,12 @@ struct rb_tree_args {
  *	in both container tables
  * @cz: container 4 compressed and compacted into container 5 (needs
  *	RB_BIG_CLUSTERS clusters; replaces the @csigns root 10 row)
+ * @rc_rows: rows of the block reference count table (global root 6,
+ *	F-WR-046), in key order, one leaf page; NULL for an empty table
+ * @rc_n: their number
+ * @pc_rows: rows of the parent-child table (global root 4, F-WR-025), in
+ *	key order, one leaf page; NULL for an empty table
+ * @pc_n: their number
  * @csigns: signs of compression to build (REFS_VOL_SIGN_ROOT10: a row in
  *	global root 10; REFS_VOL_SIGN_COUNT: a nonzero compressed-container
  *	count in both container table roots), F-FEAT-029
@@ -353,6 +363,10 @@ struct rb_vol_opts {
 	unsigned int csigns;
 	u32 cont4_flags;
 	const struct rb_cz *cz;
+	const struct rb_row *rc_rows;
+	u32 rc_n;
+	const struct rb_row *pc_rows;
+	u32 pc_n;
 };
 
 /**

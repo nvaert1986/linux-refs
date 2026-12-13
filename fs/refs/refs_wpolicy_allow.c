@@ -98,6 +98,9 @@ static const char sysfile_journal[] = "Change Journal";
 /* The flags word a 3.4 volume keeps when upgraded (F-WR-125 Q-107 (2)) */
 #define WAL_VBR_UP34		0x06
 
+/* The flags word a 3.7 volume keeps when upgraded to 3.14 (F-WR-126) */
+#define WAL_VBR_UP37		0x26
+
 /* The checkpoint flags of Server 2025's upgrade to 3.14 (F-CKPT-054, V) */
 #define WAL_CKPT_UP314		0x2602
 
@@ -120,7 +123,8 @@ static bool in_list(const u16 *l, u32 n, u32 v)
  * (F-WR-010, V); a pending upgrade (0x80, F-WR-012) is not on the list.
  * 0x6 on 3.7 and 3.14 too: a 3.4 volume Server 2022 upgraded to 3.7 or
  * Server 2025 upgraded to 3.14 keeps 3.4's flags word, flag 0x20 clear
- * (F-WR-125 Q-107 (2), F-VBR-022).
+ * (F-WR-125 Q-107 (2), F-VBR-022). 0x26 on 3.14: a 3.7 volume upgraded
+ * to 3.14 keeps 3.7's (F-WR-126; refs_wns_up37()).
  *
  * Return: true when on the list.
  */
@@ -132,7 +136,7 @@ bool refs_wallow_vbr_flags(u8 minor, u32 flags)
 	case 7:
 		return flags == 0x26 || flags == 0x6;
 	case 14:
-		return flags == 0x66 || flags == 0x6;
+		return flags == 0x66 || flags == 0x6 || flags == WAL_VBR_UP37;
 	}
 	return false;
 }
@@ -237,7 +241,9 @@ bool refs_wallow_schema(u8 minor, u32 schema)
  * upgraded to 3.14 (flags word 0x06, checkpoint flags 0x2602) also 3.4's:
  * the upgrade keeps them byte for byte, the six 3.14 lacks too (0x4, 0x6,
  * 0xE050, 0xE070, 0xE0E0, 0xE0F0), and no live table uses those (F-WR-125
- * Q-110 (1), V). A table or root of such a schema is still refused: the
+ * Q-110 (1), V); on a 3.7 volume upgraded to 3.14 (flags word 0x26) 3.7's,
+ * kept the same way with the six 3.14 rows added (F-WR-126 "Schema
+ * table"). A table or root of such a schema is still refused: the
  * walk checks those against refs_wallow_schema() alone, and new tables
  * take the native 3.14 schemas.
  *
@@ -247,8 +253,11 @@ bool refs_wallow_schema_row(u8 minor, u32 vbr, u32 ck, u32 schema)
 {
 	if (refs_wallow_schema(minor, schema))
 		return true;
-	return minor == 14 && vbr == WAL_VBR_UP34 && ck == WAL_CKPT_UP314 &&
-	       refs_wallow_schema(4, schema);
+	if (minor != 14 || ck != WAL_CKPT_UP314)
+		return false;
+	if (vbr == WAL_VBR_UP34)
+		return refs_wallow_schema(4, schema);
+	return vbr == WAL_VBR_UP37 && refs_wallow_schema(7, schema);
 }
 
 /**
@@ -357,22 +366,22 @@ static void groot_tree(struct refs_volume *vol, unsigned int i,
 }
 
 /* The flags of the VBR, the checkpoint, the containers and their table */
-static int walk_flags(struct wal_ctx *c)
+/**
+ * refs_wallow_cont_root_flags() - read the container table's flags word
+ * @vol: the open volume
+ * @flags: gets the u32 at +0x28 of the area of root 7's root page
+ *	(F-FEAT-051)
+ *
+ * Return: 0, -REFS_EFSCORRUPTED for an area outside the root's header, or
+ * the reader's error.
+ */
+int refs_wallow_cont_root_flags(struct refs_volume *vol, u32 *flags)
 {
-	struct refs_volume *vol = c->vol;
 	struct refs_page *pg = NULL;
 	const u8 *ir;
-	u32 i, area, flags;
+	u32 area;
 	int ret;
 
-	if (!refs_wallow_vbr_flags(c->minor, vol->vbr.flags))
-		return refuse(c, "VBR flags", vol->vbr.flags);
-	if (!refs_wallow_ckpt_flags(c->minor, vol->ck.flags))
-		return refuse(c, "checkpoint flags", vol->ck.flags);
-	for (i = 0; i < vol->cmap.count; i++)
-		if (!refs_wallow_cont_flags(c->minor, vol->cmap.e[i].flags))
-			return refuse(c, "container state",
-				      vol->cmap.e[i].flags);
 	ret = refs_page_read(&vol->pc, NULL, &vol->ck.roots[REFS_ROOT_CONTAINER],
 			     refs_global_roots[REFS_ROOT_CONTAINER].table_id,
 			     REFS_PAGE_ROOT, &pg);
@@ -383,10 +392,32 @@ static int walk_flags(struct wal_ctx *c)
 	if (pg->ihdr < REFS_HDR_SIZE ||
 	    (u64)area + WAL_CONT_FLAGS_OFF + 4 > pg->ihdr - REFS_HDR_SIZE) {
 		refs_page_put(pg);
-		return refuse(c, "container table area at", area);
+		return -REFS_EFSCORRUPTED;
 	}
-	flags = refs_le32(ir + area + WAL_CONT_FLAGS_OFF);
+	*flags = refs_le32(ir + area + WAL_CONT_FLAGS_OFF);
 	refs_page_put(pg);
+	return 0;
+}
+
+static int walk_flags(struct wal_ctx *c)
+{
+	struct refs_volume *vol = c->vol;
+	u32 i, flags = 0;
+	int ret;
+
+	if (!refs_wallow_vbr_flags(c->minor, vol->vbr.flags))
+		return refuse(c, "VBR flags", vol->vbr.flags);
+	if (!refs_wallow_ckpt_flags(c->minor, vol->ck.flags))
+		return refuse(c, "checkpoint flags", vol->ck.flags);
+	for (i = 0; i < vol->cmap.count; i++)
+		if (!refs_wallow_cont_flags(c->minor, vol->cmap.e[i].flags))
+			return refuse(c, "container state",
+				      vol->cmap.e[i].flags);
+	ret = refs_wallow_cont_root_flags(vol, &flags);
+	if (ret == -REFS_EFSCORRUPTED)
+		return refuse(c, "container table area", 0);
+	if (ret)
+		return ret;
 	if (!refs_wallow_cont_root(c->minor, flags))
 		return refuse(c, "container table flags", flags);
 	return 0;
@@ -484,6 +515,10 @@ static int sysdir_row(void *ctx, const struct refs_row *row)
 	 */
 	if (c->minor == 14 && c->vol->vbr.flags == WAL_VBR_UP34 &&
 	    refs_wallow_sysfile(4, row->key + 4, (row->key_len - 4) / 2))
+		return 0;
+	/* the same for a 3.7 volume upgraded to 3.14 (F-WR-126) */
+	if (c->minor == 14 && c->vol->vbr.flags == WAL_VBR_UP37 &&
+	    refs_wallow_sysfile(7, row->key + 4, (row->key_len - 4) / 2))
 		return 0;
 	return refuse(c, "system file of length", (row->key_len - 4) / 2);
 }

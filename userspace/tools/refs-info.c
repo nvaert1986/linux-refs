@@ -24,10 +24,13 @@
 #include "refs_crc.h"
 #include "refs_le.h"
 #include "refs_obj.h"
+#include "refs_replay.h"
 #include "refs_strict.h"
 #include "refs_tool.h"
 #include "refs_user.h"
 #include "refs_util.h"
+#include "refs_volinfo.h"
+#include "refs_name.h"
 
 /* Result of walking one tree */
 struct walk {
@@ -338,6 +341,56 @@ static int hexlen(u64 v)
 	return n;
 }
 
+/*
+ * The volume label (1.6, spec 095) in display form; "" without a label,
+ * NULL where it cannot be read or the version has no verified facts
+ */
+static const char *label_of(struct refs_volume *vol)
+{
+	static char out[4 * REFS_LABEL_MAX_UNITS + 1];
+	u8 l16[2 * REFS_LABEL_MAX_UNITS];
+	u32 units;
+	int ret = refs_volume_label(vol, l16, &units);
+
+	if (ret == -ENOENT)
+		return "";
+	if (ret)
+		return NULL;
+	refs_utf16_to_display(l16, units, out, sizeof(out));
+	return out;
+}
+
+/* FR-044: what a log replay would do, or that the view is replayed */
+static char replay_line[REFS_RWHY_LEN + 32];
+
+static void replay_info(struct refs_volume *vol, bool replayed,
+			bool unverified)
+{
+	struct refs_rplan *p;
+
+	if (replayed) {
+		snprintf(replay_line, sizeof(replay_line),
+			 "replayed in memory (R1), the image is unchanged");
+		return;
+	}
+	if (!refs_replay_needed(vol))
+		return;
+	p = calloc(1, sizeof(*p));
+	if (!p)
+		return;
+	if (refs_rplan_build(vol, unverified ? REFS_REPLAY_UNVERIFIED : 0, p))
+		snprintf(replay_line, sizeof(replay_line),
+			 "the log cannot be read");
+	else if (p->why == REFS_RWHY_OK)
+		snprintf(replay_line, sizeof(replay_line),
+			 "possible (%u transactions)", p->applied);
+	else
+		snprintf(replay_line, sizeof(replay_line), "refused: %s",
+			 p->text);
+	refs_rplan_free(p);
+	free(p);
+}
+
 static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 		       const struct check *c)
 {
@@ -355,6 +408,9 @@ static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 	       " bytes, %" PRIu64 " clusters\n", v->sectors,
 	       v->sectors * v->sector_size, v->clusters);
 	printf("  Serial number:      0x%016" PRIx64 "\n", v->serial);
+	if (label_of(vol))
+		printf("  Label:              %s\n",
+		       refs_tool_text(label_of(vol)));
 	if (v->v1x)		/* spec 016 T013 */
 		printf("  Metadata blocks:    %u bytes, %" PRIu64
 		       " (no containers)\n", v->page_size, v->v1x_blocks);
@@ -384,6 +440,8 @@ static void print_text(struct refs_volume *vol, u64 objects, int obj_err,
 		printf("  Flags:              0x%08x\n", ck->flags);
 	/* F-V1X-028; 3.x: F-CKPT-048 (as of the checkpoint in use) */
 	printf("  Shut down cleanly:  %s\n", ck->unclean ? "no" : "yes");
+	if (replay_line[0])
+		printf("  Log replay:         %s\n", replay_line);
 	printf("  Reference size:     0x%x\n", ck->ref_size);
 	printf("Global tables\n");
 	printf("  Root  Table  Address  %s%s\n", v->v1x ? "Block" : "LCN",
@@ -512,6 +570,20 @@ static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
 	jnum("sectors", v->sectors);
 	jnum("clusters", v->clusters);
 	jstr("serial", "0x%016" PRIx64, v->serial);
+	if (label_of(vol)) {
+		const char *l = label_of(vol);
+
+		jkey("label");
+		putchar('"');
+		for (; *l; l++)
+			if (*l == '"' || *l == '\\')
+				printf("\\%c", *l);
+			else if ((unsigned char)*l < 0x20)
+				printf("\\u%04x", *l);
+			else
+				putchar(*l);
+		putchar('"');
+	}
 	jnum("container_size", v->container_size);
 	if (v->cont_size_default)	/* spec 011 FR-004 */
 		jbool("container_size_default", true);
@@ -537,6 +609,8 @@ static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
 	jnum("flags", ck->flags);
 	jnum("ref_size", ck->ref_size);
 	jbool("clean_shutdown", !ck->unclean);
+	if (replay_line[0])
+		jstr("log_replay", "%s", replay_line);
 	jclose('}');
 	jopen("roots", '[');
 	for (i = 0; i < (int)ck->nroots; i++) {
@@ -655,6 +729,8 @@ int main(int argc, char **argv)
 		return REFS_EXIT_START;
 	}
 
+	if (!tool.older_ckpt)
+		replay_info(vol, tool.replay, tool.unverified_replay);
 	obj_err = refs_obj_iter(vol, count_obj, &objects);
 	if (check) {
 		c = calloc(1, sizeof(*c));

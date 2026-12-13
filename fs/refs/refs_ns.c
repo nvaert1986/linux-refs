@@ -6,6 +6,7 @@
  * F-NS-005). Only key type 0x30 rows are entries; metadata always comes
  * from records, not from the copies in references (F-NS-018).
  */
+#include "refs_ckpt.h"
 #include "refs_le.h"
 #include "refs_ns.h"
 #include "refs_obj.h"
@@ -890,6 +891,91 @@ int refs_ns_lookup(struct refs_ns *ns, u64 dir_id, const u8 *name,
 	return 0;
 }
 
+/* refs_ns_find_id(): the walk for the wanted identity */
+struct id_ctx {
+	const struct refs_file_id *want;
+	struct refs_entry *out;
+	u8 *namebuf;
+	bool found;
+};
+
+static bool same_id(const struct refs_entry *e, const struct refs_file_id *w)
+{
+	struct refs_file_id id;
+
+	refs_entry_id(e, &id);
+	return id.dir == w->dir && id.number == w->number &&
+	       id.moved == w->moved;
+}
+
+static int id_one(void *ctx, const struct refs_entry *e)
+{
+	struct id_ctx *ic = ctx;
+
+	/* a reference's record is not read by the walk (no REFS_NS_INFO) */
+	if (e->is_dir || (e->rec_err && e->subtype != NAME_REF) ||
+	    !same_id(e, ic->want))
+		return 0;
+	*ic->out = *e;
+	ic->out->name = NULL;
+	if (e->name && e->name_len && e->name_len <= REFS_NS_NAME_MAX) {
+		memcpy(ic->namebuf, e->name, 2 * (size_t)e->name_len);
+		ic->out->name = ic->namebuf;
+	}
+	ic->found = true;
+	return REFS_ITER_STOP;
+}
+
+/**
+ * refs_ns_find_id() - a file's entry in a directory by its identity
+ * @ns: the namespace
+ * @dir_id: a directory that holds a name of the file
+ * @want: the file's identity (refs_entry_id())
+ * @hint: a stored name the file had in @dir_id, tried first; or NULL
+ * @hint_len: its length in code units
+ * @out: the entry, with its record resolved (rec_err tells if it failed)
+ * @namebuf: room for the stored name (REFS_NS_NAME_MAX code units);
+ *	out->name points into it
+ *
+ * Spec 042 FR-020 (the fifth stale view): an entry kept from before a
+ * commit locates the record by a name (a sub-type 1 row) or a file number
+ * (a reference), which a rename or a second name of the file changes
+ * (F-NS-008, F-NS-019); the name may even belong to another file now.
+ * The file's identity does not change by a rename in its directory or a
+ * second name (F-NS-020); a move to another directory changes it on 3.7
+ * and 3.14 and sets the moved flag on 3.4 (F-REC-023). @hint is looked up
+ * first; when it names another file or none, every name of @dir_id is
+ * read. Directories are never answered: a directory is found by its
+ * object ID (refs_ns_stat_dir()).
+ *
+ * Return: 0, -ENOENT when no name of @dir_id has the identity, or a
+ * negative errno.
+ */
+int refs_ns_find_id(struct refs_ns *ns, u64 dir_id,
+		    const struct refs_file_id *want, const u8 *hint,
+		    u16 hint_len, struct refs_entry *out, u8 *namebuf)
+{
+	struct id_ctx ic = { want, out, namebuf, false };
+	int ret;
+
+	if (hint && hint_len) {
+		ret = refs_ns_lookup(ns, dir_id, hint, hint_len, out, namebuf);
+		if (!ret && !out->is_dir && !out->rec_err && same_id(out, want))
+			return 0;
+		if (ret && ret != -ENOENT)
+			return ret;
+	}
+	ret = refs_ns_list(ns, dir_id, 0, id_one, &ic);
+	if (ret == REFS_ITER_STOP)
+		ret = 0;
+	if (ret)
+		return ret;
+	if (!ic.found)
+		return -ENOENT;
+	resolve_ref(ns, out);
+	return 0;
+}
+
 static bool is_dot(const u8 *c, u16 len, int dots)
 {
 	int i;
@@ -1066,4 +1152,80 @@ void refs_recval_free(struct refs_recval *rv)
 	refs_free(rv->val);
 	rv->val = NULL;
 	rv->len = 0;
+}
+
+/* ---------- a directory's parent (spec 094: NFS export) ---------- */
+
+#define PC_ROOT		4	/* parent-child table (F-CKPT-033) */
+
+struct parent_ctx {
+	u64 child;
+	u64 parent;
+	bool found;
+	int err;
+};
+
+/* one row: key = value: 0, parent, 0, child (F-WR-025, refs_pc_parse()) */
+static int parent_row(void *ctx, const struct refs_row *row)
+{
+	struct parent_ctx *pc = ctx;
+	struct refs_pc r;
+
+	pc->err = refs_pc_parse(row, &r);
+	if (pc->err)
+		return pc->err;
+	if (r.child != pc->child)
+		return 0;
+	pc->parent = r.parent;
+	pc->found = true;
+	return REFS_ITER_STOP;
+}
+
+/**
+ * refs_ns_parent() - the parent of a directory, from the parent-child
+ *	table (F-CKPT-033; rows F-WR-025: one per directory, key and value
+ *	the same 32 bytes: u64 0, u64 parent object ID, u64 0, u64 child)
+ * @ns: the namespace
+ * @dir_id: the directory's object ID
+ * @parent: set to its parent's object ID (the root's is the root)
+ *
+ * The rows are in parent order, so the whole table is walked; NFS asks
+ * this only to reconnect a directory that left the dentry cache.
+ *
+ * Return: 0, -ENOENT when no row names the directory, -EOPNOTSUPP on a
+ * version without a verified row layout (all but 3.4, 3.7 and 3.14), or a
+ * negative errno.
+ */
+int refs_ns_parent(struct refs_ns *ns, u64 dir_id, u64 *parent)
+{
+	const struct refs_vbr *v = &ns->vol->vbr;
+	const struct refs_global_root *g = &refs_global_roots[PC_ROOT];
+	struct refs_tree t = { .pc = &ns->vol->pc, .cmap = &ns->vol->cmap,
+			       .root = &ns->vol->ck.roots[PC_ROOT],
+			       .table_id = g->table_id };
+	struct parent_ctx pc = { .child = dir_id };
+	struct refs_tree_info info = {};
+	int ret;
+
+	if (dir_id == REFS_NS_ROOT) {
+		*parent = REFS_NS_ROOT;
+		return 0;
+	}
+	if (v->v1x || v->major != 3 ||
+	    (v->minor != 4 && v->minor != 7 && v->minor != 14))
+		return -EOPNOTSUPP;
+	ret = refs_tree_iter(&t, parent_row, &pc, &info);
+	if (pc.err)
+		return pc.err;
+	if (ret)
+		return ret;
+	if (info.schema != g->schema) {
+		refs_err_ratelimited("parent-child table (root 4): schema 0x%x",
+				     info.schema);
+		return -REFS_EFSCORRUPTED;
+	}
+	if (!pc.found)
+		return -ENOENT;
+	*parent = pc.parent;
+	return 0;
 }

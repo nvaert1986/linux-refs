@@ -39,7 +39,7 @@ CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_crc.c $(CORE)/refs_ref.c \
 	    $(CORE)/refs_obj.c $(CORE)/refs_volume.c $(CORE)/refs_record.c \
 	    $(CORE)/refs_upcase.c $(CORE)/refs_ns.c $(CORE)/refs_attr.c \
 	    $(CORE)/refs_stream.c $(CORE)/refs_reparse.c $(CORE)/refs_name.c \
-	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_ea.c \
+	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_refcount.c $(CORE)/refs_volinfo.c $(CORE)/refs_ea.c \
 	    $(CORE)/refs_efs.c $(CORE)/refs_wpage.c \
 	    $(CORE)/refs_alloc_row.c $(CORE)/refs_alloc_map.c \
 	    $(CORE)/refs_alloc_txn.c $(CORE)/refs_alloc_chk.c
@@ -60,7 +60,7 @@ CORE_SRC += $(CORE)/refs_wpolicy_obj.c $(CORE)/refs_wids.c $(CORE)/refs_wobj.c \
 	    $(CORE)/refs_wpc.c $(CORE)/refs_wobjroot.c $(CORE)/refs_wfmt.c
 # namespace groundwork and the mount gates (spec 034 part A)
 CORE_SRC += $(CORE)/refs_wpolicy_ns.c $(CORE)/refs_wpolicy_allow.c \
-	    $(CORE)/refs_wgate.c $(CORE)/refs_wname.c $(CORE)/refs_wrec.c $(CORE)/refs_wdirrow.c \
+	    $(CORE)/refs_wgate.c $(CORE)/refs_wname.c $(CORE)/refs_wrec.c $(CORE)/refs_wconv.c $(CORE)/refs_wdirrow.c \
 	    $(CORE)/refs_wpend.c $(CORE)/refs_wns.c $(CORE)/refs_wsd.c
 # file data (spec 035)
 CORE_SRC += $(CORE)/refs_wpolicy_data.c $(CORE)/refs_wext.c $(CORE)/refs_wintg.c \
@@ -69,12 +69,20 @@ CORE_SRC += $(CORE)/refs_wpolicy_data.c $(CORE)/refs_wext.c $(CORE)/refs_wintg.c
 CORE_SRC += $(CORE)/refs_wusn.c
 # the writer session of one mount (refs-fuse and the kernel, spec 038)
 CORE_SRC += $(CORE)/refs_wsess.c
+# the redo log reader and the replay (spec 041)
+CORE_SRC += $(CORE)/refs_mlog.c $(CORE)/refs_rplan.c $(CORE)/refs_rovl.c \
+	    $(CORE)/refs_rapply.c $(CORE)/refs_rwrite.c
 LIB_EXTRA_W := refs_wdev.c
 # mkfs.refs (spec 040): the format writer of the core and the tool's parts
 CORE_SRC += $(CORE)/refs_wformat.c
+# refs-upgrade (spec 043): the step's tree changes (userspace only)
+CORE_SRC += $(CORE)/refs_wupg.c
 LIB_EXTRA_W += refs_mkfs_opt.c refs_mkfs_dev.c refs_mkfs_layout.c \
 	       refs_mkfs_content.c refs_mkfs_rand.c refs_mkfs_build.c \
-	       refs_mkfs_rec.c refs_mkfs_tbl.c
+	       refs_mkfs_rec.c refs_mkfs_tbl.c refs_dev_inuse.c
+# refs-upgrade (spec 043): options, step table, classification, checks, run
+LIB_EXTRA_W += refs_upgrade_opt.c refs_upgrade_step.c refs_upgrade_class.c \
+	       refs_upgrade_check.c refs_upgrade_run.c refs_upgrade_log.c
 # the crashlog build (spec 029 T024: B=build/crashlog, CFLAGS with
 # -DREFS_TEST_WRITE_LOG) writes the crash harness' write log; no other build
 # has the writer
@@ -95,7 +103,7 @@ TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_stream_test.c $(CORE)/tests/refs_reparse_test.c \
 	    $(CORE)/tests/refs_name_test.c $(CORE)/tests/refs_map_test.c \
 	    $(CORE)/tests/refs_ea_test.c $(CORE)/tests/refs_efs_test.c \
-	    $(CORE)/tests/refs_v1x_test.c $(CORE)/tests/refs_wpage_test.c \
+	    $(CORE)/tests/refs_v1x_test.c $(CORE)/tests/refs_refcount_test.c $(CORE)/tests/refs_nsparent_test.c $(CORE)/tests/refs_wpage_test.c \
 	    $(CORE)/tests/refs_walloc_test.c $(CORE)/tests/refs_alloc_row_test.c \
 	    $(CORE)/tests/refs_alloc_map_test.c $(CORE)/tests/refs_alloc_tx_test.c \
 	    tests/refs_user_test.c tests/refs_part_test.c tests/refs_img_test.c tests/refs_lab_test.c \
@@ -120,6 +128,8 @@ TEST_SRC += $(CORE)/tests/refs_wgate_test.c tests/refs_wgate_grid_test.c
 TEST_SRC += $(CORE)/tests/refs_wname_test.c $(CORE)/tests/refs_wrec_test.c \
 	    $(CORE)/tests/refs_wpend_test.c $(CORE)/tests/refs_wsd_test.c \
 	    tests/refs_wns_grid_test.c
+# old-form record conversion (spec 045)
+TEST_SRC += $(CORE)/tests/refs_wconv_test.c tests/refs_wconv_lab_test.c
 TEST_SRC += $(CORE)/tests/refs_wdata_test.c tests/refs_wdata_grid_test.c tests/refs_wdata_steps_test.c
 TEST_SRC += $(CORE)/tests/refs_wusn_test.c tests/refs_wusn_grid_test.c
 TEST_SRC += $(CORE)/tests/refs_alloc_cls_test.c $(CORE)/tests/refs_alloc_hold_test.c \
@@ -134,6 +144,12 @@ TEST_SRC += tests/refs_mkfs_testvals.c tests/refs_mkfs_opts_test.c \
 	    tests/refs_mkfs_layout_grid_test.c $(CORE)/tests/refs_wformat_test.c \
 	    tests/refs_mkfs_rec_test.c tests/refs_mkfs_rec_lab_test.c \
 	    tests/refs_mkfs_build_test.c tests/refs_mkfs_cmp_lab_test.c
+# the log replay (spec 041): the test log builder, KUnit and synthetic tests
+TEST_SRC += $(CORE)/tests/refs_mlog_build.c $(CORE)/tests/refs_mlog_test.c \
+	    $(CORE)/tests/refs_rovl_test.c tests/refs_replay_test.c
+# refs-upgrade tests (spec 043); refs_upgrade_testvals.c is for tests only
+TEST_SRC += tests/refs_upgrade_testvals.c tests/refs_upgrade_opts_test.c \
+	    tests/refs_upgrade_run_test.c tests/refs_upgrade_crash_test.c
 
 LIB_OBJ  := $(patsubst %.c,$(B)/obj/%.o,$(notdir $(LIB_SRC)))
 TEST_OBJ := $(patsubst %.c,$(B)/obj/%.o,$(notdir $(TEST_SRC)))
@@ -151,9 +167,11 @@ FUSE_LIBS   := $(shell pkg-config --libs fuse3 2>/dev/null)
 tools: $(B)/refs-info $(B)/refs-ls $(B)/refs-cat $(B)/refs-extract $(B)/refs-recover \
 	$(B)/refs-log $(B)/refs-usn \
 	$(B)/mkfs.refs \
+	$(B)/refs-upgrade \
 	$(B)/rb-write \
 	$(B)/rb-imgcat \
 	$(B)/fuzz-image \
+	$(B)/refs-wstep \
 	$(if $(FUSE_OK),$(B)/refs-fuse,fuse-missing)
 
 .PHONY: fuse-missing
@@ -176,6 +194,18 @@ $(B)/mkfs.refs.test: tools/mkfs-refs.c tests/refs_mkfs_testvals.c $(B)/librefs.a
 		$(wildcard $(CORE)/*.h) refs_mkfs.h
 	$(CC) $(ALLCFLAGS) -DREFS_MKFS_TEST_VALUES $(LDFLAGS) -o $@ tools/mkfs-refs.c \
 		tests/refs_mkfs_testvals.c $(B)/librefs.a $(CODEC_LIBS)
+
+# refs-upgrade (spec 043): the shipped tool, and a test build that links
+# tests/refs_upgrade_testvals.c: steps with open gaps run on volumes with the
+# MKFSTEST marker only (never installed; the Windows runner rejects them)
+$(B)/refs-upgrade: tools/refs-upgrade.c $(B)/librefs.a $(wildcard $(CORE)/*.h) \
+		refs_upgrade.h refs_tool.h
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tools/refs-upgrade.c $(B)/librefs.a $(CODEC_LIBS)
+
+$(B)/refs-upgrade.test: tools/refs-upgrade.c tests/refs_upgrade_testvals.c \
+		$(B)/librefs.a $(wildcard $(CORE)/*.h) refs_upgrade.h refs_tool.h
+	$(CC) $(ALLCFLAGS) -DREFS_UPG_TEST_VALUES $(LDFLAGS) -o $@ tools/refs-upgrade.c \
+		tests/refs_upgrade_testvals.c $(B)/librefs.a $(CODEC_LIBS)
 
 $(B)/refs-info: tools/refs-info.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_user.h
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tools/refs-info.c $(B)/librefs.a $(CODEC_LIBS)
@@ -224,6 +254,18 @@ $(B)/fuzz-image: tests/fuzz-image.c $(CORE)/tests/refs_build.c $(CORE)/tests/ref
 		$(wildcard $(CORE)/tests/*.h)
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tests/fuzz-image.c $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c \
 		$(B)/librefs.a $(CODEC_LIBS)
+# the core executor of the writer fuzzer (spec 044 part B): a test tool,
+# never installed; refs-wstep-asan is its fuzz build (ASan, UBSan; the
+# checksums stay on, no REFS_FUZZING)
+WSTEP_SRC := tests/refs-wstep.c tests/refs_wstep.c
+$(B)/refs-wstep: $(WSTEP_SRC) tests/refs_wstep.h $(B)/librefs.a $(wildcard $(CORE)/*.h)
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ $(WSTEP_SRC) $(B)/librefs.a $(CODEC_LIBS)
+
+$(B)/refs-wstep-asan: $(WSTEP_SRC) tests/refs_wstep.h $(LIB_SRC) $(wildcard $(CORE)/*.h) \
+		$(wildcard *.h)
+	@mkdir -p $(dir $@)
+	$(CLANG) $(FUSE_ASAN_FLAGS) $(WARN) -o $@ $(WSTEP_SRC) $(LIB_SRC) $(CODEC_LIBS)
+
 # test helper: writes builder volumes to files for the tool tests
 $(B)/rb-imgcat: tests/rb-imgcat.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_img.h
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tests/rb-imgcat.c $(B)/librefs.a $(CODEC_LIBS)
@@ -250,18 +292,20 @@ $(B)/librefs.a: $(LIB_OBJ)
 $(B)/refs-kunit: $(TEST_OBJ) $(B)/librefs.a
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ $(TEST_OBJ) $(B)/librefs.a $(CODEC_LIBS)
 
-test: $(B)/refs-kunit $(B)/mkfs.refs.test $(B)/refs-info $(B)/refs-ls
+test: $(B)/refs-kunit $(B)/mkfs.refs.test $(B)/refs-upgrade.test $(B)/refs-info $(B)/refs-ls
 	TMPDIR="$${TMPDIR:-/tmp}" ./$(B)/refs-kunit
 	../tests/mkfs/run-matrix.sh $(B)
 	../tests/mkfs/overwrite.sh $(B)
 
 # Fuzzing: clang with libFuzzer, ASan and UBSan; separate objects. The
-# core is compiled with REFS_FUZZING: checksums never reject (refs_util.h).
-FUZZFLAGS := -std=gnu11 -D_GNU_SOURCE -DREFS_FUZZING -g -O1 -I$(CORE) -I. $(CODEC_CFLAGS) \
+# core is compiled with REFS_FUZZING (FUZZ_DEFS): checksums never reject
+# (refs_util.h).
+FUZZ_DEFS := -DREFS_FUZZING
+FUZZFLAGS := -std=gnu11 -D_GNU_SOURCE -g -O1 -I$(CORE) -I. $(CODEC_CFLAGS) \
 	     -I../fuzz -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_TIME ?= 10
 FUZZERS := fuzz_img fuzz_recover fuzz_log fuzz_usn fuzz_dev fuzz_vbr fuzz_supb fuzz_ckpt fuzz_page fuzz_btree fuzz_open fuzz_ns fuzz_data \
-	   fuzz_part fuzz_compress fuzz_ea fuzz_efs fuzz_strict fuzz_mkfs_opts
+	   fuzz_part fuzz_compress fuzz_ea fuzz_efs fuzz_strict fuzz_mkfs_opts fuzz_globals
 FUZZERS += fuzz_wobj
 FUZZERS += fuzz_alloc
 FUZZ_EXTRA := $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/tests/refs_overlay.c
@@ -271,15 +315,35 @@ FUZZERS += fuzz_wtree
 FUZZERS += fuzz_wdata
 FUZZERS += fuzz_wns
 FUZZERS += fuzz_wusn
+# the writer fuzzer (spec 044): sequences on the core executor's loop, and
+# the read-write start of damaged volumes
+FUZZERS += fuzz_wseq fuzz_wgate
+$(B)/fuzz_wseq $(B)/fuzz_wgate: FUZZ_EXTRA += tests/refs_wstep.c
+$(B)/fuzz_wseq $(B)/fuzz_wgate: tests/refs_wstep.c tests/refs_wstep.h
+# fuzz_wseq mutates no metadata (every image is the writer's) and checks
+# crash cuts, whose torn checkpoint only its self checksum rejects
+# (F-CKPT-002, F-CSUM-013): its checksums stay on, as in refs-wstep-asan
+$(B)/fuzz_wseq: FUZZ_DEFS :=
+# the log replay (spec 041 T040): mkfs.refs volumes made at start, the log
+# entries built with the test log builder
+FUZZERS += fuzz_replay
+$(B)/fuzz_replay: FUZZ_EXTRA += tests/refs_mkfs_testvals.c $(CORE)/tests/refs_mlog_build.c
+$(B)/fuzz_replay: tests/refs_mkfs_testvals.c $(CORE)/tests/refs_mlog_build.c
+# refs-upgrade (spec 043 T005, T051): the parser; classification and check
+# mode on mutated mkfs test volumes (the test values come along)
+FUZZERS += fuzz_upgrade_opts fuzz_upgrade_class
+$(B)/fuzz_upgrade_class: FUZZ_EXTRA += tests/refs_mkfs_testvals.c tests/refs_upgrade_testvals.c
+$(B)/fuzz_upgrade_class: tests/refs_mkfs_testvals.c tests/refs_upgrade_testvals.c
 $(B)/fuzz_wtree: FUZZ_EXTRA += tests/refs_wmodel.c $(CORE)/tests/refs_wchk.c
 $(B)/fuzz_wtree: tests/refs_wmodel.c tests/refs_wmodel.h $(CORE)/tests/refs_wchk.c
 
 $(B)/fuzz_%: ../fuzz/fuzz_%.c $(LIB_SRC) $(FUZZ_EXTRA) $(wildcard $(CORE)/*.h) \
 		$(wildcard $(CORE)/tests/*.h) ../fuzz/fuzz_common.h
 	@mkdir -p $(B)/corpus/$*
-	$(CLANG) $(FUZZFLAGS) -fsanitize=fuzzer -o $@ $< $(LIB_SRC) $(FUZZ_EXTRA) $(CODEC_LIBS)
+	$(CLANG) $(FUZZFLAGS) $(FUZZ_DEFS) -fsanitize=fuzzer -o $@ $< $(LIB_SRC) $(FUZZ_EXTRA) \
+		$(CODEC_LIBS)
 
-fuzz-build: $(addprefix $(B)/,$(FUZZERS))
+fuzz-build: $(addprefix $(B)/,$(FUZZERS)) $(B)/refs-wstep-asan
 
 # Smoke run: every harness FUZZ_TIME seconds, starting from the committed
 # seeds in fuzz/corpus/<harness>/ (new inputs go to build/corpus/).

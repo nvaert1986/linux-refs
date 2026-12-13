@@ -12,6 +12,14 @@ One line per operation, fields separated by tabs, in the step's order
     setattr P READONLY | settime P ATIME MTIME | delete P | rmdir P
     fsync P | sync | xset P STREAM SIZE SEED | xdel P STREAM | unsupported
 
+Format v2 (spec 044) adds: move P DST FLAGS (1 RENAME_NOREPLACE, 2
+RENAME_EXCHANGE) | falloc P SIZE MODE (0, or 3 punch hole with keep size)
+| attrib P BITS (system.dos_attrib) | hold H P | close H | commit |
+symlink P | mknod P | write_h H P OFF LEN SEED | append_h H P LEN SEED |
+trunc_h H P SIZE | falloc_h H P SIZE (through held handle H; P is the name
+the content key comes from); extend is trunc.  The expected errno of a
+v2 line is not flattened: the caller compares.
+
 ZEROS is "off,len;off,len" or "-"; ATIME and MTIME are nanoseconds since
 the epoch or "-" (keep). Operations on named streams are user.<STREAM>
 xattr calls as run-step.py --streams xattr makes them (xset: the whole
@@ -39,6 +47,34 @@ def flat(op):
         if name == "stream" and op["size"] <= 65536:
             return ["xset", p, op["stream"], op["size"], op["seed"]]
         return ["unsupported"]
+    if "via" in op:
+        h = op["via"]
+        if name == "write":
+            return ["write_h", h, p, op["off"], op["len"], op["seed"]]
+        if name == "append":
+            return ["append_h", h, p, op["len"], op["seed"]]
+        if name in ("trunc", "extend"):
+            return ["trunc_h", h, p, op["size"]]
+        if name == "falloc":
+            return ["falloc_h", h, p, op["size"]]
+        raise SystemExit("step-flat: %s cannot act through a handle" % name)
+    if name == "extend":
+        return ["trunc", p, op["size"]]
+    if name == "move":
+        return [name, p, op["dst"],
+                op.get("noreplace", 0) | 2 * op.get("exchange", 0)]
+    if name == "falloc":
+        return [name, p, op["size"], 3 if op.get("punch") else 0]
+    if name == "attrib":
+        return [name, p, op["bits"]]
+    if name == "hold":
+        return [name, op["h"], p]
+    if name == "close":
+        return [name, op["h"]]
+    if name in ("commit",):
+        return [name]
+    if name in ("symlink", "mknod"):
+        return [name, p]
     if name in ("mkdir", "delete", "rmdir", "fsync"):
         return [name, p]
     if name in ("create", "overwrite"):

@@ -897,6 +897,156 @@ static void ns_moved_files(struct kunit *test)
 	}
 }
 
+/* The file entries of one directory, for ns_find_id() */
+struct fid_list {
+	struct refs_file_id id[RB_NS_MAX];
+	u8 name[RB_NS_MAX][2 * 64];
+	u16 len[RB_NS_MAX];
+	u32 n;
+	u64 dir_id;	/* a subdirectory seen, for the directory case */
+};
+
+static int fid_one(void *ctx, const struct refs_entry *e)
+{
+	struct fid_list *l = ctx;
+
+	if (e->is_dir) {
+		l->dir_id = e->dir_id;
+		return 0;
+	}
+	if (e->rec_err || l->n >= RB_NS_MAX || e->name_len > 64)
+		return 0;
+	refs_entry_id(e, &l->id[l->n]);
+	memcpy(l->name[l->n], e->name, 2 * e->name_len);
+	l->len[l->n++] = e->name_len;
+	return 0;
+}
+
+/* Does another name of the listing have the identity of name @j? */
+static bool fid_shared(const struct fid_list *l, u32 j)
+{
+	u32 k;
+
+	for (k = 0; k < l->n; k++)
+		if (k != j && same_id(&l->id[k], &l->id[j]))
+			return true;
+	return false;
+}
+
+/*
+ * Spec 042 FR-020 (the fifth stale view): a file found again by its
+ * identity, as a virtual inode of the stream folder does after a commit.
+ * Every file of every builder directory, with no hint, its own name and
+ * another file's name as the hint (as after a rename that gave the old
+ * name to another file); an identity no name has, and a directory's, give
+ * -ENOENT; a moved file on 3.4 (F-REC-023) is found by its moved identity
+ * even with the name of the unmoved file that holds its +0x58 as the
+ * hint; a hard-linked file (3.7, 3.14) by its references.
+ */
+static void ns_find_id(struct kunit *test)
+{
+	struct fid_list *l = kunit_kzalloc(test, sizeof(*l), GFP_KERNEL);
+	u8 *nb = kunit_kzalloc(test, 2 * REFS_NS_NAME_MAX, GFP_KERNEL);
+	unsigned int i, d, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, l);
+	KUNIT_ASSERT_NOT_NULL(test, nb);
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct refs_bparams bp = ns_layout(i);
+		struct refs_file_id none;
+		struct refs_entry e;
+		struct nsvol v;
+
+		KUNIT_ASSERT_EQ(test, nsvol_open(&v, &bp, RB_NS_OK), 0);
+		for (d = 0; d < RB_NS_NDIRS; d++) {
+			memset(l, 0, sizeof(*l));
+			KUNIT_ASSERT_EQ(test, refs_ns_list(v.ns, rb_ns_dirs[d],
+							   REFS_NS_INFO, fid_one,
+							   l), 0);
+			for (j = 0; j < l->n; j++) {
+				struct refs_file_id got;
+				u32 o = (j + 1) % l->n;
+
+				KUNIT_ASSERT_EQ(test,
+						refs_ns_find_id(v.ns, rb_ns_dirs[d],
+								&l->id[j], NULL, 0,
+								&e, nb), 0);
+				refs_entry_id(&e, &got);
+				KUNIT_EXPECT_TRUE(test, same_id(&got, &l->id[j]));
+				KUNIT_EXPECT_EQ(test, e.rec_err, 0);
+				/* a linked file's other name in it is as good */
+				if (!fid_shared(l, j)) {
+					KUNIT_EXPECT_EQ(test, e.name_len, l->len[j]);
+					KUNIT_EXPECT_EQ(test,
+							memcmp(e.name, l->name[j],
+							       2 * l->len[j]), 0);
+				}
+				/* the name of another file as the hint */
+				KUNIT_ASSERT_EQ(test,
+						refs_ns_find_id(v.ns, rb_ns_dirs[d],
+								&l->id[j],
+								l->name[o],
+								l->len[o], &e,
+								nb), 0);
+				refs_entry_id(&e, &got);
+				KUNIT_EXPECT_TRUE(test, same_id(&got, &l->id[j]));
+				/* its own name */
+				KUNIT_ASSERT_EQ(test,
+						refs_ns_find_id(v.ns, rb_ns_dirs[d],
+								&l->id[j],
+								l->name[j],
+								l->len[j], &e,
+								nb), 0);
+				refs_entry_id(&e, &got);
+				KUNIT_EXPECT_TRUE(test, same_id(&got, &l->id[j]));
+				KUNIT_EXPECT_EQ(test, e.name_len, l->len[j]);
+			}
+			/* no name has it; a directory is not a file */
+			none = (struct refs_file_id){ rb_ns_dirs[d], 0x5000, false };
+			KUNIT_EXPECT_EQ(test, refs_ns_find_id(v.ns, rb_ns_dirs[d],
+							      &none, NULL, 0, &e,
+							      nb), -ENOENT);
+			if (l->dir_id) {
+				none = (struct refs_file_id){ l->dir_id, 0, false };
+				KUNIT_EXPECT_EQ(test,
+						refs_ns_find_id(v.ns, rb_ns_dirs[d],
+								&none, NULL, 0,
+								&e, nb),
+						-ENOENT);
+			}
+		}
+		/* a hard-linked file: by its references (F-NS-019) */
+		if (bp.minor >= 7) {
+			struct refs_file_id hl = { RB_NS_LINK_DIR, RB_NS_LINK_FNO,
+						   false };
+			u8 h[2 * 64];
+
+			KUNIT_ASSERT_EQ(test,
+					refs_ns_find_id(v.ns, 0x701, &hl, h,
+							u16s(h, "a.txt"), &e, nb),
+					0);
+			KUNIT_EXPECT_EQ(test, e.rec_err, 0);
+			KUNIT_EXPECT_EQ(test, e.rec.link_count, 3);
+		}
+		nsvol_close(&v);
+		/* 3.4 and later: the moved file, hinted with a.txt */
+		if (bp.minor >= 4) {
+			struct refs_file_id mv = { 0x702, 2, true }, got;
+			u8 h[2 * 64];
+
+			KUNIT_ASSERT_EQ(test, nsvol_open(&v, &bp, RB_NS_MOVED), 0);
+			KUNIT_ASSERT_EQ(test,
+					refs_ns_find_id(v.ns, 0x701, &mv, h,
+							u16s(h, "a.txt"), &e, nb),
+					0);
+			refs_entry_id(&e, &got);
+			KUNIT_EXPECT_TRUE(test, same_id(&got, &mv));
+			KUNIT_EXPECT_EQ(test, e.name_len, 9);	/* moved.bin */
+			nsvol_close(&v);
+		}
+	}
+}
+
 static int resolve(struct nsvol *v, const char *path, struct refs_entry *e)
 {
 	u8 *buf = refs_zalloc(2 * 9000);
@@ -975,6 +1125,7 @@ static struct kunit_case refs_ns_test_cases[] = {
 	KUNIT_CASE(ns_hard_links),
 	KUNIT_CASE(ns_hard_link_faults),
 	KUNIT_CASE(ns_moved_files),
+	KUNIT_CASE(ns_find_id),
 	KUNIT_CASE(ns_resolve),
 	{}
 };

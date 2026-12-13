@@ -538,6 +538,21 @@ static void stream_resident(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, refs_stream_read(s, 90, buf, 50, &done), 0);
 		KUNIT_EXPECT_EQ(test, done, 10);
 		KUNIT_EXPECT_EQ(test, buf[0], data[90]);
+		/* 1.6, spec 090: resident data is inline, never compressed or shared */
+		{
+			struct refs_markers mk;
+			struct refs_extent x;
+
+			KUNIT_ASSERT_EQ(test, refs_stream_extent(s, 10, &x), 0);
+			KUNIT_EXPECT_TRUE(test, x.resident && x.mapped);
+			KUNIT_EXPECT_EQ(test, x.len, 90);
+			KUNIT_EXPECT_EQ(test, x.lcn, U64_MAX);
+			KUNIT_EXPECT_EQ(test, x.vlcn, U64_MAX);
+			KUNIT_EXPECT_EQ(test, refs_stream_extent(s, 100, &x), -ENXIO);
+			KUNIT_ASSERT_EQ(test, refs_stream_markers(s, &mk), 0);
+			KUNIT_EXPECT_EQ(test, mk.compressed, 0);
+			KUNIT_EXPECT_EQ(test, mk.shared, 0);
+		}
 		refs_stream_close(s);
 		/* the standard information must agree (F-REC-084) */
 		rb_put64(rv.val + REFS_REC_STDINFO_OFF + REFS_SI_SIZE_OFF, 99);
@@ -759,6 +774,94 @@ static void stream_compressed(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, refs_stream_map(s, cs, &st, &len, &m), 0);
 		KUNIT_EXPECT_TRUE(test, m);
 		KUNIT_EXPECT_EQ(test, len, 9ULL * cs);
+		/* 1.6, spec 090: all of it compressed, nothing shared */
+		{
+			struct refs_markers mk;
+			struct refs_extent x;
+
+			KUNIT_ASSERT_EQ(test, refs_stream_extent(s, 0, &x), 0);
+			KUNIT_EXPECT_TRUE(test, x.compressed && x.mapped);
+			KUNIT_EXPECT_EQ(test, x.lcn, U64_MAX);
+			KUNIT_EXPECT_EQ(test, x.vlcn, C4(RB_CONT4_START));
+			KUNIT_ASSERT_EQ(test, refs_stream_markers(s, &mk), 0);
+			KUNIT_EXPECT_EQ(test, mk.compressed, size);
+			KUNIT_EXPECT_TRUE(test, mk.shared_known);
+			KUNIT_EXPECT_EQ(test, mk.shared, 0);
+		}
+		refs_stream_close(s);
+		dvol_close(d);
+	}
+}
+
+/*
+ * 1.6, spec 090: shared bytes from the block reference count table (root
+ * 6 rows, F-WR-046) over a file's runs; refs_stream_extent() of plain runs
+ */
+static void stream_markers_shared(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+		u8 *key = kunit_kzalloc(test, 16 + 2080, GFP_KERNEL);
+		/* three clusters, then two: clusters 131 and 132 shared */
+		struct rb_ext a[2] = { { 0, 3, C4(130), 0x50 },
+				       { 3, 2, C4(140), 0x50 } };
+		struct rb_vol_opts o = { .nobj = 3, .per_leaf = 8 };
+		bool known = rb_layouts[i].minor == 4 ||
+			     rb_layouts[i].minor == 7 ||
+			     rb_layouts[i].minor == 14;
+		struct refs_markers mk;
+		struct refs_extent x;
+		struct refs_stream *s;
+		struct rb_row row;
+		struct rb_sum sa;
+		u8 *val;
+		u32 cs;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_NOT_NULL(test, key);
+		val = key + 16;
+		/* one row from C4(128): entries 3 and 4 (131, 132) at 1 */
+		rb_put64(key, C4(128));
+		rb_put64(key + 8, 0x400);
+		memcpy(val, key, 16);
+		rb_put32(val + 0x10, 1);
+		rb_put32(val + 0x14, 1);
+		rb_put16(val + 0x1C + 2 * 3, 1);
+		rb_put16(val + 0x1C + 2 * 4, 1);
+		row = (struct rb_row){ key, 16, val, 2080, 0, false };
+		o.rc_rows = &row;
+		o.rc_n = 1;
+		memset(d, 0, sizeof(*d));
+		d->bp = rb_layouts[i];
+		d->bp.clusters = RB_BIG_CLUSTERS;
+		d->img = rb_volume_ex(&d->bp, &o);
+		KUNIT_ASSERT_NOT_NULL(test, d->img);
+		rb_data_fill(d->img, &d->bp, RB_CONT4_START, 50);
+		cs = d->bp.cluster_size;
+		sa = (struct rb_sum){ 5 * cs - 100, 5 * cs, 5 * cs - 100, 5 * cs,
+				      0x1 };
+		dfile_make(test, &d->bp, f, a, 2, &sa, sa.alloc);
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &f->rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		/* the second cluster: its run to the extent's end */
+		KUNIT_ASSERT_EQ(test, refs_stream_extent(s, cs + 7, &x), 0);
+		KUNIT_EXPECT_TRUE(test, x.mapped && !x.compressed && !x.resident);
+		KUNIT_EXPECT_EQ(test, x.len, 2ULL * cs - 7);
+		KUNIT_EXPECT_EQ(test, x.vlcn, C4(131));
+		KUNIT_EXPECT_EQ(test, x.lcn, 131);
+		KUNIT_ASSERT_EQ(test, refs_stream_markers(s, &mk), 0);
+		KUNIT_EXPECT_EQ(test, mk.compressed, 0);
+		KUNIT_EXPECT_EQ(test, mk.shared_known, known);
+		KUNIT_EXPECT_EQ(test, mk.shared, known ? 2ULL * cs : 0);
+		/* without the shared count: no reference counts read */
+		refs_stream_markers_init(s, &mk, false);
+		KUNIT_EXPECT_FALSE(test, mk.shared_known);
 		refs_stream_close(s);
 		dvol_close(d);
 	}
@@ -2198,6 +2301,7 @@ static struct kunit_case refs_stream_test_cases[] = {
 	KUNIT_CASE(stream_resident),
 	KUNIT_CASE(stream_refusals),
 	KUNIT_CASE(stream_compressed),
+	KUNIT_CASE(stream_markers_shared),
 	KUNIT_CASE(stream_compressed_refusals),
 	KUNIT_CASE(stream_compressed_forms),
 	KUNIT_CASE(stream_compressed_option),

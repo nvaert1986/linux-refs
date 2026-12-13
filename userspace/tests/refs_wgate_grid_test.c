@@ -3,11 +3,11 @@
  * refs_wgate_grid_test.c - the writer's mount gates on Windows volumes
  * (spec 034 T002, T003, T003a): every format capture (dataset "fmt...")
  * and base image of 3.4, 3.7 and 3.14 in REFS_LAB_LIST passes the gates
- * with the opt-in; the other images of those versions (feature images)
- * are walked and either pass or are refused with a "not supported yet"
- * message, never with another error; images of other versions are
- * refused naming the version; and every image still opens read-only after
- * a refusal. Userspace only; skipped without the list.
+ * when writing is asked for; the other images of those versions (feature
+ * images) are walked and either pass or are refused with a "not
+ * supported yet" message, never with another error; images of other
+ * versions are refused naming the version; and every image still opens
+ * read-only after a refusal. Userspace only; skipped without the list.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,8 +15,10 @@
 
 #include <kunit/test.h>
 
+#include "refs_format.h"
 #include "refs_user.h"
 #include "refs_wgate.h"
+#include "refs_wns.h"
 
 #define MAX_IMAGES	128
 
@@ -103,7 +105,7 @@ static void wgate_grid(struct kunit *test)
 			refs_dev_put(dev);
 			continue;
 		}
-		ret = refs_wgate_mount(vol, REFS_WGATE_OPTIN, msg, sizeof(msg));
+		ret = refs_wgate_mount(vol, REFS_WGATE_RW, msg, sizeof(msg));
 		printf("        # %s (%u.%u %s): %s\n", name, im->major,
 		       im->minor, im->dataset, ret ? msg : "passes");
 		if (must_pass(im)) {
@@ -121,10 +123,10 @@ static void wgate_grid(struct kunit *test)
 			refused++;
 		else
 			passed++;
-		/* without the opt-in: the option is named, nothing else read */
+		/* without the request: rw is named, nothing else read */
 		KUNIT_EXPECT_EQ(test, refs_wgate_mount(vol, 0, msg, sizeof(msg)),
 				-EROFS);
-		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "experimental_write"));
+		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "-o rw"));
 		refs_volume_close(vol);
 		/* a refused volume still opens read-only */
 		vol = NULL;
@@ -137,17 +139,22 @@ static void wgate_grid(struct kunit *test)
 }
 
 /*
- * T002: volumes upgraded in place to 3.14 whose records were not all
- * converted (F-REC-083) are refused as upgraded volumes. The list
- * (REFS_WGATE_UPGRADED, same columns) names such captures; skipped
- * without it.
+ * T002: volumes upgraded in place whose records were not all converted
+ * (F-REC-083). The list (REFS_WGATE_UPGRADED, same columns) names such
+ * captures; skipped without it. Since spec 045 (FR-001) a 3.4 volume
+ * upgraded to 3.7 or 3.14 (boot sector flag 0x20 clear) and a 3.7 volume
+ * upgraded to 3.14 (flags word 0x26) pass: the writer converts their old
+ * records when it changes them (F-WR-129); any other upgraded volume
+ * holding an older record (a 3.7 user record on a 3.4 volume upgraded to
+ * 3.7 and then to 3.14, the fifth path) is still refused as an upgraded
+ * volume.
  */
 static void wgate_upgraded(struct kunit *test)
 {
 	const char *list = getenv("REFS_WGATE_UPGRADED");
 	char line[8400], path[4096], ver[16], ds[32], msg[REFS_WGATE_MSG_LEN];
 	unsigned long long off;
-	unsigned int cs, seen = 0;
+	unsigned int cs, passed = 0, refused = 0;
 	FILE *f;
 
 	if (!list)
@@ -157,22 +164,35 @@ static void wgate_upgraded(struct kunit *test)
 	while (fgets(line, sizeof(line), f)) {
 		struct refs_dev *file = NULL, *dev = NULL;
 		struct refs_volume *vol = NULL;
+		int ret;
 
 		if (sscanf(line, "%4095s %llu %15s %u %31s", path, &off, ver, &cs,
 			   ds) != 5 || refs_filedev_open(path, &file))
 			continue;
 		KUNIT_ASSERT_EQ(test, refs_slicedev_create(file, off, &dev), 0);
 		KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
-		KUNIT_EXPECT_EQ(test, refs_wgate_volume(vol, msg, sizeof(msg)),
-				-EROFS);
-		KUNIT_EXPECT_EQ(test, strcmp(msg, "not supported yet: upgraded volume"),
-				0);
+		msg[0] = 0;
+		ret = refs_wgate_volume(vol, msg, sizeof(msg));
+		if (!(vol->vbr.flags & REFS_VBR_FLAG_LINKS) ||
+		    refs_wns_up37(&vol->vbr)) {
+			KUNIT_EXPECT_EQ(test, ret, 0);
+		} else if (ret) {
+			KUNIT_EXPECT_EQ(test, ret, -EROFS);
+			KUNIT_EXPECT_EQ(test, strcmp(msg, "not supported yet: upgraded volume"),
+					0);
+		}
+		printf("        # %s: 3.%u flags 0x%x: %s\n", path, vol->vbr.minor,
+		       vol->vbr.flags, ret ? msg : "writable");
+		if (ret)
+			refused++;
+		else
+			passed++;
 		refs_volume_close(vol);
 		refs_dev_put(dev);
-		seen++;
 	}
 	fclose(f);
-	printf("        # %u upgraded volumes refused\n", seen);
+	printf("        # %u upgraded volumes writable, %u refused\n", passed,
+	       refused);
 }
 
 static struct kunit_case refs_wgate_grid_test_cases[] = {

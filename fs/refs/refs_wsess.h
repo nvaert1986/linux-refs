@@ -46,6 +46,9 @@
  * @gate: the poison state (034 FR-036)
  * @margin: the writer's margin in clusters (FR-015)
  * @clock: the clock of the session's last checkpoint
+ * @replay_clock: set by the caller before refs_wsess_start() after a log
+ *	replay that wrote the volume: the discard checkpoint's clock, which
+ *	the session takes as its own (spec 041 FR-003); 0 otherwise
  * @changed: the open transaction holds changes
  * @committed: a commit ran in this session (a clean dismount is due)
  * @poisoned: writing stopped (FR-009)
@@ -71,6 +74,7 @@ struct refs_wsess {
 	struct refs_wgate gate;
 	u64 margin;
 	u64 clock;
+	u64 replay_clock;
 	bool changed;
 	bool committed;
 	bool poisoned;

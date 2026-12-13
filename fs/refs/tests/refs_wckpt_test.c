@@ -322,6 +322,60 @@ static void wckpt_log(struct kunit *test)
 	}
 }
 
+/*
+ * spec 041 T014: the discard checkpoint of a replay goes into the base's
+ * own slot with the base's allocator clock and a log position above the
+ * base's (F-WR-062 step 4)
+ */
+static void wckpt_replay(struct kunit *test)
+{
+	int l;
+
+	for (l = 0; l < NLAYOUT; l++) {
+		struct ck *c = ck_make(test, l);
+		struct refs_ckpt *ck = kunit_kzalloc(test, sizeof(*ck), GFP_KERNEL);
+		u64 aclock = refs_le64(c->base + REFS_WCKPT_ALLOC_CLOCK_OFF);
+
+		KUNIT_ASSERT_NOT_NULL(test, ck);
+		c->in.flags = REFS_WCKPT_F_REPLAY | REFS_WCKPT_F_NO_REQUIRED;
+		c->in.changed = 0;
+		c->in.target_lcn = RB_CKPT_LCN1;
+		c->in.alloc_clock = aclock;
+		c->in.log_pos = WFX_LOG_POS + (1ULL << 32);
+		KUNIT_ASSERT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out), 0);
+		parse_out(test, c, ck);
+		KUNIT_EXPECT_EQ(test, ck->clock, RB_CKPT_CLOCK1 + 1);
+		KUNIT_EXPECT_EQ(test, ck->log_lsn, WFX_LOG_POS + (1ULL << 32));
+		KUNIT_EXPECT_EQ(test, refs_le64(c->out + REFS_WCKPT_ALLOC_CLOCK_OFF),
+				aclock);
+		KUNIT_EXPECT_EQ(test, refs_le64(c->out + REFS_HDR_SELF_LCN_OFF),
+				(u64)RB_CKPT_LCN1);
+		/* the allocator clock moved: refused */
+		c->in.alloc_clock = aclock + 1;
+		KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out), -EINVAL);
+		c->in.alloc_clock = aclock;
+		/* a position not above the base's, or none: refused */
+		c->in.log_pos = WFX_LOG_POS;
+		KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out), -EINVAL);
+		c->in.log_pos = 0;
+		KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out), -EINVAL);
+		c->in.log_pos = WFX_LOG_POS + 1;
+		/* the other slot with the replay flag, the own one without */
+		c->in.target_lcn = RB_CKPT_LCN0;
+		KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out), -EINVAL);
+		c->in.target_lcn = RB_CKPT_LCN1;
+		c->in.flags = REFS_WCKPT_F_NO_REQUIRED;
+		KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out), -EINVAL);
+		/* without the flag a log position above the base's is kept */
+		c->in.target_lcn = RB_CKPT_LCN0;
+		c->in.alloc_clock = aclock + 1;
+		KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out), 0);
+		KUNIT_EXPECT_EQ(test, refs_le64(c->out + REFS_CKPT_LOG_LSN_OFF),
+				WFX_LOG_POS + 1);
+		wfx_free(c->w);
+	}
+}
+
 /* T029: the payload */
 static void wckpt_payload(struct kunit *test)
 {
@@ -557,6 +611,7 @@ static struct kunit_case refs_wckpt_test_cases[] = {
 	KUNIT_CASE(wckpt_clocks),
 	KUNIT_CASE(wckpt_roots),
 	KUNIT_CASE(wckpt_log),
+	KUNIT_CASE(wckpt_replay),
 	KUNIT_CASE(wckpt_payload),
 	KUNIT_CASE(wckpt_self_csum),
 	KUNIT_CASE(wckpt_format_flags),

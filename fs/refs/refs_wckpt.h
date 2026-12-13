@@ -91,7 +91,12 @@ struct refs_wckpt_ver {
  * @log_floor: the log control area's LSN, one past the newest log entry
  *	(F-WR-009), or 0 when the caller has not read the log; with it the
  *	log position must lie in [@log_floor, @log_floor + 0x100] (F-WR-003)
+ * @log_pos: 0 keeps the base's log position (F-WR-002, F-WR-003); a log
+ *	replay (spec 041 FR-034) gives the discard position, which must lie
+ *	above the base's (a position never moves back)
  * @flags: REFS_WCKPT_F_*
+ * @extra: roots outside F-WR-022's table that may be in @changed (the
+ *	writer's struct refs_wtx_opts @roots_extra); 0 for none
  */
 struct refs_wckpt_in {
 	const u8 *base;
@@ -105,7 +110,9 @@ struct refs_wckpt_in {
 	enum refs_wckpt_payload payload;
 	const u64 *usn;
 	u64 log_floor;
+	u64 log_pos;
 	unsigned int flags;
+	u32 extra;
 };
 
 /* Do not demand that the roots F-WR-022 lists as changing every step did */
@@ -116,6 +123,13 @@ struct refs_wckpt_in {
  * checksum) and the clean payload
  */
 #define REFS_WCKPT_F_DISMOUNT		0x2
+/*
+ * The discard checkpoint of a log replay (spec 041 FR-034, F-WR-062 step
+ * 4): it goes into the slot of the base it is made from (the step 1 copy
+ * of the base is in the other slot), with the base's allocator clock (the
+ * replay never advances it)
+ */
+#define REFS_WCKPT_F_REPLAY		0x4
 
 /**
  * struct refs_wckpt_fmt - what refs_wckpt_format() needs (a new volume has no
@@ -142,6 +156,64 @@ struct refs_wckpt_fmt {
 	const struct refs_pageref *roots;
 };
 
+/**
+ * enum refs_wckpt_form - the layout refs_wckpt_convert() writes (spec 043)
+ * @REFS_WCKPT_FORM_KEEP: the base's layout (self offset 0xD0, reference
+ *	size 0x68, direct root list, payload at 0x680): Server 2022's step
+ *	3.4 to 3.7 (F-CKPT-052 row 1, F-WR-067)
+ * @REFS_WCKPT_FORM_314: the layout Server 2025 writes on volumes it
+ *	upgraded to 3.14: self offset 0xE8, references 0x30, indirect list,
+ *	payload at 0x388, extra area at 0x3A8 (F-CKPT-052 last row, F-CKPT-020,
+ *	F-CKPT-017)
+ */
+enum refs_wckpt_form {
+	REFS_WCKPT_FORM_KEEP,
+	REFS_WCKPT_FORM_314,
+};
+
+/**
+ * struct refs_wckpt_conv - what refs_wckpt_convert() needs
+ * @base: the newest valid checkpoint of the source volume (one cluster),
+ *	with the clean payload (F-CKPT-048)
+ * @base_lcn: its LCN
+ * @slots: the two checkpoint LCNs of the superblock (F-SUPB-014)
+ * @target_lcn: the other slot
+ * @clock: the new clock, above the base's
+ * @alloc_clock: the allocator clock (+0x68), not below the base's
+ * @changed: bit per root replaced by @roots (REFS_WCKPT_ROOT())
+ * @roots: the new references where @changed has the bit, final digests
+ * @extra_roots: roots outside F-WR-022's table @changed may hold (the
+ *	schema table pair 3 and 9 of an upgrade to 3.14)
+ * @form: the layout to write
+ * @to_minor: the target version's minor (7 or 14)
+ * @flags: the target's checkpoint flags (+0x78): 0x2 for KEEP, 0x2602 for
+ *	314 (F-CKPT-052, F-CKPT-054)
+ * @log_floor: the log control area's LSN, 0 when not read (F-WR-003)
+ * @log_lsn: the target's log position (+0x70), above the base's; 0 keeps
+ *	the base's. A step that starts a new log (Server 2025, F-WR-126 "The
+ *	log") names the old position's block with the wrap count raised by one
+ * @usn_zero: the payload's four USN values (First, Next, W, E) are 0: the
+ *	change journal restarted (Server 2025 on a 3.4 source, F-WR-126 "An
+ *	active change journal"); false carries the base's over
+ */
+struct refs_wckpt_conv {
+	const u8 *base;
+	u64 base_lcn;
+	u64 slots[REFS_SUPB_CKPT_COUNT];
+	u64 target_lcn;
+	u64 clock;
+	u64 alloc_clock;
+	u32 changed;
+	const struct refs_pageref *roots;
+	u32 extra_roots;
+	enum refs_wckpt_form form;
+	u8 to_minor;
+	u32 flags;
+	u64 log_floor;
+	u64 log_lsn;
+	bool usn_zero;
+};
+
 const struct refs_wckpt_ver *refs_wckpt_ver_get(u8 minor);
 int refs_wckpt_format(const struct refs_vbr *v, const struct refs_wckpt_fmt *in,
 		      u8 *out);
@@ -151,5 +223,9 @@ int refs_wckpt_check_changed(u8 minor, u32 changed, unsigned int flags);
 int refs_wckpt_log_ok(u64 pos, u64 floor);
 int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 		     u8 *out);
+int refs_wckpt_convert(const struct refs_vbr *v,
+		       const struct refs_wckpt_conv *in, u8 *out);
+int refs_wckpt_twin(const struct refs_vbr *v, const u8 *a, u64 a_lcn,
+		    u64 target_lcn, u8 *out);
 
 #endif /* REFS_WCKPT_H */

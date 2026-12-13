@@ -26,7 +26,6 @@
  *    volume), and --size or --sector-size on a block device is a usage
  *    error (the device decides).
  */
-#include <dirent.h>
 #include <stdarg.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -43,9 +42,6 @@
 
 #include "refs_mkfs.h"
 #include "refs_user.h"
-
-/* The largest mount table read whole (a larger one refuses) */
-#define MTAB_MAX	(1024U * 1024U)
 
 static const char *const sig_names[] = {
 	[REFS_MKFS_SIG_NONE] = "nothing recognised",
@@ -213,205 +209,6 @@ enum refs_mkfs_sig refs_mkfs_sig_probe(const u8 *head, size_t hlen,
 	return REFS_MKFS_SIG_NONE;
 }
 
-/**
- * refs_mkfs_mountinfo_has() - is a device number in a mount table
- * @text: /proc/self/mountinfo text
- * @major: the device's major number
- * @minor: its minor number
- *
- * The third field of every line is MAJOR:MINOR.
- *
- * Return: true when a mount uses it.
- */
-bool refs_mkfs_mountinfo_has(const char *text, unsigned int major,
-			     unsigned int minor)
-{
-	const char *p = text;
-	char want[48];
-
-	snprintf(want, sizeof(want), "%u:%u", major, minor);
-	while (*p) {
-		const char *eol = strchr(p, '\n');
-		size_t llen = eol ? (size_t)(eol - p) : strlen(p);
-		char line[1024];
-		char *f, *save = NULL;
-		int k;
-
-		if (llen >= sizeof(line))
-			llen = sizeof(line) - 1;
-		memcpy(line, p, llen);
-		line[llen] = 0;
-		for (k = 0, f = strtok_r(line, " ", &save); f && k < 2;
-		     k++, f = strtok_r(NULL, " ", &save))
-			;
-		if (f && !strcmp(f, want))
-			return true;
-		if (!eol)
-			break;
-		p = eol + 1;
-	}
-	return false;
-}
-
-/*
- * The whole text of @path, or NULL when it cannot be read or is longer than
- * @cap (a cut mount table is no proof that nothing is mounted)
- */
-static char *read_text(const char *path, size_t cap)
-{
-	char *buf = calloc(1, cap + 1);
-	FILE *f;
-	size_t n;
-
-	if (!buf)
-		return NULL;
-	f = fopen(path, "r");
-	if (!f) {
-		free(buf);
-		return NULL;
-	}
-	n = fread(buf, 1, cap, f);
-	if (ferror(f) || (n == cap && fgetc(f) != EOF)) {
-		fclose(f);
-		free(buf);
-		return NULL;
-	}
-	buf[n] = 0;
-	fclose(f);
-	return buf;
-}
-
-static bool dir_nonempty(const char *path)
-{
-	DIR *d = opendir(path);
-	struct dirent *e;
-	bool any = false;
-
-	if (!d)
-		return false;
-	while ((e = readdir(d)))
-		if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) {
-			any = true;
-			break;
-		}
-	closedir(d);
-	return any;
-}
-
-/* Is the block device MAJ:MIN, or a partition of it, mounted or held? */
-static bool dev_busy(const struct refs_mkfs_env *env, const char *mtab,
-		     unsigned int major, unsigned int minor, char *why,
-		     size_t whylen)
-{
-	char path[PATH_MAX];
-	DIR *d;
-	struct dirent *e;
-
-	if (refs_mkfs_mountinfo_has(mtab, major, minor)) {
-		snprintf(why, whylen, "it is mounted (device %u:%u)", major, minor);
-		return true;
-	}
-	snprintf(path, sizeof(path), "%s/%u:%u/holders", env->sys_dev_block,
-		 major, minor);
-	if (dir_nonempty(path)) {
-		snprintf(why, whylen, "it is held by another device (%.150s)", path);
-		return true;
-	}
-	/* the partitions of a whole disk: subdirectories with a "partition" file */
-	snprintf(path, sizeof(path), "%s/%u:%u", env->sys_dev_block, major, minor);
-	d = opendir(path);
-	if (!d)
-		return false;
-	while ((e = readdir(d))) {
-		char sub[2 * PATH_MAX], *dev;
-		unsigned int pj, pn;
-
-		if (e->d_name[0] == '.')
-			continue;
-		snprintf(sub, sizeof(sub), "%s/%s/partition", path, e->d_name);
-		if (access(sub, F_OK))
-			continue;
-		snprintf(sub, sizeof(sub), "%s/%s/dev", path, e->d_name);
-		dev = read_text(sub, 64);
-		if (!dev)
-			continue;
-		if (sscanf(dev, "%u:%u", &pj, &pn) == 2) {
-			if (refs_mkfs_mountinfo_has(mtab, pj, pn)) {
-				snprintf(why, whylen,
-					 "its partition %.64s is mounted (device %u:%u)",
-					 e->d_name, pj, pn);
-				free(dev);
-				closedir(d);
-				return true;
-			}
-			snprintf(sub, sizeof(sub), "%s/%u:%u/holders",
-				 env->sys_dev_block, pj, pn);
-			if (dir_nonempty(sub)) {
-				snprintf(why, whylen,
-					 "its partition %.64s is held by another device",
-					 e->d_name);
-				free(dev);
-				closedir(d);
-				return true;
-			}
-		}
-		free(dev);
-	}
-	closedir(d);
-	return false;
-}
-
-/*
- * An image file is busy when a loop device that backs it is: the backing
- * file is the same inode (st_dev, st_ino), not the same path, so a hard
- * link, a bind mount or a renamed directory is found too
- */
-static bool file_busy(const struct refs_mkfs_env *env, const char *mtab,
-		      const struct stat *tst, char *why, size_t whylen)
-{
-	DIR *d = opendir(env->sys_block);
-	struct dirent *e;
-
-	if (!d)
-		return false;
-	while ((e = readdir(d))) {
-		char p[PATH_MAX + 64], *back, *dev;
-		struct stat bst;
-		unsigned int mj, mn;
-
-		if (strncmp(e->d_name, "loop", 4))
-			continue;
-		snprintf(p, sizeof(p), "%s/%s/loop/backing_file", env->sys_block,
-			 e->d_name);
-		back = read_text(p, PATH_MAX);
-		if (!back)
-			continue;
-		back[strcspn(back, "\n")] = 0;
-		if (stat(back, &bst) < 0 || bst.st_dev != tst->st_dev ||
-		    bst.st_ino != tst->st_ino) {
-			free(back);
-			continue;
-		}
-		free(back);
-		snprintf(p, sizeof(p), "%s/%s/dev", env->sys_block, e->d_name);
-		dev = read_text(p, 64);
-		if (dev && sscanf(dev, "%u:%u", &mj, &mn) == 2 &&
-		    dev_busy(env, mtab, mj, mn, why, whylen)) {
-			char tmp[512];
-
-			snprintf(tmp, sizeof(tmp), "loop device %.64s backs it and %.200s",
-				 e->d_name, why);
-			snprintf(why, whylen, "%.250s", tmp);
-			free(dev);
-			closedir(d);
-			return true;
-		}
-		free(dev);
-	}
-	closedir(d);
-	return false;
-}
-
 static int msg(char *err, size_t errlen, int code, const char *fmt, ...)
 	__printf(4, 5);
 
@@ -551,17 +348,16 @@ out:
  * REFS_MKFS_EXIT_IO.
  */
 int refs_mkfs_dev_check(const struct refs_mkfs_opts *o,
-			const struct refs_mkfs_env *env,
+			const struct refs_inuse_env *env,
 			struct refs_mkfs_target *t, char *err, size_t errlen)
 {
-	struct refs_mkfs_env def = {
+	struct refs_inuse_env def = {
 		.mountinfo = "/proc/self/mountinfo",
 		.sys_dev_block = "/sys/dev/block",
 		.sys_block = "/sys/block",
 	};
 	char why[256];
 	struct stat st;
-	char *mtab;
 	int fd, ret;
 	u64 fsize = 0;
 
@@ -650,28 +446,19 @@ rules:
 		return ret;
 	/* 4. mounted or held */
 	if (t->exists) {
-		mtab = read_text(env->mountinfo, MTAB_MAX);
+		ret = refs_inuse_check(env, &st, why, sizeof(why));
 		/*
 		 * an unreadable or oversized mount table is no proof that
 		 * nothing is mounted
 		 */
-		if (!mtab)
+		if (ret < 0)
 			return msg(err, errlen, REFS_MKFS_EXIT_REFUSED,
 				   "cannot read the whole mount table %s (unreadable or above %u MiB); cannot tell whether %s is in use",
-				   env->mountinfo, MTAB_MAX >> 20, o->target);
-		if (t->is_blk) {
-			if (dev_busy(env, mtab, major(st.st_rdev),
-				     minor(st.st_rdev), why, sizeof(why))) {
-				free(mtab);
-				return msg(err, errlen, REFS_MKFS_EXIT_REFUSED,
-					   "%s is in use: %s", o->target, why);
-			}
-		} else if (file_busy(env, mtab, &st, why, sizeof(why))) {
-			free(mtab);
+				   env->mountinfo, REFS_INUSE_MTAB_MAX >> 20,
+				   o->target);
+		if (ret)
 			return msg(err, errlen, REFS_MKFS_EXIT_REFUSED,
 				   "%s is in use: %s", o->target, why);
-		}
-		free(mtab);
 		/* 5. the signature probe */
 		ret = probe(o->target, fsize, &t->sig);
 		if (ret)

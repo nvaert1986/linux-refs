@@ -11,6 +11,7 @@
 #include <sys/types.h>
 
 #include "refs_alloc.h"
+#include "refs_dev_inuse.h"
 #include "refs_wformat.h"
 
 /* Exit codes (FR-018) */
@@ -150,18 +151,6 @@ enum refs_mkfs_sig {
 #define REFS_MKFS_WIPE_LEN	0x100000
 
 /**
- * struct refs_mkfs_env - where the checks look (tests point them elsewhere)
- * @mountinfo: the mount table, default /proc/self/mountinfo
- * @sys_dev_block: default /sys/dev/block
- * @sys_block: default /sys/block (loop devices backing an image file)
- */
-struct refs_mkfs_env {
-	const char *mountinfo;
-	const char *sys_dev_block;
-	const char *sys_block;
-};
-
-/**
  * struct refs_mkfs_target - a target that passed the checks
  * @path: as given
  * @is_blk: a block device (else a regular file)
@@ -196,13 +185,11 @@ enum refs_mkfs_sig refs_mkfs_sig_find(const u8 *buf, size_t len);
 enum refs_mkfs_sig refs_mkfs_sig_find_tail(const u8 *tail, size_t len);
 enum refs_mkfs_sig refs_mkfs_sig_probe(const u8 *head, size_t hlen, const u8 *tail,
 				       size_t tlen);
-bool refs_mkfs_mountinfo_has(const char *text, unsigned int major,
-			     unsigned int minor);
 int refs_mkfs_sector_check(u32 sector, char *err, size_t errlen);
 int refs_mkfs_size_check(u64 bytes, u32 min_containers, u64 *containers,
 			 char *err, size_t errlen);
 int refs_mkfs_dev_check(const struct refs_mkfs_opts *o,
-			const struct refs_mkfs_env *env,
+			const struct refs_inuse_env *env,
 			struct refs_mkfs_target *t, char *err, size_t errlen);
 int refs_mkfs_dev_grow(const struct refs_mkfs_target *t, char *err,
 		       size_t errlen);

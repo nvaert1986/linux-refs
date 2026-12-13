@@ -466,6 +466,16 @@ int main(int argc, char **argv)
 			goto out;
 		}
 	}
+	/*
+	 * spec 041 FR-041: after a replay Windows recreates the journal at
+	 * its read-write mount (F-WR-047): R1 shows it empty
+	 */
+	if (!ret && tool.replay && vol->ck.unclean) {
+		fprintf(stderr,
+			"refs-usn: %s: the journal is recreated by Windows at the next read-write mount (F-WR-047)\n",
+			argv[optind]);
+		goto out;
+	}
 	if (!ret)
 		ret = refs_stream_open(ns, &e, REFS_S_JOURNAL, NULL, 0, &s);
 	buf = malloc(CHUNK);

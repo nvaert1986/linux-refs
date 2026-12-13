@@ -21,6 +21,7 @@
 #include "refs_format.h"
 #include "refs_le.h"
 #include "refs_log.h"
+#include "refs_mlog.h"
 #include "refs_obj.h"
 #include "refs_util.h"
 
@@ -28,9 +29,7 @@
 #define LOG_HDR_LEN		0x78	/* F-LOG-003 */
 #define LOG_VOLSIG		0x04	/* F-LOG-003: the volume signature */
 #define LOG_MAX_BLOCKS		16	/* blocks per entry we accept */
-#define LOG_REC_FIXED		0x38	/* F-LOG-004 */
 #define LOG_OBJ_INFO		0x09	/* F-LOG-001, copy 0x0A */
-#define LOG_TYPE_REDO		2
 
 /*
  * The control area: where the control block record's payload starts
@@ -241,6 +240,25 @@ static void note_sig(struct refs_log_info *li, const u8 *buf)
 		li->sig_bad++;
 }
 
+struct rec_tramp {
+	refs_log_fn fn;
+	void *ctx;
+	bool after;
+};
+
+static int rec_tramp(void *ctx, const struct refs_mlog_rec *m)
+{
+	struct rec_tramp *t = ctx;
+	struct refs_log_rec rec = {
+		.lsn = m->lsn, .after = t->after, .batch = m->batch,
+		.index = m->index, .op = m->op, .flags = m->flags,
+		.rec = m->rec, .len = m->len, .npath = m->npath,
+		.nval = m->nval,
+	};
+
+	return t->fn(t->ctx, &rec);
+}
+
 /**
  * refs_log_entry_records() - the redo records of one entry (F-LOG-004),
  *	in order
@@ -251,7 +269,7 @@ static void note_sig(struct refs_log_info *li, const u8 *buf)
  * @fn: called per record
  * @ctx: passed to @fn
  *
- * Every length and offset is checked against the entry; a batch or record
+ * The core's lenient iterator (refs_mlog_records()): a batch or record
  * that does not fit ends the entry's listing. Exported for the fuzz
  * harness.
  *
@@ -260,48 +278,12 @@ static void note_sig(struct refs_log_info *li, const u8 *buf)
 int refs_log_entry_records(const u8 *buf, u32 nblk, u64 lsn, bool after,
 			   refs_log_fn fn, void *ctx)
 {
-	const u8 *rh = buf + LOG_HDR_LEN, *pl;
-	u64 room = (u64)nblk * LOG_BLOCK - LOG_HDR_LEN;
-	u32 plen, poff, pos = 0, batch = 0;
-	int ret;
+	struct rec_tramp t = { .fn = fn, .ctx = ctx, .after = after };
 
-	if (room < 0x34 || refs_le32(rh + 0x30) != LOG_TYPE_REDO)
+	if (!nblk || nblk > LOG_MAX_BLOCKS)
 		return 0;
-	plen = refs_le32(rh + 0x20);
-	poff = refs_le32(rh + 0x28);
-	if (poff > room || plen > room - poff)
-		return 0;
-	pl = rh + poff;
-	while (pos + 8 <= plen) {
-		u32 blen = refs_le32(pl + pos), first = refs_le32(pl + pos + 4);
-		u32 end, r, index = 0;
-
-		if (!blen || blen > plen - pos - 8 || first < 8 ||
-		    first > blen + 8)
-			break;
-		end = pos + 8 + blen;
-		for (r = pos + first; r + LOG_REC_FIXED <= end; index++) {
-			struct refs_log_rec rec = {
-				.lsn = lsn, .after = after, .batch = batch,
-				.index = index, .rec = pl + r,
-			};
-
-			rec.len = refs_le32(pl + r);
-			if (rec.len < LOG_REC_FIXED || rec.len > end - r)
-				break;
-			rec.op = refs_le32(pl + r + 0x04);
-			rec.npath = refs_le32(pl + r + 0x08);
-			rec.nval = refs_le32(pl + r + 0x10);
-			rec.flags = refs_le32(pl + r + 0x2C);
-			ret = fn(ctx, &rec);
-			if (ret)
-				return ret;
-			r += rec.len;
-		}
-		pos = end;
-		batch++;
-	}
-	return 0;
+	return refs_mlog_records(buf, nblk * LOG_BLOCK, lsn, 0, 0, rec_tramp,
+				 &t);
 }
 
 /**
@@ -388,22 +370,6 @@ int refs_log_walk(struct refs_volume *vol, struct refs_log_info *li,
 	return ret;
 }
 
-static int pair(const struct refs_log_rec *r, u32 table, u32 n, u32 i,
-		const u8 **p, u32 *len)
-{
-	u32 tab = refs_le32(r->rec + table), off, l;
-
-	if (i >= n || tab > r->len || n > (r->len - tab) / 8)
-		return -EINVAL;
-	off = refs_le32(r->rec + tab + 8 * i);
-	l = refs_le32(r->rec + tab + 8 * i + 4);
-	if (off > r->len || l > r->len - off)
-		return -EINVAL;
-	*p = r->rec + off;
-	*len = l;
-	return 0;
-}
-
 /**
  * refs_log_path() - one element of a record's table path (F-LOG-005)
  * @r: the record
@@ -418,19 +384,10 @@ static int pair(const struct refs_log_rec *r, u32 table, u32 n, u32 i,
 int refs_log_path(const struct refs_log_rec *r, u32 i, u32 *holder,
 		  u32 *schema, const u8 **key, u32 *klen)
 {
-	const u8 *p;
-	u32 len;
+	struct refs_mlog_rec m = { .rec = r->rec, .len = r->len,
+				   .npath = r->npath, .nval = r->nval };
 
-	/* u32 holder schema, u32 row-table schema, u32 (0 on every element
-	 * seen; asked of the RE track 2026-11-26), then the key
-	 */
-	if (pair(r, 0x0C, r->npath, i, &p, &len) || len < 12)
-		return -EINVAL;
-	*holder = refs_le32(p);
-	*schema = refs_le32(p + 4);
-	*key = p + 12;
-	*klen = len - 12;
-	return 0;
+	return refs_mlog_path(&m, i, holder, schema, key, klen);
 }
 
 /**
@@ -445,5 +402,8 @@ int refs_log_path(const struct refs_log_rec *r, u32 i, u32 *holder,
 int refs_log_value(const struct refs_log_rec *r, u32 i, const u8 **val,
 		   u32 *len)
 {
-	return pair(r, 0x14, r->nval, i, val, len);
+	struct refs_mlog_rec m = { .rec = r->rec, .len = r->len,
+				   .npath = r->npath, .nval = r->nval };
+
+	return refs_mlog_value(&m, i, val, len);
 }

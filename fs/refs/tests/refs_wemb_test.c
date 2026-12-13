@@ -983,6 +983,80 @@ static void wemb_314_stream_limit(struct kunit *test)
 	refs_free(out);
 }
 
+/*
+ * F-WR-114 part 2 (G-30): a 3.14 root fit to size grows in place in steps
+ * of 8 while it stays at most a quarter of the 16 KiB page, rounded down
+ * to 8, less the key of its row in the parent. The limit for a record
+ * whose row key is 20 bytes (4,072) at its boundary: limit - 8 and the
+ * limit stay at level 0; limit + 8 is refused by a trial (-EFBIG, nothing
+ * changed) and moves the rows to a page below in a real edit. Without the
+ * key, at 64 KiB pages (H) and on 3.7 the fixed limits stay.
+ */
+static void wemb_314_fit_rule(struct kunit *test)
+{
+	struct eh *h = refs_zalloc(sizeof(*h));
+	u8 k[16], *val = refs_zalloc(4096);
+	struct refs_vbr v = {};
+	u32 lim, vlen, size;
+
+	KUNIT_ASSERT_TRUE(test, h && val);
+	v.major = 3;
+	v.minor = 14;
+	v.cluster_size = 4096;
+	v.clusters_per_page = 4;
+	KUNIT_EXPECT_EQ(test, refs_wtree_emb_cap(&v, 0x1E0, 20), 4072);
+	KUNIT_EXPECT_EQ(test, refs_wtree_emb_cap(&v, 0x1F0, 20), 4072);
+	KUNIT_EXPECT_EQ(test, refs_wtree_emb_cap(&v, 0x1E0, 25), 4064);
+	/* F-WR-118: 138 extent rows in 4,040 bytes stay, 4,068 moves */
+	KUNIT_EXPECT_EQ(test, refs_wtree_emb_cap(&v, 0x200, 40), 4056);
+	KUNIT_EXPECT_EQ(test, refs_wtree_emb_cap(&v, 0x1E0, 0),
+			REFS_WTREE_EMB_314_MAX);
+	KUNIT_EXPECT_EQ(test, refs_wtree_emb_cap(&v, 0x200, 0),
+			REFS_WTREE_EMB_314_STREAM_MAX);
+	KUNIT_EXPECT_EQ(test, refs_wtree_emb_cap(&v, 0x1E0, 4096), 0);
+	v.cluster_size = 65536;
+	v.clusters_per_page = 1;
+	KUNIT_EXPECT_EQ(test, refs_wtree_emb_cap(&v, 0x1E0, 20),
+			REFS_WTREE_EMB_314_MAX);
+	v.minor = 7;
+	v.cluster_size = 4096;
+	v.clusters_per_page = 4;
+	KUNIT_ASSERT_EQ(test, refs_wbulk_emb_size(7, 0x1A0, 0, &size), 0);
+	KUNIT_EXPECT_EQ(test, refs_wtree_emb_cap(&v, 0x1A0, 20), size);
+
+	eh_open(test, h, 2, 0x1E0);
+	KUNIT_EXPECT_EQ(test, h->wt.emb_cap, REFS_WTREE_EMB_314_MAX);
+	refs_wtree_emb_key(&h->wt, 20);
+	lim = h->wt.emb_cap;
+	KUNIT_ASSERT_EQ(test, lim, 4072);
+	mkkey(1, k);
+	memset(val, 0x5a, 4096);
+	KUNIT_ASSERT_EQ(test, refs_wtree_insert(&h->wt, k, 16, val, 8, 0), 0);
+	KUNIT_ASSERT_TRUE(test, h->wt.emb_len < lim - 8);
+	vlen = 8 + (lim - 8 - h->wt.emb_len);
+	KUNIT_ASSERT_EQ(test, refs_wtree_update(&h->wt, k, 16, val, vlen, 0), 0);
+	KUNIT_EXPECT_EQ(test, h->wt.emb_len, lim - 8);
+	vlen += 8;
+	KUNIT_ASSERT_EQ(test, refs_wtree_update(&h->wt, k, 16, val, vlen, 0), 0);
+	KUNIT_EXPECT_EQ(test, h->wt.emb_len, lim);
+	KUNIT_EXPECT_EQ(test, h->wt.pages_below, 0);
+	h->wt.flags |= REFS_WTREE_EMB_TRY;
+	KUNIT_EXPECT_EQ(test, refs_wtree_update(&h->wt, k, 16, val, vlen + 8,
+						0), -EFBIG);
+	KUNIT_EXPECT_FALSE(test, h->wt.failed);
+	KUNIT_EXPECT_EQ(test, h->wt.emb_len, lim);
+	KUNIT_EXPECT_EQ(test, h->inuse, 0);
+	h->wt.flags &= ~REFS_WTREE_EMB_TRY;
+	KUNIT_ASSERT_EQ(test, refs_wtree_update(&h->wt, k, 16, val, vlen + 8,
+						0), 0);
+	KUNIT_EXPECT_EQ(test, h->wt.pages_below, 1);
+	KUNIT_EXPECT_LT(test, h->wt.emb_len, lim);
+	KUNIT_EXPECT_EQ(test, refs_wtree_check(&h->wt), 0);
+	eh_close(h);
+	refs_free(h);
+	refs_free(val);
+}
+
 /* F-WR-118: what one stream table looks like, root to leaves */
 #define SHP_MAX		64
 struct shp_leaf {
@@ -1532,6 +1606,7 @@ static struct kunit_case refs_wemb_test_cases[] = {
 	KUNIT_CASE(wemb_update_grow),
 	KUNIT_CASE(wemb_extents),
 	KUNIT_CASE(wemb_314_stream_limit),
+	KUNIT_CASE(wemb_314_fit_rule),
 	KUNIT_CASE(wemb_wr118_34_37),
 	KUNIT_CASE(wemb_wr118_314),
 	KUNIT_CASE(wemb_wr118_bulk_same),

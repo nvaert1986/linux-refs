@@ -11,10 +11,14 @@ refused fails with `EOPNOTSUPP` (not supported) or `EIO` (damaged) for that
 file only; the rest of the volume stays readable. linux-refs never returns
 data it is not sure of.
 
-**Writing (2.0.0-beta2, experimental):** the 2.x series adds an opt-in
-writer (`-o rw,experimental_write`, kernel driver and `refs-fuse`) for
-ReFS 3.4, 3.7 and 3.14 and for 3.4 volumes upgraded by Windows Server 2022
-and 2025. What it writes, what it refuses and its known limits are in
+**Writing (beta):** the 2.x series adds a writer (kernel driver and
+`refs-fuse`) for ReFS 3.4, 3.7 and 3.14, for 3.4 volumes upgraded by
+Windows Server 2022 and 2025 and for 3.7 volumes upgraded by Windows Server
+2025 (from 2.0.0-beta3; records still in the older form are converted when
+a change reaches them, on 4 KiB clusters). Read-only stays the default: a mount writes
+only when it asks with `-o rw` (from 2.0.0-beta3; 2.0.0-beta2 needed
+`-o rw,experimental_write`, and `experimental_write` stays an alias of
+`rw`). What it writes, what it refuses and its known limits are in
 [USAGE.md](USAGE.md) and [RELEASE-NOTES.md](../RELEASE-NOTES.md). The
 tables below describe reading; back up a volume before writing to it.
 
@@ -56,7 +60,7 @@ Insider (preview) builds of Windows are not followed.
 |---|---|
 | Shut down cleanly | Yes |
 | Not shut down cleanly | Yes, read as of the last checkpoint: changes of about the last 30 seconds before the crash are not visible |
-| The older checkpoint | **Yes** (new in 1.5), in the tools and `refs-fuse` with `--checkpoint older` (`-o checkpoint=older`): the state one checkpoint before the newest, on ReFS 3.1 to 3.4, 3.7 and 3.14; tested on the base volumes (same files) and on six volumes cut off while writing (every file one state the writer confirmed) |
+| The older checkpoint | **Yes** (new in 1.5), in the tools and `refs-fuse` with `--checkpoint older` (`-o checkpoint=older`), and from 2.0.0-beta3 (as 1.6) in the kernel driver (`-o checkpoint=older`; read-only mounts only, refused with writing): the state one checkpoint before the newest, on ReFS 3.1 to 3.4, 3.7 and 3.14; tested on the base volumes (same files) and on six volumes cut off while writing (every file one state the writer confirmed) |
 | Upgraded in place by Windows, also with an upgrade still pending | Yes |
 | Damaged metadata with a good second copy | Yes, the second copy is used |
 | Damaged metadata without a good copy | Refused (the volume, or the part of the tree it holds) |
@@ -101,6 +105,7 @@ Insider (preview) builds of Windows are not followed.
 | Windows attributes (read-only, hidden, system, ...) | letters in `refs-ls -l` | `system.dos_attrib`, `system.ntfs_attrib`, `system.ntfs_attrib_be` | the same |
 | EFS-encrypted files | refused per file; from 1.3 decrypted with your key (`--pfx`), see below | refused per file; from 1.3 decrypted with your key (`-o pfx=`), see below | refused per file (the kernel never decrypts; names, sizes, times and attributes are still listed) |
 | Compressed files (LZ4, ZSTD) | Yes (liblz4, libzstd; each optional) | Yes (the same) | Yes (the kernel's decompressors) |
+| Compressed and shared markers (from 2.0.0-beta3, as 1.6) | `refs-ls --json --markers`: `compressed_bytes`, `shared_bytes` | `lsattr` `c`; xattrs `system.refs_compressed`, `system.refs_shared` | `lsattr` `c`, statx compressed, FIEMAP (`filefrag -v`: `encoded`, `shared`, `inline`); the same xattrs. Shared bytes on ReFS 3.4, 3.7 and 3.14 only, not on compressed data |
 | Extended attributes (ReFS 3.8 and later) | counted by `refs-ls -l`, listed by `refs-ls --json`; written as `user.refs_ea.<NAME>` by `refs-extract --xattrs` | `system.refs_ea.<NAME>` (read-only) | the same |
 | Owners, ACLs, security descriptors | No; `refs-extract --wsl` takes owner, group and mode from WSL's EAs | No; owner and modes from `uid=`, `gid=`, `umask=`, `fmask=`, `dmask=`, or with `-o wsl` from WSL's EAs | the same (`wsl`) |
 | File names Linux cannot show (`/` or NUL in the name; Windows does not create them, so only on damaged or crafted volumes) | not tested | hidden, logged | hidden, logged |
@@ -142,6 +147,28 @@ refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
 | The change journal (USN, `refs-usn`) | **Yes** on ReFS 3.4, 3.7 and 3.14, 4 KiB and 64 KiB clusters, also after the journal wraps: every record of Windows' own `fsutil usn readjournal` on 23 lab captures (up to 319,472 records each, two of them after one and two wraps) equal field by field, and every live file's path right |
 | Reading with the redo log applied | No (backlog): the tools read as of the newest checkpoint; `refs-log` lists the later changes |
 
+## refs-upgrade (2.2, beta)
+
+`refs-upgrade` upgrades an unmounted volume offline, as the target Windows
+does at mount (see [USAGE.md](USAGE.md) and `refs-upgrade(8)`). Every step
+runs from 2.0.0-beta3; Windows mounts the results cleanly.
+
+| Item | Supported |
+|---|---|
+| Steps | U1 3.4 to 3.7 (as Server 2022), U2 3.4 to 3.14 (as Server 2025), U3 3.7 to 3.14 (as Server 2025); one step per run, no chaining |
+| Sources refused | 3.1 to 3.3 (release 2.3), 3.5, 3.6, 3.8 to 3.13, a 3.1 or 3.2 origin (VBR flags 0x0A), a 3.4 volume Server 2022 upgraded to 3.7 (as the source of the step to 3.14), a volume Windows marked for its own upgrade (flag 0x80), a 3.4 or 3.7 volume the 3.14 driver wrote to, a volume not shut down cleanly (its log is never dropped), a volume with checksum or consistency errors |
+| Targets refused | the volume's own version or lower, 3.5, 3.6, 3.8 to 3.13, anything above 3.14 |
+| Volumes refused | mounted or held, on Storage Spaces, read-only device, 64 KiB clusters on 4096-byte sectors, not enough free space |
+| Features refused | everything the linux-refs writer cannot write: reparse points, extended attributes, EFS, stream snapshots, compression, deduplication, records of another version; an active change journal on the way to 3.14 |
+| Records | not converted: Windows converts each when it first opens it; objects 0x30 and 0x40 are created by Windows at mount |
+| Undo | none: the source version's Windows cannot mount the volume afterwards |
+| Writing the result with linux-refs | **Yes** on 4 KiB clusters, and on 64 KiB clusters for 3.14 targets (from 2.0.0-beta3): the writer converts a record when a change reaches it; changes of records the conversion does not cover (reparse points, EAs, EFS, integrity streams, multi-level stream tables, split named streams, every record of a 3.7 target on 64 KiB clusters) fail with "not supported"; reading is unaffected |
+| Cut off in the middle | readable, reported as `S-UPG` by the strict checker, finished by running the tool again; not every state is tested on Windows yet |
+
+Not done: the step to 3.14 from a 3.7 volume that Server 2022 upgraded from
+3.4 (the new log's generation on that path is not known), and 64 KiB
+clusters on 4096-byte sectors (not run on Windows).
+
 ## Access
 
 | Item | Supported |
@@ -149,7 +176,11 @@ refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
 | Reading | Yes |
 | Writing, deleting, renaming, changing anything | No: every mount is read-only, every change fails with `EROFS` |
 | `fsck`, repair, formatting, labelling | No |
-| NFS export of a kernel mount | No |
+| NFS export of a kernel mount | **Yes, of a read-only mount** (new in 2.0.0-beta3, from 1.6): handles of the volume's own IDs and the creation time, valid across remounts of an unchanged volume, `ESTALE` for a deleted file; `.refs-streams` entries only while cached; reconnecting an uncached directory needs ReFS 3.4, 3.7 or 3.14 (`ESTALE` elsewhere). Not of a read-write mount: while it is writable no handle resolves (`ESTALE`, logged), until a remount to read-only |
+| Idmapped mounts (kernel driver) | **Yes** (new in 2.0.0-beta3, from 1.6), read-only and read-write |
+| Volume label and UUID | **Read** (new in 2.0.0-beta3, from 1.6): `refs-info`, `FS_IOC_GETFSLABEL` (kernel, refs-fuse), `FS_IOC_GETFSUUID` (kernel, the volume serial); the label on ReFS 3.4, 3.7 and 3.14. Setting the label: no |
+| Windows security descriptors | **Read** (new in 2.0.0-beta3, from 1.6): the raw descriptor as `system.ntfs_security` (both drivers) and `refs-ls --json --security`, ReFS 3.4, 3.7 and 3.14; not mapped to Linux permissions; setting it refused (`EOPNOTSUPP`) on read-write mounts. Files the writer makes show the descriptor the writer gave them (the one Windows would inherit from their folder) |
+| Errors reported to fanotify (`FAN_FS_ERROR`, kernel driver) | **Yes** (new in 2.0.0-beta3, from 1.6): damaged metadata (`EUCLEAN`) and read errors, data checksum mismatches included (`EIO`); on read-write mounts also a change that fails that way and the stop of writing |
 
 ## Platforms
 

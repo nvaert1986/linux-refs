@@ -17,13 +17,19 @@
  *  - after every commit refs_sb_info's volume and namespace are the ones
  *    the session opened again from the checkpoint just written;
  *  - a poisoned session (FR-006) turns the super block read-only; reads
- *    go on from the last commit.
+ *    go on from the last commit;
+ *  - spec 093 on 2.x: the writer's failures go to fanotify (FAN_FS_ERROR)
+ *    as the reader's do: a change that fails on damaged metadata
+ *    (EUCLEAN) or a read or write error (EIO), and once the stop of
+ *    writing (FR-006). Refusals (EOPNOTSUPP, EPERM, ENOSPC and the like)
+ *    are not errors and are not reported (spec 093 story 2).
  */
 #include <linux/fs.h>
 #include <linux/sched/mm.h>
 #include <linux/writeback.h>
 #include <linux/timekeeping.h>
 
+#include "refs_compat.h"
 #include "refs_fs.h"
 #include "refs_kernel.h"
 #include "refs_kwr.h"
@@ -62,13 +68,18 @@ static void refs_kwr_follow(struct refs_sb_info *sbi)
 	sbi->ns = k->w.ns;
 }
 
-/* FR-006: writing stopped; the super block is read-only from now on */
+/*
+ * FR-006: writing stopped; the super block is read-only from now on. The
+ * stop is reported to fanotify once (spec 093 on 2.x), as EIO: what every
+ * later change gets.
+ */
 static void refs_kwr_poisoned(struct super_block *sb)
 {
 	if (!sb_rdonly(sb)) {
 		pr_err("refs: %pg: writing stopped, the mount is read-only now\n",
 		       sb->s_bdev);
 		sb->s_flags |= SB_RDONLY;
+		refs_fs_error(sb, NULL, EIO, true);
 	}
 }
 
@@ -122,6 +133,7 @@ int refs_kwr_start(struct super_block *sb)
 	k->sb = sb;
 	INIT_DELAYED_WORK(&k->commit_work, refs_kwr_work);
 	sbi->dev->writable = true;
+	k->w.replay_clock = sbi->replay_clock;
 	ret = refs_wsess_start(&k->w, sbi->dev, &oo, sbi->vol, sbi->ns,
 			       sbi->opts.commit_s);
 	if (ret) {
@@ -204,6 +216,9 @@ int refs_kwr_done(struct super_block *sb, int ret, u64 data)
 		refs_kwr_poisoned(sb);
 		return ret;
 	}
+	/* a change that failed without stopping the writer (spec 093) */
+	if (ret == -EUCLEAN || ret == -EIO)
+		refs_fs_error(sb, NULL, -ret, true);
 	if (ret || !k->w.changed)
 		return ret;
 	if (refs_wsess_due(&k->w))
@@ -319,10 +334,11 @@ void refs_kwr_free(struct refs_sb_info *sbi)
 	if (!k)
 		return;
 	cancel_delayed_work_sync(&k->commit_work);
+	mutex_lock(&sbi->lock);
+	/* sbi->vol, ns and vgen change only under the lock */
 	refs_kwr_follow(sbi);
 	k->w.vol = NULL;
 	k->w.ns = NULL;
-	mutex_lock(&sbi->lock);
 	refs_wpend_free(&sbi->kept);
 	sbi->kept = k->w.pend;
 	refs_wpend_init(&k->w.pend);

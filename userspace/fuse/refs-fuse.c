@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <syslog.h>
@@ -39,6 +40,8 @@
 #include "refs_user.h"
 #include "refs_utf.h"
 #include "refs_volume.h"
+#include "refs_volinfo.h"
+#include "refs_replay.h"
 #include "refs_wgate.h"
 #include "refs-fuse-wr.h"
 
@@ -81,10 +84,12 @@ struct node {
 	struct refs_ea_wsl wsl;	/* WSL's owner, group and mode */
 	struct refs_entry e;	/* the entry, name copied */
 	u8 name16[2 * REFS_NS_NAME_MAX];
-	u64 pdir;		/* rw: the directory holding the name (e.name) */
+	/* rw: the directory holding the name (e.name); of a virtual node: its owner's name */
+	u64 pdir;
 	bool wdirty;		/* rw: changed in the open transaction */
 	bool stale;		/* rw: @e is older than the last commit */
-	bool gone;		/* rw: its name was deleted */
+	/* rw: its name was deleted; a virtual node: its owner is not found */
+	bool gone;
 	bool pending;		/* rw: unlinked while open (FR-013) */
 	u64 alt_pdir;		/* rw: a second name of a linked file */
 	u16 alt_len;		/* (its length; 0: none) */
@@ -122,8 +127,11 @@ struct options {
 	char *parent;
 	int raw;
 	char *checkpoint;
+	int replay;		/* R1 (spec 041 FR-004) */
+	char *unverified;	/* unverified=replay (spec 041 FR-007) */
 	int rw;
-	int experimental_write;	/* the writer's opt-in (spec 034 FR-033) */
+	int ro;			/* -o ro: also passed on to libfuse */
+	int experimental_write;	/* the 2.1 opt-in, an alias of rw (spec 042) */
 	unsigned int commit_s;	/* commit= (spec 037 FR-008) */
 	int have_commit;
 	char *pfx;		/* -o pfx=FILE (spec 017 T007) */
@@ -341,7 +349,9 @@ static struct node *node_get_kind(u8 kind, const struct refs_entry *e,
 	n->moved = id.moved;
 	n->level = p ? p->level + 1 : 0;
 	n->parent = p ? p->ino : FUSE_ROOT_ID;
-	n->pdir = p ? p->e.dir_id : 0;
+	/* below a file's stream folder: where its owner's name is */
+	n->pdir = !p ? 0 : p->kind == NK_SLIST || p->kind == NK_SNAPLIST ?
+		  p->pdir : p->e.dir_id;
 	n->e = *e;
 	if (e->name && e->name_len) {
 		memcpy(n->name16, e->name, 2 * e->name_len);
@@ -367,6 +377,37 @@ static struct node *node_get_kind(u8 kind, const struct refs_entry *e,
 static struct node *node_get(const struct refs_entry *e, const struct node *p)
 {
 	return node_get_kind(NK_REAL, e, p, NULL, 0, 0);
+}
+
+static void node_set_entry(struct node *n, const struct refs_entry *e);
+
+/*
+ * A node of the stream folder for owner entry @e, which a lookup just
+ * found (spec 042 FR-020): a node of the same identity left from before
+ * a commit takes @e and the place of the owner's name, as the kernel's
+ * refs_iget_virt() does
+ */
+static struct node *node_virt(u8 kind, const struct refs_entry *e,
+			      const struct node *p, const u8 *sname, u16 slen,
+			      u64 ssize)
+{
+	struct refs_file_id id;
+	struct node *n;
+
+	refs_entry_id(e, &id);
+	n = node_find(kind, &id, sname, slen);
+	if (!n)
+		return node_get_kind(kind, e, p, sname, slen, ssize);
+	if (fs.rw) {
+		node_set_entry(n, e);
+		n->pdir = p->kind == NK_SLIST || p->kind == NK_SNAPLIST ?
+			  p->pdir : p->e.dir_id;
+		if (slen)
+			n->ssize = ssize;
+		n->stale = false;
+		n->gone = false;
+	}
+	return n;
 }
 
 static void node_drop(struct node *n)
@@ -654,10 +695,15 @@ static void op_init(void *userdata, struct fuse_conn_info *conn)
 
 static void reply_entry(fuse_req_t req, struct node *n)
 {
+	/*
+	 * rw (spec 042 FR-020): a name of the stream folder names the owner
+	 * that has it now, so the kernel asks again each time (a rename or a
+	 * move of an owner changes them without a FUSE rename)
+	 */
 	struct fuse_entry_param ep = {
 		.ino = n->ino,
 		.attr_timeout = ATTR_TIMEOUT,
-		.entry_timeout = TIMEOUT,
+		.entry_timeout = fs.rw && n->kind != NK_REAL ? 0 : TIMEOUT,
 	};
 
 	node_stat(n, &ep.attr);
@@ -680,8 +726,8 @@ static void op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 		wr_sync(p->kind == NK_REAL ? NULL : p);
 	if (p && p->stale)
 		node_refresh(p);
-	if (!p || !is_dir(p)) {
-		ret = p ? ENOTDIR : ENOENT;
+	if (!p || !is_dir(p) || (p->kind != NK_REAL && p->gone)) {
+		ret = p && !is_dir(p) ? ENOTDIR : ENOENT;
 		goto err;
 	}
 	/* a stream of the owner, its ":snapshots" folder, a snapshot */
@@ -694,7 +740,7 @@ static void op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 				ret = ENOENT;
 				goto err;
 			}
-			n = node_get_kind(NK_SNAPLIST, &p->e, p, NULL, 0, 0);
+			n = node_virt(NK_SNAPLIST, &p->e, p, NULL, 0, 0);
 			goto found;
 		}
 		ret = find_stream(&p->e, name, snap, &f);
@@ -702,8 +748,8 @@ static void op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 			ret = fuse_err(ret);
 			goto err;
 		}
-		n = node_get_kind(snap ? NK_SNAPFILE : NK_SFILE, &p->e, p,
-				  f.name16, f.units, f.size);
+		n = node_virt(snap ? NK_SNAPFILE : NK_SFILE, &p->e, p,
+			      f.name16, f.units, f.size);
 		goto found;
 	}
 	if (p->kind == NK_MIRROR && !strcmp(name, REFS_MAP_OWN)) {
@@ -711,7 +757,7 @@ static void op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 			ret = ENOENT;
 			goto err;
 		}
-		n = node_get_kind(NK_SLIST, &p->e, p, NULL, 0, 0);
+		n = node_virt(NK_SLIST, &p->e, p, NULL, 0, 0);
 		goto found;
 	}
 	if (p->ino == FUSE_ROOT_ID && fs.sdir_shown && !strcmp(name, fs.sdir)) {
@@ -757,9 +803,9 @@ static void op_lookup(fuse_req_t req, fuse_ino_t parent, const char *name)
 	}
 	if (p->kind == NK_MIRROR) {	/* subfolders, files with streams */
 		if (e.is_dir && !entry_is_link(&e)) {
-			n = node_get_kind(NK_MIRROR, &e, p, NULL, 0, 0);
+			n = node_virt(NK_MIRROR, &e, p, NULL, 0, 0);
 		} else if (has_streams(&e)) {
-			n = node_get_kind(NK_SLIST, &e, p, NULL, 0, 0);
+			n = node_virt(NK_SLIST, &e, p, NULL, 0, 0);
 		} else {
 			ret = ENOENT;
 			goto err;
@@ -1162,8 +1208,8 @@ static void op_opendir(fuse_req_t req, fuse_ino_t ino,
 		if (n->stale)
 			node_refresh(n);
 	}
-	if (!n || !is_dir(n)) {
-		ret = n ? ENOTDIR : ENOENT;
+	if (!n || !is_dir(n) || (n->kind != NK_REAL && n->gone)) {
+		ret = n && !is_dir(n) ? ENOTDIR : ENOENT;
 	} else {
 		ret = list_node(n, l);
 		ret = ret ? fuse_err(ret) : 0;
@@ -1367,6 +1413,9 @@ static int fh_stream(struct fileh *h)
 {
 	struct node *n = h->n;
 
+	/* a stream file whose owner is gone (spec 042, node_refresh_virt()) */
+	if (n->kind != NK_REAL && n->gone)
+		return -ENOENT;
 	if (n->kind == NK_SFILE)	/* a named stream (spec 009) */
 		return refs_stream_open(fs.ns, &n->e, REFS_S_NAMED, n->sname,
 					n->slen, &h->s);
@@ -1766,6 +1815,59 @@ static int sfile_size(void *ctx, const struct refs_map_stream *ms)
 	return 0;
 }
 
+/*
+ * A node of the stream folder after a commit (spec 042 FR-020): its
+ * owner's entry as the volume has it now. The owner's node, when there is
+ * one and it still has the identity, gives it; else a directory is found
+ * by its object ID and a file by its identity among the names of the
+ * directory its name was in (refs_ns_find_id(): a rename there and a
+ * second name keep it). The record must have the creation time it had (a
+ * deleted owner's IDs given to a new file do not count). An owner not
+ * found (deleted, or moved to another directory) leaves the node gone:
+ * lookups below it and its stream answer ENOENT, never another file's.
+ */
+static void node_refresh_virt(struct node *n)
+{
+	static u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_file_id id = { n->dir_id, n->file_number, n->moved };
+	struct node *r = node_find(NK_REAL, &id, NULL, 0);
+	struct refs_entry e = n->e;
+	int ret;
+
+	if (r && r != n) {
+		node_refresh(r);
+		if (!r->gone && r->dir_id == id.dir &&
+		    r->file_number == id.number && r->moved == id.moved &&
+		    !r->e.rec_err && r->e.rec.t.creation == n->e.rec.t.creation) {
+			node_set_entry(n, &r->e);
+			n->gone = false;
+			goto size;
+		}
+	}
+	if (n->e.is_dir)
+		ret = refs_ns_stat_dir(fs.ns, n->e.dir_id, &e.rec);
+	else
+		ret = refs_ns_find_id(fs.ns, n->pdir ? n->pdir : n->e.dir_id,
+				      &id, n->e.name, n->e.name_len, &e, stored);
+	if (!ret && (e.rec_err || (!n->e.rec_err &&
+				   e.rec.t.creation != n->e.rec.t.creation)))
+		ret = e.rec_err && e.rec_err != -ENOENT ? e.rec_err : -ENOENT;
+	if (ret == -ENOENT || ret == -ENOTDIR) {
+		n->gone = true;
+		return;
+	}
+	if (ret) {
+		n->stale = true;	/* tried again at the next use */
+		return;
+	}
+	e.rec_err = 0;
+	node_set_entry(n, &e);
+	n->gone = false;
+size:
+	if (n->kind == NK_SFILE)
+		refs_map_streams(fs.ns, &n->e, sfile_size, n);
+}
+
 /* @n's entry as of the last commit (rw: after a change was committed) */
 static void node_refresh(struct node *n)
 {
@@ -1778,16 +1880,7 @@ static void node_refresh(struct node *n)
 		return;
 	n->stale = false;
 	if (n->kind != NK_REAL) {
-		struct refs_file_id id = { n->dir_id, n->file_number,
-					   n->moved };
-		struct node *r = node_find(NK_REAL, &id, NULL, 0);
-
-		if (r && r != n) {
-			node_refresh(r);
-			node_set_entry(n, &r->e);
-		}
-		if (n->kind == NK_SFILE)
-			refs_map_streams(fs.ns, &n->e, sfile_size, n);
+		node_refresh_virt(n);
 		return;
 	}
 	if (n->gone)
@@ -1993,17 +2086,31 @@ static void wr_attr(struct node *n)
 	wr_sync(n);
 }
 
-/* The core's is_open (034): file @number of directory @dir is open */
+/*
+ * The core's is_open (034): file @number of directory @dir is open. The
+ * core names a file by its record's folder and number; a file moved on 3.4
+ * is keyed by its original file ID (F-REC-023, node_rekey()), so the open
+ * handles' entries are asked too (spec 044 finding F3: a rename over such
+ * a file replaced it while open)
+ */
 static bool wr_is_open(void *ctx, u64 dir, u64 number)
 {
 	struct refs_file_id id = { dir, number, false };
+	struct fileh *h;
 	struct node *n;
 
 	(void)ctx;
 	if (!fs.nopen)
 		return false;
 	n = node_find(NK_REAL, &id, NULL, 0);
-	return n && n->open;
+	if (n && n->open)
+		return true;
+	for (h = fs.files; h; h = h->next)
+		if (h->n && h->n->kind == NK_REAL && h->n->open &&
+		    !h->n->e.is_dir && h->n->e.dir_id == dir &&
+		    h->n->e.file_number == number)
+			return true;
+	return false;
 }
 
 static void wr_ctx(struct refs_wns_ctx *c, struct fileh *h)
@@ -3651,6 +3758,55 @@ static int read_small(const struct refs_entry *e, const struct sfind *f,
 	return 0;
 }
 
+/* A node whose data a marker walk can read (spec 090): files and streams */
+static bool has_markers(const struct node *n)
+{
+	if (n->kind == NK_SFILE || n->kind == NK_SNAPFILE)
+		return true;
+	return n->kind == NK_REAL && !n->e.is_dir && !is_link(n) && !is_sock(n);
+}
+
+/* The marker totals of @s; caller holds the lock */
+static int markers_of(struct refs_stream *s, bool shared,
+		      struct refs_markers *m)
+{
+	u64 off = 0;
+
+	refs_stream_markers_init(s, m, shared);
+	return refs_stream_markers_step(s, m, &off, 0);
+}
+
+/*
+ * system.refs_compressed and system.refs_shared (spec 090 FR-007): bytes of
+ * the data in compressed containers or in clusters other files name too,
+ * in decimal; read by name, not listed (as the attribute xattrs). Caller
+ * holds the lock.
+ */
+static int marker_xattr(struct node *n, bool shared, u8 **val, size_t *len)
+{
+	struct refs_markers m;
+	struct refs_stream *s;
+	int ret;
+
+	if (n->kind != NK_REAL || !has_markers(n))
+		return -ENODATA;
+	ret = refs_stream_open(fs.ns, &n->e, REFS_S_DATA, NULL, 0, &s);
+	if (ret)
+		return ret;
+	ret = markers_of(s, shared, &m);
+	refs_stream_close(s);
+	if (ret)
+		return ret;
+	if (shared && !m.shared_known)
+		return -ENODATA;
+	*val = malloc(24);
+	if (!*val)
+		return -ENOMEM;
+	*len = snprintf((char *)*val, 24, "%llu",
+			(unsigned long long)(shared ? m.shared : m.compressed));
+	return 0;
+}
+
 static void op_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 			size_t size)
 {
@@ -3662,10 +3818,16 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 	int ret = 0, a;
 
 	a = refs_map_attrib_of(name);
-	/* security.*, trusted.*: none (asked at every write, never commit) */
+	/*
+	 * security.*, trusted.*: none (asked at every write, never commit);
+	 * the markers (spec 090) and the descriptor (spec 096) are system.*
+	 */
 	if (a < 0 && strncmp(name, REFS_EA_XATTR_SYSTEM,
 			     sizeof(REFS_EA_XATTR_SYSTEM) - 1) &&
 	    strcmp(name, REFS_MAP_REPARSE_XATTR) &&
+	    strcmp(name, "system.ntfs_security") &&
+	    strcmp(name, "system.refs_compressed") &&
+	    strcmp(name, "system.refs_shared") &&
 	    strncmp(name, REFS_MAP_XATTR_PREFIX,
 		    sizeof(REFS_MAP_XATTR_PREFIX) - 1)) {
 		fuse_reply_err(req, ENODATA);
@@ -3727,6 +3889,22 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 		if (!ret)
 			ret = read_small(&n->e, &f, &val);
 		len = f.size;
+		v = val;
+	} else if (!strcmp(name, "system.ntfs_security")) {
+		/* spec 096: the Windows security descriptor (F-WR-044) */
+		u32 sdlen = 0;
+
+		val = malloc(REFS_SD_MAX);
+		ret = val ? refs_security_get(fs.vol, n->e.rec.sec_hash,
+					      n->e.rec.sec_index, val,
+					      REFS_SD_MAX, &sdlen) : -ENOMEM;
+		if (ret == -EOPNOTSUPP || n->e.rec_err)
+			ret = -ENODATA;
+		len = sdlen;
+		v = val;
+	} else if (!strcmp(name, "system.refs_compressed") ||
+		   !strcmp(name, "system.refs_shared")) {
+		ret = marker_xattr(n, name[12] == 's', &val, &len);
 		v = val;
 	} else {
 		ret = -ENODATA;
@@ -3827,6 +4005,76 @@ static void op_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size)
 	free(x.buf);
 }
 
+/*
+ * lsattr (spec 090 FR-008): FS_IOC_GETFLAGS gives c on a file with data in
+ * a compressed container, 0 elsewhere; the kernel opens the file for it
+ * (a fileh for files and streams). FS_IOC_GETFSLABEL (spec 095): the
+ * volume label. Every other ioctl: ENOTTY.
+ */
+static void op_ioctl(fuse_req_t req, fuse_ino_t ino, unsigned int cmd,
+		     void *arg, struct fuse_file_info *fi, unsigned int flags,
+		     const void *in_buf, size_t in_bufsz, size_t out_bufsz)
+{
+	unsigned int fl = 0;
+	struct refs_markers m;
+	struct fileh *h;
+	struct node *n;
+	int ret = 0;
+
+	(void)arg;
+	(void)flags;
+	(void)in_buf;
+	(void)in_bufsz;
+	if (cmd == (unsigned int)FS_IOC_GETFSLABEL) {	/* spec 095 */
+		char label[FSLABEL_MAX];	/* the loop is multi-threaded */
+		u8 l16[2 * REFS_LABEL_MAX_UNITS];
+		u32 units = 0;
+
+		if (out_bufsz < sizeof(label)) {
+			fuse_reply_err(req, EINVAL);
+			return;
+		}
+		pthread_mutex_lock(&fs.lock);
+		memset(label, 0, sizeof(label));
+		if (!refs_volume_label(fs.vol, l16, &units))
+			refs_utf16_to_display(l16, units, label,
+					      sizeof(label));
+		pthread_mutex_unlock(&fs.lock);
+		fuse_reply_ioctl(req, 0, label, sizeof(label));
+		return;
+	}
+	if (cmd != (unsigned int)FS_IOC_GETFLAGS) {
+		fuse_reply_err(req, ENOTTY);
+		return;
+	}
+	if (out_bufsz < sizeof(fl)) {
+		fuse_reply_err(req, EINVAL);
+		return;
+	}
+	pthread_mutex_lock(&fs.lock);
+	n = node_by_ino(ino);
+	if (!n) {
+		ret = -ENOENT;
+	} else if (has_markers(n) && fi && fi->fh) {
+		h = (struct fileh *)(uintptr_t)fi->fh;
+		/* rw: no stream until the first read, none after a commit */
+		if (fs.rw) {
+			wr_sync(h->n);
+			if (!h->s)
+				ret = fh_stream(h);
+		}
+		if (!ret)
+			ret = markers_of(h->s, false, &m);
+		if (!ret && m.compressed)
+			fl = FS_COMPR_FL;
+	}
+	pthread_mutex_unlock(&fs.lock);
+	if (ret)
+		fuse_reply_err(req, fuse_err(ret));
+	else
+		fuse_reply_ioctl(req, 0, &fl, sizeof(fl));
+}
+
 static const struct fuse_lowlevel_ops ops = {
 	.init = op_init,
 	.lookup = op_lookup,
@@ -3859,6 +4107,7 @@ static const struct fuse_lowlevel_ops ops = {
 	.fsync = op_fsync,
 	.fsyncdir = op_fsync,
 	.getxattr = op_getxattr,
+	.ioctl = op_ioctl,
 	.listxattr = op_listxattr,
 #if FUSE_MAJOR_VERSION == 3 && FUSE_MINOR_VERSION >= 18
 	.statx = op_statx,
@@ -3867,7 +4116,7 @@ static const struct fuse_lowlevel_ops ops = {
 
 /* ---------- options and main ---------- */
 
-enum { KEY_RW, KEY_HELP, KEY_VERSION, KEY_ALLOW };
+enum { KEY_RW, KEY_RO, KEY_HELP, KEY_VERSION, KEY_ALLOW };
 
 #define OPT(t, f) { t, offsetof(struct options, f), 1 }
 
@@ -3892,6 +4141,8 @@ static const struct fuse_opt opt_spec[] = {
 	OPT("parent=%s", parent),
 	OPT("raw", raw),
 	OPT("checkpoint=%s", checkpoint),
+	OPT("replay", replay),
+	OPT("unverified=%s", unverified),
 	OPT("experimental_write", experimental_write),
 	OPT("commit=%u", commit_s),
 	OPT("commit=", have_commit),
@@ -3902,6 +4153,7 @@ static const struct fuse_opt opt_spec[] = {
 	FUSE_OPT_KEY("allow_other", KEY_ALLOW),
 	FUSE_OPT_KEY("allow_root", KEY_ALLOW),
 	FUSE_OPT_KEY("rw", KEY_RW),
+	FUSE_OPT_KEY("ro", KEY_RO),
 	FUSE_OPT_KEY("--help", KEY_HELP),
 	FUSE_OPT_KEY("-h", KEY_HELP),
 	FUSE_OPT_KEY("--version", KEY_VERSION),
@@ -3913,10 +4165,12 @@ static const char usage[] =
 	"usage: refs-fuse [-f] [-d] [-s] [-o OPTIONS] IMAGE MOUNTPOINT\n";
 
 static const char help[] =
-	"\nMount a ReFS volume read-only. IMAGE is a partition, a disk or a disk\n"
-	"image: raw, VHDX, VHD (fixed, dynamic, differencing) or qcow2, with a\n"
-	"GPT or MBR; the one ReFS partition is found by itself. Images are\n"
-	"never written to, unless -o rw,experimental_write asks for it.\n\n"
+	"\nMount a ReFS volume, read-only unless -o rw asks for writing. IMAGE is\n"
+	"a partition, a disk or a disk image: raw, VHDX, VHD (fixed, dynamic,\n"
+	"differencing) or qcow2, with a GPT or MBR; the one ReFS partition is\n"
+	"found by itself. Without -o rw nothing is ever written to IMAGE.\n"
+	"Through mount(8) or fstab (mount -t fuse.refs-fuse) every mount gets\n"
+	"rw unless ro is written: write ro to stay read-only.\n\n"
 	"  -o uid=N,gid=N       owner of every file (default: you)\n"
 	"  -o umask=M           permission mask (default 022)\n"
 	"  -o fmask=M,dmask=M   masks for files and directories\n"
@@ -3929,18 +4183,24 @@ static const char help[] =
 	"  -o raw               read IMAGE as it is (no VHDX, VHD, qcow2)\n"
 	"  -o checkpoint=older  the volume as of its older checkpoint (3.1 to\n"
 	"                       3.4, 3.7, 3.14; default newest)\n"
+	"  -o replay            a volume that was not shut down cleanly as\n"
+	"                       Windows shows it after its log replay, built\n"
+	"                       in memory (read-only; the image is not written)\n"
+	"  -o unverified=replay allow the replay rules the format facts do not\n"
+	"                       verify yet (not tested on real volumes)\n"
 	"  -o force_version     accept a 3.x version outside 3.1 to 3.14\n"
 	"  -o streams=MODE      named streams: folder (default: the folder\n"
 	"                       .refs-streams and user.* xattrs), xattr, none\n"
 	"  -o streamdir=NAME    the stream folder's name\n"
 	"  -o nocsum            do not verify data checksums (recovery; logged)\n"
 	"  -o wsl               owner, group and permissions from WSL's metadata\n"
-	"  -o rw,experimental_write\n"
-	"                       experimental writing (release 2.1): raw images\n"
-	"                       and devices of ReFS 3.4, 3.7 and 3.14 that were\n"
-	"                       shut down cleanly; other volumes are refused\n"
-	"                       with the reason. Unmount with fusermount3 -u for\n"
-	"                       a clean volume\n"
+	"  -o rw                write (beta): raw images and devices of ReFS 3.4,\n"
+	"                       3.7 and 3.14 that were shut down cleanly; other\n"
+	"                       volumes are refused with the reason (use -o ro\n"
+	"                       to read them). Unmount with fusermount3 -u for a\n"
+	"                       clean volume; there is no remount\n"
+	"  -o ro                read-only (the default; rw and ro conflict)\n"
+	"  -o experimental_write  the 2.1 opt-in: an alias of rw since 2.2\n"
 	"  -o commit=N          with rw: commit changes every N seconds (1 to\n"
 	"                       60, default 5); fsync commits at once\n"
 	"  -o cache_mb=N        cache of verified metadata pages, in MiB\n"
@@ -3966,9 +4226,12 @@ static int opt_proc(void *data, const char *arg, int key,
 	(void)outargs;
 	switch (key) {
 	case KEY_RW:
-		/* decided once the volume is open (write_optin()) */
+		/* decided before the volume is opened (write_optin()) */
 		fs.o.rw = 1;
 		return 0;
+	case KEY_RO:
+		fs.o.ro = 1;
+		return 1;	/* passed on to libfuse */
 	case KEY_ALLOW:
 		fs.o.allow_other = 1;
 		return 1;	/* passed on to libfuse */
@@ -3990,24 +4253,29 @@ static int opt_proc(void *data, const char *arg, int key,
 }
 
 /*
- * rw and experimental_write (spec 034 FR-033, FR-034; spec 037 FR-001,
- * FR-002), before the volume is opened: each without the other is
- * refused; writing refuses nocsum, force_version and checkpoint=older
+ * The request for writing (spec 042 FR-008, FR-010; spec 037 FR-001,
+ * FR-002), before the volume is opened: -o rw or the alias
+ * experimental_write (one notice) asks for writing, ro wins over the
+ * alias, rw and ro together are refused; writing refuses nocsum,
+ * force_version and checkpoint=older. Anything else is read-only.
  */
 static int write_optin(void)
 {
-	if (!fs.o.rw && !fs.o.experimental_write)
-		return 0;
-	if (!fs.o.rw || !fs.o.experimental_write) {
-		fprintf(stderr, "refs-fuse: rw needs -o rw,%s %s\n",
-			REFS_WGATE_OPTION,
-			"(writing is experimental in 2.1)");
+	if (fs.o.experimental_write)
+		fprintf(stderr,
+			"refs-fuse: %s is no longer needed: it is an alias of rw since 2.2%s\n",
+			REFS_WGATE_OPTION, fs.o.ro ? "; ignored with ro" : "");
+	if (fs.o.rw && fs.o.ro) {
+		fprintf(stderr, "refs-fuse: rw and ro conflict: give one of them\n");
 		return -EINVAL;
 	}
+	if (!refs_wgate_asked(fs.o.ro, fs.o.rw, fs.o.experimental_write))
+		return 0;
 	if (fs.o.nocsum || fs.o.force_version ||
 	    (fs.o.checkpoint && strcmp(fs.o.checkpoint, "newest"))) {
-		fprintf(stderr, "refs-fuse: not supported yet: rw with %s\n",
-			fs.o.nocsum ? "nocsum" : fs.o.force_version ?
+		fprintf(stderr,
+			"refs-fuse: %s: read-write refused: not supported yet: rw with %s; use -o ro to read\n",
+			image, fs.o.nocsum ? "nocsum" : fs.o.force_version ?
 			"force_version" : "checkpoint=older");
 		return -EINVAL;
 	}
@@ -4196,13 +4464,69 @@ static int write_start(void)
 {
 	struct refs_open_opts oo = { 0 };
 	char msg[REFS_WGATE_MSG_LEN];
+	u64 clock = 0;
 	int ret;
 
 	if (!fs.rw)
 		return 0;
-	if (refs_wgate_mount(fs.vol, REFS_WGATE_OPTIN, msg, sizeof(msg))) {
-		fprintf(stderr, "refs-fuse: %s: %s\n", image,
-			msg[0] ? msg : "the write gates failed");
+	/*
+	 * spec 042 FR-006, spec 041 FR-002: the refusals a replay cannot
+	 * change first; then a volume not shut down cleanly is replayed
+	 * (a refusal with 041's reason); then the gates on the
+	 * replayed state (refs_wgate_unclean() accepts the discard checkpoint
+	 * the replay wrote, 041 FR-003). The kernel's refs_write_start() does
+	 * the same.
+	 */
+	ret = refs_wgate_early(fs.vol, REFS_WGATE_RW, msg, sizeof(msg));
+	if (!ret && refs_replay_needed(fs.vol)) {
+		struct refs_replay r;
+
+		ret = refs_replay_prepare(fs.dev, &oo, REFS_REPLAY_WRITE,
+					  fs.o.unverified ?
+					  REFS_REPLAY_UNVERIFIED : 0, &r);
+		if (ret) {
+			fprintf(stderr,
+				"refs-fuse: %s: read-write refused: volume not shut down cleanly; log replay refused: %s; use -o ro to read\n",
+				image, ret == -EROFS ? r.msg :
+				refs_tool_errtext(ret));
+			return -EROFS;
+		}
+		fs.dev->writable = true;
+		ret = refs_replay_journal(fs.dev, &oo, &r, fwr_now());
+		if (ret) {
+			fprintf(stderr,
+				"refs-fuse: %s: read-write refused: the change journal could not be recreated after the log replay: %s (%d); use -o ro to read\n",
+				image, refs_tool_errtext(ret), ret);
+			return -EROFS;
+		}
+		/*
+		 * the replay wrote the volume: open it again from the device,
+		 * so that the gates and the writer see the discard checkpoint
+		 * (041 FR-002, FR-003)
+		 */
+		refs_ns_close(fs.ns);
+		refs_volume_close(fs.vol);
+		fs.ns = NULL;
+		fs.vol = NULL;
+		ret = refs_volume_open(fs.dev, &oo, &fs.vol);
+		if (!ret)
+			ret = refs_ns_open(fs.vol, &fs.ns);
+		if (ret) {
+			fprintf(stderr,
+				"refs-fuse: %s: read-write refused: the replayed volume cannot be opened: %s (%d); use -o ro to read\n",
+				image, refs_tool_errtext(ret), ret);
+			return -EROFS;
+		}
+		refs_replay_log(&r);
+		clock = r.clock;
+	}
+	if (!ret)
+		ret = refs_wgate_mount_replayed(fs.vol, REFS_WGATE_RW, clock, msg,
+						sizeof(msg));
+	fs.w.replay_clock = clock;
+	if (ret) {
+		fprintf(stderr, "refs-fuse: %s: read-write refused: %s; use -o ro to read\n",
+			image, msg[0] ? msg : "the write gates failed");
 		return -EROFS;
 	}
 	test_hooks_start();
@@ -4213,7 +4537,8 @@ static int write_start(void)
 		fs.w.data_bound = strtoull(getenv("REFS_FUSE_BOUND"), NULL, 0);
 #endif
 	if (ret) {
-		fprintf(stderr, "refs-fuse: %s: not supported yet: %s (%d)\n",
+		fprintf(stderr,
+			"refs-fuse: %s: read-write refused: not supported yet: %s (%d); use -o ro to read\n",
 			image, ret == -EUCLEAN ?
 			"a volume that was not shut down cleanly" :
 			ret == -EOPNOTSUPP ? "writing this volume" :
@@ -4304,6 +4629,20 @@ static int open_volume(void)
 		tool.img.parents[0] = fs.o.parent;
 		tool.img.nparents = 1;
 	}
+	/* spec 041: R1 on a read-only mount; a read-write one always replays */
+	if (fs.o.unverified) {
+		if (strcmp(fs.o.unverified, REFS_REPLAY_UNVERIFIED_NAME)) {
+			fprintf(stderr, "refs-fuse: unverified=%s: only replay\n",
+				fs.o.unverified);
+			return -EINVAL;
+		}
+		tool.unverified_replay = true;
+	}
+	if (fs.o.replay && oo.older_ckpt) {
+		fprintf(stderr, "refs-fuse: replay is not with checkpoint=older\n");
+		return -EINVAL;
+	}
+	tool.replay = fs.o.replay && !fs.rw;
 	ret = refs_tool_open(&tool, image, &fs.dev);
 	if (ret)
 		return ret;
@@ -4491,9 +4830,18 @@ int main(int argc, char **argv)
 		if (fs.o.nocsum)
 			syslog(LOG_WARNING, "%s: mounted with nocsum: %s", image,
 			       "data checksums are not verified");
+		if (fs.o.experimental_write)
+			syslog(LOG_NOTICE, "%s: %s is no longer needed: %s%s", image,
+			       REFS_WGATE_OPTION, "it is an alias of rw since 2.2",
+			       fs.o.ro ? "; ignored with ro" : "");
 	}
 	test_hooks_run();
 	if (fs.rw) {
+		/* spec 042 FR-014, before the commit timer runs */
+		refs_log(REFS_LOG_INFO,
+			 "refs-fuse: %s: mounted read-write (ReFS %u.%u, commit=%u s)",
+			 image, fs.w.vol->vbr.major, fs.w.vol->vbr.minor,
+			 fs.o.commit_s);
 		if (pthread_create(&fs.committer, NULL, committer, NULL))
 			goto out_unmount;
 		fs.started = true;

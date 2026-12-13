@@ -11,6 +11,14 @@ or an errno name) per operation.  Stops at the first failure unless
 
 Named streams have no POSIX call: those ops are recorded "unsupported" (the
 ReFS FUSE driver will map them later through ``STREAM_BACKEND``).
+
+Step format v2 (spec 044): move is renameat2() with RENAME_NOREPLACE or
+RENAME_EXCHANGE, extend a truncate, falloc fallocate() (mode 0, or punch
+hole with keep size), attrib the system.dos_attrib xattr, hold and close a
+file opened for writing (write, append, trunc, extend and falloc with
+via= act through it), commit an fsync of the mount's root, symlink and
+mknod (a FIFO) their calls.  The verdict on expect= is the caller's
+(tests/lab/wfuzz/wfuzz.py errno_check()).
 """
 
 import argparse
@@ -26,7 +34,84 @@ import step as steplib  # noqa: E402
 
 FALLOC_FL_KEEP_SIZE = 0x01
 FALLOC_FL_PUNCH_HOLE = 0x02
+RENAME_NOREPLACE = 1
+RENAME_EXCHANGE = 2
+AT_FDCWD = -100
 CHUNK = 1 << 20
+_LIBC = ctypes.CDLL(None, use_errno=True)
+# step v2: the held handles of a run (handle number -> fd)
+HANDLES = {}
+
+
+def renameat2(src, dst, flags):
+    if _LIBC.renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD,
+                       os.fsencode(dst), ctypes.c_uint(flags)):
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e), src)
+
+
+def fallocate(fd, mode, off, length):
+    if _LIBC.fallocate(fd, mode, ctypes.c_long(off), ctypes.c_long(length)):
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+
+
+def do_v2(op, full, dst, mount):
+    """The operations of format v2; False when @op is not one of them."""
+    name = op["op"]
+    if "via" in op:
+        fd = HANDLES.get(op["via"])
+        if fd is None:
+            raise OSError(errno.EBADF, "handle %d is not open" % op["via"])
+        if name == "write":
+            write_stream(fd, op["seed"], op["path"], op["off"], op["len"])
+        elif name == "append":
+            write_stream(fd, op["seed"], op["path"],
+                            os.fstat(fd).st_size, op["len"])
+        elif name in ("trunc", "extend"):
+            os.ftruncate(fd, op["size"])
+        elif name == "falloc":
+            fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+                      if op.get("punch") else 0, 0, op["size"])
+        else:
+            raise AssertionError(name)
+        return True
+    if name == "move":
+        renameat2(full, dst, (RENAME_NOREPLACE if op.get("noreplace") else 0)
+                  | (RENAME_EXCHANGE if op.get("exchange") else 0))
+    elif name == "extend":
+        os.truncate(full, op["size"])
+    elif name == "falloc":
+        fd = os.open(full, os.O_WRONLY)
+        try:
+            fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE
+                      if op.get("punch") else 0, 0, op["size"])
+        finally:
+            os.close(fd)
+    elif name == "attrib":
+        os.setxattr(full, "system.dos_attrib", bytes([op["bits"]]))
+    elif name == "hold":
+        if op["h"] in HANDLES:
+            raise OSError(errno.EBADF, "handle %d is open" % op["h"])
+        HANDLES[op["h"]] = os.open(full, os.O_WRONLY)
+    elif name == "close":
+        fd = HANDLES.pop(op["h"], None)
+        if fd is None:
+            raise OSError(errno.EBADF, "handle %d is not open" % op["h"])
+        os.close(fd)
+    elif name == "commit":
+        fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    elif name == "symlink":
+        os.symlink("target", full)
+    elif name == "mknod":
+        os.mkfifo(full)
+    else:
+        return False
+    return True
 
 # Hook for a later stream mapping: a callable (op, full_path) or None.
 STREAM_BACKEND = None
@@ -146,6 +231,8 @@ def do_op(op, mount, notes):
         if STREAM_BACKEND is None:
             raise Unsupported()
         return STREAM_BACKEND(op, full)
+    if do_v2(op, full, dst, mount):
+        return
     if name == "mkdir":
         os.mkdir(full)
     elif name == "create":
@@ -224,6 +311,7 @@ def do_op(op, mount, notes):
 def run(step, mount, keep_going=False):
     """Run all ops; return the list of per-op records."""
     records = []
+    HANDLES.clear()
     for index, op in enumerate(step["ops"]):
         notes = []
         partial = None
@@ -247,6 +335,9 @@ def run(step, mount, keep_going=False):
         records.append(rec)
         if result not in ("ok", "unsupported") and not keep_going:
             break
+    for fd in HANDLES.values():     # a run cut short: no handle stays open
+        os.close(fd)
+    HANDLES.clear()
     return records
 
 

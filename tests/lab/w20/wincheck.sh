@@ -7,11 +7,20 @@
 # (after.raw). Evaluation of the results is part D (compare.py); the exit
 # status here only says whether the Windows check itself passed.
 #
-# Usage: wincheck.sh IMAGE [--step FILE] [--out DIR] [--keep]
+# Usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [--keep]
 #
 #   IMAGE   a raw partition image (the ReFS volume alone), a raw GPT disk or a
 #           fixed VHD (a whole disk). The original is never attached: a copy is.
 #   --step  a step file (format v1) that the guest executes on the volume
+#   --mount-only
+#           bring the volume online read-write, leave it idle for 60 s, take it
+#           offline and capture after.raw (spec 043 T042). No scan, no refsutil,
+#           no step file, so no record is converted by opening it: what the
+#           capture shows is what Windows' mount itself did. Not with --step.
+#   --vm NAME
+#           run on this lab VM instead of the one the volume version picks
+#           (for a state the source's own Windows must mount, spec 043 T047);
+#           NAME must be a VM of the lab config (lab.conf, LAB_VMS)
 #   --out   work and result directory
 #           (default /mnt/vm/linux-refs/w20run/<UTC timestamp>-<basename>)
 #   --keep  keep the VHD copy that was attached (default: only after.raw stays)
@@ -46,9 +55,11 @@ RUN_TIMEOUT=3600
 
 usage() {
 	cat >&2 <<'USAGE'
-usage: wincheck.sh IMAGE [--step FILE] [--out DIR] [--keep]
+usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [--keep]
   IMAGE: raw partition image, raw GPT disk or fixed VHD (never attached itself)
   --step FILE  step file (format v1) executed in the guest
+  --mount-only online read-write, idle 60 s, offline, capture; no scan, no step
+  --vm NAME    use this lab VM (a key of lab.conf LAB_VMS) instead of the version's
   --out DIR    work/result directory (default /mnt/vm/linux-refs/w20run/<UTC>-<name>)
   --keep       keep the attached VHD copy
 Version to VM: 3.4 srv2019, 3.7 srv2022, 3.14 srv2025 (others refused).
@@ -60,6 +71,8 @@ image=""
 step=""
 out=""
 keep=0
+mount_only=0
+vm_override=""
 while (($#)); do
 	case "$1" in
 	-h | --help)
@@ -69,6 +82,14 @@ while (($#)); do
 	--step)
 		step="${2:-}"
 		shift 2 || lab_die "--step needs a file"
+		;;
+	--mount-only)
+		mount_only=1
+		shift
+		;;
+	--vm)
+		vm_override="${2:-}"
+		shift 2 || lab_die "--vm needs a VM name"
 		;;
 	--out)
 		out="${2:-}"
@@ -90,11 +111,22 @@ while (($#)); do
 	esac
 done
 [[ -n "$image" ]] || { usage; exit 2; }
+if ((mount_only)) && [[ -n "$step" ]]; then
+	usage
+	echo "wincheck.sh: --mount-only cannot be combined with --step (it runs no scan and no step)" >&2
+	exit 2
+fi
+if [[ -n "$vm_override" ]] && [[ -z "${LAB_VM_NAME[$vm_override]:-}" ]]; then
+	echo "wincheck.sh: unknown VM '$vm_override' (known: ${LAB_VMS[*]})" >&2
+	exit 2
+fi
 [[ -f "$image" ]] || lab_die "no such image: $image"
 # Volumes from the test build of mkfs.refs (userspace/build/mkfs.refs.test)
 # carry the marker MKFSTEST in their metadata (test options, seeded random
 # values): never give them to Windows as evidence; use the shipped mkfs.refs.
-if head -c $((128 << 20)) "$image" | grep -aq MKFSTEST; then
+# (grep without -q: with -q grep leaves early, head dies of SIGPIPE and pipefail
+# makes the test false, so the marker was never found)
+if head -c $((128 << 20)) "$image" | grep -a MKFSTEST >/dev/null; then
 	lab_die "test-build mkfs image refused (marker MKFSTEST): $image"
 fi
 [[ -z "$step" || -f "$step" ]] || lab_die "no such step file: $step"
@@ -111,6 +143,10 @@ case "$ver" in
 "") lab_die "cannot read the ReFS version of $image (refs-info failed)" ;;
 *) lab_die "ReFS version $ver has no Windows oracle (only 3.4, 3.7, 3.14; F-WR-001)" ;;
 esac
+
+if [[ -n "$vm_override" ]]; then
+	vm="$vm_override"
+fi
 
 # --- image kind ------------------------------------------------------------
 if python3 -I "$WRAPDISK" is-vhd "$image"; then
@@ -195,6 +231,9 @@ vbox_guest_mkdir "$vm" "$GUEST_OUT"
 vbox_guest_copyto "$vm" "$GUEST_GEN" "$GEN_DIR"/*.cs "$GEN_DIR"/*.psm1 "$GEN_DIR"/*.ps1
 args=(-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$GUEST_GEN\\Test-RefsWrittenVolume.ps1"
 	-OutDir "$GUEST_OUT")
+if ((mount_only)); then
+	args+=(-MountOnly)
+fi
 if [[ -n "$step" ]]; then
 	vbox_guest_mkdir "$vm" "$GUEST_STEP"
 	vbox_guest_copyto "$vm" "$GUEST_STEP" "$step"

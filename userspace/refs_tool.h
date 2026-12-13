@@ -35,8 +35,11 @@
  * @list: --partitions
  * @img: how to open the image (--raw, --parent; spec 021)
  * @older_ckpt: --checkpoint older (release 1.5 F1)
+ * @replay: --replay: R1, the volume as Windows shows it after its log
+ *	replay (spec 041)
+ * @unverified_replay: --unverified replay (spec 041 FR-007)
  * @rw: open the image for writing, exclusively, raw images only
- *	(refs-fuse -o rw,experimental_write, spec 037 FR-002)
+ *	(refs-fuse -o rw, spec 037 FR-002, spec 042)
  */
 struct refs_tool {
 	const char *name;
@@ -48,6 +51,8 @@ struct refs_tool {
 	bool list;
 	struct refs_img_opts img;
 	bool older_ckpt;
+	bool replay;
+	bool unverified_replay;
 	bool rw;
 };
 

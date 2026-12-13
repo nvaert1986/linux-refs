@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * refs_wgate.h - the mount gates of the writer (spec 034 FR-002, FR-033 to
- * FR-036): the opt-in, the volume refusals, the per-version allow-list
- * (refs_wpolicy_allow.c) and the poison state of a mount. refs-fuse (037)
- * and the kernel driver (038) only pass the option and print the message.
+ * FR-036): the request for writing (spec 042), the volume refusals, the
+ * per-version allow-list (refs_wpolicy_allow.c) and the poison state of a
+ * mount. refs-fuse (037) and the kernel driver (038) only pass the request
+ * and print the message.
  */
 #ifndef REFS_WGATE_H
 #define REFS_WGATE_H
@@ -15,11 +16,14 @@ struct refs_wtx;
 /* Room for a refusal message, the terminating zero included */
 #define REFS_WGATE_MSG_LEN	96
 
-/* The opt-in option's name (034 FR-033, plan-2.x settled points) */
+/*
+ * The 2.1 opt-in's name (034 FR-033): since 2.2 an alias of rw, accepted
+ * for the whole 2.x line (spec 042 FR-008, FR-009)
+ */
 #define REFS_WGATE_OPTION	"experimental_write"
 
 /* Flags of refs_wgate_mount() */
-#define REFS_WGATE_OPTIN	0x1	/* -o rw,experimental_write was given */
+#define REFS_WGATE_RW		0x1	/* writing was asked for (spec 042) */
 #define REFS_WGATE_SPACES	0x2	/* the device is a Storage Spaces space */
 #define REFS_WGATE_RODEV	0x4	/* the device cannot be written */
 
@@ -52,6 +56,7 @@ bool refs_wallow_vbr_flags(u8 minor, u32 flags);
 bool refs_wallow_ckpt_flags(u8 minor, u32 flags);
 bool refs_wallow_cont_flags(u8 minor, u32 flags);
 bool refs_wallow_cont_root(u8 minor, u32 flags);
+int refs_wallow_cont_root_flags(struct refs_volume *vol, u32 *flags);
 bool refs_wallow_schema(u8 minor, u32 schema);
 bool refs_wallow_schema_row(u8 minor, u32 vbr, u32 ck, u32 schema);
 bool refs_wallow_object(u8 minor, u64 id);
@@ -60,9 +65,34 @@ bool refs_wallow_sysfile(u8 minor, const u8 *name, u16 units);
 int refs_wallow_volume(struct refs_volume *vol, char *msg, size_t len);
 int refs_wgate_path(u8 minor, u32 vbr, u32 ck, u32 log, char *msg,
 		    size_t len);
+u32 refs_wgate_log_poff(struct refs_volume *vol);
+
+/**
+ * refs_wgate_asked() - did a mount ask for writing (spec 042 FR-002,
+ *	FR-008, FR-010)
+ * @ro: it said ro (the kernel's read-only flag in any form; refs-fuse -o ro)
+ * @rw: it said rw explicitly (the new mount API's flag or rw in the
+ *	mount(2) data; refs-fuse -o rw)
+ * @alias: it gave experimental_write, the 2.1 opt-in
+ *
+ * Read-only is the default: a mount writes only when it asked for writing,
+ * and ro wins over both forms of the request (constitution I).
+ *
+ * Return: true when the mount is read-write.
+ */
+static inline bool refs_wgate_asked(bool ro, bool rw, bool alias)
+{
+	return !ro && (rw || alias);
+}
 
 /* The gates (refs_wgate.c) */
+int refs_wgate_unclean(struct refs_volume *vol, u64 clock, char *msg,
+		       size_t len);
 int refs_wgate_volume(struct refs_volume *vol, char *msg, size_t len);
+int refs_wgate_early(struct refs_volume *vol, unsigned int flags, char *msg,
+		     size_t len);
+int refs_wgate_mount_replayed(struct refs_volume *vol, unsigned int flags,
+			      u64 clock, char *msg, size_t len);
 int refs_wgate_mount(struct refs_volume *vol, unsigned int flags, char *msg,
 		     size_t len);
 int refs_wgate_poison(struct refs_wgate *g, struct refs_wtx *tx, int err);

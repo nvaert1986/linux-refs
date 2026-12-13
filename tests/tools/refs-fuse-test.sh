@@ -182,32 +182,67 @@ refuse() {	# NAME PATTERN ARGS...
 truncate -s 1M "$tmp/zero.img"
 refuse r1 'no ReFS volume' "$tmp/zero.img" "$tmp/r1"
 refuse r2 'ReFS partitions, choose one' "$tmp/two.img" "$tmp/r2"
-# the writer's opt-in (spec 034 FR-033, spec 037 FR-001, FR-002): rw and
-# experimental_write need each other; the gates refuse the builder's
-# invented volume naming the item; options the writer refuses
+# a request for writing (spec 042 FR-008, FR-010, FR-011; spec 037
+# FR-002): -o rw or the alias experimental_write (with its notice) runs
+# the gates, which refuse the builder's invented volume naming the item;
+# rw and ro conflict; options the writer refuses
 sha_r=$(sha256sum <"$img")
-refuse r3 'rw needs -o rw,experimental_write \(writing is experimental in 2.1\)' \
+refuse r3 "^refs-fuse: $img: read-write refused: not supported yet: .*; use -o ro to read" \
 	-o rw "$img" "$tmp/r3"
 refuse r3b 'not supported yet: ' -o rw,experimental_write "$img" "$tmp/r3b"
-refuse r3c 'rw needs -o rw,experimental_write' -o experimental_write "$img" "$tmp/r3c"
-refuse r3d 'not supported yet: rw with nocsum' -o rw,experimental_write,nocsum \
-	"$img" "$tmp/r3d"
+grep -q 'experimental_write is no longer needed: it is an alias of rw since 2.2$' \
+	"$tmp/out" || fail "r3b: no notice of the alias"
+refuse r3c 'read-write refused: not supported yet: ' -o experimental_write \
+	"$img" "$tmp/r3c"
+grep -q 'experimental_write is no longer needed' "$tmp/out" ||
+	fail "r3c: no notice of the alias"
+refuse r3d 'read-write refused: not supported yet: rw with nocsum; use -o ro to read' \
+	-o rw,nocsum "$img" "$tmp/r3d"
 refuse r3e 'not supported yet: rw with force_version' \
-	-o rw,experimental_write,force_version "$img" "$tmp/r3e"
+	-o rw,force_version "$img" "$tmp/r3e"
 refuse r3f 'not supported yet: rw with checkpoint=older' \
-	-o rw,experimental_write,checkpoint=older "$img" "$tmp/r3f"
-refuse r3g 'commit=0: 1 to 60 seconds' -o rw,experimental_write,commit=0 \
-	"$img" "$tmp/r3g"
+	-o rw,checkpoint=older "$img" "$tmp/r3f"
+refuse r3g 'commit=0: 1 to 60 seconds' -o rw,commit=0 "$img" "$tmp/r3g"
 refuse r3h 'commit=61: 1 to 60 seconds' -o rw,experimental_write,commit=61 \
 	"$img" "$tmp/r3h"
+refuse r3i 'rw and ro conflict' -o rw,ro "$img" "$tmp/r3i"
+refuse r3j 'rw and ro conflict' -o ro,rw "$img" "$tmp/r3j"
 [[ $(sha256sum <"$img") == "$sha_r" ]] || fail "rw refusals: image changed"
+# the alias with ro: read-only, with the notice (FR-008); nothing written
+mnt alias "$img" -o ro,experimental_write || fail "ro,experimental_write: mount"
+if mountpoint -q "$tmp/alias"; then
+	grep -q " $tmp/alias fuse.refs-fuse ro," /proc/mounts ||
+		fail "ro,experimental_write: not read-only"
+	grep -q 'alias of rw since 2.2; ignored with ro' "$tmp/err.alias" ||
+		fail "ro,experimental_write: notice $(cat "$tmp/err.alias")"
+	umnt alias
+fi
+[[ $(sha256sum <"$img") == "$sha_r" ]] || fail "ro,experimental_write: image changed"
+# mount(8) and fstab pass rw to FUSE helpers unless ro is given (FR-010):
+# through mount.fuse3 without ro the gates run (and refuse the builder's
+# volume), with ro it mounts read-only (above)
+if command -v mount.fuse3 >/dev/null; then
+	mkdir -p "$tmp/mfrw"
+	if PATH="$(cd "$B" && pwd):$PATH" mount.fuse3 "$img" "$tmp/mfrw" \
+		-t fuse.refs-fuse -o rw,driveletter=D 2>"$tmp/err.mfrw"; then
+		mounts+=("$tmp/mfrw")
+		fail "mount.fuse3 -o rw: the builder's volume mounted read-write"
+		umnt mfrw
+	else
+		grep -q 'read-write refused: not supported yet: ' "$tmp/err.mfrw" ||
+			fail "mount.fuse3 -o rw: $(cat "$tmp/err.mfrw")"
+	fi
+	[[ $(sha256sum <"$img") == "$sha_r" ]] || fail "mount.fuse3 -o rw: image changed"
+fi
 refuse r4 '^usage' "$img"
 refuse r5 'bad driveletter' -o driveletter=12 "$img" "$tmp/r5"
 refuse r6 'cannot open' "$tmp/missing.img" "$tmp/r6"
 "$F" --version | grep -q '^refs-fuse (linux-refs) ' || fail "--version"
 "$F" --help | grep -q 'driveletter' || fail "--help"
-"$F" --help | grep -q 'commit=N' && "$F" --help | grep -q 'rw,experimental_write' ||
-	fail "--help: the write options (spec 037 T023)"
+"$F" --help | grep -q 'commit=N' && "$F" --help | grep -q -- '-o rw  ' &&
+	"$F" --help | grep -q 'alias of rw since 2.2' &&
+	"$F" --help | grep -q 'every mount gets' ||
+	fail "--help: the write options (spec 037 T023, spec 042 T011)"
 
 # damaged volumes (FR-031): refused cleanly at mount, or mounted with
 # errors per entry; the daemon never dies and unmounts

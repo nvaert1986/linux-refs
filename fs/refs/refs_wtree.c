@@ -26,10 +26,11 @@
 #define REFS_WTREE_TID_GLOBAL11		0x0F
 
 /*
- * The most bytes an embedded root may take: the fixed size of the schema
- * on 3.4 and 3.7 (F-WR-095), REFS_WTREE_EMB_314_STREAM_MAX for a 3.14
- * stream table (F-WR-118), REFS_WTREE_EMB_314_MAX for the other 3.14 roots
- * (F-WR-114 part 2); 0 for a schema without a size rule
+ * The most bytes an embedded root may take when its row's key is not named:
+ * the fixed size of the schema on 3.4 and 3.7 (F-WR-095),
+ * REFS_WTREE_EMB_314_STREAM_MAX for a 3.14 stream table (F-WR-118),
+ * REFS_WTREE_EMB_314_MAX for the other 3.14 roots; 0 for a schema without
+ * a size rule
  */
 static u32 emb_cap(u8 minor, u32 schema)
 {
@@ -43,6 +44,60 @@ static u32 emb_cap(u8 minor, u32 schema)
 		return refs_wbulk_emb_size(minor, schema, 0, &size) ? 0 :
 		       REFS_WTREE_EMB_314_MAX;
 	return refs_wbulk_emb_size(minor, schema, 0, &size) ? 0 : size;
+}
+
+/* 3.14 roots fit to size (schema flag 0x1000, F-WR-114 part 2) */
+static bool fit_schema(u32 schema)
+{
+	return schema == REFS_SCHEMA_FILE_314 ||
+	       schema == REFS_SCHEMA_DIRREC_314 ||
+	       schema == REFS_SCHEMA_STREAM_200;
+}
+
+/**
+ * refs_wtree_emb_cap() - the most bytes an embedded root may take
+ * @v: the volume
+ * @schema: the root's schema
+ * @klen: the length of the key of the row that holds the root in its
+ *	parent table, the 8-byte prefix of F-REC-027 included where that
+ *	table's keys carry one; 0 when the caller does not know it
+ *
+ * A 3.14 root fit to size (file and directory records, the 0x200 stream
+ * table) grows in place in steps of 8 while its size stays at most a
+ * quarter of the metadata page size, rounded down to 8, minus @klen
+ * (F-WR-114 part 2, D; V for 3,824 bytes). The rule is applied at 16 KiB
+ * pages (4 KiB clusters) only: at 64 KiB pages it is H (not seen in the
+ * lab), and there, as without @klen, the fixed limits of before stay.
+ *
+ * Return: the limit, a multiple of 8; 0 when the schema has no size rule
+ * or the key leaves no room.
+ */
+u32 refs_wtree_emb_cap(const struct refs_vbr *v, u32 schema, u32 klen)
+{
+	u32 quarter;
+
+	if (v->minor != 14 || !fit_schema(schema) || !klen ||
+	    (u64)v->cluster_size * v->clusters_per_page != REFS_WTREE_FIT_PAGE)
+		return emb_cap(v->minor, schema);
+	quarter = (REFS_WTREE_FIT_PAGE / 4) & ~7U;
+	if (klen >= quarter)
+		return 0;
+	return (quarter - klen) & ~7U;
+}
+
+/**
+ * refs_wtree_emb_key() - set the room of an embedded root by its row's key
+ * @wt: the handle, from refs_wtree_open() on an embedded root
+ * @klen: as for refs_wtree_emb_cap()
+ *
+ * Call before the first edit. Sets @wt->emb_cap; a handle on a tree of
+ * pages, or on a schema without a size rule, is left as it is.
+ */
+void refs_wtree_emb_key(struct refs_wtree *wt, u32 klen)
+{
+	if (wt->t && wt->t->emb && wt->emb_cap)
+		wt->emb_cap = refs_wtree_emb_cap(wt->t->pc->v, wt->schema,
+						 klen);
 }
 
 /**
@@ -87,6 +142,46 @@ int refs_wtree_open(struct refs_wtree *wt, const struct refs_tree *t,
 		ret = refs_wtree_recount(t, &wt->pages_below, &wt->tree_rows);
 	refs_page_put(pg);
 	return ret;
+}
+
+/**
+ * refs_wtree_open_counted() - refs_wtree_open() with the counters given
+ * @wt: the handle
+ * @t: the tree
+ * @pol: the version's rules
+ * @pages_below: pages below the root (F-BTREE-023)
+ * @tree_rows: leaf rows (F-BTREE-024)
+ *
+ * For a caller that counted the tree itself through a transaction whose
+ * pages the reader cannot see yet (the log replay, spec 041): a stream
+ * table that an earlier edit of the same transaction made multi-level.
+ *
+ * Return: 0, or the reader's error for the root.
+ */
+int refs_wtree_open_counted(struct refs_wtree *wt, const struct refs_tree *t,
+			    const struct refs_wpolicy *pol, u64 pages_below,
+			    u64 tree_rows)
+{
+	struct refs_page *pg = NULL;
+	int ret;
+
+	if (!wt || !t || !pol || !t->pc)
+		return -EINVAL;
+	memset(wt, 0, sizeof(*wt));
+	ret = refs_tree_root(t, &pg);
+	if (ret)
+		return ret;
+	wt->t = t;
+	wt->pol = pol;
+	wt->schema = pg->schema;
+	if (!t->emb)
+		wt->root = *t->root;
+	else
+		wt->emb_cap = emb_cap(t->pc->v->minor, pg->schema);
+	wt->pages_below = pages_below;
+	wt->tree_rows = tree_rows;
+	refs_page_put(pg);
+	return 0;
 }
 
 /**

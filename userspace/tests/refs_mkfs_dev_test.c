@@ -27,7 +27,7 @@ struct env {
 	char mtab[PATH_MAX + 16];
 	char sysdev[PATH_MAX + 16];
 	char sysblk[PATH_MAX + 16];
-	struct refs_mkfs_env e;
+	struct refs_inuse_env e;
 };
 
 static void put_file(const char *path, const void *data, size_t len)
@@ -184,13 +184,13 @@ static void mountinfo_parse(struct kunit *test)
 		"37 22 259:3 / /mnt rw - xfs /dev/nvme0n1p3 rw\n"
 		"40 22 7:12 / /mnt/x ro - refs /dev/loop12 ro";
 
-	KUNIT_EXPECT_TRUE(test, refs_mkfs_mountinfo_has(tab, 8, 1));
-	KUNIT_EXPECT_TRUE(test, refs_mkfs_mountinfo_has(tab, 259, 3));
-	KUNIT_EXPECT_TRUE(test, refs_mkfs_mountinfo_has(tab, 7, 12));
-	KUNIT_EXPECT_FALSE(test, refs_mkfs_mountinfo_has(tab, 8, 2));
-	KUNIT_EXPECT_FALSE(test, refs_mkfs_mountinfo_has(tab, 7, 1));
-	KUNIT_EXPECT_FALSE(test, refs_mkfs_mountinfo_has("", 8, 1));
-	KUNIT_EXPECT_FALSE(test, refs_mkfs_mountinfo_has("garbage\n\n 1\n", 8, 1));
+	KUNIT_EXPECT_TRUE(test, refs_inuse_mountinfo_has(tab, 8, 1));
+	KUNIT_EXPECT_TRUE(test, refs_inuse_mountinfo_has(tab, 259, 3));
+	KUNIT_EXPECT_TRUE(test, refs_inuse_mountinfo_has(tab, 7, 12));
+	KUNIT_EXPECT_FALSE(test, refs_inuse_mountinfo_has(tab, 8, 2));
+	KUNIT_EXPECT_FALSE(test, refs_inuse_mountinfo_has(tab, 7, 1));
+	KUNIT_EXPECT_FALSE(test, refs_inuse_mountinfo_has("", 8, 1));
+	KUNIT_EXPECT_FALSE(test, refs_inuse_mountinfo_has("garbage\n\n 1\n", 8, 1));
 }
 
 static void sector_and_size_rules(struct kunit *test)

@@ -6,6 +6,7 @@ volume: synthetic logs, images and manifests.
 Run: cd tests/crash && TMPDIR=<dir> python3 -I test_crash.py -v
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import conslines  # noqa: E402
 import opstate  # noqa: E402
 import replay  # noqa: E402
 import synth  # noqa: E402
@@ -549,6 +551,289 @@ class OpStateTests(Case):
                  ops, "--before", "-", "--observed", obs, "--version", "3.14",
                  "--log", self.path("nope"))
         self.assertEqual(r.returncode, 2)
+
+
+
+class LegalStateTests(Case):
+    """The unsynced-earlier rule (opstate.legal_paths(), owner 2026-12-12,
+    specs/044 plan.md Part G): a cut that matches no prefix passes only when
+    every path shows a state it legally had after an operation that was
+    not durable at the cut. Synthetic steps; names and sizes invented."""
+
+    def setUp(self):
+        super().setUp()
+        self.version = "3.14"
+
+    def load(self, text):
+        f = self.path("l.step")
+        with open(f, "w") as fh:
+            fh.write(text)
+        self.step = steplib.read_step(f)
+
+    def recs(self, upto=None):
+        out = []
+        n = len(self.step["ops"]) if upto is None else upto
+        for i in range(n):
+            out.append({"index": i, "op": self.step["ops"][i]["op"],
+                        "args": {}, "start_ns": 1000 * i + 1,
+                        "end_ns": 1000 * i + 2, "return": "ok"})
+        return out
+
+    def state(self, k):
+        model = steplib.load_manifest("-", steplib.RULES[self.version]())
+        for op in self.step["ops"][:k]:
+            model.apply(op)
+        return model.manifest()
+
+    @staticmethod
+    def entry(man, path):
+        for e in man["entries"]:
+            if e["path"].strip("/") == path:
+                return e
+        raise KeyError(path)
+
+    def judge(self, observed, recs):
+        rep = opstate.classify(self.step, recs, "-", observed, self.version)
+        self.assertFalse(rep["ok"])     # the strict judge alone fails them
+        return rep["unsynced"]
+
+    # -- shapes that must pass
+
+    def test_name_newer_than_the_data(self):
+        # 60036 cut 352: a folder rename committed, the file in it with the
+        # content after its truncate, the append after it not written back
+        self.load("step v1 seed=21\nmkdir   /d\ncreate  /d/f size=286\n"
+                  "write   /d/f off=38 len=7846 seed=5\n"
+                  "trunc   /d/f size=3060\nappend  /d/f len=297 seed=6\n"
+                  "rename  /d /e\n")
+        obs = self.state(6)
+        old = self.entry(self.state(4), "d/f")
+        e = self.entry(obs, "e/f")
+        e["size"], e["sha256"] = old["size"], old["sha256"]
+        u = self.judge(obs, self.recs())
+        self.assertTrue(u["ok"], u)
+        self.assertTrue(any("e/f: the content of file" in x and "op 3" in x
+                            for x in u["explained"]), u)
+
+    def test_target_shows_the_source_of_a_rename(self):
+        # 61996 cut 17: an empty f4 and an f5 whose 513 bytes are not
+        # written back; the rename f4 -> f5 returned, is not durable: f4
+        # still there, f5 empty (the source's content at the target)
+        self.load("step v1 seed=22\ncreate  /f4 size=0\n"
+                  "create  /f5 size=513 seed=7\nrename  /f4 /f5\n")
+        obs = self.state(2)
+        e = self.entry(obs, "f5")
+        e["size"], e["sha256"] = 0, opstate.EMPTY_SHA256
+        u = self.judge(obs, self.recs())
+        self.assertTrue(u["ok"], u)
+
+    def test_move_under_way_onto_an_unwritten_file(self):
+        # 3.14 fuzz cuts 54 and 58: the move has not returned; the target
+        # was made with data not written back yet (size 0)
+        self.load("step v1 seed=23\nmkdir   /d\ncreate  /d/a size=0\n"
+                  "create  /d/b size=3746 seed=8\nrename  /d/a /d/b\n"
+                  "create  /c size=10 seed=9\n")
+        obs = self.state(3)
+        e = self.entry(obs, "d/b")
+        e["size"], e["sha256"] = 0, opstate.EMPTY_SHA256
+        u = self.judge(obs, self.recs(upto=3))
+        self.assertTrue(u["ok"], u)
+
+    # -- shapes that must fail
+
+    def test_synced_data_lost(self):
+        self.load("step v1 seed=24\ncreate  /f size=1000 seed=10\n"
+                  "fsync   /f\nwrite   /f off=0 len=10 seed=11\n")
+        obs = self.state(0)                 # the fsynced file is gone
+        u = self.judge(obs, self.recs())
+        self.assertFalse(u["ok"])
+        self.assertIn("f", u["illegal"])
+
+    def test_content_of_an_unrelated_file(self):
+        self.load("step v1 seed=25\ncreate  /a size=1500 seed=12\n"
+                  "create  /b size=2500 seed=13\n")
+        obs = self.state(2)
+        a, b = self.entry(obs, "a"), self.entry(obs, "b")
+        b["size"], b["sha256"] = a["size"], a["sha256"]
+        u = self.judge(obs, self.recs())
+        self.assertFalse(u["ok"])
+        self.assertEqual(u["illegal"], ["b"])
+
+    def test_content_older_than_the_last_durable_point(self):
+        self.load("step v1 seed=26\ncreate  /f size=100 seed=14\n"
+                  "write   /f off=0 len=3000 seed=15\nsync\n"
+                  "write   /f off=10 len=20 seed=16\n")
+        obs = self.state(4)
+        old = self.entry(self.state(1), "f")    # before the synced write
+        e = self.entry(obs, "f")
+        e["size"], e["sha256"] = old["size"], old["sha256"]
+        u = self.judge(obs, self.recs())
+        self.assertFalse(u["ok"])
+        self.assertEqual(u["illegal"], ["f"])
+        # the same content after the sync's point is legal
+        later = self.entry(self.state(3), "f")
+        e["size"], e["sha256"] = later["size"], later["sha256"]
+        rep = opstate.classify(self.step, self.recs(), "-", obs, self.version)
+        self.assertTrue(rep["ok"] or rep["unsynced"]["ok"], rep)
+
+    def test_rename_whose_source_was_synced_away(self):
+        self.load("step v1 seed=27\ncreate  /a size=1234 seed=17\n"
+                  "rename  /a /b\nsync\nwrite   /b off=0 len=5 seed=18\n")
+        obs = self.state(4)
+        b = self.entry(obs, "b")
+        a = dict(self.entry(self.state(1), "a"))
+        obs["entries"].append(a)            # the old name back
+        u = self.judge(obs, self.recs())
+        self.assertFalse(u["ok"])
+        self.assertIn("a", u["illegal"])
+        # and the file only under its old name: b is gone too
+        obs["entries"].remove(b)
+        u = self.judge(obs, self.recs())
+        self.assertEqual(sorted(u["illegal"]), ["a", "b"])
+
+    def test_result_not_caught_keeps_the_window(self):
+        # 1030 cut 155 (beta3 gate on ef285bf): the console line of op 2
+        # was not read, the sync after it returned; the files made after
+        # the sync are at size 0 (data not written back). The window of
+        # legal states runs to the last op, not to the missing record
+        self.load("step v1 seed=29\ncreate  /a size=10 seed=20\n"
+                  "mkdir   /d\ncreate  /d/b size=5000 seed=21\nsync\n"
+                  "mkdir   /e\ncreate  /e/c size=3000 seed=22\n")
+        obs = self.state(6)
+        e = self.entry(obs, "e/c")
+        e["size"], e["sha256"] = 0, opstate.EMPTY_SHA256
+        recs = [r for r in self.recs() if r["index"] != 2]
+        u = self.judge(obs, recs)
+        self.assertTrue(u["ok"], u)
+        self.assertTrue(any("e/c: file" in x and "not written back" in x
+                            for x in u["explained"]), u)
+
+    def test_result_not_caught_synced_loss_still_fails(self):
+        # the same hole: the file of the op without a record was synced
+        self.load("step v1 seed=30\ncreate  /a size=10 seed=23\n"
+                  "mkdir   /d\ncreate  /d/b size=5000 seed=24\nsync\n"
+                  "mkdir   /e\n")
+        obs = self.state(5)
+        obs["entries"] = [x for x in obs["entries"]
+                          if x["path"].strip("/") != "d/b"]
+        recs = [r for r in self.recs() if r["index"] != 2]
+        u = self.judge(obs, recs)
+        self.assertEqual(u["illegal"], ["d/b"])
+
+    def test_random_content(self):
+        self.load("step v1 seed=28\ncreate  /f size=777 seed=19\n")
+        obs = self.state(1)
+        self.entry(obs, "f")["sha256"] = "1" * 64
+        u = self.judge(obs, self.recs())
+        self.assertEqual(u["illegal"], ["f"])
+
+
+class ConsoleTests(unittest.TestCase):
+    """conslines.py: a kernel message printed into the middle of a REFS-OP
+    line of the init (1030 and 3156, beta3 gate on ef285bf: one op lost,
+    one result read as "ok0[")."""
+
+    def ops(self, text):
+        j, out = conslines.Joiner(), []
+        for raw in text.split("\n"):
+            line = j.feed(raw)
+            if line is not None:
+                r = conslines.op_result(line)
+                if r:
+                    out.append(r)
+        return out
+
+    def test_message_inside_the_line(self):
+        text = ("REFS-OP: rwstep0 48 ok0\n"
+                "REFS-OP: rwstep0[    0.730033] input: a test device\n"
+                " 49 ok0\n"
+                "REFS-OP: rwstep0 50 e95\n")
+        self.assertEqual(self.ops(text), [("rwstep0", 48, "ok0"),
+                                          ("rwstep0", 49, "ok0"),
+                                          ("rwstep0", 50, "e95")])
+
+    def test_message_before_the_newline(self):
+        text = ("REFS-OP: rwstep0 69 ok0[    0.730490] input: a test device\n"
+                "\nREFS-OP: rwstep0 70 u0\n")
+        self.assertEqual(self.ops(text), [("rwstep0", 69, "ok0"),
+                                          ("rwstep0", 70, "u0")])
+
+    def test_message_after_the_serial_with_carriage_returns(self):
+        # kernel fuzz 3.4-4k 2 (beta3 gate on ef285bf): the driver's own
+        # warning of the next operation, op 754 lost before
+        text = ("REFS-OP: rwstep0 753 e2\r\n"
+                "REFS-OP: rwstep0 [    4.446031] refs: vda: a warning\r\n"
+                "754 e2\r\nREFS-OP: rwstep0 755 e2\r\n")
+        self.assertEqual([r[1] for r in self.ops(text)], [753, 754, 755])
+
+    def test_two_messages_and_a_cut_marker(self):
+        text = ("REFS-O[    1.000001] one\n[    1.000002] two\n"
+                "P: rwstep0 3 ok0\n[    1.1] refs: a message\n"
+                "REFS-OP: rwstep0 4 ok0\n")
+        self.assertEqual([r[1] for r in self.ops(text)], [3, 4])
+
+    def test_no_result_is_no_line(self):
+        for line in ("REFS-OP: rwstep0 7 ok0[", "REFS-OP: rwstep0 7",
+                     "REFS-OP: rwstep0 7 k0", "REFS-OP: rwstep0 x ok0"):
+            self.assertIsNone(conslines.op_result(line), line)
+
+    def test_stamped_results(self):
+        got = conslines.stamped_results(["10 rwstep0 0 ok0\n",
+                                         "11 rwstep0 1 e95\n",
+                                         "12 rwstep0 2 u0\n",
+                                         "killed 13\n"])
+        self.assertEqual(got, {0: (10, "ok"), 1: (11, errno.errorcode[95]),
+                               2: (12, "unsupported")})
+        with self.assertRaisesRegex(ValueError, "no result in 'ok0\\['"):
+            conslines.stamped_results(["10 rwstep0 0 ok0[\n"])
+        with self.assertRaisesRegex(ValueError, "no result of op 1, "):
+            conslines.stamped_results(["10 rwstep0 0 ok0\n",
+                                       "12 rwstep0 2 ok0\n"])
+
+
+class CutClassTests(Case):
+    """kernel-crash.sh --classify on judge reports (cut-accept.sh's
+    verdict)."""
+
+    def classes(self, reports):
+        out = self.path("run")
+        for n, (lines, sizes) in enumerate(reports):
+            d = os.path.join(out, "cuts", "cut-%d" % n)
+            os.makedirs(d)
+            with open(os.path.join(d, "ops.txt"), "w") as f:
+                f.write("\n".join(lines) + "\n")
+            put_json(os.path.join(d, "observed.json"),
+                     {"entries": [{"path": p, "size": z}
+                                  for p, z in sizes.items()]})
+        r = subprocess.run([os.path.join(HERE, "..", "lab", "w21",
+                                         "kernel-crash.sh"), "--classify",
+                            out], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = read_file(os.path.join(out, "classes.txt")).decode()
+        return text.splitlines()
+
+    def test_classes(self):
+        nostate = "VIOLATION: path f matches no state of the step"
+        half = "VIOLATION: op 3 (rename  /a /b): half done, paths a, b"
+        lost = ("VIOLATION: op 1 (write   /f off=0 len=5): returned before "
+                "a sync or fsync but is not present")
+        legal = "unsynced-earlier: every path legal"
+        notl = "unsynced-earlier: 1 path(s) not legal"
+        got = self.classes([
+            ([half, legal], {}),                       # unsynced-earlier
+            ([nostate, legal], {"f": 3060}),           # unsynced-earlier
+            ([nostate, notl], {"f": 4096}),            # other: not legal
+            ([nostate], {"f": 4096}),                  # prefix (old report)
+            ([nostate], {"f": 3060}),                  # other (old report)
+            ([lost, legal], {}),                       # lost whatever
+            (["summary (prefix): new 3; ok"], {}),     # clean
+        ])
+        self.assertEqual(got[:6], ["cut-0 unsynced-earlier",
+                                   "cut-1 unsynced-earlier", "cut-2 other",
+                                   "cut-3 prefix", "cut-4 other",
+                                   "cut-5 lost"])
+        self.assertEqual(got[-1], "classes: clean 1, prefix 1, "
+                         "unsynced-earlier 2, lost 1, other 2")
 
 
 if __name__ == "__main__":

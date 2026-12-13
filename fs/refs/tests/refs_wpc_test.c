@@ -62,7 +62,12 @@ static u64 next_rnd(u64 *x)
 	return *x >> 33;
 }
 
-/* T020: rows go in and out through the tree writer, in numeric order */
+/*
+ * T020: rows go in and out through the tree writer, in numeric order.
+ * 2400 rows on six layouts, each a tree edit in one transaction: close to
+ * a minute under KASAN, so the loops yield (an RCU stall otherwise) and
+ * the case is marked slow.
+ */
 static void wpc_add_remove(struct kunit *test)
 {
 	int lay;
@@ -82,6 +87,7 @@ static void wpc_add_remove(struct kunit *test)
 			par[i] = 0x600 + next_rnd(&x) % 40;
 			chi[i] = 0x701 + i;
 			KUNIT_ASSERT_EQ(test, refs_pc_add(&w->tx, par[i], chi[i]), 0);
+			refs_cond_resched();
 		}
 		/* the same row twice, a missing row */
 		KUNIT_EXPECT_EQ(test, refs_pc_add(&w->tx, par[7], chi[7]), -EEXIST);
@@ -109,8 +115,10 @@ static void wpc_add_remove(struct kunit *test)
 		}
 		/* remove them all, in another order */
 		KUNIT_ASSERT_EQ(test, wfx_begin(w), 0);
-		for (i = n; i-- > 0;)
+		for (i = n; i-- > 0;) {
 			KUNIT_ASSERT_EQ(test, refs_pc_remove(&w->tx, par[i], chi[i]), 0);
+			refs_cond_resched();
+		}
 		finish(w);
 		o = walk(test, w);
 		KUNIT_EXPECT_EQ(test, o.rows, 0U);
@@ -162,7 +170,7 @@ static void wpc_verify(struct kunit *test)
 }
 
 static struct kunit_case refs_wpc_test_cases[] = {
-	KUNIT_CASE(wpc_add_remove),
+	KUNIT_CASE_SLOW(wpc_add_remove),
 	KUNIT_CASE(wpc_verify),
 	{}
 };

@@ -24,11 +24,14 @@
  *    from it or changes it;
  *  - the rows of a 3.7 or 3.14 data container take the forms of F-WR-100
  *    (full: a used row without bitmap; all free: an all-free row without
- *    bitmap; see refs_alloc_map.c); other bitmap rows are never collapsed,
- *    and a free into another used row without bitmap or into a 3.4 range
- *    with no 0x21 row is refused (-EOPNOTSUPP, REFS_AQ_FREE_USED and
- *    REFS_AQ_FREE_ROWLESS): +0x16 of the bitmap row it would become is not
- *    stated for those;
+ *    bitmap; see refs_alloc_map.c); other bitmap rows are never collapsed;
+ *    a free into a used table 0x21 row without bitmap turns it into a
+ *    bitmap row in place, +0x16 kept (0xFFFF becomes 0), and a free into a
+ *    3.4 range with no 0x21 row adds a bitmap row for its container (Q-115
+ *    G-25, F-WR-100: what Windows' replay and ordinary path write); a free
+ *    into a used row without bitmap of table 0x20 or 0x22, or into a 3.4
+ *    range whose container is not known or that another row overlaps, is
+ *    refused (-EOPNOTSUPP, REFS_AQ_FREE_USED and REFS_AQ_FREE_ROWLESS);
  *  - an all-free row without bitmap that is longer than a container (the
  *    rest of the volume) is split on its first allocation: the container
  *    sized piece that holds the clusters becomes a row of its own (then a
@@ -114,9 +117,9 @@
 static const char * const refs_aq_text[REFS_AQ_COUNT] = {
 	[REFS_AQ_NONE] = "no open question",
 	[REFS_AQ_FREE_USED] =
-		"Q-new (031 plan, unbuildable item 5): how a row without bitmap that is marked used turns back into a bitmap row is not known",
+		"F-WR-100: only a used row of table 0x21 is known to turn back into a bitmap row (Q-115 G-25), not one of table 0x20 or 0x22",
 	[REFS_AQ_FREE_ROWLESS] =
-		"Q-new (031 plan, unbuildable item 5): how a range with no 0x21 row (3.4) turns back into a bitmap row is not known",
+		"F-WR-100: a range with no 0x21 row (3.4) whose container is not known, or that another row overlaps, cannot get a bitmap row",
 	[REFS_AQ_LONG_ROW] =
 		"Q-new (031 plan, unbuildable item 5): a long all-free row that is not aligned to the container size cannot be split for its first allocation",
 	[REFS_AQ_NEXT_META] =

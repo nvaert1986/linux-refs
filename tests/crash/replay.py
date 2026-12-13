@@ -6,6 +6,7 @@ Spec 029 part F (T025).  Usage:
 
   replay.py info LOG [--json]
   replay.py points LOG --count K --seed S
+  replay.py points LOG --flushes
   replay.py cut IMAGE LOG --out FILE [--cut N] [--seed S]
                           [--loss none|drop|tear] [--force]
 
@@ -292,9 +293,23 @@ def cmd_info(args):
     return 0
 
 
+def flush_points(log):
+    """One cut just after every flush (each commit's flushed state; spec
+    044 FR-027) and the whole log."""
+    return sorted({i + 1 for i, e in enumerate(log.events)
+                   if e.kind == T_FLUSH} | {len(log.events)})
+
+
 def cmd_points(args):
     log = Log(args.log)
-    for n in choose_points(log, args.count, args.seed):
+    if args.flushes:
+        pts = flush_points(log)
+    elif args.count is None:
+        print("replay.py: points needs --count or --flushes", file=sys.stderr)
+        return 2
+    else:
+        pts = choose_points(log, args.count, args.seed)
+    for n in pts:
         print(n)
     return 0
 
@@ -321,7 +336,9 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("points", help="seeded cut points, one per line")
     p.add_argument("log")
-    p.add_argument("--count", type=int, required=True)
+    p.add_argument("--count", type=int)
+    p.add_argument("--flushes", action="store_true",
+                   help="one cut after every flush (spec 044)")
     p.add_argument("--seed", type=int, default=0)
     p = sub.add_parser("cut", help="the image after a cut")
     p.add_argument("image")

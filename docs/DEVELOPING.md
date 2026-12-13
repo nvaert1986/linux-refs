@@ -22,7 +22,7 @@ Building, testing and fuzzing from the source tree. For installing, see
 | `tests/kernel/build-kernel.sh VER [builtin\|module\|kasan\|fuzz\|perf]` | A minimal test kernel (tinyconfig plus `tests/kernel/config/`, SMP through ACPI so the 4 vCPUs are really used) from a signature-checked kernel.org tarball, with `fs/refs` integrated, in `/mnt/vm/linux-refs-kernels/`; `fuzz` is the KASAN kernel with `CONFIG_REFS_FS_FUZZ` (checksum mismatches of metadata pages accepted, testing only); a requested option missing from the final configuration is an error |
 | `tests/kernel/lab-pass.sh BZIMAGE [a b c d e f]` | Every lab image through that kernel in QEMU (static init, no busybox): every file's SHA-256, holes, link targets, inode numbers and times against the manifests, the refusals, the damaged copies, 48 fault-injected volumes; `REFS_MODULE=` for the module variant, `REFS_APPEND=panic_on_warn=1` for KASAN. Holds `/run/user/$UID/linux-refs-vm.lock` per VM (never beside a VirtualBox lab VM) |
 | `tests/kernel/campaign.sh [--corpus] [--count N] [--seed S] [--chunks A-B] [--vms N] BZIMAGE DIR` | Damaged volumes through the kernel driver: the `fuzz_open` corpus as disk images (`userspace/build/fuzz-image`) and seeded mutations of builder and lab volumes (`fuzz/mutate.py BASE SEED OUT`: VBR, page headers and bodies; the same seed gives the same image), 24 per VM boot, mounted, walked and read in full; only an oops, a sanitizer report, a hang or a write counts. A chunk with a finding keeps its images, seeds and logs; resumable |
-| `scripts/release-gate.sh [options] checks\|segment N\|all\|status` | The release gate (spec 010; `--utime SEC` and `--count N` set the fuzzing budget, for 1.1 900 and 20000): `checks` (quality, tests, the facts check, every test kernel built, lab passes on every kernel, the modules and KASAN), `segment 1` to `4` (a quarter of the kernel campaign on the KASAN and the fuzz kernel beside the userspace harnesses), `all` back to back; reports in `/mnt/vm/linux-refs-gate/<commit>/`, valid only on a clean, committed tree |
+| `scripts/release-gate.sh [options] checks\|segment N\|all\|status` | The release gate (spec 010; `--utime SEC` and `--count N` set the fuzzing budget, for 1.1 900 and 20000): `checks` (quality, tests, the facts check, every test kernel built, lab passes on every kernel, the modules and KASAN), `segment 1` to `4` (a quarter of the kernel campaign on the KASAN and the fuzz kernel beside the userspace harnesses), `all` back to back, `rerun` and `carry` the step-level reruns (below); reports in `/mnt/vm/linux-refs-gate/<commit>/`, valid only on a clean, committed tree |
 | `tests/perf/bench.sh [--cpus LIST] BZIMAGE DIR VOLUME[:NTFS_TWIN]...` | The benchmark (spec 012): the kernel driver in a test VM on each volume, cold and warm, three runs: mount, a tree walk, listing the largest directory, reading every file, random reads, stat of every file, memory; records in `DIR/records.jsonl`. The volumes are listed in `tests/perf/pairs.txt`. Run it only on an otherwise idle machine |
 | `tests/perf/compare.py [--baseline FILE] [--out FILE] RECORDS...` | Medians per volume and the change against a stored baseline; exit 1 when a metric is more than 10 % and more than 5 ms slower |
 | `tests/perf/save-baseline.sh VERSION BENCH_DIR BZIMAGE` | Stores a release's numbers once in `tests/perf/baseline/` with the machine they were measured on (`machine.sh`); the gate's speed step compares the next release with the newest one and skips a baseline from another machine |
@@ -38,6 +38,26 @@ separate volume they refuse to start until it is mounted, so nothing is
 written to the bare mountpoint; where it is meant to be a plain directory,
 `touch /mnt/vm/.linux-refs-workvol` once (`tests/kernel/workvol.sh`).
 
+Rerunning gate steps (owner rule, 2026-12-13): a fault in a test, a
+checker, a harness or the gate script reruns only the failed steps; the
+steps that passed are kept and recorded with the commit they passed on.
+`scripts/release-gate.sh rerun segment N --from REV [--wfuzz] [HARNESS ...]`
+runs only the named harnesses of segment N (and with `--wfuzz` its writer
+fuzzer) on the current commit; its report quotes REV's kernel campaign
+lines and passed userspace lines as "carried from REV". It refuses (exit
+2) when REV's kernel campaigns of that segment did not both pass, when a
+harness is not one of the segment's, or when a harness (or the writer
+fuzzer) left out did not pass on REV, so nothing is skipped silently.
+`scripts/release-gate.sh carry checks|spaces|write|upgrade --from REV
+--reason TEXT` counts a part that passed on REV (`PART.passed`; for
+`write` also a note given with `--note FILE`) for the current commit.
+Both reports list `git diff --stat REV HEAD` and every changed file
+outside `tests/`, `fuzz/`, `docs/`, `fs/refs/tests/`, `userspace/tests/`
+and the fuzz rules of `userspace/Makefile`, so a reader sees whether
+product code changed; `status` marks such parts "(carried from REV)".
+Reruns of different segments may run side by side with different
+`--ucpus`.
+
 Fuzzing by hand: the harnesses are in `userspace/build/fuzz_*` after `make
 fuzz`; for long runs start them at low priority, for example `nice -n 19
 ionice -c3 taskset -c 12-19 ./fuzz_open -max_total_time=1800 -jobs=5
@@ -46,7 +66,10 @@ machine; at most 8 workers in total). Fuzz builds define `REFS_FUZZING`,
 which makes checksum mismatches non-fatal so mutated inputs reach the
 parsers; it is never set for the tools or a kernel for real use (the
 gate checks that `CONFIG_REFS_FS_FUZZ` is off in every release
-configuration).
+configuration). One harness is built without it: `fuzz_wseq` mutates no
+metadata and checks crash cuts, where only the self checksum rejects a
+torn checkpoint (F-CKPT-002), so its checksums stay on (`FUZZ_DEFS` in
+`userspace/Makefile`).
 
 Source layout: `fs/refs/` holds the shared core and the kernel glue, laid out
 so it can be copied into a kernel tree as `fs/refs/` (`fs/refs/tests/`: the

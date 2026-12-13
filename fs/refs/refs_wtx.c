@@ -69,8 +69,10 @@ static int not_open(const struct refs_wtx *tx)
  * refs_wtx_kind() - what a page of a table is for, as the allocator sees it
  * @table_id: table ID
  *
- * The pages of tables 0x20 and 0x21 come from the allocator's own range,
- * the container table pages and table 0x22 from table 0x22's range
+ * The pages of tables 0x20 and 0x21, and those of the block reference
+ * count table (0x05, root 6) and the integrity state table (0x0F, root
+ * 11), come from the allocator's own range (table 0x20's) and go back to
+ * it; the container table pages and table 0x22 from table 0x22's range
  * (F-WR-017, spec 031); every other page is ordinary.
  *
  * Return: the allocation kind.
@@ -78,6 +80,8 @@ static int not_open(const struct refs_wtx *tx)
 enum refs_walloc_kind refs_wtx_kind(u64 table_id)
 {
 	switch (table_id) {
+	case 0x05:
+	case 0x0F:
 	case 0x20:
 	case 0x21:
 		return REFS_WA_PAGE_ALLOC;
@@ -201,6 +205,102 @@ static void entry_free(struct refs_wdirty *e)
 	refs_free(e);
 }
 
+/*
+ * The slots are found by table and key through a hash index (struct
+ * refs_wtx @fix_head): a log replay registers and forgets tens of
+ * thousands of them in one transaction (rec_slots()), and a walk of the
+ * whole array per forget made the replay quadratic in its records.
+ */
+
+/* FNV-1a over the table and the key */
+static u32 fix_hash(u64 table_id, const u8 *key, u16 klen)
+{
+	u32 h = 2166136261U, i;
+
+	for (i = 0; i < 8; i++)
+		h = (h ^ (u8)(table_id >> (8 * i))) * 16777619U;
+	for (i = 0; i < klen; i++)
+		h = (h ^ key[i]) * 16777619U;
+	return h;
+}
+
+static bool fix_match(const struct refs_wfix *f, u64 table_id, const u8 *key,
+		      u16 klen)
+{
+	return f->key && f->table_id == table_id && f->klen == klen &&
+	       !memcmp(f->key, key, klen);
+}
+
+/* Slot @i heads the chain of its bucket */
+static void fix_link(struct refs_wtx *tx, u32 i)
+{
+	struct refs_wfix *f = &tx->fix[i];
+	u32 b = fix_hash(f->table_id, f->key, f->klen) & (tx->fix_buckets - 1);
+
+	f->hnext = tx->fix_head[b];
+	tx->fix_head[b] = i + 1;
+}
+
+/* Every live slot into the buckets again, in array order */
+static void fix_rehash(struct refs_wtx *tx)
+{
+	u32 i;
+
+	if (!tx->fix_head)
+		return;
+	memset(tx->fix_head, 0, sizeof(*tx->fix_head) * tx->fix_buckets);
+	for (i = 0; i < tx->nfix; i++)
+		if (tx->fix[i].key)
+			fix_link(tx, i);
+}
+
+/* Buckets for @need slots, at most one slot per bucket on average */
+static int fix_index_room(struct refs_wtx *tx, u32 need)
+{
+	u32 nb = tx->fix_buckets ? tx->fix_buckets : 64;
+	size_t bytes;
+	u32 *h;
+
+	if (tx->fix_head && need <= tx->fix_buckets)
+		return 0;
+	while (nb < need) {
+		if (nb > U32_MAX / 2)
+			return -ENOMEM;
+		nb *= 2;
+	}
+	if (check_mul_overflow(sizeof(*h), (size_t)nb, &bytes))
+		return -ENOMEM;
+	h = refs_zalloc(bytes);
+	if (!h)
+		return -ENOMEM;
+	refs_free(tx->fix_head);
+	tx->fix_head = h;
+	tx->fix_buckets = nb;
+	fix_rehash(tx);
+	return 0;
+}
+
+/*
+ * The forgotten slots leave the array, the others keep their order (the
+ * commit patches in array order). Run when at least half the array is
+ * forgotten, so each forget costs O(1) on average; and when all of it is,
+ * so @nfix is 0 exactly when no slot is left (the commit's "nothing
+ * changed" test).
+ */
+static void fix_compact(struct refs_wtx *tx)
+{
+	u32 i, j = 0;
+
+	for (i = 0; i < tx->nfix; i++)
+		if (tx->fix[i].key)
+			tx->fix[j++] = tx->fix[i];
+	tx->nfix = j;
+	tx->nfix_dead = 0;
+	/* a forgotten slot left its chain: with none live, all are empty */
+	if (j)
+		fix_rehash(tx);
+}
+
 /**
  * refs_wtx_reset() - drop the dirty set, the slots and the freed list
  * @tx: the transaction
@@ -209,12 +309,19 @@ void refs_wtx_reset(struct refs_wtx *tx)
 {
 	u32 i;
 
-	for (i = 0; i < tx->ndirty; i++)
+	/* a commit of a log replay ends here with hundreds of pages */
+	for (i = 0; i < tx->ndirty; i++) {
 		entry_free(tx->dirty[i]);
+		refs_cond_resched();
+	}
 	tx->ndirty = 0;
 	for (i = 0; i < tx->nfix; i++)
 		refs_free(tx->fix[i].key);
 	tx->nfix = 0;
+	tx->nfix_dead = 0;
+	if (tx->fix_head)
+		memset(tx->fix_head, 0,
+		       sizeof(*tx->fix_head) * tx->fix_buckets);
 	tx->nfreed = 0;
 	tx->changed = 0;
 	memset(tx->roots, 0, sizeof(tx->roots));
@@ -361,11 +468,18 @@ int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
 	    tx->base.nroots != REFS_CKPT_ROOT_COUNT ||
 	    tx->base.groots != refs_global_roots)
 		return -EINVAL;
+	/* a half-done refs-upgrade (refs_ckpt.c): never written as either version */
+	if (tx->base.major != v->major || tx->base.minor != v->minor)
+		return -EOPNOTSUPP;
 	/* our own session's payload-less checkpoint (F-CKPT-048, F-WR-007) */
-	if (tx->base.unclean &&
+	if (tx->base.unclean && !(tx->opts.flags & REFS_WTX_REPLAY) &&
 	    (!(tx->opts.flags & REFS_WTX_SESSION) ||
 	     tx->base.clock != tx->opts.session_clock))
 		return -EUCLEAN;
+	/* a replay's discard position lies above the base's (FR-034) */
+	if ((tx->opts.flags & REFS_WTX_REPLAY) &&
+	    tx->opts.log_pos <= tx->base.log_lsn)
+		return -EINVAL;
 	if (refs_wckpt_log_ok(tx->base.log_lsn, tx->opts.log_floor))
 		return -EINVAL;
 	if (tx->base.clock == U64_MAX)
@@ -384,7 +498,8 @@ int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
 	tx->sb = *sb;
 	tx->al = al;
 	tx->al_ctx = al_ctx;
-	tx->target_lcn = sb->ckpt_lcn[1 - tx->base.copy];
+	tx->target_lcn = sb->ckpt_lcn[(tx->opts.flags & REFS_WTX_REPLAY) ?
+				      tx->base.copy : 1 - tx->base.copy];
 	tx->new_clock = tx->base.clock + 1;
 	/* the previous checkpoint may not be durable yet: unknown, so yes */
 	tx->ckpt_unflushed = true;
@@ -407,7 +522,7 @@ int refs_wtx_next(struct refs_wtx *tx)
 {
 	if (tx->state == REFS_WTX_FAILED)
 		return -EIO;
-	if (tx->state == REFS_WTX_OPEN || !tx->base_buf)
+	if (tx->state == REFS_WTX_OPEN || !tx->base_buf || tx->opts.ckpt)
 		return -EINVAL;
 	refs_wtx_reset(tx);
 	tx->state = REFS_WTX_OPEN;
@@ -447,6 +562,7 @@ void refs_wtx_release(struct refs_wtx *tx)
 	refs_wtx_reset(tx);
 	refs_free(tx->dirty);
 	refs_free(tx->fix);
+	refs_free(tx->fix_head);
 	refs_free(tx->freed);
 	refs_free(tx->base_buf);
 	memset(tx, 0, sizeof(*tx));
@@ -538,6 +654,13 @@ int refs_wtx_put(struct refs_wtx *tx, struct refs_wnode *node,
 	if (!node || !node->v || node->v != tx->pc->v ||
 	    node->level > REFS_WPAGE_MAX_LEVEL || (old && ref_ok(tx, old)))
 		return -EINVAL;
+	/*
+	 * Every edit of every tree puts its pages here: the one point that
+	 * the long runs of edits in one transaction share (a log replay at
+	 * the mount, a large bulk build, the KUnit cases). Its callers
+	 * allocate the node with GFP_KERNEL, so they may sleep.
+	 */
+	refs_cond_resched();
 	real = refs_wpage_table_real(node->table_id);
 	if (old)
 		e = find_ref(tx, real, old);
@@ -932,7 +1055,9 @@ int refs_wtx_set_root(struct refs_wtx *tx, unsigned int idx,
 {
 	if (!tx || tx->state != REFS_WTX_OPEN)
 		return tx ? not_open(tx) : -EINVAL;
-	if (!ref || !refs_wckpt_root_allowed(tx->pc->v->minor, idx) ||
+	if (!ref || idx >= REFS_CKPT_ROOT_COUNT ||
+	    (!refs_wckpt_root_allowed(tx->pc->v->minor, idx) &&
+	     !(tx->opts.roots_extra & REFS_WCKPT_ROOT(idx))) ||
 	    ref_ok(tx, ref))
 		return -EINVAL;
 	tx->roots[idx] = *ref;
@@ -1005,6 +1130,8 @@ int refs_wtx_slot(struct refs_wtx *tx, u64 table_id,
 		return refs_wtx_fail(tx, -ENOMEM);
 	/* the array moved: from here on the handle owns the new one */
 	tx->fix = f;
+	if (fix_index_room(tx, tx->nfix + 1))
+		return refs_wtx_fail(tx, -ENOMEM);
 	k = refs_zalloc(klen ? klen : 1);
 	if (!k)
 		return refs_wtx_fail(tx, -ENOMEM);
@@ -1018,8 +1145,73 @@ int refs_wtx_slot(struct refs_wtx *tx, u64 table_id,
 	tx->fix[tx->nfix].voff = voff;
 	tx->fix[tx->nfix].target_lcn = target->lcn[0];
 	tx->fix[tx->nfix].target_real = target_real;
+	fix_link(tx, tx->nfix);
 	tx->nfix++;
 	return 0;
+}
+
+/**
+ * refs_wtx_slotted() - whether a row holds a registered slot
+ * @tx: the transaction
+ * @table_id: the table of the page that holds the row
+ * @key: the row's key
+ * @klen: its length
+ *
+ * Return: true when refs_wtx_slot() registered a slot for the row and no
+ * refs_wtx_unslot() forgot it since.
+ */
+bool refs_wtx_slotted(const struct refs_wtx *tx, u64 table_id, const u8 *key,
+		      u16 klen)
+{
+	u32 i;
+
+	if (!tx || !tx->fix_head || !key)
+		return false;
+	i = tx->fix_head[fix_hash(table_id, key, klen) & (tx->fix_buckets - 1)];
+	for (; i; i = tx->fix[i - 1].hnext)
+		if (fix_match(&tx->fix[i - 1], table_id, key, klen))
+			return true;
+	return false;
+}
+
+/**
+ * refs_wtx_unslot() - forget the slots of a row
+ * @tx: the transaction
+ * @table_id: the table of the page that holds the row
+ * @key: the row's key
+ * @klen: its length
+ *
+ * For a caller that rewrites a row whose value holds references and
+ * registers its slots again (the log replay, spec 041): the references
+ * moved inside the value, the old offsets name other bytes. O(1) on
+ * average (the hash index), whatever the number of slots.
+ */
+void refs_wtx_unslot(struct refs_wtx *tx, u64 table_id, const u8 *key,
+		     u16 klen)
+{
+	u32 *link, i;
+
+	if (!tx || !tx->fix_head || !key)
+		return;
+	link = &tx->fix_head[fix_hash(table_id, key, klen) &
+			     (tx->fix_buckets - 1)];
+	while ((i = *link)) {
+		struct refs_wfix *f = &tx->fix[i - 1];
+
+		if (fix_match(f, table_id, key, klen)) {
+			*link = f->hnext;
+			refs_free(f->key);
+			f->key = NULL;
+			f->hnext = 0;
+			tx->nfix_dead++;
+			continue;
+		}
+		link = &f->hnext;
+	}
+	if (tx->nfix_dead && (tx->nfix_dead == tx->nfix ||
+			      (tx->nfix_dead >= 64 &&
+			       tx->nfix_dead > tx->nfix / 2)))
+		fix_compact(tx);
 }
 
 /**

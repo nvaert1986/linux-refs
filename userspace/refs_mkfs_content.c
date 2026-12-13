@@ -37,6 +37,7 @@
 
 #include "refs_le.h"
 #include "refs_mkfs.h"
+#include "refs_mlog.h"
 #include "refs_wckpt.h"
 
 #define LOGPOS_34	0x10000000FULL
@@ -886,11 +887,8 @@ int refs_mkfs_rows_schema(u32 minor, u32 cluster_size, u8 *buf, size_t buflen,
 
 /* ---- the log control blocks ---- */
 
-#define CTL_BLOCK	4096
-#define CTL_AREA_34	0xB0
-#define CTL_AREA_314	0xB8
-/* The control record's payload: the 0xE48-byte control area (F-LOG-003) */
-#define CTL_PAYLOAD	0xE48
+/* The block, its builder and checksum: the core's (refs_mlog.c) */
+#define CTL_BLOCK	REFS_MLOG_BLOCK
 /* Generation of both control areas at format (F-LOG-009) */
 #define CTL_GENERATION	2
 
@@ -922,16 +920,7 @@ static const struct {
  */
 u32 refs_mkfs_log_csum(const u8 *blk, size_t len)
 {
-	u64 acc = 0;
-	size_t c, i;
-
-	for (c = 0; c < len; c += CTL_BLOCK) {
-		acc = (acc << 1) | (acc >> 63);
-		for (i = 0; i < CTL_BLOCK; i += 8)
-			acc ^= refs_le64(blk + c + i);
-		acc = (acc ^ (acc >> 32)) & 0xFFFFFFFFULL;
-	}
-	return (u32)acc;
+	return refs_mlog_csum(blk, len);
 }
 
 /**
@@ -990,50 +979,12 @@ int refs_mkfs_ctl_fill(u32 minor, const struct refs_alloc_layout *al,
  */
 int refs_mkfs_ctl_build(u32 minor, const struct refs_mkfs_ctl *c, u8 *blk)
 {
-	u32 area, poff;
+	struct refs_mlog_ctl m = {
+		.seq = c->seq, .w44 = c->w44, .log_start = c->log_start,
+		.log_end = c->log_end, .lsn = c->lsn,
+		.generation = c->generation, .volsig = c->volsig,
+	};
 
-	if (minor == 14) {
-		area = CTL_AREA_314;
-		poff = 0x40;
-	} else if (minor == 4 || minor == 7) {
-		area = CTL_AREA_34;
-		poff = 0x38;
-	} else {
-		return -EINVAL;
-	}
-	memset(blk, 0, CTL_BLOCK);
-	memcpy(blk, "MLog", 4);
-	refs_put_le32(blk + 0x04, c->volsig);
-	refs_put_le32(blk + 0x08, 1);
-	refs_put_le32(blk + 0x0C, CTL_BLOCK);
-	memcpy(blk + 0x10, c->guid, 16);
-	refs_put_le32(blk + 0x20, c->generation);
-	refs_put_le64(blk + 0x28, 0);
-	refs_put_le64(blk + 0x30, 0);
-	refs_put_le32(blk + 0x38, 1);
-	refs_put_le32(blk + 0x3C, 1);
-	refs_put_le32(blk + 0x54, 0x78);
-	/* record header at +0x78 */
-	refs_put_le64(blk + 0x78, 0);
-	refs_put_le64(blk + 0x78 + 0x18, 0);
-	refs_put_le32(blk + 0x78 + 0x20, CTL_PAYLOAD);
-	refs_put_le32(blk + 0x78 + 0x28, poff);
-	refs_put_le32(blk + 0x78 + 0x30, 1);
-	/* +0x34, the header form: 1 (0x40 bytes) on 3.14, else 0 (F-LOG-004) */
-	refs_put_le32(blk + 0x78 + 0x34, minor == 14 ? 1 : 0);
-	/* the control area */
-	refs_put_le64(blk + area, c->seq);
-	/* the log range in 4 KiB log blocks (F-LOG-009, F-WR-036) */
-	refs_put_le64(blk + area + 0x08, c->log_start);
-	refs_put_le64(blk + area + 0x10, c->log_end);
-	refs_put_le64(blk + area + 0x18, c->lsn);
-	refs_put_le64(blk + area + 0x20, c->lsn);
-	memcpy(blk + area + 0x28, c->guid, 16);
-	refs_put_le32(blk + area + 0x38, c->generation);
-	refs_put_le32(blk + area + 0x3C, 1);
-	refs_put_le32(blk + area + 0x40, 1);
-	refs_put_le32(blk + area + 0x44, c->w44);
-	/* record header +0x08 = block +0x80: the checksum, last */
-	refs_put_le64(blk + 0x80, refs_mkfs_log_csum(blk, CTL_BLOCK));
-	return 0;
+	memcpy(m.guid, c->guid, sizeof(m.guid));
+	return refs_mlog_ctl_build(minor, &m, blk);
 }

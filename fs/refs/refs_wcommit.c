@@ -140,8 +140,13 @@ static int fix_follow(struct refs_wtx *tx)
 		struct refs_wfix *f = &tx->fix[i];
 		const struct refs_wdirty *e = f->e;
 
+		/* a forgotten slot (refs_wtx_unslot()) */
+		if (!f->key)
+			continue;
 		if (e && row_of(e, f->key, f->klen) >= 0)
 			continue;
+		/* a replay's commit follows thousands of slots */
+		refs_cond_resched();
 		for (d = 0; d < tx->ndirty; d++) {
 			struct refs_wdirty *x = tx->dirty[d];
 			struct refs_pageref ref;
@@ -200,7 +205,7 @@ static int seal_deps(struct refs_wtx *tx, struct refs_wdirty *e)
 		struct refs_pageref ref;
 		u32 j;
 
-		if (f->e != e)
+		if (f->e != e || !f->key)
 			continue;
 		for (j = 0; j < e->node.nrows; j++)
 			if (e->node.rows[j].key_len == f->klen &&
@@ -339,6 +344,8 @@ static int pair_rows(struct refs_wtx *tx, unsigned int a, unsigned int b)
 			u32 depth, pos;
 			bool found;
 
+			/* a walk and a copy of the other leaf per row */
+			refs_cond_resched();
 			ret = refs_wtx_path(tx, other, refs_wtx_root(tx, oidx), r->key,
 					    r->key_len, steps, REFS_MAX_DEPTH,
 					    &depth, &found);
@@ -489,8 +496,18 @@ static int build_ckpt(struct refs_wtx *tx, u8 *out, const u64 *usn,
 	in.slots[1] = tx->sb.ckpt_lcn[1];
 	in.target_lcn = tx->target_lcn;
 	in.clock = tx->new_clock;
-	in.alloc_clock = refs_le64(tx->base_buf + REFS_WCKPT_ALLOC_CLOCK_OFF) + 1;
+	in.alloc_clock = refs_le64(tx->base_buf + REFS_WCKPT_ALLOC_CLOCK_OFF);
+	if (tx->opts.flags & REFS_WTX_REPLAY) {
+		/* the discard checkpoint (spec 041 FR-034) */
+		in.log_pos = tx->opts.log_pos;
+		flags |= REFS_WCKPT_F_REPLAY;
+		if (!tx->changed)
+			flags |= REFS_WCKPT_F_NO_REQUIRED;
+	} else {
+		in.alloc_clock++;
+	}
 	in.changed = tx->changed;
+	in.extra = tx->opts.roots_extra;
 	in.roots = tx->roots;
 	in.payload = tx->opts.payload;
 	in.log_floor = tx->opts.log_floor;
@@ -569,6 +586,9 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 		return -EINVAL;
 	if (tx->state != REFS_WTX_OPEN)
 		return tx->state == REFS_WTX_FAILED ? -EIO : -EINVAL;
+	/* a caller's checkpoint (refs-upgrade) is flushed at once */
+	if (tx->opts.ckpt && !sync)
+		return -EINVAL;
 	tx->page_writes = 0;
 #if defined(REFS_TEST_FAULT) && REFS_TEST_FAULT == 4
 	/* spec 039 T012: a leaked cluster, taken and never used */
@@ -583,8 +603,12 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 		return commit_fail(tx, ret);
 	if (tx->state != REFS_WTX_OPEN)
 		return -EIO;
-	/* nothing changed (fsync with nothing dirty): no checkpoint, no error */
-	if (!tx->changed && !tx->ndirty && !tx->nfix) {
+	/*
+	 * nothing changed (fsync with nothing dirty): no checkpoint, no
+	 * error; a replay writes its discard checkpoint all the same (FR-038)
+	 */
+	if (!tx->changed && !tx->ndirty && !tx->nfix &&
+	    !(tx->opts.flags & REFS_WTX_REPLAY)) {
 		if (sync && tx->ckpt_unflushed) {
 			ret = flush_now(tx);
 			if (ret)
@@ -595,7 +619,11 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 		return 0;
 	}
 	/* the roots F-WR-022 allows, before a page is written */
-	ret = refs_wckpt_check_changed(tx->pc->v->minor, tx->changed, 0);
+	ret = refs_wckpt_check_changed(tx->pc->v->minor,
+				       tx->changed & ~tx->opts.roots_extra,
+				       (tx->opts.flags & REFS_WTX_REPLAY) &&
+				       !tx->changed ?
+				       REFS_WCKPT_F_NO_REQUIRED : 0);
 	if (!ret)
 		ret = check_pairs(tx);
 	if (ret)
@@ -607,6 +635,8 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 		ret = seal_entry(tx, tx->dirty[i]);
 		if (ret)
 			return commit_fail(tx, ret);
+		/* a page built, checksummed and written: one yield each */
+		refs_cond_resched();
 	}
 	ret = seal_roots(tx);
 	if (ret)
@@ -627,7 +657,8 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 	out = refs_zalloc(tx->pc->v->cluster_size);
 	if (!out)
 		return commit_fail(tx, -ENOMEM);
-	ret = build_ckpt(tx, out, NULL, 0);
+	ret = tx->opts.ckpt ? tx->opts.ckpt(tx->opts.ckpt_ctx, tx, out) :
+			      build_ckpt(tx, out, NULL, 0);
 	if (ret) {
 		refs_free(out);
 		return commit_fail(tx, ret);
@@ -643,7 +674,8 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 	tx->pending_clock = tx->new_clock;
 	if (tx->al->checkpointed)
 		tx->al->checkpointed(tx->al_ctx);
-	ret = advance(tx, out);
+	/* a caller's checkpoint may be of another version: no advance */
+	ret = tx->opts.ckpt ? 0 : advance(tx, out);
 	refs_free(out);
 	if (ret)
 		return commit_poison(tx, ret);

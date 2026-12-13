@@ -17,31 +17,36 @@ All three share the same core code, so they see a volume the same way.
 
 ## Which version should I use?
 
-**Use the 1.5.x series.** 1.5 is the read-only driver and the
-recommended version for everyone who reads ReFS volumes (backups,
-recovery, migrations). It is the long-term-support series: it keeps
+**Use the 1.6.x series** (or 1.5.x). Both are read-only and the
+recommended versions for everyone who reads ReFS volumes (backups,
+recovery, migrations). 1.5 is the long-term-support series: it keeps
 getting bug and security fixes ([SECURITY.md](SECURITY.md)).
 
 **2.0.x is a beta (pre-releases of the 2.x line) and may still have
-bugs.** It reads volumes as 1.5 does and adds `mkfs.refs`, which makes a
+bugs.** It reads volumes as 1.6 does and adds `mkfs.refs`, which makes a
 new ReFS volume, and, from 2.0.0-beta2, writing to existing ReFS 3.4, 3.7
-and 3.14 volumes with both drivers. Writing is **experimental** and
-**opt-in**: a mount is read-only unless you add `-o rw,experimental_write`.
+and 3.14 volumes with both drivers. Writing is **beta**, and read-only
+stays the default: a mount writes only when you ask with `-o rw`
+(2.0.0-beta3; in beta1 and beta2 `-o rw,experimental_write`, still
+accepted).
 **Back up first:** use `mkfs.refs` and writing only on disks and images
 you can afford to lose, never on data you need, and keep a copy. Choose
-2.0.x only if you want to try them; for reading, stay on 1.5.x.
+2.0.x only if you want to try them; for reading, stay on 1.6.x or 1.5.x.
 
 **Status:** 2.0 adds `mkfs.refs` and `refs-info --check --strict`;
-2.0.0-beta2 adds experimental writing in refs-fuse and the kernel driver
-(see [RELEASE-NOTES.md](RELEASE-NOTES.md)). The other tools never write.
+2.0.0-beta2 adds writing in refs-fuse and the kernel driver behind an
+opt-in; 2.0.0-beta3 makes it a plain `rw` mount, replays the redo log of volumes
+that were not shut down cleanly, adds `refs-upgrade` (3.4 to 3.7, 3.4 to
+3.14, 3.7 to 3.14), writes volumes Windows or `refs-upgrade` upgraded, and
+carries the 1.6 features (see [RELEASE-NOTES.md](RELEASE-NOTES.md)). The other tools never write.
 Release gate: [docs/TESTING.md](docs/TESTING.md).
 
 ## Safe by design
 
-- **Read-only unless you ask.** Every mount is read-only and the tools
-  never write to your disk or image. Writing happens only with the
-  explicit `-o rw,experimental_write` (2.0.0-beta2, experimental), which
-  refuses any volume it cannot write safely and leaves it unchanged; the
+- **Read-only unless you ask.** A mount is read-only unless it asks for
+  writing, and the tools never write to your disk or image. Writing
+  happens only with an explicit `-o rw` (beta), which refuses any volume
+  it cannot write safely and leaves it unchanged; the
   only tool that writes is `mkfs.refs` (2.0, experimental), which formats
   a target you name and refuses a mounted one.
 - **It never guesses.** If a file cannot be read with certainty (for
@@ -89,7 +94,7 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it does not do (yet)
 
-Writing (2.0.0-beta2, experimental) covers ReFS 3.4, 3.7 and 3.14
+Writing (beta) covers ReFS 3.4, 3.7 and 3.14
 volumes that were shut down cleanly, raw images and devices only; other
 versions, volumes not shut down cleanly, Storage Spaces and files that use
 features the writer cannot write yet (compressed, EFS-encrypted, reparse
@@ -162,8 +167,8 @@ linux-refs is free software under the GNU General Public License version 2
 only ([COPYING](COPYING)). **Use it at your own risk:** it comes with no
 warranty of any kind (sections 11 and 12 of the licence), and the authors
 are not liable for any damage or loss of data. Nothing is written to a
-volume unless you ask for it (`mkfs.refs`, or a mount with
-`experimental_write`), but keep your own copy of data that matters.
+volume unless you ask for it (`mkfs.refs`, or a mount with `rw`), but
+keep your own copy of data that matters.
 
 linux-refs is an independent project. It is not affiliated with, endorsed
 by or supported by Microsoft. Microsoft, Windows, Windows Server and ReFS

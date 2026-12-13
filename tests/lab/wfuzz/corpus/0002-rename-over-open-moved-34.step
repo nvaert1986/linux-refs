@@ -1,0 +1,20 @@
+# class: errno: a rename over an open file that had been moved to another
+#   folder replaced it on 3.4 through refs-fuse (034 FR-021: EBUSY): the
+#   core names the file by its record's folder and number, refs-fuse keys
+#   a moved 3.4 file by its original file ID (F-REC-023), is_open missed it
+# found: 2026-12-10, wfuzz.py agree (core executor against refs-fuse),
+#   seed 50000005 (profile held), cut down by hand to 8 operations
+# fixed: refs-fuse.c wr_is_open(), the open handles' entries asked too
+#   (the core executor and the kernel were not affected)
+# image: rset:mkfs-3.4-4k
+# version: 3.4
+# profile: held
+step v2 seed=5 gen=1
+mkdir   /wf5
+mkdir   /wf5/d
+create  /wf5/f size=100 pattern=lab seed=1
+create  /wf5/g size=50 pattern=lab seed=2
+hold    /wf5/f h=0
+rename  /wf5/f /wf5/d/f2
+rename  /wf5/g /wf5/d/f2 expect=EBUSY
+close h=0

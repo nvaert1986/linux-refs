@@ -833,6 +833,88 @@ static void alloc_cls_data_forms(struct kunit *test)
 }
 
 /*
+ * Q-115 G-25 through the writer's free: on 3.4 a full container has no
+ * table 0x21 row (Windows removes it, F-WR-100); a free there adds a bitmap
+ * row for the container. On 3.7 and 3.14 the used row without bitmap of a
+ * container with metadata (+0x16 0x7C) becomes a bitmap row with +0x16
+ * kept. An abort takes either back.
+ */
+static void alloc_cls_free_g25(struct kunit *test)
+{
+	int m;
+
+	for (m = 0; m < 3; m++) {
+		struct refs_alloc *alp = fx_new(test);
+		struct refs_atable *t = &alp->t[REFS_AT_MEDIUM];
+		u64 s0 = cv_start(minors[m] == 4 ? CV_DATA : CV_META1), free0;
+		struct refs_arow *r;
+		u32 n0;
+		int i;
+
+		KUNIT_ASSERT_EQ(test, cv_volume(alp, minors[m]), 0);
+		i = refs_atable_lookup(t, s0);
+		KUNIT_ASSERT_TRUE(test, i >= 0);
+		if (minors[m] == 4) {
+			/* the full container's row as Windows leaves it: none */
+			refs_free(t->rows[i].bm);
+			memmove(&t->rows[i], &t->rows[i + 1],
+				(t->n - i - 1) * sizeof(*t->rows));
+			t->n--;
+		} else {
+			r = &t->rows[i];
+			refs_free(r->bm);
+			r->bm = NULL;
+			r->bm_len = 0;
+			r->bmoff = 0;
+			r->flags = REFS_AF_WHOLE;
+			r->free = 0;
+			r->nc = 0x7C;
+		}
+		refs_alloc_cont_refresh(alp, s0, CV_CONT);
+		fx_sums(alp);
+		alp->sum[REFS_AT_MEDIUM].meta = 0x7C;
+		alp->clock = 0x52;
+		n0 = t->n;
+		free0 = alp->sum[REFS_AT_MEDIUM].free;
+		KUNIT_ASSERT_EQ(test, refs_alloc_begin(alp), 0);
+		KUNIT_ASSERT_EQ(test, refs_alloc_free_at(alp, REFS_WA_DATA,
+							 s0 + 8, 16), 0);
+		i = refs_atable_lookup(t, s0);
+		KUNIT_ASSERT_TRUE(test, i >= 0);
+		r = &t->rows[i];
+		KUNIT_ASSERT_NOT_NULL(test, r->bm);
+		KUNIT_EXPECT_EQ(test, r->start, s0);
+		KUNIT_EXPECT_EQ(test, r->len, CV_CONT);
+		KUNIT_EXPECT_EQ(test, r->flags, REFS_AF_BITMAP);
+		KUNIT_EXPECT_EQ(test, r->bmoff, REFS_AROW_BMOFF_BITMAP);
+		KUNIT_EXPECT_EQ(test, r->free, 16);
+		KUNIT_EXPECT_EQ(test, r->fmt, minors[m] == 4 ? 1 : 2);
+		KUNIT_EXPECT_EQ(test, r->nc, minors[m] == 4 ? 0x53 : 0x7C);
+		KUNIT_EXPECT_TRUE(test, refs_alloc_is_free(alp, s0 + 8));
+		KUNIT_EXPECT_TRUE(test, refs_alloc_is_free(alp, s0 + 23));
+		KUNIT_EXPECT_FALSE(test, refs_alloc_is_free(alp, s0 + 7));
+		KUNIT_EXPECT_FALSE(test, refs_alloc_is_free(alp, s0 + 24));
+		KUNIT_EXPECT_EQ(test, t->n, minors[m] == 4 ? n0 + 1 : n0);
+		KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].free, free0 + 16);
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+		/* abort: the row is as it was */
+		refs_alloc_abort(alp);
+		KUNIT_EXPECT_EQ(test, t->n, n0);
+		i = refs_atable_lookup(t, s0);
+		if (minors[m] == 4) {
+			KUNIT_EXPECT_LT(test, i, 0);
+		} else {
+			KUNIT_ASSERT_TRUE(test, i >= 0);
+			KUNIT_EXPECT_NULL(test, t->rows[i].bm);
+			KUNIT_EXPECT_EQ(test, t->rows[i].nc, 0x7C);
+		}
+		KUNIT_EXPECT_FALSE(test, refs_alloc_is_free(alp, s0 + 8));
+		KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].free, free0);
+		refs_alloc_release(alp);
+	}
+}
+
+/*
  * A data container that holds pages (F-WR-117) keeps its bitmap when it
  * turns full, so +0x16 keeps counting the pages and both a data free and a
  * page free of the full row work (3.7, 3.14)
@@ -1137,6 +1219,7 @@ static struct kunit_case refs_alloc_cls_test_cases[] = {
 	KUNIT_CASE(alloc_cls_free_kinds),
 	KUNIT_CASE(alloc_cls_data_empty),
 	KUNIT_CASE(alloc_cls_data_forms),
+	KUNIT_CASE(alloc_cls_free_g25),
 	KUNIT_CASE(alloc_cls_data_pages),
 	KUNIT_CASE(alloc_cls_find_fixed),
 	KUNIT_CASE(alloc_cls_reserve_parts),

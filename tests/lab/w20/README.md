@@ -98,3 +98,14 @@ totals fails; salvage must exit 0), `strict-before` / `strict-after` (`refs-info
 `model-vs-windows` (`step.compare_manifests`, up to 20 differences). Exit 0
 when nothing failed, 1 otherwise, 2 usage. Tests: `test_compare.py` (fake run
 directories on a cached lab image, no VM).
+
+## wincheck.sh options for refs-upgrade (spec 043)
+
+- `--mount-only`: online read-write, idle 60 s, offline, capture `after.raw`.
+  No read-only scan, no refsutil, no step file (not with `--step`), so no record
+  is converted by the check itself; the guest script stages are `mount-rw`,
+  `idle`, `event4`, `systemlog`, `dismount` (`Test-RefsWrittenVolume.ps1 -MountOnly`).
+  The volume's root is opened once to see that the file system answers.
+- `--vm NAME`: use a VM of `lab.conf` (LAB_VMS) instead of the one the version
+  of the image picks (the source's Windows for an upgraded or half-upgraded
+  state); an unknown name is refused before anything starts.

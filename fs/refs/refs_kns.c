@@ -361,6 +361,24 @@ struct dentry *refs_kns_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 }
 
 /*
+ * symlink, and mknod other than a regular file (FR-016, 037 FR-011): not
+ * written before 2.4 (reparse points); EOPNOTSUPP as refs-fuse answers.
+ * Without these the VFS answered EPERM. A regular file of mknod(2) goes
+ * to ->create.
+ */
+int refs_kns_symlink(struct mnt_idmap *idmap, struct inode *dir,
+		     struct dentry *dentry, const char *target)
+{
+	return -EOPNOTSUPP;
+}
+
+int refs_kns_mknod(struct mnt_idmap *idmap, struct inode *dir,
+		   struct dentry *dentry, umode_t mode, dev_t rdev)
+{
+	return -EOPNOTSUPP;
+}
+
+/*
  * The name the writer addressed @inode by is gone and it has others:
  * address it by another name the dcache knows (looked up as the open
  * transaction has it, without the removed name). Core lock held.
@@ -1307,8 +1325,13 @@ int refs_kns_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		(attr->ia_mode & 07777) != (inode->i_mode & 07777);
 	if (chmod && inode == d_inode(sb->s_root))
 		return -EPERM;
-	if (((attr->ia_valid & ATTR_UID) && !uid_eq(attr->ia_uid, inode->i_uid)) ||
-	    ((attr->ia_valid & ATTR_GID) && !gid_eq(attr->ia_gid, inode->i_gid)))
+	/*
+	 * the owner compared as the mount shows it: through an idmapped
+	 * mount (spec 092) ia_vfsuid is in the mount's view, not the
+	 * volume's
+	 */
+	if (i_uid_needs_update(idmap, attr, inode) ||
+	    i_gid_needs_update(idmap, attr, inode))
 		return -EPERM;
 	if (ri->kind != REFS_K_REAL)
 		return -EPERM;

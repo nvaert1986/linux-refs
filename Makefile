@@ -6,8 +6,8 @@
 #   make test      KUnit-style unit tests in userspace
 #   make tools     userspace tools (refs-info, refs-ls, refs-cat,
 #                  refs-extract)
-#   make install   the tools (and refs-fuse where libfuse 3.10+ is found)
-#                  and their manual pages below PREFIX
+#   make install   the tools (and refs-fuse where libfuse 3.10+ is found),
+#                  their manual pages and refs(5) below PREFIX
 #                  (default /usr/local), with DESTDIR for staging
 #   make uninstall removes exactly those files
 #   make itest     integration tests on the lab images (tests/lab/itest.sh;
@@ -33,13 +33,15 @@ MANDIR := $(PREFIX)/share/man/man1
 # mkfs.refs (spec 040) is a system tool: sbin and man8, so mkfs -t refs finds it
 SBINDIR := $(PREFIX)/sbin
 MAN8DIR := $(PREFIX)/share/man/man8
+# the kernel driver's mount options (spec 042): refs(5)
+MAN5DIR := $(PREFIX)/share/man/man5
 ALL_TOOLS := refs-info refs-ls refs-cat refs-extract refs-recover refs-log refs-usn refs-fuse
 # refs-fuse only where libfuse 3.10 or later is found (spec 007)
 FUSE_OK := $(shell pkg-config --atleast-version=3.10 fuse3 2>/dev/null && echo y)
 TOOLS := refs-info refs-ls refs-cat refs-extract refs-recover refs-log refs-usn $(if $(FUSE_OK),refs-fuse)
 JOBS ?= $(shell nproc)
 
-.PHONY: all lib test tools itest itest-spaces itest-spaces-dm itest-large itest-containers kmod ktest quality fuzz clean \
+.PHONY: all lib test tools itest itest-spaces itest-spaces-dm itest-large itest-replay itest-containers kmod ktest quality fuzz clean \
 	install uninstall
 all: lib test tools kmod
 
@@ -62,9 +64,13 @@ test:
 	tests/tools/refs-extract-test.sh $(TESTB)
 	tests/tools/refs-fuse-test.sh $(TESTB)
 	tests/tools/refs-fuse-rw-test.sh $(TESTB)
+	tests/tools/refs-fuse-stale-test.sh $(TESTB)
 	tests/tools/install-test.sh
+	tests/tools/refs-upgrade-man-test.sh userspace/build
+	tests/upgrade/exit-codes.sh userspace/build
 	tests/mkfs/exit-codes.sh $(TESTB)
 	tests/crash/test-crash.sh
+	tests/lab/wfuzz/test-wfuzz.sh
 	tests/soak/soak-args-test.sh
 	@# the review findings' own tests (exit 77: skipped, e.g. no lab cache)
 	@for t in tests/review/*.sh; do \
@@ -82,11 +88,17 @@ install: tools
 	install -d "$(DESTDIR)$(SBINDIR)" "$(DESTDIR)$(MAN8DIR)"
 	install -m 0755 userspace/build/mkfs.refs "$(DESTDIR)$(SBINDIR)/"
 	install -m 0644 man/mkfs.refs.8 "$(DESTDIR)$(MAN8DIR)/"
+	install -d "$(DESTDIR)$(MAN5DIR)"
+	install -m 0644 man/refs.5 "$(DESTDIR)$(MAN5DIR)/"
+	install -m 0755 userspace/build/refs-upgrade "$(DESTDIR)$(SBINDIR)/"
+	install -m 0644 man/refs-upgrade.8 "$(DESTDIR)$(MAN8DIR)/"
 
 uninstall:
 	rm -f $(addprefix "$(DESTDIR)$(BINDIR)"/,$(ALL_TOOLS)) \
 		$(addprefix "$(DESTDIR)$(MANDIR)"/,$(addsuffix .1,$(ALL_TOOLS)))
 	rm -f "$(DESTDIR)$(SBINDIR)/mkfs.refs" "$(DESTDIR)$(MAN8DIR)/mkfs.refs.8"
+	rm -f "$(DESTDIR)$(MAN5DIR)/refs.5"
+	rm -f "$(DESTDIR)$(SBINDIR)/refs-upgrade" "$(DESTDIR)$(MAN8DIR)/refs-upgrade.8"
 
 itest: test
 	tests/lab/itest.sh $(ITEST_ARGS)
@@ -109,6 +121,10 @@ itest-containers: tools
 
 itest-large: test
 	tests/lab/itest-large.sh
+
+# spec 041: R1 on the replay oracles (cache/unclean against cache/replayed)
+itest-replay: tools
+	tests/lab/itest-replay.sh
 
 kmod:
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/fs/refs -j$(JOBS) modules

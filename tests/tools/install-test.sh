@@ -3,7 +3,8 @@
 #
 # install-test.sh: make install and make uninstall into a staging
 # directory (spec 006 T012, FR-042): with PREFIX and DESTDIR exactly the
-# tools (refs-fuse with libfuse 3.10+) and their manual pages are installed, the installed tools
+# tools (refs-fuse with libfuse 3.10+), mkfs.refs and refs-upgrade, their
+# manual pages and refs(5) are installed, the installed tools
 # run, and uninstall removes exactly those files. Run by "make test".
 # Exit status: 0 all passed, 1 a test failed.
 
@@ -25,7 +26,10 @@ want=$( { for t in $tools; do
 		echo "opt/refs/share/man/man1/$t.1"
 	done
 		echo "opt/refs/sbin/mkfs.refs"
-		echo "opt/refs/share/man/man8/mkfs.refs.8"; } | sort)
+		echo "opt/refs/share/man/man8/mkfs.refs.8"
+		echo "opt/refs/share/man/man5/refs.5"
+		echo "opt/refs/sbin/refs-upgrade"
+		echo "opt/refs/share/man/man8/refs-upgrade.8"; } | sort)
 
 make -s install PREFIX=/opt/refs DESTDIR="$tmp" >"$tmp.log" 2>&1 ||
 	fail "make install: $(tail -3 "$tmp.log")"
@@ -44,6 +48,9 @@ done
 [[ $(stat -c %a "$tmp/opt/refs/sbin/mkfs.refs") == 755 ]] || fail "mkfs.refs mode"
 MANWIDTH=80 man -l "$tmp/opt/refs/share/man/man8/mkfs.refs.8" 2>/dev/null |
 	grep -q "^NAME" || fail "mkfs.refs.8 does not render"
+# the kernel driver's mount options (spec 042): man5
+MANWIDTH=80 man -l "$tmp/opt/refs/share/man/man5/refs.5" 2>/dev/null |
+	grep -q "^NAME" || fail "refs.5 does not render"
 # mkfs -t refs finds it in sbin (spec 040 T071); the wrapper keeps -V for
 # itself, so the long form carries the version
 PATH="$tmp/opt/refs/sbin:$PATH" mkfs -t refs -- -n --fs-version 3.7 \

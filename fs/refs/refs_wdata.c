@@ -82,6 +82,27 @@ static int empty_table(const struct refs_vbr *v, u16 table_schema,
 }
 
 /**
+ * refs_wdata_empty_table() - an empty stream table as an embedded root, the
+ *	value the ordinary write path gives a new file's data table
+ * @v: geometry of the volume (3.4, 3.7 or 3.14)
+ * @schema: the table's schema (0x1A0 or 0x200, F-REC-005)
+ * @integrity: the file has integrity streams (index root +0x16, F-WR-075)
+ * @out: gets the value
+ * @max: room in @out
+ * @len: set to its length
+ *
+ * Return: 0, -EOPNOTSUPP for another version, or the bulk builder's error.
+ */
+int refs_wdata_empty_table(const struct refs_vbr *v, u16 schema,
+			   bool integrity, u8 *out, u32 max, u32 *len)
+{
+	if (!v || v->v1x || v->major != 3 ||
+	    (v->minor != 4 && v->minor != 7 && v->minor != 14))
+		return -EOPNOTSUPP;
+	return empty_table(v, schema, integrity, out, max, len);
+}
+
+/**
  * refs_wdata_empty_rows() - the data rows of a new empty file
  * @v: geometry of the volume (3.4, 3.7 or 3.14, data checksum type 2)
  * @integrity: the file gets integrity streams (attribute 0x8000)

@@ -677,15 +677,36 @@ lists `write`. It is never carried over with `--fuzz-from`. Its steps:
   `--floor-ms` slower). The read speed check (`perf` in `checks`) never
   takes a `*-write.json` as its baseline.
 
+From 2.2 (spec 042) the `write` part also runs:
+
+- the plain `rw` rules (SC-001, SC-005): `write-itest.sh`'s write checks
+  mount every writable test volume through `mount(2)` (data `rw`,
+  nothing, `MS_RDONLY`, data `ro`, the alias with and without `ro`) and
+  through the new mount API (`fsconfig` flag `rw`, nothing, `ro`, the
+  alias) and check the mode, `/proc/mounts` (`rw` with `commit=`, never
+  the alias), the kernel's log lines (the alias's notice, the legacy
+  `mount(2)` line, the read-write line), a remount with exactly the
+  options shown, and the remounts that keep or change `ro` and `rw`;
+  `write-gate-itest.sh` checks every refusal's "read-write refused:" line
+  and the remount line of a volume that needs its redo log replayed;
+- the stale views (FR-020, SC-006): `tests/kernel/stale-views.sh` on
+  the KASAN kernel: fresh 3.4, 3.7 and 3.14 volumes, the sequences of
+  `tests/kernel/stale-views.c` (the stream folder after a commit, xattrs
+  after a second name, writes and readahead while commits run, the
+  stream folder's entries after a rename, a move, a link, an unlink and a
+  delete of their owner), with and without dropped caches; the same
+  program runs through refs-fuse in `make test`
+  (`tests/tools/refs-fuse-stale-test.sh`).
+
 Every report line carries the step's run time in seconds, and the console
 shows each step's start time. `release-gate.sh --help` prints the options
 and the defaults in force (the adopted sizes: `--rsteps 1 --cuts 200
 --wsample 10`). `REFS_KERNEL_DIR` (default `/mnt/vm/linux-refs-kernels`,
 as for `build-kernel.sh`) moves the kernels the gate builds and uses, for
 example for a trial run beside another session's kernels. The `spaces`
-part's `itest-spaces-dm.sh` also tries a `rw,experimental_write` mount of
-every space and needs it refused (FR-005; the members are attached
-read-only).
+part's `itest-spaces-dm.sh` also tries a `rw,experimental_write` mount
+(the alias of `rw` since 2.2) of every space and needs it refused
+(FR-005; the members are attached read-only).
 
 The Windows round trips (029 B to D) of the step runs and the Windows
 sample of the cut images (`--wsample`, percent) are a manual step in the
@@ -694,3 +715,29 @@ RE lab; the report names them. The writer fuzz harnesses `fuzz_wns`,
 write-path time (`--wtime`). `--dry-run` prints every step's command
 without running it (reports under the gate folder's `dry-run/`, no part
 marked passed).
+
+### Writer fuzzing (spec 044, release 2.2, in development)
+
+Random operation sequences against the model of the write test lab,
+checked after every commit and at random crash cuts. The parts and how
+to run them (details: `tests/lab/wfuzz/README.md`):
+
+| What | Command |
+|---|---|
+| Step format v2 and the model's refusal rules (T001 to T005) | `python3 -I tests/lab/w20/test_step_v2.py` (in `make test` through `tests/lab/wfuzz/test-wfuzz.sh`) |
+| The core executor `refs-wstep` and the loop (T006 to T011, T014), on fresh `mkfs.refs` volumes | `python3 -I tests/lab/wfuzz/test_wfuzz.py` (in `make test`) |
+| Fuzz the core for a time or a number of seeds | `tests/lab/wfuzz/wfuzz.sh run --out DIR --rset SET --seconds T --workers N` |
+| Reproduce one seed (the same step, write log and verdict, FR-016) | `tests/lab/wfuzz/wfuzz.sh repro --seed S --rset SET --out DIR` |
+| Run one step file (a corpus step, a minimized failure) | `tests/lab/wfuzz/wfuzz.sh step FILE --image IMG --version V --out DIR` |
+| Minimize a failing step | `python3 -I tests/lab/wfuzz/wmin.py FILE --image IMG --version V --signature SIG --out DIR` |
+| The corpus (every gate runs it first) | `tests/lab/wfuzz/wfuzz.sh corpus tests/lab/wfuzz/corpus --out DIR` |
+| refs-fuse: v2 sequences, every commit and K cuts of each run | `tests/lab/w21/fuse-fuzz.sh --mntdir M --out DIR --format v2 --cuts K` (the crashlog build) |
+| The kernel: a v2 sequence or a corpus step on a test VM | `tests/lab/w21/kernel-crash.sh BZIMAGE --image IMG --version V --format v2 --profile P` or `--step FILE` |
+| The libFuzzer harnesses | `userspace/build/fuzz_wseq`, `fuzz_wgate` (`make -C userspace fuzz-build`) |
+
+The release gate runs the core fuzzer for `--qtime` seconds after the
+harnesses of each segment (segment 1 with the corpus), and in the
+`write` part the corpus on refs-fuse and the kernel, `fuse-fuzz.sh
+--format v2 --cuts`, `--kfuzz` kernel sequences per version and the fuzz
+images of the Windows sample. Findings and their corpus steps:
+`specs/044-writer-fuzzer/FINDINGS.md`.

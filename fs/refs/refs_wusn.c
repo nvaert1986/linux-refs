@@ -783,6 +783,9 @@ static int rows_fn(void *ctx, u32 layer, u64 vcn, u32 count, u64 vlcn,
 	return 0;
 }
 
+static int wusn_open(struct refs_ns *ns, bool recreated,
+		     struct refs_wusn **out);
+
 /**
  * refs_wusn_open() - the change journal of a volume opened for writing
  *	(FR-001, FR-002)
@@ -801,6 +804,30 @@ static int rows_fn(void *ctx, u32 layer, u64 vcn, u32 count, u64 vlcn,
  */
 int refs_wusn_open(struct refs_ns *ns, struct refs_wusn **out)
 {
+	return wusn_open(ns, false, out);
+}
+
+/**
+ * refs_wusn_open_recreated() - the change journal after a log replay that
+ *	recreated it (spec 041 FR-040, F-WR-047 (3))
+ * @ns: the namespace of the mounted volume
+ * @out: gets the journal, or NULL when the volume has none
+ *
+ * As refs_wusn_open(), for a volume whose newest checkpoint is a replay's
+ * and carries no payload: the journal is the recreated one, with First and
+ * Next USN 0 and no valid record, under the new ID of its 0xF0 value.
+ *
+ * Return: as refs_wusn_open().
+ */
+int refs_wusn_open_recreated(struct refs_ns *ns, struct refs_wusn **out)
+{
+	return wusn_open(ns, true, out);
+}
+
+static int wusn_open(struct refs_ns *ns, bool recreated,
+		     struct refs_wusn **out)
+{
+	static const u64 empty[4];
 	static const char cj[] = "Change Journal";
 	u8 uname[2 * (sizeof(cj) - 1)], *nb;
 	struct wusn_info in = { 0 };
@@ -863,7 +890,7 @@ int refs_wusn_open(struct refs_ns *ns, struct refs_wusn **out)
 	ret = refs_stream_extents(s, rows_fn, &rows);
 	if (!ret && (rows.bad || si.resident ||
 		     rows.clusters * vol->vbr.cluster_size != si.size ||
-		     !vol->ck.have_usn))
+		     (!vol->ck.have_usn && !recreated)))
 		ret = -EOPNOTSUPP;
 	if (ret)
 		goto out;
@@ -873,7 +900,7 @@ int refs_wusn_open(struct refs_ns *ns, struct refs_wusn **out)
 		goto out;
 	}
 	ret = refs_wusn_init(j, vol->vbr.minor, jid, in.max_size,
-			     si.size, vol->ck.usn);
+			     si.size, recreated ? empty : vol->ck.usn);
 	if (ret)
 		refs_free(j);
 	else

@@ -43,6 +43,16 @@
  * one this session committed (see struct refs_wtx_opts @session_clock)
  */
 #define REFS_WTX_SESSION	0x2
+/*
+ * A log replay (spec 041 FR-030, FR-034): the base may be the volume's
+ * payload-less newest checkpoint, whatever its clock; the commit writes
+ * the discard checkpoint into the base's own slot (the step 1 copy of the
+ * base is in the other one, F-WR-062), with @log_pos of struct
+ * refs_wtx_opts and the base's allocator clock (F-WR-062 step 4), also
+ * when nothing changed (an empty window, FR-038). The device is the
+ * replay's overlay (refs_rovl.c), never the volume
+ */
+#define REFS_WTX_REPLAY		0x4
 
 /**
  * enum refs_wtx_state - state of a transaction handle
@@ -87,6 +97,15 @@ struct refs_wtx_tbl {
  *	block of the interval (F-WR-040 rule 2); NULL in 2.0 on existing
  *	volumes; an error fails the commit before the checkpoint is written
  * @ctl_ctx: its context
+ * @roots_extra: roots outside F-WR-022's table this handle may set: the
+ *	schema table pair (roots 3 and 9) for refs-upgrade's schema rows
+ *	(spec 043 block E), root 6 for the log replay's block clone counts
+ *	(spec 041, F-WR-046); 0 for every other writer
+ * @ckpt: builds the commit's checkpoint instead of refs_wckpt_build(), for
+ *	refs-upgrade's form change (refs_wckpt_convert()); NULL for every other
+ *	writer. A commit with it must be @sync; the handle is done afterwards
+ *	(its base is not advanced; refs_wtx_next() refuses): release it
+ * @ckpt_ctx: its context
  * @session_clock: with REFS_WTX_SESSION, the clock of the last checkpoint
  *	this session committed. Every checkpoint written while a volume is
  *	mounted carries no payload (F-CKPT-048, F-WR-007), so after the
@@ -94,6 +113,8 @@ struct refs_wtx_tbl {
  *	is accepted only when its clock is exactly this one (the session's
  *	own, needing no replay: F-WR-002, F-WR-010). Any other unclean
  *	volume stays refused.
+ * @log_pos: with REFS_WTX_REPLAY, the log position of the checkpoint (the
+ *	discard position, FR-034): above the base's; 0 otherwise
  */
 struct refs_wtx_opts {
 	unsigned int flags;
@@ -101,7 +122,11 @@ struct refs_wtx_opts {
 	u64 log_floor;
 	int (*ctl)(void *ctx, u64 lsn);
 	void *ctl_ctx;
+	u32 roots_extra;
+	int (*ckpt)(void *ctx, const struct refs_wtx *tx, u8 *out);
+	void *ckpt_ctx;
 	u64 session_clock;
+	u64 log_pos;
 };
 
 /**
@@ -139,6 +164,11 @@ struct refs_wfix;
  * @fix: registered row slots
  * @nfix: their number
  * @fix_cap: room in @fix
+ * @nfix_dead: slots in @fix that were forgotten (their key is NULL); @nfix
+ *	is 0 exactly when no live slot is left
+ * @fix_head: hash index of @fix by table and key: per bucket the index + 1
+ *	of its newest live slot, 0 for none
+ * @fix_buckets: buckets in @fix_head, a power of two, at least @fix_cap
  * @freed: places given back to the allocator in this transaction
  * @nfreed: their number
  * @freed_cap: room in @freed
@@ -170,6 +200,9 @@ struct refs_wtx {
 	struct refs_wfix *fix;
 	u32 nfix;
 	u32 fix_cap;
+	u32 nfix_dead;
+	u32 *fix_head;
+	u32 fix_buckets;
 	struct refs_wfreed *freed;
 	u32 nfreed;
 	u32 freed_cap;
@@ -219,6 +252,10 @@ int refs_wtx_set_root(struct refs_wtx *tx, unsigned int idx,
 int refs_wtx_touch_required(struct refs_wtx *tx, u32 skip);
 const struct refs_pageref *refs_wtx_root(const struct refs_wtx *tx,
 					 unsigned int idx);
+bool refs_wtx_slotted(const struct refs_wtx *tx, u64 table_id, const u8 *key,
+		      u16 klen);
+void refs_wtx_unslot(struct refs_wtx *tx, u64 table_id, const u8 *key,
+		     u16 klen);
 int refs_wtx_slot(struct refs_wtx *tx, u64 table_id,
 		  const struct refs_pageref *page, const u8 *key, u16 klen, u32 voff,
 		  const struct refs_pageref *target, bool target_real);

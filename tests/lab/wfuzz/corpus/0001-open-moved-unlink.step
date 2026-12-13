@@ -1,0 +1,17 @@
+# class: errno: unlink of an open file moved to another folder gave EBUSY
+#   (034 FR-027: hidden at once, deleted at the last close); on 3.7 and
+#   3.14 the moved file is kept as a 0x40 record, whose last-name delete
+#   refused any open file, also the hide's check and the last close
+# found: 2026-12-10, wfuzz seed 17 (profile namespace), wmin.py: 8 ops
+# fixed: refs_wns.c, the is_open check skipped with usn_open_delete
+# image: rset:mkfs-3.14-64k
+# version: 3.14
+# profile: namespace
+step v2 seed=17 gen=1
+mkdir   /wf17
+mkdir   /wf17/d75
+create  /wf17/d75/f98 size=451 pattern=lab seed=597136
+move    /wf17/d75/f98 /wf17/f73
+hold    /wf17/f73 h=0
+delete  /wf17/f73
+close h=0

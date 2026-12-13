@@ -188,6 +188,7 @@ struct refs_ns;
 int refs_wusn_info_row(const u8 *key, u32 klen, const u8 *val, u32 vlen,
 		       bool simple, u64 *max_size, u64 *journal_id);
 int refs_wusn_open(struct refs_ns *ns, struct refs_wusn **out);
+int refs_wusn_open_recreated(struct refs_ns *ns, struct refs_wusn **out);
 void refs_wusn_close(struct refs_wusn *j);
 int refs_wusn_init(struct refs_wusn *j, u8 minor, u64 journal_id,
 		   u64 max_size, u64 size, const u64 payload[4]);

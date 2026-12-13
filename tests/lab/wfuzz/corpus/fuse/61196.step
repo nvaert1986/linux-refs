@@ -1,0 +1,128 @@
+# class: fuse-corpus.txt seed 61196 (class A of 2026-12-07)
+# found: fuse-fuzz.sh (spec 037), 2026-12-07 to 2026-12-08
+# fixed: see tests/lab/w21/fuse-corpus.txt (the step file of today's
+#   generator for the seed, fuse-e2e.sh --no-overwrite, ops 120)
+# image: w20:exp204_step01.raw
+# version: 3.7
+# profile: mixed
+step v1 seed=61196
+create  /f1 size=975207 pattern=lab seed=406398
+append  /f1 len=3223 seed=624276
+settime /f1 mtime=2023-03-16T15:54:01Z
+create  /f2 size=879830 pattern=lab seed=146997
+link    /f2 /l3
+settime /f2 atime=2020-09-30T10:43:07Z mtime=2029-05-12T02:38:21Z
+rename  /f1 /f2
+create  /f4 size=290624 pattern=lab seed=23658
+write   /f4 off=43281 len=7448 seed=63903
+trunc   /f4 size=30324
+sparse  /f5 size=298217 zero=130448,4920 seed=487016
+write   /f5 off=64001 len=5120 seed=64621
+setattr /f5 readonly=1
+write   /l3 off=824366 len=4557 seed=704464
+create  /f6 size=3723 pattern=lab seed=315695
+create  /f7 size=534257 pattern=lab seed=94961
+setattr /l3 readonly=1
+append  /f6 len=632 seed=653501
+append  /f6 len=2296 seed=405296
+mkdir   /d8
+delete  /f2
+fsync   /
+link    /f6 /d8/l9
+create  /d8/f10 size=362248 pattern=lab seed=603464
+sync
+setattr /d8/f10 readonly=1
+stream  /f6:s1 size=2454 seed=438600
+setattr /d8/l9 readonly=1
+fsync   /
+link    /f5 /l11
+create  /f12 size=469571 pattern=lab seed=33876
+mkdir   /d13
+append  /f7 len=4457 seed=297219
+fsync   /d8/l9
+mkdir   /d14
+link    /f6 /d8/l15
+create  /d8/f16 size=729730 pattern=lab seed=789606
+stream  /f4:s2 size=39011 seed=761317
+mkdir   /d8/d17
+fsync   /d8/l9
+write   /f4 off=11160 len=3323 seed=914781
+settime /d13 atime=2025-01-04T09:31:41Z mtime=2023-07-09T11:33:25Z
+mkdir   /d8/d18
+trunc   /f4 size=3554
+mkdir   /d19
+write   /d8/f16 off=513250 len=1812 seed=321486
+append  /f7 len=1345 seed=542105
+append  /d8/f16 len=2518 seed=33399
+rename  /d8/f16 /d14/f20
+delete  /d14/f20
+create  /f21 size=1031 pattern=lab seed=148840
+delete  /f12
+rmdir   /d19
+delete  /f7
+append  /f4 len=2119 seed=623584
+rmdir   /d8/d17
+rename  /d13 /d8/d18/d22
+rmdir   /d8/d18/d22
+link    /f5 /d14/l23
+rename  /d8/d18 /d8/d24
+create  /d8/f25 size=874622 pattern=lab seed=446712
+create  /d8/f26 size=2041 pattern=lab seed=276006
+setattr /d8/f10 readonly=0
+settime / atime=2020-09-09T19:49:07Z mtime=2026-08-15T21:03:18Z
+rmdir   /d8/d24
+append  /d8/f25 len=2134 seed=712672
+create  /f27 size=77 pattern=lab seed=553746
+settime /f4 mtime=2020-10-30T18:13:52Z
+mkdir   /d8/d28
+rename  /f4 /f21
+create  /d8/f29 size=621045 pattern=lab seed=492926
+stream  /d8/f25:s3 size=34014 seed=161002
+link    /f27 /d14/l30
+trunc   /d8/f26 size=1180
+delete  /f27
+sparse  /d8/f10 size=56023 zero=43609,1181 seed=568193
+mkdir   /d8/d28/d31
+link    /l11 /d8/l32
+create  /d8/f33 size=392 pattern=lab seed=508389
+fsync   /d14
+delete  /d14/l30
+delete  /d8/f26
+trunc   /d8/f25 size=1005629
+create  /d8/d28/f34 size=3203 pattern=lab seed=228703
+rename  /d8/d28/f34 /f35
+delete  /d8/f10
+mkdir   /d36
+append  /f21 len=6826 seed=383246
+append  /d8/f25 len=6733 seed=446523
+trunc   /d8/f29 size=597635
+mkdir   /d14/d37
+append  /f35 len=1570 seed=311896
+settime /d8/d28/d31 mtime=2025-01-28T08:19:53Z
+fsync   /d8/d28/d31
+stream  /f21:s2 size=0 seed=564369
+write   /d8/f25 off=836734 len=7393 seed=686626
+link    /l3 /d14/l38
+link    /d8/l9 /d14/d37/l39
+write   /f35 off=744 len=7005 seed=305880
+append  /d8/f29 len=7975 seed=759280
+sparse  /f35 size=629807 zero=474952,42741 seed=390440
+create  /d14/d37/f40 size=0 pattern=lab seed=871318
+trunc   /d14/d37/f40 size=1642
+delete  /d8/f33
+link    /d8/l32 /d36/l41
+link    /d8/l32 /d8/l42
+rename  /d8/l9 /d8/d28/f43
+trunc   /f35 size=0
+rename  /d8/d28 /d44
+append  /d8/f25 len=140 seed=107212
+rename  /d14/d37/f40 /d14/d37/f45
+rename  /d44 /d14/d37/d46
+create  /f47 size=443 pattern=lab seed=855607
+mkdir   /d14/d48
+append  /f35 len=6668 seed=820374
+delete  /f21
+sparse  /d14/d37/f49 size=298152 zero=257426,15707 seed=18484
+stream  /f47:s3 size=52214 seed=628131
+stream  /d8/f25:s3 size=47329 seed=915235
+fsync   /

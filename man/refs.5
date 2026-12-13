@@ -1,0 +1,286 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH REFS 5 2026-12-10 "linux-refs 2.0.0-beta3" "File Formats"
+.nh
+.SH NAME
+refs \- the ReFS kernel driver: mount options, writing, fstab
+.SH SYNOPSIS
+.B mount \-t refs
+.RB [ \-o
+.IR OPTIONS ]
+.I DEVICE MOUNTPOINT
+.SH DESCRIPTION
+The kernel driver
+.B refs
+(module
+.BR refs.ko ,
+or built in with
+.BR CONFIG_REFS_FS )
+mounts ReFS volumes: ReFS 1.1 and 1.2 and 3.1 to 3.14, made by Windows
+Server 2012 to 2025, Windows 10 and Windows 11. It reads every version.
+With
+.B CONFIG_REFS_FS_WRITE
+(the default) it also writes ReFS 3.4, 3.7 and 3.14 (beta), but only
+when a mount asks for writing; every other mount is read-only and writes
+nothing to the device.
+.PP
+For an image file, use a loop device
+.RB ( "losetup \-rP" ),
+or for VHDX, VHD and qcow2
+.BR "qemu-nbd \-\-read-only" ;
+.BR refs-fuse (1)
+and the tools read those directly.
+.SH READ-ONLY AND READ-WRITE
+A mount is read-write only when it asks for writing, in one of these
+ways:
+.IP \(bu 2
+.B \-o rw
+(or
+.BR \-w ,
+or
+.B rw
+in
+.IR /etc/fstab )
+with util-linux 2.39 or later, which passes it to the kernel through the
+new mount API;
+.IP \(bu 2
+.B rw
+in the data of a
+.BR mount (2)
+call;
+.IP \(bu 2
+.BR experimental_write ,
+the opt-in of 2.0.0-beta1 and beta2, an alias of
+.B rw
+since 2.2 (accepted for the whole 2.x line; each mount that gives it
+logs one notice that it is no longer needed).
+.PP
+.B ro
+in any form wins over all three. A mount with no option, with
+.B defaults
+or with
+.B ro
+is read-only, as in 1.x.
+.PP
+A request for writing that the driver cannot honour fails the mount
+with
+.B EROFS
+and one kernel log line; it never turns into a read-only mount without
+a word, and
+.BR mount (8)
+does not retry read-only after an explicit
+.BR rw .
+Refused, with
+.RS
+.PP
+refs: DEV: read-write refused: not supported yet: ITEM; mount with \-o ro to read
+.RE
+.PP
+are: versions other than 3.4, 3.7 and 3.14; upgrade paths other than the
+Windows Server 2022 and 2025 upgrades of 3.4 and the Windows Server 2025
+upgrade of 3.7 (also as
+.B refs\-upgrade
+makes them); anything on the volume the
+writer does not know (the line names it); a device that cannot be
+written and every Storage Spaces space;
+.BR nocsum ,
+.B force_version
+and
+.B checkpoint=older
+with writing. The device stays as it was, and a read-only mount of it
+still works. A module built without
+.B CONFIG_REFS_FS_WRITE
+refuses every request for writing with "read-write: built without write
+support (CONFIG_REFS_FS_WRITE)".
+.PP
+A volume that was not shut down cleanly is replayed first (see
+.BR replay ):
+the redo log is applied as Windows applies it, the result is written in
+Windows' order (a cut during it is replayed again at the next mount), a
+change journal gets a new ID as Windows gives it, and the writer starts
+on the replayed volume ("log replay: window ..., N transactions applied,
+M skipped" is logged). A window with a record whose replay rule is not
+known (for example every ReFS 3.14 window in this release, block clones,
+compression, EFS) is refused, the volume left as it was, and the mount
+fails with
+.PP
+.RS
+refs: DEV: read-write refused: volume not shut down cleanly; log replay refused: REASON; mount with \-o ro to read
+.RE
+.PP
+A read-write mount logs "mounted read-write (ReFS 3.N, commit=N s)".
+.I /proc/mounts
+shows
+.B rw
+or
+.B ro
+as the mount is, and
+.BI commit= N
+for a read-write mount, never
+.BR experimental_write ;
+the options shown can be given to a remount unchanged.
+.SH OPTIONS
+.TP
+.BI uid= N ", gid=" N
+Owner of every file (default: the user who mounts).
+.TP
+.BI umask= M ", fmask=" M ", dmask=" M
+Permission masks, octal (default 022).
+.TP
+.BI driveletter= X
+Absolute link targets on drive
+.I X
+point into the mount.
+.TP
+.BI streams= MODE
+Named streams:
+.B folder
+(the default: the folder
+.I .refs-streams
+and
+.B user.*
+xattrs),
+.B xattr
+or
+.BR none .
+.TP
+.BI streamdir= NAME
+Another name for the stream folder.
+.TP
+.BI cache_mb= N
+The cache of verified metadata pages in MiB (default 64; 0 for none).
+.TP
+.B wsl
+Owner, group and permissions from WSL's extended attributes.
+.TP
+.B nocsum
+Do not verify data checksums (recovery; logged). Read-only mounts only.
+.TP
+.B force_version
+Try a 3.x version outside 3.1 to 3.14 (logged). Read-only mounts only.
+.TP
+.B checkpoint=older
+The volume as of its older checkpoint (3.1 to 3.4, 3.7, 3.14; logged).
+Read-only mounts only.
+.TP
+.B replay
+With
+.BR ro :
+the volume as Windows shows it after replaying its redo log, built in
+memory; nothing is written (spec 041 R1). A volume that was shut down
+cleanly mounts as without it. With writing it changes nothing: a
+read-write mount always replays. Not with
+.BR checkpoint=older .
+.TP
+.B unverified=replay
+Use the replay rules not yet verified on real volumes (logged); a log
+needs it only for its records whose rule is not verified (an update at
+an offset, a transaction cut by the window's start or end).
+.TP
+.B rw
+Ask for writing (above).
+.TP
+.B ro
+Read-only (the default).
+.TP
+.B experimental_write
+An alias of
+.B rw
+(above).
+.TP
+.BI commit= N
+With writing: commit the collected changes every
+.I N
+seconds (1 to 60, default 5); they are also committed when a batch grows
+large, at
+.BR fsync (2),
+.BR sync (2),
+.BR syncfs (2)
+and at the unmount, which marks the volume clean.
+.SH REMOUNT
+A remount asks for writing with
+.B rw
+(a
+.BR mount (2)
+remount without
+.B MS_RDONLY
+asks by definition) or
+.BR experimental_write ;
+.B ro
+wins; a remount that says neither keeps the mount read-only or
+read-write, so
+.B mount \-o remount,commit=10
+or
+.B remount,cache_mb=128
+change only those options.
+From read-only to read-write, the same checks as at a mount run; a
+volume that was not shut down cleanly, or a mount with
+.BR replay ,
+is refused with "the volume needs its redo log replayed: unmount it and
+mount it with \-o rw (log replay needs a fresh read-write mount)" or "log
+replay needs a fresh read-write mount".
+From read-write to read-only, everything is written back and committed
+and the volume is marked clean.
+.B fsfreeze \-f
+does the same and
+.B fsfreeze \-u
+goes on writing.
+.SH FSTAB AND SYSTEMD
+A kernel mount that writes must say
+.BR rw ;
+.B defaults
+alone is read-only. Use pass number 0 (there is no
+.B fsck.refs
+yet) and
+.BR nofail :
+a refused read-write mount fails, and without
+.B nofail
+systemd stops the boot in emergency mode.
+.PP
+.RS
+.nf
+UUID=0123456789ABCDEF  /mnt/refs  refs  rw,nofail,commit=5  0 0
+.fi
+.RE
+.PP
+systemd mount units,
+.B x\-systemd.automount
+and
+.B x\-systemd.idle\-timeout=
+go through
+.BR mount (8);
+an unmount at the idle timeout or at shutdown is a clean unmount.
+.SH OLD MOUNT(2) CALLERS
+util-linux before 2.39, mount(8) with
+.BR LIBMOUNT_FORCE_MOUNT2=always ,
+busybox and programs that call
+.BR mount (2)
+without
+.B rw
+in its data send the same call for
+.B rw
+and for nothing, so their mounts are read-only, with one kernel log
+line: "mounted read-only; mount(2) cannot pass rw: add \-o
+experimental_write to write". Give them
+.BR experimental_write :
+.PP
+.RS
+.nf
+mount \-t refs \-o experimental_write /dev/sdb2 /mnt/refs
+.fi
+.RE
+.SH EXAMPLES
+.nf
+mount \-t refs \-o ro,driveletter=D /dev/sdb2 /mnt/refs
+mount \-t refs \-o rw,commit=5 /dev/sdb2 /mnt/refs
+mount \-o remount,ro /mnt/refs
+umount /mnt/refs
+.fi
+.SH SEE ALSO
+.BR mount (8),
+.BR fstab (5),
+.BR refs-fuse (1),
+.BR refs-info (1),
+.BR mkfs.refs (8)
+.PP
+.I docs/USAGE.md
+in the source: every feature of both drivers.

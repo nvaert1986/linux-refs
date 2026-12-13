@@ -1454,7 +1454,15 @@ u8 *rb_volume_ex(const struct refs_bparams *bp, const struct rb_vol_opts *o)
 		page = refs_zalloc(rb_page_size(bp));
 		if (!page)
 			goto fail;
-		if (i == REFS_ROOT_COMPRESSION && cz) {
+		if (i == RB_ROOT_REFCOUNT && o->rc_rows) {
+			ir.rows = o->rc_n;
+			rb_page(page, bp, lcns, g->table_id, 0, &ir, o->rc_rows,
+				o->rc_n);
+		} else if (i == RB_ROOT_PARENT && o->pc_rows) {
+			ir.rows = o->pc_n;
+			rb_page(page, bp, lcns, g->table_id, 0, &ir, o->pc_rows,
+				o->pc_n);
+		} else if (i == REFS_ROOT_COMPRESSION && cz) {
 			struct rb_row *rows;
 			u8 b5[sizeof(cz->bval)];
 

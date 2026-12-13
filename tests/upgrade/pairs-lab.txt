@@ -1,0 +1,4 @@
+# beta3 gate: refs-upgrade U(S) against Windows traced upgrades W(S) of the same source (RE suff22/tr, 2026-12-10)
+U1 /mnt/vm/linux-refs/suff22/tr/tr34-37.src.raw /mnt/vm/linux-refs/suff22/tr/tr34-37.m1.raw
+U2 /mnt/vm/linux-refs/suff22/tr/tr34-314.src.raw /mnt/vm/linux-refs/suff22/tr/tr34-314.m2.raw
+U3 /mnt/vm/linux-refs/suff22/tr/s37.raw /mnt/vm/linux-refs/suff22/tr/tr37-314.m2.raw

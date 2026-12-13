@@ -86,6 +86,8 @@ struct refs_wdata_ctx {
 	bool integrity;
 };
 
+int refs_wdata_empty_table(const struct refs_vbr *v, u16 schema,
+			   bool integrity, u8 *out, u32 max, u32 *len);
 int refs_wdata_empty_rows(const struct refs_vbr *v, bool integrity,
 			  struct refs_row *rows, u32 max, u32 *n, u8 *buf,
 			  u32 buflen);

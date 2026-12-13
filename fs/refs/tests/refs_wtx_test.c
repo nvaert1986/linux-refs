@@ -307,6 +307,112 @@ static void wtx_dirty_set(struct kunit *test)
 	}
 }
 
+/* The live slots of the handle, and that they are in key order */
+static u32 live_slots(struct kunit *test, const struct refs_wtx *tx)
+{
+	u32 i, n = 0;
+	u64 last = 0;
+
+	for (i = 0; i < tx->nfix; i++) {
+		u64 id;
+
+		if (!tx->fix[i].key)
+			continue;
+		id = refs_le64(tx->fix[i].key + 8);
+		KUNIT_EXPECT_GT(test, id, last);
+		last = id;
+		n++;
+	}
+	return n;
+}
+
+/*
+ * The slot index: refs_wtx_slotted() and refs_wtx_unslot() by table and
+ * key, a row slotted twice forgotten at once, the array compacted in
+ * order when half of it is forgotten, and nfix 0 once nothing is left
+ */
+static void wtx_slot_index(struct kunit *test)
+{
+	struct wfx *w = mk(test, 0);
+	const u32 n = 160;
+	struct refs_object o;
+	struct refs_wtx_tbl tbl;
+	struct refs_wnode nd;
+	struct refs_pageref p1;
+	u8 key[16], val[0x30] = {};
+	u32 i;
+	int j;
+
+	KUNIT_ASSERT_EQ(test, wfx_begin(w), 0);
+	KUNIT_ASSERT_EQ(test, refs_obj_lookup(w->vol, 0x500, &o), 0);
+	wfx_tbl_of_obj(0x500, &tbl);
+	KUNIT_ASSERT_EQ(test, refs_wtx_load(&w->tx, &tbl, &o.root, true, &nd), 0);
+	for (i = 0; i < n; i++) {
+		rb_obj_key(key, 0x1000 + i);
+		KUNIT_ASSERT_EQ(test, refs_wnode_add(&nd, key, 16, val,
+						     sizeof(val), 0), 0);
+	}
+	KUNIT_ASSERT_EQ(test, refs_wtx_put(&w->tx, &nd, &o.root, &p1), 0);
+	for (i = 0; i < n; i++) {
+		rb_obj_key(key, 0x1000 + i);
+		KUNIT_ASSERT_EQ(test, refs_wtx_slot(&w->tx, 0x500, &p1, key, 16,
+						    0, &p1, false), 0);
+	}
+	/* the first row twice */
+	rb_obj_key(key, 0x1000);
+	KUNIT_ASSERT_EQ(test, refs_wtx_slot(&w->tx, 0x500, &p1, key, 16, 0,
+					    &p1, false), 0);
+	KUNIT_EXPECT_EQ(test, w->tx.nfix, n + 1);
+	KUNIT_EXPECT_TRUE(test, refs_wtx_slotted(&w->tx, 0x500, key, 16));
+	KUNIT_EXPECT_FALSE(test, refs_wtx_slotted(&w->tx, 0x501, key, 16));
+	KUNIT_EXPECT_FALSE(test, refs_wtx_slotted(&w->tx, 0x500, key, 15));
+	rb_obj_key(key, 0x1000 + n);
+	KUNIT_EXPECT_FALSE(test, refs_wtx_slotted(&w->tx, 0x500, key, 16));
+	/* another table or a missing key forgets nothing */
+	rb_obj_key(key, 0x1001);
+	refs_wtx_unslot(&w->tx, 0x501, key, 16);
+	rb_obj_key(key, 0x1000 + n);
+	refs_wtx_unslot(&w->tx, 0x500, key, 16);
+	KUNIT_EXPECT_EQ(test, w->tx.nfix, n + 1);
+	KUNIT_EXPECT_EQ(test, w->tx.nfix_dead, 0);
+
+	/* the first row: both slots */
+	rb_obj_key(key, 0x1000);
+	refs_wtx_unslot(&w->tx, 0x500, key, 16);
+	KUNIT_EXPECT_FALSE(test, refs_wtx_slotted(&w->tx, 0x500, key, 16));
+	KUNIT_EXPECT_EQ(test, w->tx.nfix_dead, 2);
+	/* every other row from the top: the array is compacted on the way */
+	for (j = n - 1; j > 0; j -= 2) {
+		rb_obj_key(key, 0x1000 + j);
+		refs_wtx_unslot(&w->tx, 0x500, key, 16);
+	}
+	KUNIT_EXPECT_LT(test, w->tx.nfix, n + 1);
+	KUNIT_EXPECT_EQ(test, live_slots(test, &w->tx), n / 2 - 1);
+	KUNIT_EXPECT_EQ(test, w->tx.nfix - w->tx.nfix_dead, n / 2 - 1);
+	for (i = 1; i < n; i++) {
+		rb_obj_key(key, 0x1000 + i);
+		KUNIT_EXPECT_EQ(test, refs_wtx_slotted(&w->tx, 0x500, key, 16),
+				i % 2 == 0);
+	}
+	/* the rest: nothing left, nfix 0 */
+	for (i = 2; i < n; i += 2) {
+		rb_obj_key(key, 0x1000 + i);
+		refs_wtx_unslot(&w->tx, 0x500, key, 16);
+	}
+	KUNIT_EXPECT_EQ(test, w->tx.nfix, 0);
+	KUNIT_EXPECT_EQ(test, w->tx.nfix_dead, 0);
+	/* and the index works again after that */
+	rb_obj_key(key, 0x1003);
+	KUNIT_ASSERT_EQ(test, refs_wtx_slot(&w->tx, 0x500, &p1, key, 16, 0,
+					    &p1, false), 0);
+	KUNIT_EXPECT_TRUE(test, refs_wtx_slotted(&w->tx, 0x500, key, 16));
+	KUNIT_EXPECT_EQ(test, live_slots(test, &w->tx), 1);
+	refs_wtx_abort(&w->tx);
+	KUNIT_EXPECT_EQ(test, w->tx.nfix, 0);
+	KUNIT_EXPECT_FALSE(test, refs_wtx_slotted(&w->tx, 0x500, key, 16));
+	wfx_free(w);
+}
+
 /* A page of two rows */
 static void mk_leaf(struct wfx *w, struct refs_wnode *n, u64 a, u64 b)
 {
@@ -1028,31 +1134,33 @@ static void wtx_bump_allocator(struct kunit *test)
 {
 	struct wfx *w = mk(test, 2);
 	struct refs_wbump b;
-	struct refs_wtx tx;
+	/* on the heap: the handle grew with spec 041 (log_pos); sparse frame size */
+	struct refs_wtx *tx = kunit_kzalloc(test, sizeof(*tx), GFP_KERNEL);
 	struct refs_wtx_tbl tbl;
 	struct refs_wnode n;
 	struct refs_pageref old, nw;
 	u32 i;
 
+	KUNIT_ASSERT_NOT_NULL(test, tx);
 	wbump_init(&b, RB_CONT4_START, RB_CONT4_START + 64, RB_CONT4_VDELTA);
-	KUNIT_ASSERT_EQ(test, refs_wtx_begin(&tx, &w->vol->pc, &w->vol->cmap,
+	KUNIT_ASSERT_EQ(test, refs_wtx_begin(tx, &w->vol->pc, &w->vol->cmap,
 					     &w->vol->sb, &refs_wbump_ops, &b, NULL), 0);
 	/* the roots every step changes, each as a new place from the bump allocator */
 	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
 		if (!(refs_wckpt_required(14) & REFS_WCKPT_ROOT(i)))
 			continue;
 		KUNIT_ASSERT_EQ(test, refs_wtx_global_tbl(i, &tbl), 0);
-		old = tx.base.roots[i];
-		KUNIT_ASSERT_EQ(test, refs_wtx_load(&tx, &tbl, &old, true, &n), 0);
-		KUNIT_ASSERT_EQ(test, refs_wtx_put(&tx, &n, &old, &nw), 0);
-		KUNIT_ASSERT_EQ(test, refs_wtx_set_root(&tx, i, &nw), 0);
+		old = tx->base.roots[i];
+		KUNIT_ASSERT_EQ(test, refs_wtx_load(tx, &tbl, &old, true, &n), 0);
+		KUNIT_ASSERT_EQ(test, refs_wtx_put(tx, &n, &old, &nw), 0);
+		KUNIT_ASSERT_EQ(test, refs_wtx_set_root(tx, i, &nw), 0);
 	}
 	KUNIT_EXPECT_EQ(test, b.next, RB_CONT4_START + 4 * 4);
 	KUNIT_EXPECT_EQ(test, b.nfree, 4);
-	KUNIT_ASSERT_EQ(test, refs_wtx_commit(&tx, true), 0);
+	KUNIT_ASSERT_EQ(test, refs_wtx_commit(tx, true), 0);
 	KUNIT_EXPECT_EQ(test, b.nsettle, 1);
 	KUNIT_EXPECT_EQ(test, b.clock, RB_CKPT_CLOCK1 + 1);
-	refs_wtx_release(&tx);
+	refs_wtx_release(tx);
 	wfx_free(w);
 }
 
@@ -1073,6 +1181,7 @@ static struct kunit_case refs_wtx_test_cases[] = {
 	KUNIT_CASE(wtx_pair_content),
 	KUNIT_CASE(wtx_pair_status),
 	KUNIT_CASE(wtx_bump_allocator),
+	KUNIT_CASE(wtx_slot_index),
 	{}
 };
 

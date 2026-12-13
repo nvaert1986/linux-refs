@@ -20,6 +20,11 @@
 # copy of the lab's data-digest image exp220_rmw.source.raw as rw=int
 # (T017, F-WR-052: three writes into the bad unit fail with EIO; the
 # image stays byte-identical).
+# 2.2: three more fresh volumes (3.4, 3.7, 3.14) as rw=p16, the 1.6
+# features on a writable mount (checkpoint=older refused, file handles
+# across the writer, label ioctls, the new file's security descriptor,
+# an idmapped mount of the read-write mount, no error events);
+# afterwards strict clean with /q/p16/f2 and /q/p16/g only.
 #
 # Usage: tests/kernel/write-itest.sh BZIMAGE
 # REFS_MODULE (the module variant) and REFS_APPEND pass through to run.sh;
@@ -82,6 +87,14 @@ for u in 7:233 14:234; do
 		echo "write-itest: no exp${u#*:}_step01.raw, journal case skipped"
 	fi
 done
+# 2.2: the 1.6 features on a writable mount (init.c p16_checks())
+p16=()
+for v in 3.4 3.7 3.14; do
+	"$tools/mkfs.refs" -q -V "$v" -c 4096 --size $((2 << 30)) \
+		"$work/p16-v$v.raw" || { echo "write-itest: mkfs p16-v$v failed"; exit 1; }
+	args+=("$work/p16-v$v.raw::rw=p16")
+	p16+=("p16-v$v")
+done
 fail=0
 "$repo/tests/kernel/run.sh" "$bz" "${args[@]}" | tee "$work/run.txt" || fail=1
 log=$(sed -n 's/.*(console: \(.*\))$/\1/p' "$work/run.txt" | head -1)
@@ -90,7 +103,12 @@ log=$(sed -n 's/.*(console: \(.*\))$/\1/p' "$work/run.txt" | head -1)
 mkdir -p "$work/fmnt"
 k=0
 for n in "${names[@]}"; do
-	kern=$(grep -a -m1 "REFS-INFO: rwkeep$k: statfs " "$log" | awk '{ print $4 * $6 }')
+	# from the listing (a kernel message can split the console line);
+	# the console line as a fallback
+	kern=$(grep -a -o -m1 "\"disk\":\"rwkeep$k\",\"statfs\":\[[0-9]*,[0-9]*,[0-9]*\]" \
+		"$log.listing" 2>/dev/null | tr -c '0-9\n' ' ' | awk '{ print $2 * $4 }')
+	[[ -n $kern ]] || kern=$(grep -a -o -m1 "rwkeep$k: statfs [0-9]* [0-9]* [0-9]*" "$log" |
+		awk '{ print $3 * $5 }')
 	k=$((k + 2))
 	fuse=
 	cp --sparse=always "$work/$n.before" "$work/$n.fuse"
@@ -163,6 +181,24 @@ if [[ -f $work/int.raw ]]; then
 		fail=1
 	fi
 fi
+for n in "${p16[@]}"; do
+	img=$work/$n.raw
+	rm -rf "$work/x"
+	if "$tools/refs-info" --check --strict "$img" >"$work/strict" 2>&1 &&
+		grep -q "Clean payload: *yes" "$work/strict" &&
+		"$tools/refs-extract" "$img" / "$work/x" >/dev/null 2>&1 &&
+		[[ $(cat "$work/x/q/p16/f2" 2>/dev/null) == p16 &&
+		   -f $work/x/q/p16/g && ! -s $work/x/q/p16/g &&
+		   $(find "$work/x/q/p16" -mindepth 1 -printf '%P\n' | sort | tr '\n' ' ') == "f2 g " &&
+		   ! -e $work/x/p16 ]]; then
+		echo "write-itest: $n.raw: strict clean, /q/p16/f2 and /q/p16/g"
+	else
+		echo "write-itest: FAIL $n.raw: strict checker, payload or tree"
+		grep -v '^ ' "$work/strict" | grep -i -m5 -E 'error|fail|S[0-9]'
+		fail=1
+	fi
+	rm -rf "$work/x"
+done
 # the journal records (F-USN-010): hard link and delete records of the
 # names the init used, in order; 3.14 ends with the nameless delete
 usn_want7=("hard_link_change|close tm/kb1" "hard_link_change|close tm/kc1"

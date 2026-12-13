@@ -415,6 +415,13 @@ static int seed_hold(struct refs_volume *vol, struct refs_alloc *al)
 		al->hold_unknown = true;
 		return 0;
 	}
+	/*
+	 * both slots hold the same checkpoint: the not-clean copy of a log
+	 * replay's step 1 (F-WR-062), which copies the newest with its clock;
+	 * the other one needs exactly the newest's clusters: nothing to hold
+	 */
+	if (vol->ck.other_clock == vol->ck.clock)
+		return 0;
 	ret = refs_volume_open(vol->dev, &oo, &old);
 	if (ret == -ENOMEM)
 		return ret;
@@ -507,6 +514,7 @@ int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
 	al->no_log = !in.have_log;
 	/* the next metadata container is known (F-WR-117) */
 	al->next_meta = true;
+	al->clock = vol->ck.clock;
 	if (!ret)
 		ret = seed_hold(vol, al);
 	if (!ret)

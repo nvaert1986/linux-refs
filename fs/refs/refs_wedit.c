@@ -64,10 +64,12 @@
  *    page that takes all its rows (the one-row root of F-WR-054: an empty
  *    key with flag 0x2 naming one page): 3.4 and 3.7 records and stream
  *    tables keep their fixed size and become multi-level (F-WR-095,
- *    F-WR-114 part 2); on 3.14 when the value would grow past
- *    REFS_WTREE_EMB_314_MAX (a stream table: REFS_WTREE_EMB_314_STREAM_MAX,
- *    F-WR-118's 138 rows) or the caller's room (F-WR-118, F-WR-122;
- *    Windows' exact point is H);
+ *    F-WR-114 part 2); on 3.14 when the value would grow past its room:
+ *    the size rule of F-WR-114 part 2 for the key of its row
+ *    (refs_wtree_emb_key(): a quarter of the 16 KiB page less the key;
+ *    F-WR-118's 138 extent rows fit), else REFS_WTREE_EMB_314_MAX (a
+ *    stream table: REFS_WTREE_EMB_314_STREAM_MAX), or the caller's room
+ *    (F-WR-118, F-WR-122; Windows' exact moment of the split is H);
  *    an embedded root that is already multi-level is edited as a tree on
  *    every version, its root fit to size on 3.14 (F-WR-114 part 2);
  *  - the pages below an embedded root carry the table ID of the tree
@@ -98,9 +100,11 @@
  *    separator (a separator raised above an untouched right page) is still
  *    valid: base and entries are stored in the page itself.
  */
+#include "refs_format.h"
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_wbulk.h"
+#include "refs_wconv.h"
 #include "refs_wsplit.h"
 #include "refs_wtree.h"
 
@@ -887,10 +891,11 @@ static void put_space(struct refs_wnode *n, u32 own)
  * An embedded root that outgrew its value: all its rows go to one page
  * below it (no cut: the value is far smaller than a page), the one-row
  * root of F-WR-054 (F-WR-095, F-WR-114 part 2). 3.14 records and stream
- * tables grow in place up to REFS_WTREE_EMB_314_MAX (or the caller's
- * room) and then move the same way (F-WR-118: all rows to one leaf, the
- * root one empty-key row; F-WR-122: a record's table grows into pages); a
- * trial edit (REFS_WTREE_EMB_TRY) answers -EFBIG there instead
+ * tables grow in place up to their room (@wt->emb_cap: the size rule of
+ * F-WR-114 part 2, or the caller's room) and then move the same way
+ * (F-WR-118: all rows to one leaf, the root one empty-key row; F-WR-122: a
+ * record's table grows into pages); a trial edit (REFS_WTREE_EMB_TRY)
+ * answers -EFBIG there instead
  */
 static int emb_cuts(struct wt_op *op, struct refs_wnode *n,
 		    const struct wt_cuts *hint, struct wt_cuts *cuts)
@@ -1171,6 +1176,18 @@ static noinline_for_stack int try_merge(struct wt_op *op, bool *merged)
 	return 0;
 }
 
+/*
+ * Spec 045 FR-006: a record row of a directory table is never written in
+ * an older form than the volume's (refs_wconv_old_row()); an operation
+ * that would is refused before any change of the tree
+ */
+static bool old_record(const struct refs_wtree *wt, const u8 *key, u16 klen,
+		       const u8 *val, u32 vlen)
+{
+	return wt->pol && wt->schema == REFS_SCHEMA_DIRECTORY &&
+	       refs_wconv_old_row(wt->pol->minor, key, klen, val, vlen);
+}
+
 /**
  * refs_wtree_insert() - insert a row
  * @wt: the tree, with its store set (struct refs_wtree_ops)
@@ -1210,6 +1227,8 @@ int refs_wtree_insert(struct refs_wtree *wt, const u8 *key, u16 klen,
 
 	if (!wt || (klen && !key) || (vlen && !val))
 		return -EINVAL;
+	if (old_record(wt, key, klen, val, vlen))
+		return -EOPNOTSUPP;
 	ret = op_begin(&op, wt,
 		       split_pct(wt, wt->pol ? wt->pol->insert_split_pct : 0));
 	if (ret)
@@ -1248,6 +1267,83 @@ int refs_wtree_insert(struct refs_wtree *wt, const u8 *key, u16 klen,
 	return op_end(&op, ret);
 }
 
+/* refs_wtree_update() and refs_wtree_update_key() */
+static int update(struct refs_wtree *wt, const u8 *key, u16 klen,
+		  const u8 *val, u32 vlen, u16 flags, bool rekey)
+{
+	struct wt_op op;
+	struct wt_cuts hint = {};
+	struct wt_level *lv;
+	struct refs_wnode *n;
+	u8 *skey = NULL;
+	u16 slen;
+	bool found = false, grow;
+	u32 size, left, pos, own;
+	int ret;
+
+	if (!wt || !wt->pol || (klen && !key) || (vlen && !val))
+		return -EINVAL;
+	if (old_record(wt, key, klen, val, vlen))
+		return -EOPNOTSUPP;
+	grow = !!(wt->flags & REFS_WTREE_3_14_UPDATE_SPLIT);
+	ret = op_begin(&op, wt,
+		       split_pct(wt, refs_wpolicy_grow_pct(wt->pol, grow)));
+	if (ret)
+		return ret;
+	ret = descend(&op, key, klen, &found);
+	if (!ret && !found)
+		ret = -ENOENT;
+	if (ret)
+		return op_end(&op, ret);
+	lv = &op.p->lv[op.leaf];
+	n = &lv->n;
+	pos = lv->pos;
+	if (rekey && n->rows[pos].key_len != klen)
+		return op_end(&op, -EINVAL);
+	own = take_space(&op, n);
+	/* the row's form and size follow the stored key, not the caller's */
+	ret = refs_wnode_new_size(n, n->rows[pos].key, n->rows[pos].key_len,
+				  val, vlen, flags, &size);
+	if (ret) {
+		put_space(n, own);
+		return op_end(&op, ret);
+	}
+	if (n->used - n->rows[pos].size + size <= refs_wnode_cap(n) &&
+	    !rekey) {
+		ret = refs_wnode_replace(n, key, klen, val, vlen, flags);
+	} else if (rekey && n->used - n->rows[pos].size + size <=
+		   refs_wnode_cap(n)) {
+		/* the same size: the row with the caller's key at its place */
+		refs_wnode_remove_at(n, pos);
+		ret = refs_wnode_add(n, key, klen, val, vlen, flags);
+	} else {
+		/* remove and insert, with the stored key (or the caller's) */
+		slen = n->rows[pos].key_len;
+		skey = refs_alloc(slen ? slen : 1);
+		if (!skey)
+			return op_end(&op, -ENOMEM);
+		memcpy(skey, rekey ? key : n->rows[pos].key, slen);
+		refs_wnode_remove_at(n, pos);
+		ret = refs_wsplit_point(n, pos, size, op.pct, &left);
+		if (!ret) {
+			hint.n = 1;
+			hint.at[0] = left;
+		} else if (ret == -ENOSPC) {
+			hint.n = 2;
+			hint.at[0] = pos;
+			hint.at[1] = pos + 1;
+			ret = 0;
+		}
+		if (!ret)
+			ret = refs_wnode_add(n, skey, slen, val, vlen, flags);
+		refs_free(skey);
+	}
+	put_space(n, own);
+	if (!ret)
+		ret = run_up(&op, &hint, false);
+	return op_end(&op, ret);
+}
+
 /**
  * refs_wtree_update() - replace the value of a row
  * @wt: the tree, with its store set
@@ -1269,67 +1365,29 @@ int refs_wtree_insert(struct refs_wtree *wt, const u8 *key, u16 klen,
 int refs_wtree_update(struct refs_wtree *wt, const u8 *key, u16 klen,
 		      const u8 *val, u32 vlen, u16 flags)
 {
-	struct wt_op op;
-	struct wt_cuts hint = {};
-	struct wt_level *lv;
-	struct refs_wnode *n;
-	u8 *skey = NULL;
-	u16 slen;
-	bool found = false, grow;
-	u32 size, left, pos, own;
-	int ret;
+	return update(wt, key, klen, val, vlen, flags, false);
+}
 
-	if (!wt || !wt->pol || (klen && !key) || (vlen && !val))
-		return -EINVAL;
-	grow = !!(wt->flags & REFS_WTREE_3_14_UPDATE_SPLIT);
-	ret = op_begin(&op, wt,
-		       split_pct(wt, refs_wpolicy_grow_pct(wt->pol, grow)));
-	if (ret)
-		return ret;
-	ret = descend(&op, key, klen, &found);
-	if (!ret && !found)
-		ret = -ENOENT;
-	if (ret)
-		return op_end(&op, ret);
-	lv = &op.p->lv[op.leaf];
-	n = &lv->n;
-	pos = lv->pos;
-	own = take_space(&op, n);
-	/* the row's form and size follow the stored key, not the caller's */
-	ret = refs_wnode_new_size(n, n->rows[pos].key, n->rows[pos].key_len,
-				  val, vlen, flags, &size);
-	if (ret) {
-		put_space(n, own);
-		return op_end(&op, ret);
-	}
-	if (n->used - n->rows[pos].size + size <= refs_wnode_cap(n)) {
-		ret = refs_wnode_replace(n, key, klen, val, vlen, flags);
-	} else {
-		/* remove and insert, with the key as it is stored */
-		slen = n->rows[pos].key_len;
-		skey = refs_alloc(slen ? slen : 1);
-		if (!skey)
-			return op_end(&op, -ENOMEM);
-		memcpy(skey, n->rows[pos].key, slen);
-		refs_wnode_remove_at(n, pos);
-		ret = refs_wsplit_point(n, pos, size, op.pct, &left);
-		if (!ret) {
-			hint.n = 1;
-			hint.at[0] = left;
-		} else if (ret == -ENOSPC) {
-			hint.n = 2;
-			hint.at[0] = pos;
-			hint.at[1] = pos + 1;
-			ret = 0;
-		}
-		if (!ret)
-			ret = refs_wnode_add(n, skey, slen, val, vlen, flags);
-		refs_free(skey);
-	}
-	put_space(n, own);
-	if (!ret)
-		ret = run_up(&op, &hint, false);
-	return op_end(&op, ret);
+/**
+ * refs_wtree_update_key() - replace the value of a row and its stored key
+ * @wt: the tree, with its store set
+ * @key: the new stored key: the comparator finds the existing row by it,
+ *	and it has the stored key's length (an attribute row's new 8-byte
+ *	prefix, F-REC-027, which the record order does not compare)
+ * @klen: its length
+ * @val: the new value
+ * @vlen: its length
+ * @flags: the new row flags
+ *
+ * As refs_wtree_update(), but the row keeps @key instead of its stored key.
+ *
+ * Return: as refs_wtree_update(); -EINVAL when @klen differs from the
+ * stored key's length.
+ */
+int refs_wtree_update_key(struct refs_wtree *wt, const u8 *key, u16 klen,
+			  const u8 *val, u32 vlen, u16 flags)
+{
+	return update(wt, key, klen, val, vlen, flags, true);
 }
 
 /**

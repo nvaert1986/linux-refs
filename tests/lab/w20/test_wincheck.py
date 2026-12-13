@@ -130,6 +130,68 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("usage: wincheck.sh", r.stderr)
 
+    def run_wincheck(self, *args):
+        """Run wincheck.sh on a scratch file; the option checks come before
+        anything touches the image, VirtualBox or the lock (no VM is used)."""
+        with tempfile.NamedTemporaryFile() as t:
+            t.write(os.urandom(4096))
+            t.flush()
+            return subprocess.run(["bash", WINCHECK, t.name] + list(args),
+                                  capture_output=True, text=True, timeout=60)
+
+    def test_unknown_vm_refused(self):
+        r = self.run_wincheck("--vm", "srv1999")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unknown VM 'srv1999'", r.stderr)
+        self.assertIn("srv2025", r.stderr)  # the known VMs are listed
+
+    def test_vm_name_needs_an_argument(self):
+        r = self.run_wincheck("--vm")
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_known_vm_is_accepted_by_the_option_check(self):
+        # passes the option checks and stops later (the random file is no ReFS volume)
+        r = self.run_wincheck("--vm", "srv2022")
+        self.assertNotIn("unknown VM", r.stderr)
+        self.assertRegex(r.stderr, r"cannot read the ReFS version|refs-info not built|MKFSTEST")
+
+    def test_mount_only_with_step_refused(self):
+        with tempfile.NamedTemporaryFile() as st:
+            r = self.run_wincheck("--mount-only", "--step", st.name)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--mount-only cannot be combined with --step", r.stderr)
+
+    def test_mount_only_alone_passes_the_option_check(self):
+        r = self.run_wincheck("--mount-only")
+        self.assertNotIn("cannot be combined", r.stderr)
+        self.assertRegex(r.stderr, r"cannot read the ReFS version|refs-info not built|MKFSTEST")
+
+    def test_mkfs_test_image_refused(self):
+        """The marker MKFSTEST is found even when it sits early in a large image
+        (grep -q with pipefail used to miss it through SIGPIPE)."""
+        with tempfile.NamedTemporaryFile() as t:
+            t.write(os.urandom(4096))
+            t.write(b"MKFSTEST")
+            t.seek(130 * 1024 * 1024)
+            t.write(b"x")
+            t.flush()
+            r = subprocess.run(["bash", WINCHECK, t.name], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("MKFSTEST", r.stderr)
+
+    def test_mount_only_in_usage_and_guest_script(self):
+        r = subprocess.run(["bash", WINCHECK, "--help"], capture_output=True, text=True)
+        self.assertIn("--mount-only", r.stderr)
+        self.assertIn("--vm NAME", r.stderr)
+        with open(WINCHECK) as f:
+            self.assertIn("-MountOnly", f.read())
+        with open(PS1) as f:
+            src = f.read()
+        self.assertIn("[switch] $MountOnly", src)
+        # the stages that open files are skipped in this mode
+        self.assertIn("if (-not $MountOnly) { Invoke-Stage 'mount-ro'", src)
+        self.assertIn("if (-not $MountOnly) { Invoke-Stage 'refsutil'", src)
+
     def test_bash_syntax(self):
         r = subprocess.run(["bash", "-n", WINCHECK], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)

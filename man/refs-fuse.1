@@ -1,8 +1,8 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-FUSE 1 2026-12-09 "linux-refs 2.0.0-beta2" "User Commands"
+.TH REFS-FUSE 1 2026-12-10 "linux-refs 2.0.0-beta3" "User Commands"
 .nh
 .SH NAME
-refs-fuse \- mount a ReFS volume read-only with FUSE
+refs-fuse \- mount a ReFS volume with FUSE, read-only unless asked to write
 .SH SYNOPSIS
 .B refs-fuse
 .RB [ \-f ]
@@ -20,7 +20,9 @@ mounts the ReFS volume in
 .I IMAGE
 at
 .I MOUNTPOINT
-as a read-only filesystem in userspace, as a normal user, so that
+as a filesystem in userspace, as a normal user, read-only unless
+.B \-o rw
+asks for writing, so that
 .BR ls (1),
 .BR cp (1),
 .BR rsync (1),
@@ -38,7 +40,7 @@ also differencing images with their parents (see
 with a GPT or MBR partition table and 512- or 4096-byte sectors; the one
 ReFS partition is found by itself.
 Images are never written to, unless writing is asked for with
-.BR "\-o rw,experimental_write" .
+.BR "\-o rw" .
 .PP
 What the mount shows:
 .IP \(bu 2
@@ -101,6 +103,28 @@ does not list them.
 An entry with a reparse point other than a link shows as a normal file or
 directory, its raw reparse data in
 .BR system.refs_reparse .
+New in 2.0.0-beta3 (as 1.6):
+.BR lsattr (1)
+shows
+.B c
+for a file with data in a compressed container, and the extended
+attributes
+.B system.refs_compressed
+and
+.B system.refs_shared
+give how many bytes of a file's data are compressed, or in clusters that
+other files name too (deduplicated files and block-cloned copies; ReFS
+3.4, 3.7 and 3.14 only), in decimal. Like the attribute xattrs they are
+read by name and not listed.
+So is
+.BR system.ntfs_security :
+the entry's Windows security descriptor, self-relative, as ntfs3 gives it
+(ReFS 3.4, 3.7 and 3.14; new in 2.0.0-beta3, as 1.6); setting or removing
+it is refused
+.RB ( EOPNOTSUPP )
+on a read-write mount.
+.B FS_IOC_GETFSLABEL
+gives the volume label.
 Extended attributes (ReFS 3.8 and later) are listed as
 .BI system.refs_ea. NAME
 with the name as stored (upper case; a lookup ignores case).
@@ -126,7 +150,7 @@ and
 .I IMAGE
 is opened read-only and never written, unless the mount is read-write
 (see
-.BR "\-o rw,experimental_write" ).
+.BR "\-o rw" ).
 A file with the Windows read-only attribute has no write bits.
 .SH OPTIONS
 .TP
@@ -193,6 +217,17 @@ Mount the volume as of its older checkpoint (see
 .B checkpoint=newest
 is the default.
 .TP
+.B \-o replay
+Mount a volume that was not shut down cleanly as Windows shows it after
+its log replay (R1, read-only): the replay is built in memory before the
+first request and the image is not written.
+A read-write mount replays the log by itself.
+Refused with the reason where the format facts do not cover the log.
+.TP
+.BI \-o " unverified=replay"
+Allow the replay rules the format facts do not verify yet (not tested on
+real volumes).
+.TP
 .B \-o raw
 Read
 .I IMAGE
@@ -247,19 +282,34 @@ Read the PFX password from the first line of
 .IR FILE .
 .TP
 .B \-o ro
-Accepted; the mount is read-only.
+Read-only, the default.
+.B ro
+and
 .B rw
-alone, and
-.B experimental_write
-alone, are refused with a message naming both.
+together are refused as conflicting (exit status 2).
 .TP
-.B \-o rw,experimental_write
-Experimental writing (release 2.1). The volume is checked first: ReFS
-3.4, 3.7 or 3.14, shut down cleanly, a writable image, and nothing on it
-the writer does not know (flags, tables, schemas, object IDs); a volume
-that fails a check is refused with
-.RB \(dq "not supported yet:" \(dq
-and the reason. Only raw images, partitions of them and block devices
+.B \-o rw
+Write (beta; from 2.0.0-beta3, before that
+.BR rw,experimental_write ).
+The volume is checked first: ReFS 3.4, 3.7 or 3.14, shut down cleanly,
+a writable image, and nothing on it the writer does not know (flags,
+tables, schemas, object IDs); a volume that fails a check is refused
+(exit status 2,
+.I IMAGE
+unchanged) with
+.RS
+.PP
+refs-fuse: IMAGE: read-write refused: not supported yet: ITEM; use \-o ro to read
+.RE
+.IP
+and a read-only mount of it still works. A volume that was not shut down
+cleanly is replayed first (see
+.BR "\-o replay" ),
+written in Windows' order before the first request is served; a window
+the replay refuses (a record whose rule is not known, for example every
+ReFS 3.14 window in this release) fails the mount with "read-write
+refused: volume not shut down cleanly; log replay refused: REASON; use
+\-o ro to read", the image unchanged. Only raw images, partitions of them and block devices
 are written (qcow2, VHD and VHDX are refused); the image is opened
 exclusively;
 .BR nocsum ,
@@ -281,10 +331,29 @@ written as whole streams); changes the writer does not support yet on an
 entry fail with
 .B EOPNOTSUPP
 and are logged.
+There is no remount: a session started read-only stays read-only after
+.B mount \-o remount,rw
+(every change still fails with
+.BR EROFS ),
+and a writing session stays writing; unmount and start again.
+.TP
+.B \-o experimental_write
+The opt-in of 2.0.0-beta1 and beta2: an alias of
+.B rw
+since 2.2, accepted for the whole 2.x line.
+.B rw,experimental_write
+and
+.B experimental_write
+alone write as
+.B rw
+does; with
+.B ro
+it is ignored. Each start that gives it prints one notice that it is no
+longer needed.
 .TP
 .BI \-o " commit=N"
 With
-.BR "rw,experimental_write" :
+.BR rw :
 commit the collected changes every
 .I N
 seconds (1 to 60, default 5).
@@ -314,7 +383,23 @@ in
 With
 .B refs-fuse
 in
-.IR PATH :
+.IR PATH ,
+.BR mount (8)
+and
+.I /etc/fstab
+start it through
+.BR mount.fuse3 (8).
+They pass
+.B rw
+to every FUSE helper unless
+.B ro
+is written, so such a mount writes unless it says
+.BR ro :
+write
+.B ro
+to stay read-only (in 1.x and 2.0.0-beta1 and beta2 a line without
+.B ro
+failed to start).
 .PP
 .RS
 .nf
@@ -323,11 +408,13 @@ mount \-t fuse.refs-fuse \-o ro,driveletter=D /dev/sdb2 /mnt/refs
 .RE
 .PP
 and in
-.IR /etc/fstab :
+.IR /etc/fstab ,
+read-only and read-write:
 .PP
 .RS
 .nf
 /dev/sdb2  /mnt/refs  fuse.refs-fuse  ro,user,noauto,driveletter=D  0 0
+/srv/data.raw  /mnt/data  fuse.refs-fuse  rw,user,noauto  0 0
 .fi
 .RE
 .SH EXIT STATUS
@@ -348,6 +435,9 @@ ls \-la ~/refs
 cp \-a ~/refs/Users/Public/Documents /srv/restore/
 fusermount3 \-u ~/refs
 refs-fuse \-o pfx=key.pfx disk.img ~/refs
+refs-fuse \-o rw image.raw ~/refs
+cp \-a ~/project ~/refs/
+fusermount3 \-u ~/refs
 .fi
 .SH SEE ALSO
 .BR refs-info (1),
@@ -355,4 +445,5 @@ refs-fuse \-o pfx=key.pfx disk.img ~/refs
 .BR refs-cat (1),
 .BR refs-extract (1),
 .BR fusermount3 (1),
-.BR mount.fuse3 (8)
+.BR mount.fuse3 (8),
+.BR refs (5)

@@ -139,12 +139,25 @@ int refs_wsess_start(struct refs_wsess *w, struct refs_dev *dev,
 	w->commit_s = commit_s;
 	w->data_bound = REFS_WSESS_BOUND_DATA;
 	refs_wpend_init(&w->pend);
-	ret = refs_wusn_open(ns, &w->usn);
+	/* after a log replay the journal is the recreated one (FR-040) */
+	ret = w->replay_clock ? refs_wusn_open_recreated(ns, &w->usn) :
+				refs_wusn_open(ns, &w->usn);
 	if (ret)
 		return ret;
-	ret = cycle_open(w, false);
+	/*
+	 * after a log replay the newest checkpoint is the replay's discard
+	 * checkpoint, without payload: the session takes it as its own
+	 * (spec 041 FR-003, F-WR-062)
+	 */
+	w->clock = w->replay_clock;
+	ret = cycle_open(w, w->replay_clock != 0);
 	if (ret)
 		return ret;
+	/*
+	 * the replay's checkpoint is this session's: the clean unmount
+	 * writes the payload even when nothing else changes (FR-037)
+	 */
+	w->committed = w->replay_clock != 0;
 	w->margin = margin_clusters(w);
 	refs_alloc_set_margin(w->al, w->margin);
 	return 0;

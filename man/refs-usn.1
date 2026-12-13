@@ -51,9 +51,14 @@ reasons, file_id and parent_id (128-bit, as Windows prints them), name,
 folder, folder_from_journal (the folder was named from the journal),
 attributes, source, version, minor, length, filetime.
 .TP
-.BR \-\-offset ", " \-\-partition ", " \-\-partitions ", " \-\-raw ", " \-\-parent ", " \-\-checkpoint
+.BR \-\-offset ", " \-\-partition ", " \-\-partitions ", " \-\-raw ", " \-\-parent ", " \-\-checkpoint ", " \-\-replay ", " \-\-unverified
 As in
 .BR refs-info (1).
+With
+.BR \-\-replay ,
+the journal of a volume that was not shut down cleanly is shown as
+Windows shows it after its replay mount: empty, recreated at the next
+read-write mount.
 .TP
 .BR \-\-help ", " \-\-version
 Show the usage or the version and exit.

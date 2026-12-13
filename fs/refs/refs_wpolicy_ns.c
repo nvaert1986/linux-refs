@@ -148,6 +148,43 @@ bool refs_wns_rules34(const struct refs_vbr *v)
 	return v->minor == 4 || !(v->flags & REFS_VBR_FLAG_LINKS);
 }
 
+/* The flags word a 3.7 volume keeps when upgraded to 3.14 (F-WR-126) */
+#define WNS_VBR_UP37		0x26
+
+/**
+ * refs_wns_up37() - is the volume a 3.7 volume upgraded to 3.14
+ * @v: its boot sector
+ *
+ * Server 2025's upgrade of a 3.7 volume, and refs-upgrade's (spec 043
+ * U3), keep 3.7's flags word 0x26 on the 3.14 volume; a 3.14 format has
+ * 0x66 (F-WR-010) and a 3.4 source keeps 0x06 (F-WR-125; F-WR-126 G-10:
+ * "a native 3.7 source ends with 0x26"). Which checkpoint flags and log
+ * form go with it: refs_wgate_path().
+ *
+ * Return: true for such a volume.
+ */
+bool refs_wns_up37(const struct refs_vbr *v)
+{
+	return v->minor == 14 && v->flags == WNS_VBR_UP37;
+}
+
+/**
+ * refs_wns_old_forms() - may the volume hold old-form file and directory
+ *	records the writer converts before it changes them (spec 045)
+ * @v: its boot sector
+ *
+ * A 3.4 volume upgraded to 3.7 or 3.14 (refs_wns_rules34()) and a 3.7
+ * volume upgraded to 3.14 (refs_wns_up37()): an upgrade converts no record
+ * nobody opened (F-WR-126), so their records may still have the source's
+ * form (F-WR-129).
+ *
+ * Return: true for such a volume.
+ */
+bool refs_wns_old_forms(const struct refs_vbr *v)
+{
+	return (v->minor != 4 && refs_wns_rules34(v)) || refs_wns_up37(v);
+}
+
 /**
  * refs_wns_policy_vbr() - the namespace policy of a volume
  * @v: its boot sector

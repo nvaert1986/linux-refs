@@ -47,7 +47,7 @@ static struct dentry *refs_lookup(struct inode *dir, struct dentry *dentry,
 			    dentry->d_name.name, dentry->d_name.len,
 			    sbi->sdir, strlen(sbi->sdir))) {
 		inode = refs_iget_virt(dir->i_sb, REFS_K_MIRROR,
-				       &REFS_I(dir)->e, NULL, 0, 0);
+				       &REFS_I(dir)->e, 0, NULL, 0, 0);
 		mutex_unlock(&sbi->lock);
 		kfree(name16);
 		return d_splice_alias(inode, dentry);
@@ -91,8 +91,10 @@ static struct dentry *refs_lookup(struct inode *dir, struct dentry *dentry,
 	kfree(name16);
 	if (ret == -ENOENT)
 		return d_splice_alias(NULL, dentry);
-	if (ret)
+	if (ret) {
+		refs_report_err(dir, ret);	/* spec 093 */
 		return ERR_PTR(ret == -EUCLEAN ? -EIO : ret);
+	}
 	return d_splice_alias(inode, dentry);
 }
 
@@ -155,11 +157,14 @@ const struct inode_operations refs_dir_iops = {
 					refs_dir_create4),
 	.atomic_open = refs_atomic_open,
 	.mkdir = refs_kns_mkdir,
+	.symlink = refs_kns_symlink,
+	.mknod = refs_kns_mknod,
 	.unlink = refs_kns_unlink,
 	.rmdir = refs_kns_rmdir,
 	.rename = refs_kns_rename,
 	.link = refs_kns_link,
 #endif
+	.fileattr_get = refs_fileattr_get,
 };
 
 /* One listed name: inode number, type, the display name */
@@ -364,6 +369,7 @@ static int refs_dir_open(struct inode *inode, struct file *file)
 	mutex_unlock(&sbi->lock);
 	if (ret) {
 		refs_dirlist_free(l);
+		refs_report_err(inode, ret);	/* spec 093 */
 		return ret == -EUCLEAN ? -EIO : ret;
 	}
 	file->private_data = l;
@@ -404,6 +410,8 @@ static int refs_dir_fsync(struct file *file, loff_t start, loff_t end,
 
 const struct file_operations refs_dir_fops = {
 	.open = refs_dir_open,
+	.unlocked_ioctl = refs_ioctl,	/* spec 095 */
+	.compat_ioctl = compat_ptr_ioctl,
 #ifdef REFS_FS_WRITE
 	.fsync = refs_dir_fsync,
 #endif

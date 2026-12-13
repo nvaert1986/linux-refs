@@ -15,8 +15,9 @@
 # Usage: fuse-soak.sh --out DIR [--time SECONDS] [--jobs N] [--seed N]
 #                     IMAGE:VERSION...
 # Runs N images at once (default 6; the stressors are 8 processes and fio
-# 2 each), on CPUs 12 to 19, nice 19, idle I/O class. Mount points under
-# DIR (an existing scratch folder: FUSE mounts only there). Results:
+# 2 each), on CPUs 12 to 19 (REFS_SOAK_CPUS), nice 19, idle I/O class.
+# Mount points under DIR (an existing scratch folder: FUSE mounts only
+# there). Results:
 # DIR/<n>-<image>/{summary.txt,stress.log,fio.log,fuse.log,...};
 # DIR/summary.txt one line per image.
 # Exit status: 0 every image passed, 1 one failed, 2 usage or setup.
@@ -28,7 +29,7 @@ w20=$repo/tests/lab/w20
 tools=${REFS_TOOLS:-$repo/userspace/build}
 out='' secs=600 jobs=6 seed=1234
 py=(python3 -I)
-run=(taskset -c 12-19 nice -n 19 ionice -c3)
+run=(taskset -c "${REFS_SOAK_CPUS:-12-19}" nice -n 19 ionice -c3)
 # shellcheck source=tests/soak/soak-args.sh
 . "$here/soak-args.sh"
 

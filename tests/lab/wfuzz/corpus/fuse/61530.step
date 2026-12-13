@@ -1,0 +1,128 @@
+# class: fuse-corpus.txt seed 61530 (class A of 2026-12-07)
+# found: fuse-fuzz.sh (spec 037), 2026-12-07 to 2026-12-08
+# fixed: see tests/lab/w21/fuse-corpus.txt (the step file of today's
+#   generator for the seed, fuse-e2e.sh --no-overwrite, ops 120)
+# image: w20:exp203_step01.raw
+# version: 3.4
+# profile: mixed
+step v1 seed=61530
+mkdir   /d1
+sparse  /d1/f2 size=984490 zero=920526,12444 seed=702660
+create  /d1/f3 size=1396 pattern=lab seed=194181
+stream  /d1/f3:s2 size=37590 seed=952661
+create  /d1/f4 size=265 pattern=lab seed=448766
+stream  /d1/f3:s1 size=37458 seed=850679
+sparse  /d1/f3 size=540655 zero=265766,43179;394848,2465 seed=833755
+trunc   /d1/f3 size=1853
+write   /d1/f3 off=30 len=1661 seed=657464
+delete  /d1/f2
+trunc   /d1/f4 size=3291
+append  /d1/f3 len=4429 seed=991928
+stream  /d1/f3:s1 size=1250 seed=652923
+stream  /d1/f4:s3 size=0 seed=523180
+append  /d1/f4 len=3579 seed=126570
+append  /d1/f3 len=2719 seed=108694
+write   /d1/f3 off=7119 len=42 seed=610164
+mkdir   /d1/d6
+append  /d1/f3 len=271 seed=166961
+create  /d1/d6/f7 size=0 pattern=lab seed=454654
+write   /d1/f4 off=5106 len=4526 seed=80509
+rename  /d1/d6 /d1/d8
+delete  /d1/f3:s2
+create  /d1/d8/f9 size=1555 pattern=lab seed=122282
+sync
+rename  /d1/f4 /d1/d8/f10
+append  /d1/d8/f7 len=1275 seed=796980
+write   /d1/d8/f10 off=8196 len=432 seed=435117
+sync
+settime /d1/f3 mtime=2024-07-29T21:12:50Z
+create  /f11 size=3620 pattern=lab seed=113591
+trunc   /d1/f3 size=3561
+mkdir   /d1/d12
+create  /d1/f13 size=154663 pattern=lab seed=644268
+sparse  /d1/d12/f14 size=688414 zero=90396,20726;409493,48528 seed=554118
+create  /d1/f15 size=1428 pattern=lab seed=84155
+write   /d1/d8/f10 off=3670 len=7321 seed=587169
+create  /d1/f16 size=2588 pattern=lab seed=418444
+fsync   /d1/d8/f9
+sparse  /f11 size=244469 zero=80636,31613 seed=188397
+delete  /d1/f15
+sparse  /f17 size=324754 zero=121255,55063;45735,3053 seed=448039
+trunc   /d1/d12/f14 size=881624
+stream  /d1/d8/f9:s3 size=0 seed=771242
+rename  /d1/f13 /d1/d8/f18
+settime /d1/f3 mtime=2026-12-12T15:31:31Z
+rename  /d1/d12 /d19
+trunc   /f17 size=300341
+fsync   /d19
+write   /d1/d8/f18 off=5278 len=5105 seed=132899
+create  /d1/d8/f20 size=569320 pattern=lab seed=596266
+delete  /d1/d8/f7
+create  /d1/d8/f21 size=327858 pattern=lab seed=180793
+write   /d1/d8/f20 off=531741 len=8124 seed=196418
+create  /d19/f22 size=675963 pattern=lab seed=226343
+create  /d1/d8/f23 size=406214 pattern=lab seed=470470
+trunc   /d1/d8/f18 size=833
+append  /d1/d8/f23 len=4125 seed=556168
+trunc   /d1/d8/f9 size=208
+create  /d19/f24 size=0 pattern=lab seed=208920
+settime /f11 mtime=2023-02-12T10:28:28Z
+mkdir   /d25
+create  /d1/f26 size=1013 pattern=lab seed=146348
+create  /f27 size=482978 pattern=lab seed=913980
+create  /d19/f28 size=2532 pattern=lab seed=362284
+append  /f17 len=3860 seed=25287
+setattr /d1/d8/f20 readonly=1
+delete  /d19/f24
+sparse  /f11 size=791534 zero=35359,722;526380,7262 seed=543421
+mkdir   /d25/d29
+rename  /d1/d8/f20 /d19/f22
+trunc   /f27 size=443969
+append  /d1/d8/f10 len=1272 seed=241516
+settime /f11 atime=2020-06-03T22:43:32Z mtime=2022-05-28T14:48:47Z
+trunc   /d19/f28 size=0
+settime /d1/d8/f10 mtime=2026-05-16T18:38:00Z
+mkdir   /d1/d30
+rename  /d1/d8/f10 /f31
+fsync   /d25/d29
+write   /f31 off=12233 len=4979 seed=621183
+create  /d1/d8/f32 size=3525 pattern=lab seed=227188
+write   /f11 off=98232 len=2328 seed=135052
+create  /d1/d30/f33 size=376 pattern=lab seed=81093
+delete  /d1/d8/f32
+rmdir   /d25/d29
+stream  /f11:s1 size=1343 seed=965356
+rename  /d1/f3 /d1/d8/f34
+rename  /d19 /d1/d35
+create  /d1/d8/f36 size=767128 pattern=lab seed=147134
+rmdir   /d25
+create  /d1/d30/f37 size=0 pattern=lab seed=122644
+stream  /d1/d8/f9:s1 size=55091 seed=231679
+sparse  /d1/d8/f34 size=432645 zero=6723,14607 seed=340389
+write   /f11 off=668195 len=5848 seed=105997
+setattr /d1/d8/f18 readonly=1
+settime /d1/d30/f33 mtime=2023-08-13T10:45:37Z
+mkdir   /d1/d30/d38
+create  /d1/d30/f39 size=0 pattern=lab seed=719480
+mkdir   /d1/d30/d40
+settime /d1/d35/f28 atime=2023-04-21T01:54:25Z mtime=2020-06-30T18:14:11Z
+write   /d1/d8/f23 off=406082 len=7618 seed=74686
+rename  /f31 /f41
+write   /f11 off=200445 len=1208 seed=901524
+write   /d1/d35/f28 off=0 len=3101 seed=208181
+delete  /d1/d8/f34
+delete  /d1/d8/f23
+mkdir   /d1/d8/d42
+delete  /f11:s1
+fsync   /d1/f26
+fsync   /d1/d35/f28
+mkdir   /d1/d35/d43
+rmdir   /d1/d30/d40
+append  /d1/d35/f28 len=2135 seed=618277
+create  /d1/d35/f44 size=385136 pattern=lab seed=876302
+stream  /d1/d35/f14:s2 size=43636 seed=487031
+settime /d1/d8/d42 atime=2022-02-17T17:50:40Z mtime=2022-02-23T19:42:57Z
+mkdir   /d1/d35/d45
+mkdir   /d1/d8/d46
+append  /f27 len=3427 seed=797996
+fsync   /d1/d30/f37

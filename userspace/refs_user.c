@@ -109,6 +109,13 @@ void refs_free(void *ptr)
 }
 
 /**
+ * refs_cond_resched() - nothing to do: the system schedules a process
+ */
+void refs_cond_resched(void)
+{
+}
+
+/**
  * refs_crc32c_update() - CRC-32C register update (table code)
  * @crc: register value
  * @p: data

@@ -116,7 +116,7 @@ fi
 echo "== manual pages"
 # man --warnings (groff) and mandoc's lint on every page (spec 006 FR-041)
 man_out=""
-for f in man/*.1 man/*.8; do
+for f in man/*.1 man/*.5 man/*.8; do
 	man_out+=$(LC_ALL=C.UTF-8 MANWIDTH=80 man --warnings=all -l "$f" 2>&1 >/dev/null)
 	if command -v mandoc >/dev/null; then
 		man_out+=$(mandoc -T lint -W warning "$f" 2>&1)
@@ -126,7 +126,7 @@ if [[ -n "$man_out" ]]; then
 	echo "$man_out"
 	fail=1
 else
-	echo "clean ($(ls man/*.1 man/*.8 | wc -l) pages)"
+	echo "clean ($(ls man/*.1 man/*.5 man/*.8 | wc -l) pages)"
 fi
 
 echo "== sparse"

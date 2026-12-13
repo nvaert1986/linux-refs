@@ -1,0 +1,23 @@
+# class: model:commit:missing: a file deleted while a handle held it, the
+#   handle still held when the step ends: the judge wanted the file after
+#   the last commit and the unmount, but the core executor closes every
+#   held handle first (ws_finish(), as refs-fuse and the kernel close
+#   every file before an unmount) and the delete runs at that last close
+#   (034 FR-027); the writer kept the file at every commit while it was
+#   held. The generator leaves a handle held when a hold falls on the
+#   last but one operation.
+# found: 2026-12-11, wfuzz seed 30797 (profile held, mkfs-3.7-64k; the
+#   wg29 gate run), minimized by wmin.py (without its closing closes) to
+#   5 operations; fails on every version
+# fixed: wfuzz.py judge(): the executor's closes at the end applied to the
+#   model before the last commit, the unmount and the cuts
+#   (2026-12-12: w21/fuse-e2e.sh's model too, step.py close_held())
+# image: rset:mkfs-3.7-64k
+# version: 3.7
+# profile: held
+step v2 seed=30797 gen=2
+mkdir   /wf30797
+mkdir   /wf30797/d49
+create  /wf30797/d49/f58 size=1 pattern=lab seed=528123
+hold    /wf30797/d49/f58 h=2
+delete  /wf30797/d49/f58

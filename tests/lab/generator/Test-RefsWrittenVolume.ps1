@@ -2,7 +2,7 @@
 #
 # Windows check of a written ReFS volume (spec 029, part C, T017).
 #
-#   Test-RefsWrittenVolume.ps1 -OutDir <guest folder> [-Step <file>] [-OpsJson <file>]
+#   Test-RefsWrittenVolume.ps1 -OutDir <guest folder> [-Step <file>] [-OpsJson <file>] [-MountOnly]
 #
 # The test disk (the one attached non-boot, non-system disk, already holding a
 # GPT with a ReFS partition) is taken through these stages, each timed:
@@ -15,6 +15,10 @@
 #   refsutil    salvage -D and leak /d /v (F-WR-014), diagnose only
 #   step        with -Step: Invoke-RefsStep.ps1, then manifest-after.json
 #   dismount    disk offline (a clean dismount, F-WR-010)
+# With -MountOnly (spec 043 T042) only these stages run: mount-rw, an idle wait of
+# 60 s (stage idle), event4, systemlog and dismount. No read-only scan, no
+# refsutil, no step: nothing opens a file, so no record is converted by the
+# check itself and the volume Windows leaves is what its own mount did.
 # Everything goes into OutDir\result.json (written last, "complete": true when
 # the script ran to the end; failures are listed in "errors" and the disk is
 # taken offline in any case). "passed" is true only when the script ran to the
@@ -29,11 +33,14 @@
 param(
     [Parameter(Mandatory = $true)] [string] $OutDir,
     [string] $Step,
-    [string] $OpsJson
+    [string] $OpsJson,
+    [switch] $MountOnly
 )
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
+
+if ($MountOnly -and $Step) { throw '-MountOnly cannot be combined with -Step' }
 
 Import-Module (Join-Path $PSScriptRoot 'RefsLab.psm1') -Force
 
@@ -237,8 +244,8 @@ try {
     $diskNumber = [int]$disk.Number
     $result['disk'] = [ordered]@{ number = $diskNumber; size = [long]$disk.Size; partition_style = [string]$disk.PartitionStyle }
 
-    # a. read-only mount
-    Invoke-Stage 'mount-ro' {
+    # a. read-only mount (it scans, which opens every file: not with -MountOnly)
+    if (-not $MountOnly) { Invoke-Stage 'mount-ro' {
         Set-TestDiskState $diskNumber $true $false
         Set-TestDiskState $diskNumber $false $true
         $d = Get-Disk -Number $diskNumber
@@ -249,7 +256,7 @@ try {
         [ordered]@{ letter = $l; disk_read_only = [bool]$d.IsReadOnly; entries = $n
             partition_read_only = [bool]$parts[0].IsReadOnly
             file_system = [string](Get-Volume -DriveLetter $l).FileSystem }
-    }
+    } }
 
     # b. read-write mount
     $letter = $null
@@ -260,6 +267,15 @@ try {
         Assert-VolumeAnswers $script:letter $diskNumber
         $d = Get-Disk -Number $diskNumber
         [ordered]@{ letter = $script:letter; disk_read_only = [bool]$d.IsReadOnly }
+    }
+
+    # b2. -MountOnly: leave the mounted volume alone for 60 s (a mount that
+    # upgrades does it in this time), without opening anything on it
+    if ($MountOnly) {
+        Invoke-Stage 'idle' {
+            Start-Sleep -Seconds 60
+            [ordered]@{ seconds = 60 }
+        }
     }
 
     # c. event 4 of the ReFS Operational log
@@ -330,8 +346,8 @@ try {
             error_events = $bad; events = $list; operational_errors = $opBad }
     }
 
-    # e. refsutil, diagnose only
-    Invoke-Stage 'refsutil' {
+    # e. refsutil, diagnose only (it opens the volume: not with -MountOnly)
+    if (-not $MountOnly) { Invoke-Stage 'refsutil' {
         $x = "$($script:letter):"
         $work = Join-Path $OutDir ('salvage-work-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         $null = New-Item -ItemType Directory -Force -Path $work
@@ -341,7 +357,7 @@ try {
             salvage = Invoke-Captured $exe @('salvage', '-D', $x, $work)
             leak    = Invoke-Captured $exe @('leak', '/d', '/v', $x)
         }
-    }
+    } }
 
     # f. an operations step, then the scan again
     if ($Step) {

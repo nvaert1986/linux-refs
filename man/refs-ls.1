@@ -7,7 +7,9 @@ refs-ls \- list directories of a ReFS volume
 .B refs-ls
 .RB [ \-l ]
 .RB [ \-R ]
-.RB [ \-\-json ]
+.RB [ \-\-json
+.RB [ \-\-markers ]
+.RB [ \-\-security ]]
 .RB [ \-\-offset
 .IR BYTES " | " \fB\-\-partition\fP " " N ]
 .I IMAGE
@@ -114,6 +116,29 @@ and
 .B streams
 (name, size, snapshot).
 .TP
+.B \-\-markers
+With
+.BR \-\-json :
+for each file also
+.B compressed_bytes
+(bytes of its data in compressed containers) and
+.B shared_bytes
+(bytes in clusters that other files name too: deduplicated files and
+block-cloned copies; whole clusters;
+.B null
+on ReFS versions other than 3.4, 3.7 and 3.14). This reads each file's
+data map, so it is slower on big trees. New in 2.0.0-beta3 (as 1.6).
+.TP
+.B \-\-security
+With
+.BR \-\-json :
+each entry's Windows security descriptor, self-relative as Windows stores
+it, as hex
+.RB ( security ),
+or the error
+.RB ( security_error );
+ReFS 3.4, 3.7 and 3.14 only. New in 2.0.0-beta3 (as 1.6).
+.TP
 .BI \-\-offset " BYTES" "\fR, \fP" \-\-partition " N" "\fR, \fP" \-\-partitions "\fR, \fP" \-\-cache\-mb " N"
 As in
 .BR refs-info (1).
@@ -139,6 +164,21 @@ that was not, the older checkpoint can show files as they were a few
 seconds earlier, and files created, renamed or deleted in between
 differently.
 Both checkpoints must be intact; otherwise the tool stops.
+.TP
+.B \-\-replay
+Read a volume that was not shut down cleanly as Windows shows it after
+it replays the volume's redo log (R1): the replay is built in memory and
+.I IMAGE
+is not written.
+Refused with the reason (exit status 1) where the format facts do not
+cover the log; most replay rules need
+.BR "\-\-unverified replay" .
+Not with
+.BR "\-\-checkpoint older" .
+.TP
+.BI \-\-unverified " replay"
+Allow the replay rules that the format facts do not verify yet (taken
+from the Windows driver, not tested on real volumes).
 .TP
 .B \-\-raw
 Read

@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Write test lab, part B: step format v1, parser, generator and model.
+"""Write test lab, part B: step formats v1 and v2, parser, generator and model.
 
 Subcommands:
 
     step.py parse STEPFILE
     step.py gen --seed N --ops M --version {3.4,3.7,3.14} [--max-size BYTES]
+                [--format v1|v2] [--profile P] [--refuse SHARE]
     step.py model MANIFEST_BEFORE|- STEPFILE [--version V]
 
-The format is defined in specs/029-write-test-lab/plan.md ("Part B").
+Format v1 is defined in specs/029-write-test-lab/plan.md ("Part B"); v2 (spec
+044 FR-001 to FR-004, Linux only) is a superset: the header ``step v2
+seed=<n> gen=<generator version>``, the operations move, extend, falloc,
+attrib, hold, close, commit, symlink and mknod, ``via=<handle>`` on write,
+append, trunc, extend and falloc, and ``expect=<errno>`` on any line (the
+refusal the model predicts).  ``gen`` writes v1 unless ``--format v2``.
 Content convention (shared with the Windows executor): the bytes written by
 an operation are ``labcontent.content(str(seed), key, offset, length)`` with
 ``key`` the volume-relative path at the time of the operation (no leading
@@ -34,11 +40,64 @@ CHUNK = 1 << 20
 
 
 class StepError(Exception):
-    """A step file does not follow format v1."""
+    """A step file does not follow format v1 or v2."""
 
 
 class ModelError(Exception):
     """An operation is not valid on the modelled tree."""
+
+
+# The refusals the model knows (spec 044 FR-003, T003): rule -> (errno,
+# the requirement it rests on).  Every refused operation leaves the tree as
+# it was; the executors must answer the errno and change nothing.
+REFUSALS = {
+    "noent": ("ENOENT", "POSIX: no such name (034 FR-007: checked before "
+                        "any change)"),
+    "notdir": ("ENOTDIR", "POSIX: a path component or an rmdir target is "
+                          "not a folder"),
+    "isdir": ("EISDIR", "POSIX: a file operation on a folder"),
+    "exists": ("EEXIST", "POSIX: the new name exists (034)"),
+    "noreplace": ("EEXIST", "renameat2 RENAME_NOREPLACE onto an existing "
+                            "name"),
+    "notempty": ("ENOTEMPTY", "POSIX, 034: rmdir of, or a rename over, a "
+                              "folder that is not empty"),
+    "intoself": ("EINVAL", "POSIX: a folder moved into itself"),
+    "exchange": ("EINVAL", "034: RENAME_EXCHANGE is refused"),
+    "badname": ("EINVAL", "034 FR-010 (owner 2026-12-06): a name Win32 "
+                          "cannot open"),
+    "ro_write": ("EPERM", "037 FR-014, F-WR-120: a file with the read-only "
+                          "attribute is not changed"),
+    "ro_delete": ("EPERM", "F-WR-120: the delete of a read-only file"),
+    "ro_target": ("EPERM", "F-WR-120: a rename over a read-only file"),
+    "link34": ("EPERM", "F-WR-125: ReFS 3.4 has no hard links"),
+    "link_dir": ("EPERM", "POSIX: a hard link to a folder"),
+    "busy_hidden": ("EBUSY", "034 FR-027, F-WR-082: the hidden name of an "
+                             "open unlinked file"),
+    "busy_open": ("EBUSY", "034 (owner 2026-12-06): a rename over an open "
+                           "file"),
+    "special": ("EOPNOTSUPP", "037: symlinks and device nodes are not "
+                              "written (2.4)"),
+    "punch": ("EOPNOTSUPP", "035: fallocate other than mode 0"),
+    "nodata": ("ENODATA", "POSIX removexattr: the delete of a named stream "
+                          "the file does not have (037 FR-012)"),
+}
+
+
+class Refused(ModelError):
+    """An operation the rules refuse: ``errno`` and ``rule`` say why."""
+
+    def __init__(self, rule, detail=""):
+        self.rule = rule
+        self.errno = REFUSALS[rule][0]
+        super().__init__("%s (%s)%s" % (self.errno, rule,
+                                        ": " + detail if detail else ""))
+
+
+# Generator version of format v2 (the gen= of its header): raised on every
+# change of the v2 generator's choices, so a seed names one step (FR-016)
+GEN_VERSION = 2     # 2: the nodata refusals (2026-12-10)
+# the errno names expect= takes (EOPNOTSUPP and ENOTSUP are one number)
+EXPECT_NAMES = sorted({e for e, _ in REFUSALS.values()} | {"ENOSPC"})
 
 
 # ---------------------------------------------------------------------------
@@ -70,12 +129,31 @@ OPS = {
     "fsync": (("path",), {}),
     "sync": ((), {}),
 }
+# format v2 only (spec 044 FR-001, FR-004)
+OPS_V2 = {
+    "move": (("path", "dst"), {"noreplace": ("bit", False),
+                               "exchange": ("bit", False)}),
+    "extend": (("path",), {"size": ("int", True)}),
+    "falloc": (("path",), {"size": ("int", True), "punch": ("bit", False)}),
+    "attrib": (("path",), {"bits": ("int", True)}),
+    "hold": (("path",), {"h": ("int", True)}),
+    "close": ((), {"h": ("int", True)}),
+    "commit": ((), {}),
+    "symlink": (("path",), {}),
+    "mknod": (("path",), {}),
+}
+# v2: the operations that may act through a held handle
+VIA_OPS = {"write", "append", "trunc", "extend", "falloc"}
 # ops whose path must / may carry a ":stream" suffix
 STREAM_REQUIRED = {"stream"}
 STREAM_ALLOWED = {"stream", "delete"}
 # canonical key order on a step line
 KEY_ORDER = ("size", "off", "len", "pattern", "zero", "readonly", "atime",
-             "mtime", "seed")
+             "mtime", "bits", "noreplace", "exchange", "punch", "h", "via",
+             "seed", "expect")
+# the bits attrib may set (034 FR-029, F-WR-063): read-only, hidden,
+# system, archive
+ATTRIB_BITS = 0x27
 
 
 def split_path(token, op, allow_stream):
@@ -132,12 +210,20 @@ def parse_time(text):
     return int(dt.timestamp()) * 1_000_000_000 + int(frac)
 
 
-def parse_line(tokens, default_seed):
+def parse_line(tokens, default_seed, v2=False):
     """Turn the tokens of one operation line into a normalised op dict."""
     name = tokens[0]
-    if name not in OPS:
+    if name in OPS:
+        positional, keys = OPS[name]
+    elif v2 and name in OPS_V2:
+        positional, keys = OPS_V2[name]
+    else:
         raise StepError("unknown operation %r" % name)
-    positional, keys = OPS[name]
+    if v2:
+        keys = dict(keys)
+        keys["expect"] = ("errno", False)
+        if name in VIA_OPS:
+            keys["via"] = ("int", False)
     args = tokens[1:]
     if len(args) < len(positional):
         raise StepError("%s needs %d path argument(s)" % (name, len(positional)))
@@ -173,6 +259,11 @@ def parse_line(tokens, default_seed):
             if value != "lab":
                 raise StepError("only pattern=lab exists: %r" % value)
             op[key] = value
+        elif kind == "errno":
+            if value not in EXPECT_NAMES:
+                raise StepError("expect must be one of %s: %r"
+                                % (", ".join(EXPECT_NAMES), value))
+            op[key] = value
     for key, (kind, required) in keys.items():
         if key not in op:
             if required:
@@ -183,12 +274,16 @@ def parse_line(tokens, default_seed):
                 op[key] = "lab"
     if name == "settime" and "atime" not in op and "mtime" not in op:
         raise StepError("settime needs atime= or mtime=")
+    if name == "attrib" and op["bits"] & ~ATTRIB_BITS:
+        raise StepError("attrib bits= takes only 0x%x" % ATTRIB_BITS)
     return op
 
 
 def parse_text(text):
-    """Parse a step file; return {"seed": n, "ops": [op, ...]}."""
+    """Parse a step file; return {"seed": n, "ops": [op, ...]} with
+    "format" ("v1" or "v2") and, for v2, "gen"."""
     seed = None
+    fmt = gen = None
     ops = []
     for number, raw in enumerate(text.splitlines(), 1):
         tokens = raw.split("#", 1)[0].split()
@@ -196,17 +291,28 @@ def parse_text(text):
             continue
         try:
             if seed is None:
-                if len(tokens) != 3 or tokens[:2] != ["step", "v1"] \
-                        or not tokens[2].startswith("seed="):
-                    raise StepError("first line must be 'step v1 seed=<n>'")
+                if len(tokens) == 3 and tokens[:2] == ["step", "v1"] \
+                        and tokens[2].startswith("seed="):
+                    fmt = "v1"
+                elif len(tokens) == 4 and tokens[:2] == ["step", "v2"] \
+                        and tokens[2].startswith("seed=") \
+                        and tokens[3].startswith("gen="):
+                    fmt = "v2"
+                    gen = parse_int(tokens[3][4:], "gen")
+                else:
+                    raise StepError("first line must be 'step v1 seed=<n>' "
+                                    "or 'step v2 seed=<n> gen=<n>'")
                 seed = parse_int(tokens[2][5:], "seed")
                 continue
-            ops.append(parse_line(tokens, seed))
+            ops.append(parse_line(tokens, seed, fmt == "v2"))
         except StepError as e:
             raise StepError("line %d: %s" % (number, e)) from None
     if seed is None:
         raise StepError("line 1: missing 'step v1 seed=<n>' header")
-    return {"seed": seed, "ops": ops}
+    step = {"seed": seed, "ops": ops, "format": fmt}
+    if fmt == "v2":
+        step["gen"] = gen
+    return step
 
 
 def op_path(op):
@@ -227,8 +333,16 @@ def format_op(op):
     return " ".join(parts)
 
 
+def is_v2(step):
+    return step.get("format") == "v2"
+
+
 def format_step(step):
-    lines = ["step v1 seed=%d" % step["seed"]]
+    if is_v2(step):
+        lines = ["step v2 seed=%d gen=%d" % (step["seed"],
+                                              step.get("gen", GEN_VERSION))]
+    else:
+        lines = ["step v1 seed=%d" % step["seed"]]
     lines += [format_op(op) for op in step["ops"]]
     return "\n".join(lines) + "\n"
 
@@ -257,6 +371,7 @@ class Blob:
         self.buf = buf
         self._size = size
         self._sha = sha
+        self._cache = None
 
     @property
     def size(self):
@@ -265,7 +380,9 @@ class Blob:
     def sha256(self):
         if self.buf is None:
             return self._sha
-        return hashlib.sha256(self.buf).hexdigest()
+        if self._cache is None:
+            self._cache = hashlib.sha256(self.buf).hexdigest()
+        return self._cache
 
     def _need_data(self):
         if self.buf is None:
@@ -274,12 +391,14 @@ class Blob:
 
     def write(self, off, data):
         self._need_data()
+        self._cache = None
         if off > len(self.buf):
             self.buf.extend(bytes(off - len(self.buf)))
         self.buf[off:off + len(data)] = data
 
     def resize(self, size):
         self._need_data()
+        self._cache = None
         if size < len(self.buf):
             del self.buf[size:]
         else:
@@ -298,8 +417,8 @@ class Rules:
 
     def before(self, model, op):
         """Called before an op is applied; raise ModelError to refuse it."""
-        if op["op"] == "link" and not self.hard_links:
-            raise ModelError("hard links do not exist on ReFS %s" % self.version)
+        # the link of a version without hard links: op_link() (after the
+        # checks of its names, as the VFS makes them first)
 
     def after(self, model, op):
         """Called after an op was applied (times and USN rules go here)."""
@@ -320,7 +439,8 @@ def touch(node, fields, state="set"):
         old = node.times.get(f, "keep")
         if old == "new":
             continue
-        if state == "set" or old == "keep":
+        # a value an earlier settime gave may be changed again
+        if state == "set" or old == "keep" or old.startswith("value:"):
             node.times[f] = state
 
 
@@ -345,12 +465,13 @@ class WindowsRules(Rules):
 
     def before(self, model, op):
         super().before(model, op)
-        if op["op"] == "rename":
+        if op["op"] in ("rename", "move"):
             self._src_parent = self.parent(model, op["path"])
         if op["op"] == "sparse":
             self._sparse_new = not model._exists(op["path"])
         if op["op"] == "overwrite":
-            self._old_size = model.lookup(op["path"]).blob.size
+            node = model.lookup(op["path"])
+            self._old_size = node.blob.size if node.blob is not None else 0
 
     def after(self, model, op):
         k, path = op["op"], op.get("path")
@@ -360,13 +481,27 @@ class WindowsRules(Rules):
             node.times = {f: "new" for f in TIME_FIELDS}
             touch(self.parent(model, path), DIR_TIMES)
         elif k == "rmdir" or (k == "delete" and "stream" not in op):
-            touch(self.parent(model, path), DIR_TIMES)
-        elif k == "rename":
+            # a held file's delete waits for its last close (F-WR-082)
+            touch(self.parent(model, path), DIR_TIMES,
+                  "any" if model.last_node is not None and
+                  model.last_node.pending else "set")
+        elif k in ("rename", "move"):
+            if model.last_node is None:     # the same file: nothing done
+                return
             touch(self._src_parent, DIR_TIMES)
             touch(self.parent(model, op["dst"]), DIR_TIMES)
             touch(model.lookup(op["dst"]), ["change"])
-        elif k in ("write", "append", "trunc"):
-            touch(model.lookup(path), data)
+        elif k in ("write", "append", "trunc", "extend"):
+            touch(model.last_node, data)
+        elif k == "falloc":
+            touch(model.last_node, data, "any")    # not covered by F-WR-028
+        elif k == "attrib":
+            touch(model.last_node, TIME_FIELDS[1:], "any")
+        elif k == "close":
+            if model.last_parent is not None:   # the delete at the close
+                touch(model.last_parent, DIR_TIMES, "any")
+        elif k in ("hold", "commit"):
+            pass
         elif k == "overwrite":
             # an empty file opened with truncate and left empty: not
             # covered (refs-fuse leaves it as it is)
@@ -422,7 +557,7 @@ class WindowsRules(Rules):
                          new))
         if k == "rmdir" or (k == "delete" and "stream" not in op):
             return recs([["FILE_DELETE", "CLOSE"]])
-        if k in ("fsync", "sync"):
+        if k in ("fsync", "sync", "commit", "hold"):
             return []
         return None
 
@@ -441,7 +576,21 @@ class Rules314(WindowsRules):
     data_sets_access = True
 
 
-RULES = {"3.4": Rules34, "3.7": Rules37, "3.14": Rules314}
+class Rules37u(Rules37):
+    """3.4 upgraded to 3.7 by Windows (boot sector flag 0x20 clear): 3.4's
+    link rule, F-WR-125 (spec 045)."""
+    hard_links = False
+
+
+class Rules314u(Rules314):
+    """3.4 upgraded to 3.14 by Windows: as Rules37u."""
+    hard_links = False
+
+
+RULES = {"3.4": Rules34, "3.7": Rules37, "3.14": Rules314,
+         "3.7u": Rules37u, "3.14u": Rules314u}
+# the rule sets of upgraded volumes and the version they report
+UPGRADED = {"3.7u": "3.7", "3.14u": "3.14"}
 
 
 # ---------------------------------------------------------------------------
@@ -455,23 +604,60 @@ class Node:
         self.blob = Blob(bytearray()) if kind == "file" else None
         self.streams = {}
         self.readonly = False
+        # v2: the hidden and system attribute bits attrib sets (F-WR-063)
+        self.hidden = False
+        self.system = False
         self.times = {}
+        # v2: handles that hold the file open; its name while a delete
+        # waits for the last close (F-WR-082): (parent node, name)
+        self.holds = 0
+        self.pending = None
+
+
+BAD_CHARS = set('\\/:*?"<>|')
+DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL"} | \
+    {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
+
+
+def bad_name(name):
+    """A name Win32 cannot open (034 FR-010, refs_wname_check())."""
+    if any(ord(c) < 0x20 or c in BAD_CHARS for c in name):
+        return True
+    if name.endswith(".") or name.endswith(" "):
+        return True
+    return name.split(".", 1)[0].upper() in DEVICE_NAMES
 
 
 class Model:
-    """An in-memory tree that applies step operations."""
+    """An in-memory tree that applies step operations.
+
+    ``apply`` raises ``Refused`` (with the errno and rule) for an operation
+    the rules refuse and ModelError for one that is not valid at all; both
+    before any change.  ``refusal`` runs the same checks without applying
+    (spec 044 FR-003, FR-013).  A file deleted while a handle holds it
+    keeps its name in the tree, hidden from paths, until the last close
+    (F-WR-082): the manifest lists it, as the volume does.
+    """
 
     def __init__(self, rules=None):
         self.rules = rules or Rules()
         self.root = Node("dir")
         self.usn = []       # per op: the expected records, or None
+        self.handles = {}   # v2: handle number -> node
+        self.dry = False
+        self.last_node = None
+        self.last_parent = None
+        self.last_rule = None
 
     # -- lookup
-    def walk(self):
-        """Yield (path, node) for every name, parents before children."""
+    def walk(self, hidden=True):
+        """Yield (path, node) for every name, parents before children;
+        without ``hidden`` the names of pending deletes are left out."""
         def rec(prefix, node):
             for name in sorted(node.children):
                 child = node.children[name]
+                if not hidden and child.pending is not None:
+                    continue
                 path = prefix + "/" + name
                 yield path, child
                 if child.kind == "dir":
@@ -483,8 +669,11 @@ class Model:
         if path == "/":
             return node
         for comp in path[1:].split("/"):
-            if node.kind != "dir" or comp not in node.children:
-                raise ModelError("no such path: %s" % path)
+            if node.kind != "dir":
+                raise Refused("notdir", path)
+            if comp not in node.children or \
+                    node.children[comp].pending is not None:
+                raise Refused("noent", path)
             node = node.children[comp]
         return node
 
@@ -495,31 +684,87 @@ class Model:
         parent, _, name = path.rpartition("/")
         node = self.lookup(parent or "/")
         if node.kind != "dir":
-            raise ModelError("not a directory: %s" % (parent or "/"))
+            raise Refused("notdir", parent or "/")
         return node, name
 
-    def new_entry(self, path):
+    def child(self, parent, name):
+        """A visible child, or None."""
+        node = parent.children.get(name)
+        return None if node is None or node.pending is not None else node
+
+    def new_entry(self, path, check_name=True):
         parent, name = self.split(path)
-        if name in parent.children:
-            raise ModelError("already exists: %s" % path)
+        old = parent.children.get(name)
+        if old is not None and old.pending is not None:
+            raise Refused("busy_hidden", path)
+        if old is not None:
+            raise Refused("exists", path)
+        if check_name and bad_name(name):
+            raise Refused("badname", path)
         return parent, name
 
     def writable_file(self, path):
         node = self.lookup(path)
         if node.kind != "file":
-            raise ModelError("not a file: %s" % path)
+            raise Refused("isdir", path)
         if node.readonly:
-            raise ModelError("read-only file: %s" % path)
+            raise Refused("ro_write", path)
         return node
+
+    def via(self, op):
+        """The node of the handle an operation acts through."""
+        node = self.handles.get(op["via"])
+        if node is None:
+            raise ModelError("handle %d is not open" % op["via"])
+        return node
+
+    def target(self, op):
+        """The file a data operation changes: by its handle or path."""
+        if "via" in op:
+            node = self.via(op)
+            if node.readonly:
+                raise Refused("ro_write", op["path"])
+            return node
+        return self.writable_file(op["path"])
+
+    def link_count(self, node):
+        return sum(1 for _, n in self.walk() if n is node)
 
     # -- operations
     def apply(self, op):
+        self.last_node = self.last_parent = None
         self.rules.before(self, op)
         getattr(self, "op_" + op["op"])(op)
         self.rules.after(self, op)
 
+    def refusal(self, op):
+        """The errno name the rules refuse @op with, or None when it is
+        valid; the tree is not changed.  ModelError for an operation that
+        is not valid in another way."""
+        self.dry = True
+        self.last_node = self.last_parent = self.last_rule = None
+        try:
+            self.rules.before(self, op)
+            getattr(self, "op_" + op["op"])(op)
+        except Refused as e:
+            self.last_rule = e.rule
+            return e.errno
+        finally:
+            self.dry = False
+        return None
+
     def apply_step(self, step):
         for index, op in enumerate(step["ops"]):
+            if "expect" in op:
+                try:
+                    got = self.refusal(op)
+                except ModelError as e:
+                    raise ModelError("op %d (%s): %s"
+                                     % (index, format_op(op), e))
+                if got != op["expect"]:
+                    raise ModelError("op %d (%s): the rules give %s"
+                                     % (index, format_op(op), got or "ok"))
+                continue
             try:
                 self.apply(op)
             except ModelError as e:
@@ -527,30 +772,70 @@ class Model:
 
     def op_mkdir(self, op):
         parent, name = self.new_entry(op["path"])
+        if self.dry:
+            return
         parent.children[name] = Node("dir")
 
     def op_create(self, op):
         parent, name = self.new_entry(op["path"])
+        if self.dry:
+            return
         node = Node("file")
         node.blob.write(0, stream_bytes(op["seed"], op["path"], 0, op["size"]))
         parent.children[name] = node
 
     def op_write(self, op):
-        node = self.writable_file(op["path"])
+        node = self.last_node = self.target(op)
+        if self.dry:
+            return
         node.blob.write(op["off"], stream_bytes(
             op["seed"], op["path"], op["off"], op["len"]))
 
     def op_append(self, op):
-        node = self.writable_file(op["path"])
+        node = self.last_node = self.target(op)
+        if self.dry:
+            return
         off = node.blob.size
         node.blob.write(off, stream_bytes(op["seed"], op["path"], off, op["len"]))
 
     def op_trunc(self, op):
-        self.writable_file(op["path"]).blob.resize(op["size"])
+        node = self.last_node = self.target(op)
+        if self.dry:
+            return
+        node.blob.resize(op["size"])
+
+    def op_extend(self, op):
+        node = self.last_node = self.target(op)
+        if op["size"] <= node.blob.size:
+            raise ModelError("extend to %d: the file has %d bytes"
+                             % (op["size"], node.blob.size))
+        if self.dry:
+            return
+        node.blob.resize(op["size"])
+
+    def op_falloc(self, op):
+        # by a handle the mode comes first; by a path the open (FUSE, VFS)
+        if "via" in op:
+            if op.get("punch"):
+                raise Refused("punch", op["path"])
+            node = self.target(op)
+        else:
+            node = self.target(op)
+            if op.get("punch"):
+                raise Refused("punch", op["path"])
+        if op["size"] < 1:
+            raise ModelError("falloc needs a size")
+        self.last_node = node
+        if self.dry or op["size"] <= node.blob.size:
+            return
+        node.blob.resize(op["size"])
 
     def op_overwrite(self, op):
         # open with O_TRUNC, write the new content: no old byte stays
-        self.writable_file(op["path"]).blob = Blob(bytearray(stream_bytes(
+        node = self.last_node = self.writable_file(op["path"])
+        if self.dry:
+            return
+        node.blob = Blob(bytearray(stream_bytes(
             op["seed"], op["path"], 0, op["size"])))
 
     def op_sparse(self, op):
@@ -560,11 +845,15 @@ class Model:
                 raise ModelError("zero range beyond the size")
         try:
             node = self.writable_file(op["path"])
+            if self.dry:
+                return
             node.blob.resize(size)
-        except ModelError:
-            if op["path"] != "/" and self._exists(op["path"]):
+        except Refused as e:
+            if e.rule != "noent":
                 raise
             parent, name = self.new_entry(op["path"])
+            if self.dry:
+                return
             node = Node("file")
             node.blob.write(0, stream_bytes(op["seed"], op["path"], 0, size))
             parent.children[name] = node
@@ -580,6 +869,8 @@ class Model:
 
     def op_stream(self, op):
         node = self.writable_file(op["path"])
+        if self.dry:
+            return
         name = op["stream"]
         node.streams[name] = Blob(bytearray(stream_bytes(
             op["seed"], op["path"], 0, op["size"], name)))
@@ -587,41 +878,86 @@ class Model:
     def op_rename(self, op):
         src, dst = op["path"], op["dst"]
         if src == dst:
+            self.lookup(src)
+            if op.get("exchange"):
+                raise Refused("exchange", dst)
             return
+        # the order of the VFS: both names, the flags, then the kinds
         sparent, sname = self.split(src)
-        if sname not in sparent.children:
-            raise ModelError("no such path: %s" % src)
-        node = sparent.children[sname]
+        node = self.child(sparent, sname)
+        if node is None:
+            raise Refused("noent", src)
+        dparent, dname = self.split(dst)
+        raw = dparent.children.get(dname)
+        if op.get("exchange"):
+            if raw is None or raw.pending is not None:
+                raise Refused("noent", dst)
+            if raw is node:     # two names of one file: the VFS does nothing
+                return
+            raise Refused("exchange", dst)
         # a read-only file may be renamed and moved, the attribute kept;
         # a read-only target is not replaced (F-WR-120)
         if node.kind == "dir" and dst.startswith(src + "/"):
-            raise ModelError("cannot move a directory into itself")
-        dparent, dname = self.split(dst)
-        old = dparent.children.get(dname)
+            raise Refused("intoself", dst)
+        if raw is not None and raw.pending is not None:
+            raise Refused("busy_hidden", dst)
+        old = raw
+        if old is not None and op.get("noreplace"):
+            raise Refused("noreplace", dst)     # the VFS, before the rest
         if old is node:
             return
         if old is not None:
             if old.kind != node.kind:
-                raise ModelError("type mismatch replacing %s" % dst)
+                raise Refused("notdir" if node.kind == "dir" else "isdir",
+                              dst)
             if old.kind == "dir" and old.children:
-                raise ModelError("directory not empty: %s" % dst)
+                raise Refused("notempty", dst)
             if old.kind == "file" and old.readonly:
-                raise ModelError("read-only file: %s" % dst)
+                raise Refused("ro_target", dst)
+            if old.holds:
+                raise Refused("busy_open", dst)
+        elif bad_name(dname):
+            raise Refused("badname", dst)
+        self.last_node = node
+        if self.dry:
+            return
         del sparent.children[sname]
         dparent.children[dname] = node
 
+    def op_move(self, op):
+        self.op_rename(op)
+
     def op_link(self, op):
         node = self.lookup(op["path"])
-        if node.kind != "file":
-            raise ModelError("hard links need a file: %s" % op["path"])
         parent, name = self.new_entry(op["dst"])
+        if node.kind != "file":
+            raise Refused("link_dir", op["path"])
+        if not self.rules.hard_links:
+            raise Refused("link34", "hard links do not exist on ReFS %s"
+                          % self.rules.version)
+        if node.holds:
+            raise ModelError("a link to a held file is not modelled")
+        if self.dry:
+            return
         parent.children[name] = node
 
     def op_setattr(self, op):
         node = self.lookup(op["path"])
         if node.kind != "file":
             raise ModelError("readonly is modelled for files only")
+        if self.dry:
+            return
         node.readonly = bool(op["readonly"])
+
+    def op_attrib(self, op):
+        node = self.last_node = self.lookup(op["path"])
+        if node.kind != "file":
+            raise ModelError("attrib is modelled for files only")
+        if self.dry:
+            return
+        node.readonly = bool(op["bits"] & 0x1)
+        node.hidden = bool(op["bits"] & 0x2)
+        node.system = bool(op["bits"] & 0x4)
 
     def op_settime(self, op):
         # Windows answers EACCES for the time change of a read-only file
@@ -633,27 +969,43 @@ class Model:
     def op_delete(self, op):
         path = op["path"]
         parent, name = self.split(path)
-        if name not in parent.children:
-            raise ModelError("no such path: %s" % path)
-        node = parent.children[name]
+        node = self.child(parent, name)
+        if node is None:
+            raise Refused("noent", path)
         if node.kind != "file":
-            raise ModelError("is a directory: %s" % path)
+            raise Refused("isdir", path)
         if node.readonly:
-            raise ModelError("read-only file: %s" % path)
+            raise Refused("ro_delete" if "stream" not in op else "ro_write",
+                          path)
         if "stream" in op:
             if op["stream"] not in node.streams:
-                raise ModelError("no such stream: %s" % op_path(op))
+                raise Refused("nodata", op_path(op))
+            if self.dry:
+                return
             del node.streams[op["stream"]]
+            return
+        self.last_node = node
+        if node.holds and self.link_count(node) > 1:
+            raise ModelError("the delete of a held linked file is not "
+                             "modelled")
+        if self.dry:
+            return
+        if node.holds:
+            node.pending = (parent, name)   # F-WR-082: until the close
         else:
             del parent.children[name]
 
     def op_rmdir(self, op):
         parent, name = self.split(op["path"])
-        node = parent.children.get(name)
-        if node is None or node.kind != "dir":
-            raise ModelError("not a directory: %s" % op["path"])
+        node = self.child(parent, name)
+        if node is None:
+            raise Refused("noent", op["path"])
+        if node.kind != "dir":
+            raise Refused("notdir", op["path"])
         if node.children:
-            raise ModelError("directory not empty: %s" % op["path"])
+            raise Refused("notempty", op["path"])
+        if self.dry:
+            return
         del parent.children[name]
 
     def op_fsync(self, op):
@@ -661,6 +1013,60 @@ class Model:
 
     def op_sync(self, op):
         pass
+
+    def op_commit(self, op):
+        pass
+
+    def op_hold(self, op):
+        node = self.lookup(op["path"])
+        if node.kind != "file":
+            raise Refused("isdir", op["path"])
+        if node.readonly:
+            raise Refused("ro_write", op["path"])
+        if op["h"] in self.handles:
+            raise ModelError("handle %d is open" % op["h"])
+        if self.link_count(node) > 1:
+            raise ModelError("a held linked file is not modelled")
+        if self.dry:
+            return
+        self.handles[op["h"]] = node
+        node.holds += 1
+
+    def op_close(self, op):
+        node = self.handles.get(op["h"])
+        if node is None:
+            raise ModelError("handle %d is not open" % op["h"])
+        if self.dry:
+            return
+        del self.handles[op["h"]]
+        node.holds -= 1
+        if not node.holds and node.pending is not None:
+            parent, name = node.pending
+            if parent.children.get(name) is node:
+                del parent.children[name]
+            node.pending = None
+            self.last_parent = parent
+
+    def close_held(self):
+        """The end of a step: close every handle the step left held, in
+        handle order, as the core executor (ws_finish()), refs-fuse and the
+        kernel close every file before the unmount; a file deleted while
+        held goes at its last close (034 FR-027).  Returns the close ops
+        applied, so a checker can treat them as operations of the end."""
+        tail = []
+        for h in sorted(self.handles):
+            close = {"op": "close", "h": h}
+            self.apply(close)
+            tail.append(close)
+        return tail
+
+    def op_symlink(self, op):
+        self.new_entry(op["path"])
+        raise Refused("special", op["path"])
+
+    def op_mknod(self, op):
+        self.new_entry(op["path"])
+        raise Refused("special", op["path"])
 
     # -- export
     def manifest(self):
@@ -677,6 +1083,11 @@ class Model:
                 out.append(make_entry(path[1:], "dir", 0, None, [], False, 1, None))
                 self._times(out[-1], node)
                 continue
+            if getattr(node, "other", False):
+                out.append(make_entry(path[1:], "other", 0, None, [], False,
+                                      1, None))
+                self._times(out[-1], node)
+                continue
             group = None
             if counts[id(node)] > 1:
                 group = groups.setdefault(id(node), "g%d" % (len(groups) + 1))
@@ -686,6 +1097,10 @@ class Model:
             out.append(make_entry(path[1:], "file", node.blob.size,
                                   node.blob.sha256(), streams, node.readonly,
                                   counts[id(node)], group))
+            if node.hidden:
+                out[-1]["attributes"].append("hidden")
+            if node.system:
+                out[-1]["attributes"].append("system")
             self._times(out[-1], node)
         return out
 
@@ -723,8 +1138,16 @@ def regroup(entries):
     return names
 
 
-def compare_manifests(want, got, ignore_streams=False):
-    """Compare the POSIX-level subset; return a list of difference lines."""
+# Fields the model cannot state from a verified fact or a spec rule (spec
+# 044 FR-005, T004): not compared, listed in a report instead
+UNCHECKED = ("archive", "times:any", "times:new", "root", "usn",
+             "alloc_size")
+
+
+def compare_manifests(want, got, ignore_streams=False, unchecked=()):
+    """Compare the POSIX-level subset; return a list of difference lines.
+    Fields named in @unchecked (of type, size, sha256, readonly,
+    link_count, links, streams) are skipped."""
     def view(man):
         names = regroup(man["entries"])
         members = {}
@@ -755,6 +1178,8 @@ def compare_manifests(want, got, ignore_streams=False):
             diffs.append("missing: %s" % path)
         elif a[path] != b[path]:
             for field in sorted(a[path]):
+                if field in unchecked:
+                    continue
                 if a[path][field] != b[path][field]:
                     diffs.append("%s %s: want %r, got %r"
                                  % (path, field, a[path][field], b[path][field]))
@@ -764,18 +1189,22 @@ def compare_manifests(want, got, ignore_streams=False):
 MAX_OPAQUE_REGEN = 64 << 20
 
 
-def load_manifest(path, rules=None):
-    """Build a Model from a manifest (``-`` is an empty volume).
+def load_manifest(path, rules=None, other_ok=False):
+    """Build a Model from a manifest (``-`` is an empty volume; a dict is
+    taken as the manifest itself).
 
     Data is regenerated from the lab content stream with the manifest's seed
     and the entry path; when the hash does not match, the data stays unknown
     (size and hash only) and ops that need the bytes are refused.
     """
     model = Model(rules)
-    if path == "-":
+    if isinstance(path, dict):
+        man = path
+    elif path == "-":
         return model
-    with open(path, encoding="utf-8") as f:
-        man = json.load(f)
+    else:
+        with open(path, encoding="utf-8") as f:
+            man = json.load(f)
     seed = man.get("seed")
     excluded = set(man.get("excluded", []))
     groups = {}
@@ -791,9 +1220,17 @@ def load_manifest(path, rules=None):
         if e["path"].split("/")[0] in excluded:
             continue
         full = "/" + e["path"]
-        parent, name = model.new_entry(full)
+        parent, name = model.new_entry(full, check_name=False)
         if e["type"] == "dir":
             parent.children[name] = Node("dir")
+            continue
+        if e["type"] == "other" and other_ok:
+            # a reparse point of the seed: kept as an opaque file the
+            # steps never touch (refs-wstep listings, spec 044)
+            node = Node("file")
+            node.blob = Blob(None, 0, None)
+            node.other = True
+            parent.children[name] = node
             continue
         if e["type"] != "file":
             raise ModelError("unsupported entry type %r at %s" % (e["type"], full))
@@ -804,6 +1241,9 @@ def load_manifest(path, rules=None):
         node = Node("file")
         node.blob = blob(e["size"], e["sha256"], e["path"])
         node.readonly = "readonly" in e.get("attributes", [])
+        if "dos" in e:      # refs-wstep listings: the attribute bits
+            node.hidden = bool(e["dos"] & 0x2)
+            node.system = bool(e["dos"] & 0x4)
         for s in e.get("streams", []):
             if s.get("type", "$DATA") == "$DATA":
                 node.streams[s["name"]] = blob(
@@ -1001,15 +1441,449 @@ class Generator:
         return {"seed": self.seed, "ops": ops}
 
 
+# ---------------------------------------------------------------------------
+# Generator, format v2 (spec 044 FR-001 to FR-003)
+# ---------------------------------------------------------------------------
+
+# kind -> weight per profile; a kind is an op name, "h<op>" for an op
+# through a held handle, "sdelete" for the delete of a named stream
+KINDS_V2 = ("mkdir", "create", "write", "append", "trunc", "extend",
+            "overwrite", "rename", "move", "link", "stream", "sdelete",
+            "sparse", "falloc", "setattr", "attrib", "settime", "delete",
+            "rmdir", "fsync", "sync", "commit", "hold", "close", "hwrite",
+            "happend", "htrunc", "hdelete")
+_BASE = {"mkdir": 6, "create": 14, "write": 10, "append": 6, "trunc": 4,
+         "extend": 3, "overwrite": 4, "rename": 6, "move": 5, "link": 4,
+         "stream": 4, "sdelete": 2, "sparse": 3, "falloc": 3, "setattr": 3,
+         "attrib": 3, "settime": 3, "delete": 7, "rmdir": 3, "fsync": 3,
+         "sync": 1, "commit": 2, "hold": 2, "close": 2, "hwrite": 2,
+         "happend": 1, "htrunc": 1, "hdelete": 1}
+
+
+def _profile(**over):
+    w = dict(_BASE)
+    w.update(over)
+    return w
+
+
+PROFILES = {
+    "mixed": _profile(),
+    "namespace": _profile(mkdir=14, create=18, rename=12, move=12, link=6,
+                          delete=12, rmdir=8, write=2, append=1, overwrite=1,
+                          stream=1, sparse=1, falloc=1, extend=1, trunc=1),
+    "data": _profile(write=20, append=12, trunc=8, extend=6, overwrite=8,
+                     sparse=6, falloc=6, rename=2, move=1, link=1, mkdir=2,
+                     delete=3),
+    "streams": _profile(stream=20, sdelete=10, write=4, append=2),
+    "links": _profile(link=18, move=10, rename=8, delete=10),
+    "held": _profile(hold=10, close=10, hwrite=10, happend=6, htrunc=4,
+                     hdelete=8, delete=4),
+    "fullvol": _profile(create=24, append=14, write=8, delete=10, rename=6,
+                        trunc=6, mkdir=2),
+    "journal": _profile(),
+}
+# the refusal kinds the generator builds, as REFUSALS rules (FR-003)
+REFUSE_KINDS = ("noent", "exists", "noreplace", "notempty", "isdir",
+                "notdir", "intoself", "exchange", "badname", "ro_write",
+                "ro_delete", "ro_target", "link34", "link_dir",
+                "busy_hidden", "busy_open", "special", "punch", "nodata")
+BAD_NAMES = ("n%d.", "CON", "aux.%d", "lpt%d", "a?b%d", "a*b%d", "a<b%d",
+             "a>b%d", "a|b%d", 'a"b%d')
+MAX_HANDLES = 4
+
+
+def op_kind(op):
+    """The coverage kind of an operation (spec 044 FR-033)."""
+    k = op["op"]
+    if "via" in op:
+        return "h" + k
+    if k == "delete" and "stream" in op:
+        return "sdelete"
+    return k
+
+
+class GeneratorV2(Generator):
+    """Random v2 steps: the profile's kinds, held handles and a share of
+    operations built to be refused (each with expect=)."""
+
+    def __init__(self, seed, version, max_size, profile="mixed",
+                 refuse=0.10):
+        super().__init__(seed, version, max_size)
+        if profile not in PROFILES:
+            raise StepError("unknown profile %r (one of %s)"
+                            % (profile, ", ".join(sorted(PROFILES))))
+        self.profile = profile
+        self.refuse = refuse
+        self.version = version
+        self.held = {}          # handle -> path it was held by
+
+    def files(self, writable=False):
+        return [p for p, n in self.model.walk(hidden=False)
+                if n.kind == "file" and not getattr(n, "other", False) and
+                not (writable and n.readonly)]
+
+    def dirs(self):
+        out = ["/"]
+        out += [p for p, n in self.model.walk(hidden=False)
+                if n.kind == "dir"]
+        return [d for d in out if d.count("/") <= MAX_DEPTH - 1 or d == "/"]
+
+    def held_handles(self):
+        return sorted(self.held)
+
+    def free_handle(self):
+        for h in range(MAX_HANDLES):
+            if h not in self.held:
+                return h
+        return None
+
+    def hidden_paths(self):
+        out = []
+        for path, node in self.model.walk():
+            if node.pending is not None:
+                out.append(path)
+        return out
+
+    def build2(self, kind):
+        rng, m = self.rng, self.model
+        if kind in ("hold", "close", "hwrite", "happend", "htrunc",
+                    "hdelete"):
+            return self.build_held(kind)
+        if kind == "extend":
+            path = self.pick(self.files(writable=True))
+            if path is None:
+                return None
+            size = m.lookup(path).blob.size
+            top = min(self.max_size, size * 2 + 65536)
+            if top <= size:
+                return None
+            return {"op": "extend", "path": path,
+                    "size": rng.randrange(size + 1, top + 1)}
+        if kind == "falloc":
+            path = self.pick(self.files(writable=True))
+            if path is None:
+                return None
+            size = m.lookup(path).blob.size
+            top = min(self.max_size, size + 65536)
+            return {"op": "falloc", "path": path,
+                    "size": rng.randrange(1, max(top, 1) + 1)}
+        if kind == "move":
+            src = self.pick([p for p, _ in m.walk(hidden=False)])
+            if src is None:
+                return None
+            node = m.lookup(src)
+            if node.kind == "file" and node.holds:
+                return None
+            parent = src.rpartition("/")[0] or "/"
+            others = [d for d in self.dirs() if d != parent and
+                      not (node.kind == "dir" and
+                           (d == src or d.startswith(src + "/")))]
+            if not others:
+                return None
+            dparent = rng.choice(others)
+            if rng.random() < 0.3:
+                same = [p for p, n in m.walk(hidden=False)
+                        if n.kind == node.kind and n is not node and
+                        (p.rpartition("/")[0] or "/") == dparent and
+                        not (n.kind == "file" and n.readonly) and
+                        not n.holds]
+                if same:
+                    return {"op": "move", "path": src,
+                            "dst": rng.choice(same)}
+            return {"op": "move", "path": src,
+                    "dst": dparent.rstrip("/") + "/" +
+                    self.name("d" if node.kind == "dir" else "f")}
+        if kind == "attrib":
+            path = self.pick(self.files())
+            if path is None:
+                return None
+            return {"op": "attrib", "path": path,
+                    "bits": rng.choice((0, 0x1, 0x2, 0x4, 0x20, 0x22, 0x6,
+                                        0x21))}
+        if kind == "sdelete":
+            files = [p for p in self.files(writable=True)
+                     if m.lookup(p).streams]
+            path = self.pick(files)
+            if path is None:
+                return None
+            return {"op": "delete", "path": path,
+                    "stream": rng.choice(sorted(m.lookup(path).streams))}
+        if kind == "commit":
+            return {"op": "commit"}
+        if kind == "delete":
+            # held files only by the held kinds (their own model rule)
+            files = [p for p in self.files(writable=True)
+                     if not m.lookup(p).holds]
+            path = self.pick(files)
+            return {"op": "delete", "path": path} if path else None
+        if kind == "rename":
+            op = self.build("rename")
+            if op and m._exists(op["dst"]) and m.lookup(op["dst"]).holds:
+                return None
+            return op
+        if kind == "link":
+            src = self.pick([p for p in self.files()
+                             if not m.lookup(p).holds])
+            if src is None:
+                return None
+            return {"op": "link", "path": src, "dst": self.new_path("l")}
+        if kind == "stream":
+            op = self.build("stream")
+            return op
+        return self.build(kind)
+
+    def build_held(self, kind):
+        rng, m = self.rng, self.model
+        if kind == "hold":
+            h = self.free_handle()
+            files = [p for p in self.files(writable=True)
+                     if m.link_count(m.lookup(p)) == 1]
+            path = self.pick(files)
+            if h is None or path is None:
+                return None
+            return {"op": "hold", "path": path, "h": h}
+        hs = self.held_handles()
+        if not hs:
+            return None
+        h = rng.choice(hs)
+        node = m.handles[h]
+        path = self.held[h]
+        if kind == "close":
+            return {"op": "close", "h": h}
+        if kind == "hdelete":
+            if node.pending is not None or m.link_count(node) > 1 or \
+                    node.readonly:
+                return None
+            try:
+                if m.lookup(path) is not node:
+                    return None
+            except ModelError:
+                return None
+            return {"op": "delete", "path": path}
+        size = node.blob.size
+        if kind == "hwrite":
+            off = rng.randrange(0, size + 1)
+            length = min(rng.randrange(1, 8193), self.max_size - off)
+            if length < 1:
+                return None
+            return {"op": "write", "path": path, "off": off, "len": length,
+                    "via": h, "seed": self.content_seed()}
+        if kind == "happend":
+            length = min(rng.randrange(1, 8193), self.max_size - size)
+            if length < 1:
+                return None
+            return {"op": "append", "path": path, "len": length, "via": h,
+                    "seed": self.content_seed()}
+        return {"op": "trunc", "path": path, "via": h,
+                "size": self.size(size * 2 + 4096)}
+
+    def missing(self):
+        parent = self.rng.choice(self.dirs())
+        return parent.rstrip("/") + "/" + self.name("m")
+
+    def build_refusal(self, rule):
+        """An operation built to be refused by @rule (None: not now)."""
+        rng, m = self.rng, self.model
+        files = self.files()
+        dirs = [d for d in self.dirs() if d != "/"]
+        if rule == "noent":
+            p = self.missing()
+            return rng.choice([
+                {"op": "write", "path": p, "off": 0, "len": 10,
+                 "seed": self.content_seed()},
+                {"op": "delete", "path": p}, {"op": "rmdir", "path": p},
+                {"op": "rename", "path": p, "dst": self.new_path("f")},
+                {"op": "trunc", "path": p, "size": 1}])
+        if rule == "exists":
+            path = self.pick(files + dirs)
+            if path is None:
+                return None
+            return rng.choice([
+                {"op": "create", "path": path, "size": 1, "pattern": "lab",
+                 "seed": self.content_seed()},
+                {"op": "mkdir", "path": path}])
+        if rule == "noreplace":
+            pairs = [(a, b) for a in files for b in files
+                     if a != b and m.lookup(a) is not m.lookup(b)]
+            if not pairs:
+                return None
+            a, b = rng.choice(pairs)
+            return {"op": "move", "path": a, "dst": b, "noreplace": 1}
+        if rule == "notempty":
+            full = [d for d in dirs if m.lookup(d).children]
+            if not full:
+                return None
+            d = rng.choice(full)
+            if rng.random() < 0.5:
+                return {"op": "rmdir", "path": d}
+            other = [x for x in dirs if x != d and
+                     not x.startswith(d + "/") and not d.startswith(x + "/")]
+            if not other:
+                return {"op": "rmdir", "path": d}
+            return {"op": "rename", "path": rng.choice(other), "dst": d}
+        if rule == "isdir":
+            d = self.pick(dirs)
+            if d is None:
+                return None
+            return rng.choice([
+                {"op": "write", "path": d, "off": 0, "len": 5,
+                 "seed": self.content_seed()},
+                {"op": "delete", "path": d}])
+        if rule == "notdir":
+            f = self.pick(files)
+            return {"op": "rmdir", "path": f} if f else None
+        if rule == "intoself":
+            d = self.pick(dirs)
+            if d is None:
+                return None
+            return {"op": "rename", "path": d,
+                    "dst": d + "/" + self.name("d")}
+        if rule == "exchange":
+            if len(files) < 2:
+                return None
+            a, b = rng.sample(files, 2)
+            return {"op": "move", "path": a, "dst": b, "exchange": 1}
+        if rule == "badname":
+            pat = rng.choice(BAD_NAMES)
+            name = pat % self.counter if "%d" in pat else pat
+            self.counter += 1
+            parent = rng.choice(self.dirs())
+            path = parent.rstrip("/") + "/" + name
+            return rng.choice([
+                {"op": "create", "path": path, "size": 0, "pattern": "lab",
+                 "seed": self.content_seed()},
+                {"op": "mkdir", "path": path}])
+        ro = [p for p in files if m.lookup(p).readonly]
+        if rule in ("ro_write", "ro_delete", "ro_target") and not ro:
+            return None
+        if rule == "ro_write":
+            p = rng.choice(ro)
+            return rng.choice([
+                {"op": "write", "path": p, "off": 0, "len": 100,
+                 "seed": self.content_seed()},
+                {"op": "append", "path": p, "len": 10,
+                 "seed": self.content_seed()},
+                {"op": "trunc", "path": p, "size": 0},
+                {"op": "stream", "path": p, "stream": "s1", "size": 10,
+                 "seed": self.content_seed()}])
+        if rule == "ro_delete":
+            return {"op": "delete", "path": rng.choice(ro)}
+        if rule == "ro_target":
+            t = rng.choice(ro)
+            src = [p for p in files if m.lookup(p) is not m.lookup(t)]
+            if not src:
+                return None
+            return {"op": "rename", "path": rng.choice(src), "dst": t}
+        if rule == "link34":
+            if m.rules.hard_links or not files:
+                return None
+            return {"op": "link", "path": rng.choice(files),
+                    "dst": self.new_path("l")}
+        if rule == "link_dir":
+            d = self.pick(dirs)
+            return {"op": "link", "path": d, "dst": self.new_path("l")} \
+                if d else None
+        if rule == "busy_hidden":
+            hidden = self.hidden_paths()
+            if not hidden:
+                return None
+            p = rng.choice(hidden)
+            return rng.choice([
+                {"op": "create", "path": p, "size": 1, "pattern": "lab",
+                 "seed": self.content_seed()},
+                {"op": "mkdir", "path": p}])
+        if rule == "busy_open":
+            held = [p for p in files if m.lookup(p).holds]
+            if not held:
+                return None
+            t = rng.choice(held)
+            src = [p for p in files if m.lookup(p) is not m.lookup(t) and
+                   not m.lookup(p).holds]
+            if not src:
+                return None
+            return {"op": "rename", "path": rng.choice(src), "dst": t}
+        if rule == "special":
+            return {"op": rng.choice(("symlink", "mknod")),
+                    "path": self.new_path("s")}
+        if rule == "punch":
+            f = self.pick(self.files(writable=True))
+            return {"op": "falloc", "path": f, "size": 4096, "punch": 1} \
+                if f else None
+        if rule == "nodata":
+            f = self.pick(self.files(writable=True))
+            return {"op": "delete", "path": f, "stream": "n%d" % self.counter} \
+                if f else None
+        raise StepError("unknown refusal %r" % rule)
+
+    def track(self, op):
+        """Keep the generator's handle paths after an applied operation."""
+        k = op["op"]
+        if k == "hold":
+            self.held[op["h"]] = op["path"]
+        elif k == "close":
+            self.held.pop(op["h"], None)
+        elif k in ("rename", "move"):
+            for h, p in self.held.items():
+                if p == op["path"]:
+                    self.held[h] = op["dst"]
+
+    def run(self, count):
+        weights = PROFILES[self.profile]
+        kinds = [k for k in KINDS_V2 for _ in range(weights.get(k, 0))
+                 if (k != "link" or self.model.rules.hard_links)]
+        rules = [r for r in REFUSE_KINDS
+                 if r != "link34" or not self.model.rules.hard_links]
+        ops = []
+        for _ in range(count * 200):
+            # the last operations close what is still held
+            left = count - len(ops)
+            if left <= 0:
+                break
+            if self.held and left <= len(self.held):
+                op = {"op": "close", "h": self.held_handles()[0]}
+            else:
+                try:
+                    if self.rng.random() < self.refuse:
+                        op = self.build_refusal(self.rng.choice(rules))
+                    else:
+                        op = self.build2(self.rng.choice(kinds))
+                except ModelError:      # a hidden name picked: not now
+                    op = None
+            if op is None:
+                continue
+            try:
+                errno_name = self.model.refusal(op)
+            except ModelError:
+                continue
+            if errno_name is not None:
+                op["expect"] = errno_name
+            else:
+                try:
+                    self.model.apply(op)
+                except ModelError:
+                    continue
+                self.track(op)
+            ops.append(op)
+        if len(ops) != count:
+            raise StepError("could not generate %d valid operations" % count)
+        return {"seed": self.seed, "ops": ops, "format": "v2",
+                "gen": GEN_VERSION}
+
+
 def gen_step(seed, count, version, max_size=1 << 20, prefix=None,
-             overwrite=True):
+             overwrite=True, fmt="v1", profile="mixed", refuse=0.10):
     """A random valid step. With @prefix (a folder name) every path lies
     below "/<prefix>", which the step creates first: steps of a sequence
     then never meet each other's names, and the model of a volume whose
     older files it cannot regenerate still holds (they are not touched).
     Without @overwrite a seed gives the step it gave before the overwrite
-    operation was added (the fuzz corpus replays those)."""
-    step = Generator(seed, version, max_size, overwrite).run(count)
+    operation was added (the fuzz corpus replays those). Format v2 (@fmt):
+    GeneratorV2 with @profile and the @refuse share of refusals."""
+    if fmt == "v2":
+        step = GeneratorV2(seed, version, max_size, profile,
+                           refuse).run(count)
+    else:
+        step = Generator(seed, version, max_size, overwrite).run(count)
     if not prefix:
         return step
     if "/" in prefix or prefix in (".", "..") or not prefix:
@@ -1048,6 +1922,13 @@ def main(argv=None):
     g.add_argument("--no-overwrite", action="store_true",
                    help="no overwrite operation: a seed's step as before "
                         "it was added (the fuzz corpus)")
+    g.add_argument("--format", choices=("v1", "v2"), default="v1",
+                   help="v1 (default, the round-trip sets) or v2 (spec 044)")
+    g.add_argument("--profile", default="mixed",
+                   help="v2: the kinds' weights (%s)" % ", ".join(
+                       sorted(PROFILES)))
+    g.add_argument("--refuse", type=float, default=0.10,
+                   help="v2: the share of operations built to be refused")
     m = sub.add_parser("model", help="expected manifest after a step")
     m.add_argument("manifest_before")
     m.add_argument("stepfile")
@@ -1063,7 +1944,8 @@ def main(argv=None):
         elif args.cmd == "gen":
             sys.stdout.write(format_step(
                 gen_step(args.seed, args.ops, args.version, args.max_size,
-                         args.prefix, not args.no_overwrite)))
+                         args.prefix, not args.no_overwrite, args.format,
+                         args.profile, args.refuse)))
         else:
             step = read_step(args.stepfile)
             model = load_manifest(args.manifest_before, RULES[args.version]())

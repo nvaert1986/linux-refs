@@ -43,6 +43,9 @@ struct refs_times {
  * @orig_dir: original directory (F-REC-023): that first directory's
  *	object ID; 0 as @orig_number
  * @link_count: number of names (F-REC-024)
+ * @sec_hash: hash of the record's security descriptor row (F-REC-016,
+ *	F-WR-044); 0 on ReFS 1.x (not read there)
+ * @sec_index: that row's index (F-REC-016)
  */
 struct refs_record {
 	bool is_dir;
@@ -58,6 +61,8 @@ struct refs_record {
 	u64 orig_number;
 	u64 orig_dir;
 	u32 link_count;
+	u32 sec_hash;
+	u32 sec_index;
 };
 
 /* Which record kinds refs_record_parse() accepts */

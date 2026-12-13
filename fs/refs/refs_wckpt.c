@@ -188,7 +188,8 @@ static int check_roots(const struct refs_vbr *v, const struct refs_wckpt_in *in)
 	u32 i, j;
 	int ret;
 
-	ret = refs_wckpt_check_changed(v->minor, in->changed, in->flags);
+	ret = refs_wckpt_check_changed(v->minor, in->changed & ~in->extra,
+				       in->flags);
 	if (ret)
 		return ret;
 	if (in->changed && !in->roots)
@@ -347,8 +348,10 @@ static int put_payload(const struct refs_wckpt_in *in, u8 *out, u32 size,
  * again before it is returned. Nothing is written to a device.
  *
  * Return: 0, -EINVAL for an input the facts refuse (a root outside
- * F-WR-022, a missing required root, a log position outside F-WR-003, a
- * target that is not the other slot, a clock that does not rise, a
+ * F-WR-022, a missing required root, a log position outside F-WR-003 or
+ * not above the base's, a target that is not the other slot (the base's
+ * own slot with REFS_WCKPT_F_REPLAY, which also keeps the base's
+ * allocator clock and needs a log position), a clock that does not rise, a
  * reference size that is not the version's, a base whose self reference,
  * root references and payload overlap or leave the cluster, a clean
  * payload asked for a base whose self offset is not the version's, a
@@ -364,6 +367,7 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 	struct refs_ckpt *ck;
 	u32 size, ref_off, arr, i;
 	int type, ret;
+	bool replay, same;
 
 	if (!v || !in || !in->base || !out || v->v1x)
 		return -EINVAL;
@@ -376,7 +380,9 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 	type = refs_wr_self_csum_type(v->cluster_size);
 	if (type < 0)
 		return type;
-	if (in->target_lcn == in->base_lcn ||
+	replay = in->flags & REFS_WCKPT_F_REPLAY;
+	same = in->target_lcn == in->base_lcn;
+	if (replay != same ||
 	    (in->target_lcn != in->slots[0] && in->target_lcn != in->slots[1]) ||
 	    (in->base_lcn != in->slots[0] && in->base_lcn != in->slots[1]))
 		return -EINVAL;
@@ -396,6 +402,13 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 				REFS_WCKPT_ALLOC_CLOCK_OFF) ||
 	    refs_wckpt_log_ok(ck->log_lsn, in->log_floor))
 		goto out;
+	/* a replay: the base's allocator clock, a position above the base's */
+	if (replay &&
+	    (in->alloc_clock != refs_le64(in->base + REFS_WCKPT_ALLOC_CLOCK_OFF) ||
+	     !in->log_pos))
+		goto out;
+	if (in->log_pos && in->log_pos <= ck->log_lsn)
+		goto out;
 	/* the dismount pair: no root change, the clean payload (F-WR-010) */
 	if ((in->flags & REFS_WCKPT_F_DISMOUNT) &&
 	    (in->changed || in->payload != REFS_WCKPT_PL_CLEAN))
@@ -411,6 +424,8 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 	refs_put_le64(out + REFS_CKPT_CLOCK_OFF, in->clock);
 	refs_put_le64(out + REFS_WCKPT_ALLOC_CLOCK_OFF, in->alloc_clock);
 	refs_put_le64(out + REFS_HDR_SELF_LCN_OFF, in->target_lcn);
+	if (in->log_pos)
+		refs_put_le64(out + REFS_CKPT_LOG_LSN_OFF, in->log_pos);
 	arr = root_array(out, ck->flags);
 	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
 		u32 off = refs_le32(out + arr + 4 * i);
@@ -543,6 +558,366 @@ int refs_wckpt_format(const struct refs_vbr *v, const struct refs_wckpt_fmt *in,
 	ret = refs_ckpt_parse(out, v, in->lcn, ck);
 	if (!ret && (ck->clock != in->clock || ck->ref_size != ref_size))
 		ret = -EINVAL;
+	refs_free(ck);
+	return ret;
+}
+
+/*
+ * The checkpoint form change of refs-upgrade (spec 043 block F, FR-023):
+ * the source form both steps start from (F-CKPT-052 row 1, F-WR-010) and
+ * the 3.14 form of Server 2025's upgrade (F-CKPT-052 last row, F-CKPT-020,
+ * F-CKPT-017, F-CKPT-054)
+ */
+#define CONV_SRC_SELF		0xD0
+#define CONV_SRC_FLAGS		0x2
+#define CONV_314_SELF		0xE8
+#define CONV_314_ARRAY		0xB0
+#define CONV_314_ARRAY_LEN	0x38
+#define CONV_314_FLAGS		0x2602
+#define CONV_SCHEMA_PAIR	(REFS_WCKPT_ROOT(REFS_ROOT_SCHEMA) | \
+				 REFS_WCKPT_ROOT(REFS_ROOT_SCHEMA2))
+
+/*
+ * A root reference of the 0x68 form read for its fields: it must be what
+ * the writer itself would write for them (F-CSUM-008: the same fields, the
+ * digest area padded with zeros), so a non-zero byte in the padding, or in
+ * any byte the fields do not cover, refuses the conversion
+ */
+static int conv_ref(const u8 *p, u32 cpp, struct refs_pageref *r)
+{
+	u8 tmp[REFS_REF_SIZE_LARGE];
+	int ret;
+
+	ret = refs_pageref_parse(p, REFS_REF_SIZE_LARGE, REFS_REF_SIZE_LARGE,
+				 cpp, r);
+	if (ret)
+		return ret;
+	ret = refs_pageref_put(tmp, REFS_REF_SIZE_LARGE, r);
+	if (ret)
+		return ret;
+	return memcmp(tmp, p, sizeof(tmp)) ? -EINVAL : 0;
+}
+
+/* The roots a conversion may replace: F-WR-022's, plus the schema pair */
+static int conv_check_roots(const struct refs_vbr *v,
+			    const struct refs_wckpt_conv *in)
+{
+	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(v->minor);
+	u32 allowed, i, j;
+
+	if (in->extra_roots & ~CONV_SCHEMA_PAIR)
+		return -EINVAL;
+	allowed = ver->always | ver->optional | in->extra_roots;
+	if (in->changed & ~allowed)
+		return -EINVAL;
+	if (!(in->changed & REFS_WCKPT_ROOT(REFS_ROOT_OBJECT)) !=
+	    !(in->changed & REFS_WCKPT_ROOT(REFS_ROOT_OBJECT2)) ||
+	    !(in->changed & REFS_WCKPT_ROOT(REFS_ROOT_CONTAINER)) !=
+	    !(in->changed & REFS_WCKPT_ROOT(REFS_ROOT_CONTAINER2)) ||
+	    !(in->changed & REFS_WCKPT_ROOT(REFS_ROOT_SCHEMA)) !=
+	    !(in->changed & REFS_WCKPT_ROOT(REFS_ROOT_SCHEMA2)))
+		return -EINVAL;
+	if (in->changed && !in->roots)
+		return -EINVAL;
+	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
+		const struct refs_pageref *r = &in->roots[i];
+
+		if (!(in->changed & REFS_WCKPT_ROOT(i)))
+			continue;
+		if (r->csum_type != refs_wr_page_csum_type() || r->digest_len != 8)
+			return -EINVAL;
+		for (j = 0; j < REFS_REF_LCNS; j++) {
+			bool used = j < v->clusters_per_page;
+
+			if (used != !!r->lcn[j])
+				return -EINVAL;
+			if (used && refs_global_roots[i].real &&
+			    r->lcn[j] >= v->clusters)
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+/* Is (source, target, form, flags) one of the steps of spec 043 */
+static bool conv_step_ok(u8 from, const struct refs_wckpt_conv *in)
+{
+	if (from == 4 && in->to_minor == 7)
+		return in->form == REFS_WCKPT_FORM_KEEP &&
+		       in->flags == CONV_SRC_FLAGS;
+	if ((from == 4 || from == 7) && in->to_minor == 14)
+		return in->form == REFS_WCKPT_FORM_314 &&
+		       in->flags == CONV_314_FLAGS;
+	return false;
+}
+
+/* The checks on the base before anything is built */
+static int conv_base(const struct refs_vbr *v, const struct refs_wckpt_conv *in,
+		     struct refs_ckpt *ck)
+{
+	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(v->minor);
+	const u8 *b = in->base;
+	int ret;
+
+	ret = refs_ckpt_parse(b, v, in->base_lcn, ck);
+	if (ret)
+		return ret;
+	if (ck->ref_size != REFS_REF_SIZE_LARGE || ck->nroots != REFS_CKPT_ROOT_COUNT ||
+	    ck->groots != refs_global_roots || ck->major != v->major ||
+	    ck->minor != v->minor)
+		return -EINVAL;
+	/* the source form exactly, with the clean payload (FR-010, FR-011) */
+	if (refs_le32(b + REFS_CKPT_SELF_REF_OFF) != CONV_SRC_SELF ||
+	    ck->flags != CONV_SRC_FLAGS ||
+	    ck->pl_off != ver->payload_off || ck->pl_len != REFS_WCKPT_PAYLOAD_LEN)
+		return -EINVAL;
+	if (in->clock <= ck->clock ||
+	    in->alloc_clock < refs_le64(b + REFS_WCKPT_ALLOC_CLOCK_OFF) ||
+	    refs_wckpt_log_ok(ck->log_lsn, in->log_floor) ||
+	    (in->log_lsn && in->log_lsn <= ck->log_lsn))
+		return -EINVAL;
+	return check_layout(b, v->cluster_size, ck->flags, ck->ref_size, ver,
+			    REFS_WCKPT_PL_KEEP);
+}
+
+/* The 3.14 layout around the roots, the base's payload and its log position */
+static int conv_build_314(const struct refs_vbr *tv,
+			  const struct refs_wckpt_conv *in,
+			  const struct refs_ckpt *ck,
+			  const struct refs_pageref *roots, u8 *out)
+{
+	const u32 rs = REFS_REF_SIZE_SMALL, size = tv->cluster_size;
+	const u8 *b = in->base;
+	u32 pl = CONV_314_SELF + 14 * rs, x = pl + REFS_WCKPT_PAYLOAD_LEN, i;
+	int ret;
+
+	if (!refs_in_bounds(size, x, REFS_WCKPT_EXTRA_LEN))
+		return -EINVAL;
+	memset(out, 0, size);
+	memcpy(out + REFS_HDR_SIG_OFF, REFS_SIG_CHKP, REFS_SIG_LEN);
+	refs_put_le32(out + REFS_HDR_VERSION_OFF, REFS_HDR_VERSION);
+	refs_put_le32(out + REFS_HDR_VOLSIG_OFF, refs_le32(b + REFS_HDR_VOLSIG_OFF));
+	refs_put_le64(out + REFS_HDR_CLOCK_OFF, in->clock);
+	refs_put_le64(out + REFS_HDR_SELF_LCN_OFF, in->target_lcn);
+	/* the format version stays the source's: 0.0 (F-CKPT-004) */
+	refs_put_le16(out + REFS_CKPT_FMT_MAJOR_OFF, ck->fmt_major);
+	refs_put_le16(out + REFS_CKPT_FMT_MINOR_OFF, ck->fmt_minor);
+	refs_put_le16(out + REFS_CKPT_MAJOR_OFF, tv->major);
+	refs_put_le16(out + REFS_CKPT_MINOR_OFF, tv->minor);
+	refs_put_le32(out + REFS_CKPT_SELF_REF_OFF, CONV_314_SELF);
+	refs_put_le32(out + REFS_CKPT_REF_SIZE_OFF, rs);
+	refs_put_le64(out + REFS_CKPT_CLOCK_OFF, in->clock);
+	refs_put_le64(out + REFS_WCKPT_ALLOC_CLOCK_OFF, in->alloc_clock);
+	/* the log position: kept (F-WR-003, F-WR-009), or the new log's */
+	refs_put_le64(out + REFS_CKPT_LOG_LSN_OFF,
+		      in->log_lsn ? in->log_lsn : ck->log_lsn);
+	refs_put_le32(out + REFS_CKPT_FLAGS_OFF, in->flags);
+	refs_put_le32(out + REFS_CKPT_ROOT_COUNT_OFF, REFS_CKPT_ROOT_COUNT);
+	/* the indirect list: offset array at 0xB0, 0x38 bytes (F-CKPT-020) */
+	refs_put_le32(out + REFS_CKPT_ROOT_LIST_OFF, CONV_314_ARRAY);
+	refs_put_le32(out + REFS_CKPT_ROOT_ARRAY_LEN_OFF, CONV_314_ARRAY_LEN);
+	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
+		u32 off = CONV_314_SELF + (i + 1) * rs;
+
+		refs_put_le32(out + CONV_314_ARRAY + 4 * i, off);
+		ret = refs_pageref_put(out + off, rs, &roots[i]);
+		if (ret)
+			return ret;
+	}
+	/* the clean payload with the base's four USN values (F-CKPT-048) */
+	if (!in->usn_zero)
+		memcpy(out + pl, b + ck->pl_off, REFS_WCKPT_PAYLOAD_LEN);
+	refs_put_le32(out + REFS_CKPT_PAYLOAD_OFF, pl);
+	refs_put_le32(out + REFS_CKPT_PAYLOAD_LEN, REFS_WCKPT_PAYLOAD_LEN);
+	/* the extra area of flag 0x2000: the V values (F-CKPT-017) */
+	out[x] = REFS_WCKPT_EXTRA_LEN;
+	refs_put_le32(out + REFS_WCKPT_EXTRA_OFF_OFF, x);
+	refs_put_le32(out + REFS_WCKPT_EXTRA_LEN_OFF, REFS_WCKPT_EXTRA_LEN);
+	return 0;
+}
+
+/**
+ * refs_wckpt_convert() - the first checkpoint of a refs-upgrade step
+ * @v: geometry of the source volume (its version: 3.4 or 3.7)
+ * @in: the base, the slot, the clocks, the new roots, the target form
+ * @out: one cluster; the checkpoint of the target version, sealed
+ *
+ * A pure function from the source checkpoint to the target one (spec 043
+ * FR-023): the base must be the source form exactly (self offset 0xD0,
+ * reference size 0x68, flags 0x2, direct list, the clean payload at 0x680;
+ * F-CKPT-052 row 1). KEEP (3.4 to 3.7, Server 2022) copies the base and
+ * changes only the current version (+0x54, +0x56), the clocks, its own LCN
+ * and the roots the step replaced (F-WR-067). 314 (to 3.14, Server 2025)
+ * writes the 3.14 layout: self offset 0xE8, every reference in the 0x30
+ * form (the same LCNs, checksum type and digest; only the padding goes,
+ * F-CSUM-008), the indirect list at 0xB0, the payload at 0x388 with the
+ * base's four USN values, the extra area at 0x3A8 (first byte 0x48), flags
+ * 0x2602, the format version (+0x50) and the log position (+0x70) kept
+ * (F-CKPT-004, F-CKPT-017, F-CKPT-020, F-CKPT-054, F-WR-003). In either
+ * form @in->log_lsn replaces the log position (a new log, F-WR-126) and
+ * @in->usn_zero the four USN values with 0 (a restarted journal). The self
+ * checksum comes last (CRC-32C at 4 KiB, F-CSUM-011, F-CSUM-013); the
+ * result passes the layout check of every checkpoint the writer makes and
+ * is parsed again with the target version before it is returned. Nothing
+ * is written to a device.
+ *
+ * Return: 0, -EOPNOTSUPP for a step, form or flags not of spec 043, -EINVAL
+ * for an input the rules refuse (a base not of the source form or without
+ * the clean payload, a root reference whose padding is not zero, a root
+ * outside F-WR-022 and the schema pair, a pair half changed, a clock that
+ * does not rise, a target that is not the other slot), -ENOMEM, or the
+ * reader's error for a base that does not parse.
+ */
+int refs_wckpt_convert(const struct refs_vbr *v,
+		       const struct refs_wckpt_conv *in, u8 *out)
+{
+	struct refs_pageref *roots;
+	const struct refs_wckpt_ver *tver;
+	struct refs_vbr *tv;
+	struct refs_ckpt *ck;
+	u32 size, arr, i, self_off, rs;
+	int type, ret;
+
+	if (!v || !in || !in->base || !out || v->v1x)
+		return -EINVAL;
+	if ((v->minor != 4 && v->minor != 7) || !conv_step_ok(v->minor, in))
+		return -EOPNOTSUPP;
+	tver = refs_wckpt_ver_get(in->to_minor);
+	ret = refs_wr_vbr_csum_check(v);
+	if (ret)
+		return ret;
+	type = refs_wr_self_csum_type(v->cluster_size);
+	if (type < 0)
+		return type;
+	if (in->target_lcn == in->base_lcn ||
+	    (in->target_lcn != in->slots[0] && in->target_lcn != in->slots[1]) ||
+	    (in->base_lcn != in->slots[0] && in->base_lcn != in->slots[1]))
+		return -EINVAL;
+	size = v->cluster_size;
+	ck = refs_zalloc(sizeof(*ck));
+	roots = refs_zalloc(REFS_CKPT_ROOT_COUNT * sizeof(*roots));
+	tv = refs_zalloc(sizeof(*tv));
+	if (!ck || !roots || !tv) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = conv_base(v, in, ck);
+	if (!ret)
+		ret = conv_check_roots(v, in);
+	if (ret)
+		goto out;
+	*tv = *v;
+	tv->minor = in->to_minor;
+	arr = root_array(in->base, ck->flags);
+	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
+		if (in->changed & REFS_WCKPT_ROOT(i)) {
+			roots[i] = in->roots[i];
+			continue;
+		}
+		ret = conv_ref(in->base + refs_le32(in->base + arr + 4 * i),
+			       v->clusters_per_page, &roots[i]);
+		if (ret)
+			goto out;
+	}
+	if (in->form == REFS_WCKPT_FORM_KEEP) {
+		memcpy(out, in->base, size);
+		refs_put_le16(out + REFS_CKPT_MAJOR_OFF, tv->major);
+		refs_put_le16(out + REFS_CKPT_MINOR_OFF, tv->minor);
+		refs_put_le64(out + REFS_HDR_CLOCK_OFF, in->clock);
+		refs_put_le64(out + REFS_CKPT_CLOCK_OFF, in->clock);
+		refs_put_le64(out + REFS_WCKPT_ALLOC_CLOCK_OFF, in->alloc_clock);
+		refs_put_le64(out + REFS_HDR_SELF_LCN_OFF, in->target_lcn);
+		if (in->log_lsn)
+			refs_put_le64(out + REFS_CKPT_LOG_LSN_OFF, in->log_lsn);
+		if (in->usn_zero)
+			memset(out + ck->pl_off, 0, REFS_WCKPT_PAYLOAD_LEN);
+		for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
+			if (!(in->changed & REFS_WCKPT_ROOT(i)))
+				continue;
+			ret = refs_pageref_put(out + refs_le32(out + arr + 4 * i),
+					       REFS_REF_SIZE_LARGE, &roots[i]);
+			if (ret)
+				goto out;
+		}
+		self_off = CONV_SRC_SELF;
+		rs = REFS_REF_SIZE_LARGE;
+	} else {
+		ret = conv_build_314(tv, in, ck, roots, out);
+		if (ret)
+			goto out;
+		self_off = CONV_314_SELF;
+		rs = REFS_REF_SIZE_SMALL;
+	}
+	ret = refs_self_csum_seal(out, size, self_off, rs, in->target_lcn, type);
+	if (ret)
+		goto out;
+	/* the layout rules of every checkpoint the writer makes, then a reread */
+	ret = check_layout(out, size, in->flags, rs, tver, REFS_WCKPT_PL_CLEAN);
+	if (!ret)
+		ret = refs_ckpt_parse(out, tv, in->target_lcn, ck);
+	if (!ret && (ck->clock != in->clock || ck->ref_size != rs ||
+		     ck->minor != in->to_minor || ck->flags != in->flags ||
+		     ck->pl_len != REFS_WCKPT_PAYLOAD_LEN))
+		ret = -EINVAL;
+out:
+	refs_free(tv);
+	refs_free(roots);
+	refs_free(ck);
+	return ret;
+}
+
+/**
+ * refs_wckpt_twin() - the second checkpoint of a refs-upgrade step
+ * @v: geometry with the target version
+ * @a: the first checkpoint of the step (refs_wckpt_convert()), as written
+ * @a_lcn: its slot
+ * @target_lcn: the other slot
+ * @out: one cluster; the copy, sealed
+ *
+ * Both copies of a clean dismount differ only in the clocks, their own LCN
+ * and the self checksum (F-WR-010): the clock is one above @a's, the
+ * allocator clock one above as well (as refs_wtx_dismount() writes it),
+ * every other byte is @a's.
+ *
+ * Return: 0, -EINVAL for a missing argument, the same slot, a checkpoint
+ * without the clean payload or a clock at its end, -ENOMEM, or the reader's
+ * error for @a.
+ */
+int refs_wckpt_twin(const struct refs_vbr *v, const u8 *a, u64 a_lcn,
+		    u64 target_lcn, u8 *out)
+{
+	struct refs_ckpt *ck;
+	u32 size, self_off;
+	int type, ret;
+
+	if (!v || !a || !out || v->v1x || target_lcn == a_lcn)
+		return -EINVAL;
+	type = refs_wr_self_csum_type(v->cluster_size);
+	if (type < 0)
+		return type;
+	ck = refs_zalloc(sizeof(*ck));
+	if (!ck)
+		return -ENOMEM;
+	size = v->cluster_size;
+	ret = refs_ckpt_parse(a, v, a_lcn, ck);
+	if (ret)
+		goto out;
+	ret = -EINVAL;
+	if (!ck->pl_len || ck->clock == U64_MAX ||
+	    ck->major != v->major || ck->minor != v->minor)
+		goto out;
+	memcpy(out, a, size);
+	refs_put_le64(out + REFS_HDR_CLOCK_OFF, ck->clock + 1);
+	refs_put_le64(out + REFS_CKPT_CLOCK_OFF, ck->clock + 1);
+	refs_put_le64(out + REFS_WCKPT_ALLOC_CLOCK_OFF,
+		      refs_le64(a + REFS_WCKPT_ALLOC_CLOCK_OFF) + 1);
+	refs_put_le64(out + REFS_HDR_SELF_LCN_OFF, target_lcn);
+	self_off = refs_le32(a + REFS_CKPT_SELF_REF_OFF);
+	ret = refs_self_csum_seal(out, size, self_off, ck->ref_size, target_lcn,
+				  type);
+	if (!ret)
+		ret = refs_ckpt_parse(out, v, target_lcn, ck);
+out:
 	refs_free(ck);
 	return ret;
 }

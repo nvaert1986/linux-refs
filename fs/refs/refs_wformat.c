@@ -204,6 +204,46 @@ int refs_wformat_vbr_write(struct refs_dev *dev,
 }
 
 /**
+ * refs_wformat_vbr_minor() - give a VBR copy another minor version
+ * @sector: one sector holding a VBR (sector 0 or the copy in the volume's
+ *	last sector), changed in place
+ * @sector_size: its length, 512 or 4096
+ * @minor: the new minor version (7 or 14: the targets of refs-upgrade)
+ *
+ * The in-place upgrade of Windows changes only the minor version (+0x29)
+ * and the checksum (+0x16) of the VBR it writes (F-WR-067, F-WR-125 Q-107
+ * (2), F-VBR-019); the flags, the checksum type and everything else stay.
+ * The checksum is over the VBR length, not the sector (F-VBR-019); the
+ * bytes behind the VBR length stay as they are, so a 4096-byte sector is
+ * written whole with its old tail (F-VBR-035). The VBR must be a valid one
+ * of major version 3 with a minor below @minor.
+ *
+ * Return: 0, -EINVAL for a missing argument, a sector size other than 512
+ * or 4096, a target other than 7 or 14, a sector that holds no valid VBR
+ * (signature, length, checksum) or a version that is not below @minor.
+ */
+int refs_wformat_vbr_minor(u8 *sector, u32 sector_size, u8 minor)
+{
+	if (!sector || (sector_size != 512 && sector_size != 4096) ||
+	    (minor != 7 && minor != 14))
+		return -EINVAL;
+	if (memcmp(sector + REFS_VBR_FSNAME_OFF, REFS_VBR_FSNAME,
+		   REFS_VBR_FSNAME_LEN) ||
+	    memcmp(sector + REFS_VBR_SIG_OFF, REFS_VBR_SIG, REFS_SIG_LEN) ||
+	    refs_le16(sector + REFS_VBR_LEN_OFF) != VBR_LEN ||
+	    refs_le16(sector + REFS_VBR_CSUM_OFF) !=
+	    refs_vbr_checksum(sector, VBR_LEN))
+		return -EINVAL;
+	if (sector[REFS_VBR_MAJOR_OFF] != REFS_MAJOR ||
+	    sector[REFS_VBR_MINOR_OFF] >= minor)
+		return -EINVAL;
+	sector[REFS_VBR_MINOR_OFF] = minor;
+	refs_put_le16(sector + REFS_VBR_CSUM_OFF,
+		      refs_vbr_checksum(sector, VBR_LEN));
+	return 0;
+}
+
+/**
  * refs_wformat_supb_build() - one superblock copy (F-SUPB-001 to F-SUPB-016)
  * @g: the geometry
  * @ids: the random values (the superblock GUID)

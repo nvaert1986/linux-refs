@@ -69,6 +69,8 @@ struct refs_wns_policy {
 int refs_wns_policy_get(u8 minor, const struct refs_wns_policy **out);
 struct refs_vbr;
 bool refs_wns_rules34(const struct refs_vbr *v);
+bool refs_wns_up37(const struct refs_vbr *v);
+bool refs_wns_old_forms(const struct refs_vbr *v);
 int refs_wns_policy_vbr(const struct refs_vbr *v,
 			const struct refs_wns_policy **out);
 

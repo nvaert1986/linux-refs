@@ -5,7 +5,8 @@
 # lab's Windows-made step images (029 w20steps): start refusals, the
 # writer state (lazy transaction, commit= timer, data bound, poisoning),
 # namespace, data, modes and times, streams, pending deletes, fsync, a
-# full volume, a changeless session, a kill. After each session the
+# full volume, a changeless session, a kill (the next read-write mount
+# replays the empty window, spec 041). After each session the
 # strict checker and the readers. Every mount is unmounted in a trap.
 # Run by "make test" with the test build (its REFS_FUSE_BOUND and
 # REFS_FUSE_FAIL_AFTER hooks); skipped (exit 0) without refs-fuse,
@@ -76,7 +77,8 @@ strict() {
 	grep -q 'Clean payload: *yes' "$tmp/strict" || fail "$2: no clean payload"
 }
 
-RW=rw,experimental_write
+# spec 042: plain rw writes (FR-010); the 2.1 opt-in is an alias (FR-008)
+RW=rw
 
 # ---- T001 to T003, T015: start, findmnt, a changeless session ----
 copy a exp205
@@ -98,11 +100,38 @@ start "$itmp/a.raw" ro && {
 	findmnt -n -o OPTIONS "$m" | grep -q '^ro,' || fail "findmnt: not ro"
 	stop
 }
+# spec 042 SC-002: no option is read-only; the alias writes with its
+# notice; the 2.1 form rw,experimental_write as rw; ro,experimental_write
+# read-only with the notice; each changeless session leaves the image as
+# it was
+for o in cache_mb=8 experimental_write rw,experimental_write \
+	ro,experimental_write; do
+	start "$itmp/a.raw" "$o" && {
+		want=ro
+		[[ $o == *experimental_write && $o != ro,* ]] && want=rw
+		findmnt -n -o OPTIONS "$m" | grep -q "^$want," ||
+			fail "-o $o: not $want: $(findmnt -n -o OPTIONS "$m")"
+		ls -R "$m" >/dev/null
+		if [[ $want == rw ]]; then
+			grep -q 'mounted read-write (ReFS 3\.[0-9]*, commit=5 s)' "$tmp/log" ||
+				fail "-o $o: no read-write line: $(cat "$tmp/log")"
+		else
+			touch "$m/A/new" 2>/dev/null && fail "-o $o: a create worked"
+		fi
+		if [[ $o == *experimental_write ]]; then
+			grep -q 'experimental_write is no longer needed: it is an alias of rw since 2.2' \
+				"$tmp/log" || fail "-o $o: no notice: $(cat "$tmp/log")"
+		fi
+		stop
+	}
+	[[ $(sha256sum <"$itmp/a.raw") == "$sha" ]] ||
+		fail "-o $o: a changeless session changed the image"
+done
 if command -v qemu-img >/dev/null; then	# the image readers stay read-only
 	for f in qcow2 vpc vhdx; do
 		qemu-img create -q -f $f "$itmp/q.$f" 64M
 		"$F" -o "$RW" "$itmp/q.$f" "$m" >"$tmp/out" 2>&1 && fail "$f mounted rw"
-		grep -q 'not supported yet: rw on .* images' "$tmp/out" ||
+		grep -q 'read-write refused: not supported yet: rw on .* images; use -o ro to read' "$tmp/out" ||
 			fail "$f: $(cat "$tmp/out")"
 		stop
 	done
@@ -237,8 +266,15 @@ REFS_FUSE_FAIL_AFTER=1 start "$itmp/c.raw" "$RW,commit=60" && {
 }
 "$B/refs-cat" "$itmp/c.raw" /A/k1 2>/dev/null | grep -qx kept || fail "poison: committed file"
 "$B/refs-ls" "$itmp/c.raw" /A 2>/dev/null | grep -q k2 && fail "poison: lost file there"
-"$F" -o "$RW" "$itmp/c.raw" "$m" >"$tmp/out" 2>&1 && { fail "unclean volume mounted rw"; stop; }
-grep -q 'not shut down cleanly' "$tmp/out" || fail "unclean refusal: $(cat "$tmp/out")"
+# spec 041: the next read-write mount replays the (empty) window, as
+# Windows does after a writer without a log (F-WR-062 "An empty window")
+start "$itmp/c.raw" "$RW" && {
+	[[ $(cat "$m/A/k1") == kept ]] || fail "unclean: replayed volume"
+	stop
+}
+grep -q 'log replay: window' "$tmp/log" || fail "unclean: no replay: $(cat "$tmp/log")"
+"$B/refs-info" "$itmp/c.raw" 2>/dev/null | grep -q 'Shut down cleanly: *yes' ||
+	fail "unclean: not clean after the replay mount"
 
 # ---- T016: a kill after a commit ----
 copy d exp205
@@ -252,9 +288,13 @@ start "$itmp/d.raw" "$RW,commit=60" && {
 	fusermount3 -u "$m" 2>/dev/null || fusermount3 -uz "$m"
 }
 "$B/refs-cat" "$itmp/d.raw" /A/kd 2>/dev/null | grep -qx durable || fail "kill: fsynced file"
-"$F" -o "$RW" "$itmp/d.raw" "$m" >"$tmp/out" 2>&1 && { fail "killed volume mounted rw"; stop; }
-grep -q 'not shut down cleanly' "$tmp/out" || fail "kill: $(cat "$tmp/out")"
 start "$itmp/d.raw" ro && { [[ $(cat "$m/A/kd") == durable ]] || fail "kill: ro read"; stop; }
+start "$itmp/d.raw" "$RW" && {
+	[[ $(cat "$m/A/kd") == durable ]] || fail "kill: replayed read"
+	[[ -e $m/A/kg ]] && fail "kill: the lost file after the replay"
+	stop
+}
+grep -q 'log replay: window' "$tmp/log" || fail "kill: no replay: $(cat "$tmp/log")"
 
 # ---- T014: a full volume ----
 copy e exp205
@@ -744,6 +784,48 @@ if [[ -f $W/exp203_step01.raw ]]; then
 	strict "$itmp/i.raw" "ino 3.4"
 	rm -f "$itmp/i.raw"
 fi
+
+# ---- spec 090 on a writable mount: FS_IOC_GETFLAGS on any handle ----
+# A read-write handle has no stream until its first read, and a commit
+# closes every handle's stream: lsattr on such a handle crashed refs-fuse
+# (beta3 gate, the fuse soak). Each state once, then the mount still
+# answers, the label ioctl too.
+copy j exp205
+start "$itmp/j.raw" "$RW,commit=60" && {
+	python3 -I - "$m" <<'PY' || fail "GETFLAGS on rw handles"
+import fcntl, os, struct, sys
+GETFLAGS, GETFSLABEL = 0x80086601, 0x81009431
+m = sys.argv[1]
+def flags(fd, what):
+    try:
+        struct.unpack("=I", fcntl.ioctl(fd, GETFLAGS, bytes(4)))
+    except OSError as e:
+        sys.exit("%s: %s" % (what, e))
+os.makedirs(m + "/G", exist_ok=True)
+fd = os.open(m + "/G/new", os.O_RDWR | os.O_CREAT, 0o644)
+flags(fd, "a new file, no read")
+os.write(fd, b"invented test data\n" * 300)
+flags(fd, "after a write")
+os.fsync(fd)
+flags(fd, "after a commit")
+os.pread(fd, 16, 0)
+flags(fd, "after a read")
+os.fsync(fd)
+flags(fd, "after a read and a commit")
+os.close(fd)
+fd = os.open(m + "/G/new", os.O_RDONLY)
+flags(fd, "read-only open, no read")
+os.close(fd)
+fd = os.open(m, os.O_RDONLY)
+fcntl.ioctl(fd, GETFSLABEL, bytes(256))
+os.close(fd)
+PY
+	mountpoint -q "$m" || fail "GETFLAGS: refs-fuse is gone"
+	[[ $(stat -c %s "$m/G/new") == 5700 ]] || fail "GETFLAGS: size"
+	stop
+}
+strict "$itmp/j.raw" "GETFLAGS on rw handles"
+rm -f "$itmp/j.raw"
 
 if ((fails)); then
 	echo "refs-fuse-rw-test: $fails failed"

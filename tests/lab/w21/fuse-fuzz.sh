@@ -14,13 +14,26 @@
 # steps they gave then (fuse-e2e.sh --no-overwrite); they count toward the
 # minutes.
 # --evict: fuse-e2e.sh --evict (REFS_TOOLS=userspace/build/test).
+# --format v2 (spec 044 T016): steps of format v2, the profile by the seed
+# (wfuzz.py's list), every path below a new folder wf<seed> where the set
+# gives none; fuse-e2e.sh checks the errno rule too. --cuts K (spec 044
+# FR-027): the crashlog build of refs-fuse (userspace/build/crashlog,
+# REFS_CRASHLOG) records the rw mount; crash-run.sh then checks K seeded
+# cuts and one cut after every flush of the log (no loss: every commit's
+# image), each by the strict checker, the reader and the old-or-new
+# state of every operation. A failing run keeps its log, ops.json and
+# step (FR-017: its cuts reproduce from the log by replay.py).
 # Run it pinned and low: taskset -c 12-19 nice -n 19 ionice -c3 ...
 # Exit status: 0 no failing run, 1 a run failed, 2 usage.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
 W=${REFS_W20_DIR:-$HOME/Projects/linux-refs-images/cache/w20steps}
+cl=${REFS_CRASHLOG:-$repo/userspace/build/crashlog}
 mntdir='' out='' workers=8 minutes=12 ops=120 first=1000 corpus='' evict=''
+format=v1 cuts=0
+profiles=(mixed namespace data streams links held fullvol)
 
 while (($#)); do
 	case $1 in
@@ -32,7 +45,9 @@ while (($#)); do
 	--first-seed) first=${2:?}; shift ;;
 	--corpus) corpus=${2:?}; shift ;;
 	--evict) evict=--evict ;;
-	-h | --help) sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	--format) format=${2:?}; shift ;;
+	--cuts) cuts=${2:?}; shift ;;
+	-h | --help) sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "fuse-fuzz: unknown argument: $1" >&2; exit 2 ;;
 	esac
 	shift
@@ -44,6 +59,48 @@ mkdir -p "$out"
 sets=("3.4 exp203 " "3.7 exp204 " "3.14 exp205 " "3.14 exp229 @seq010"
       "3.7 exp212 @plain")
 end=$(($(date +%s) + 60 * minutes))
+
+# one run: fuse-e2e.sh, with --cuts the crashlog build and crash-run.sh
+run_one() {	# run_one IMAGE VERSION MNT OUT SEED [fuse-e2e options...]
+	local img=$1 ver=$2 m=$3 d=$4 sd=$5 rc
+	shift 5
+	if ((cuts == 0)); then
+		"$here/fuse-e2e.sh" --image "$img" --version "$ver" --mnt "$m" \
+			--out "$d" --seed "$sd" --ops "$ops" "$@" >/dev/null 2>&1
+		return
+	fi
+	mkdir -p "$d"
+	rm -f "$d/run.wlog"
+	REFS_WRITE_LOG=$d/run.wlog "$here/fuse-e2e.sh" --image "$img" \
+		--version "$ver" --mnt "$m" --out "$d" --seed "$sd" --ops "$ops" \
+		--tools "$cl" "$@" >/dev/null 2>&1
+	rc=$?
+	((rc == 2)) && return 2
+	# the seed as it was, writable (replay.py copies it with its mode)
+	cp --sparse=always "$img" "$d/seed.img" && chmod u+w "$d/seed.img" ||
+		return 2
+	"$repo/tests/crash/crash-run.sh" --image "$d/seed.img" --log "$d/run.wlog" \
+		--out "$d/k/cuts" --cuts "$cuts" --seed "$sd" --step "$d/step.txt" \
+		--ops "$d/ops.json" --version "$ver" --tools "$cl" --data-in-place \
+		--no-readonly >"$d/crash.txt" 2>&1
+	"$repo/tests/crash/crash-run.sh" --image "$d/seed.img" --log "$d/run.wlog" \
+		--out "$d/c/cuts" --points flushes --loss none --step "$d/step.txt" \
+		--ops "$d/ops.json" --version "$ver" --tools "$cl" --data-in-place \
+		--no-readonly >"$d/commits.txt" 2>&1
+	# judged as cut-accept.sh judges: "prefix" cuts (data not written back
+	# yet, Q-006) counted, "lost" and "other" fail, as every strict, reader
+	# or replay failure does
+	local k
+	for k in k c; do
+		grep -qE '(strict|reader|replay)=FAIL' "$d/$k/cuts/report.txt" && rc=1
+		"$here/kernel-crash.sh" --classify "$d/$k" >/dev/null 2>&1
+		tail -1 "$d/$k/classes.txt" | grep -q 'lost 0, other 0$' || rc=1
+	done
+	rm -f "$d/seed.img"
+	sed -i "s/\$/; cuts: $(tail -1 "$d/k/classes.txt" | sed 's/^classes: //'); commits: $(tail -1 "$d/c/classes.txt" | sed 's/^classes: //')/" \
+		"$d/summary.txt" 2>/dev/null
+	return $rc
+}
 
 worker() {
 	local i=$1 n=0 c=0 sd ver ex pfx d old
@@ -68,9 +125,13 @@ worker() {
 		fi
 		read -r ver ex pfx <<<"${sets[$((sd % ${#sets[@]}))]}"
 		d=$out/w$i/s$sd
-		if "$here/fuse-e2e.sh" --image "$W/${ex}_step01.raw" --version "$ver" \
-			--mnt "$mntdir/w$i" --out "$d" --seed "$sd" --ops "$ops" \
-			${pfx:+--prefix "$pfx"} $evict $old >/dev/null 2>&1; then
+		v2=()
+		if [[ $format == v2 && -z $old ]]; then
+			v2=(--format v2 --profile "${profiles[$((sd / ${#sets[@]} % ${#profiles[@]}))]}")
+			pfx=wf$sd	# its own new folder: the model knows all
+		fi
+		if run_one "$W/${ex}_step01.raw" "$ver" "$mntdir/w$i" "$d" "$sd" \
+			${pfx:+--prefix "$pfx"} $evict $old "${v2[@]}"; then
 			cat "$d/summary.txt" >>"$out/pass.txt"
 			rm -rf "$d"
 		else

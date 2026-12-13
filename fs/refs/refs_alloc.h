@@ -66,9 +66,10 @@ enum refs_atab {
  * enum refs_aq - the open questions behind an -EOPNOTSUPP, see
  *	refs_alloc_qtext()
  * @REFS_AQ_NONE: no question
- * @REFS_AQ_FREE_USED: free into a row without bitmap that is marked used
- *	(3.7, 3.14)
- * @REFS_AQ_FREE_ROWLESS: free into a range with no 0x21 row (3.4)
+ * @REFS_AQ_FREE_USED: free into a row without bitmap that is marked used,
+ *	of table 0x20 or 0x22 (a table 0x21 row becomes a bitmap row)
+ * @REFS_AQ_FREE_ROWLESS: free into a range with no 0x21 row (3.4) whose
+ *	container is not known or that another row overlaps
  * @REFS_AQ_LONG_ROW: first allocation in an all-free row without bitmap
  *	that is longer than a bitmap row and not aligned to the container
  *	size (an aligned one is split)
@@ -483,6 +484,29 @@ struct refs_atxn {
 };
 
 /**
+ * struct refs_aupg - what the one commit of a refs-upgrade step from 3.4
+ *	asks of the settle (spec 043; F-WR-126 "Table 0x21", "Container
+ *	table"); all zero for every other commit
+ * @rows: table 0x21 becomes one row per container before the first round
+ *	(refs_alloc_upg_rows()); cleared once done
+ * @status: the status bits 0x2000 and 0x4000 of the containers follow
+ *	table 0x21 after the last change of its bits: in root 7 for every
+ *	container, in root 8 for the containers whose row the settle rewrites
+ *	for their counters (V root 7, H root 8: "the migration writes one
+ *	copy")
+ * @cont_flags: the flags word of both container table roots (area +0x28,
+ *	F-FEAT-051) becomes this; 0 keeps it
+ * @words314: the root area also gets Server 2025's words +0x58 = 1,
+ *	+0x78 = 0x1400069780 and +0x80 = 0x258 (as a native 3.14 format)
+ */
+struct refs_aupg {
+	bool rows;
+	bool status;
+	u32 cont_flags;
+	bool words314;
+};
+
+/**
  * struct refs_alloc - the allocator's in-memory state (the parts of spec
  *	031 Parts A and B)
  * @minor: minor version of the volume: 4, 7 or 14
@@ -524,6 +548,10 @@ struct refs_atxn {
  *	page and data takes leave it free unless @margin_open; 0 without one
  * @margin_open: the operation in progress is a delete, a rename or a
  *	truncate, which may use the margin (refs_alloc_margin_use())
+ * @upg: a refs-upgrade step's requests to the settle (spec 043)
+ * @clock: the clock of the checkpoint the state was loaded from
+ *	(refs_alloc_open(); 0 otherwise): a table 0x21 row made on 3.4 gets
+ *	the low bits of @clock + @seq + 1 at +0x16 (H, F-WR-016)
  */
 struct refs_alloc {
 	u32 minor;
@@ -549,6 +577,8 @@ struct refs_alloc {
 	u32 settle_rounds;
 	u64 margin;
 	bool margin_open;
+	struct refs_aupg upg;
+	u64 clock;
 };
 
 /*
@@ -677,6 +707,7 @@ int refs_atable_set(struct refs_alloc *al, enum refs_atab tbl, u64 lcn, u32 n,
 		    bool meta);
 int refs_atable_clear(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 		      u32 n, bool meta);
+int refs_alloc_upg_rows(struct refs_alloc *al);
 int refs_alloc_sum_row(struct refs_alloc *al, enum refs_atab tbl,
 		       const struct refs_arow *r, bool add);
 

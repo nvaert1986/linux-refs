@@ -28,6 +28,11 @@
 # the test build, userspace/build/test: REFS_FUSE_EVICT_EVERY): every
 # name of a file must keep one st_ino.
 # --no-overwrite: step.py gen --no-overwrite (a corpus seed's old step).
+# --format v2 [--profile P] (spec 044): a step of format v2; then also
+#   errno   every operation ended as the writer fuzzer's model says (ok, or
+#           the rule's errno; EOPNOTSUPP counted; wfuzz.py errno_check())
+# REFS_WRITE_LOG (with --tools of the crashlog build) records the rw
+# mount's writes for crash-run.sh (fuse-fuzz.sh --cuts).
 # --mnt must be an empty directory the caller owns (it is unmounted at the
 # end, also after a failure). Results: OUT/summary.txt (one line),
 # OUT/ops.json, OUT/*.json manifests, OUT/fuse.log; OUT/volume.raw is the
@@ -40,7 +45,7 @@ repo=$(cd "$here/../../.." && pwd)
 w20=$repo/tests/lab/w20
 tools=${REFS_TOOLS:-$repo/userspace/build}
 image='' version='' mnt='' out='' seed=1 ops=40 commit=5 maxsize='' step='' keep=0 prefix=''
-evict=0 noow=''
+evict=0 noow='' format=v1 profile=mixed
 py=(python3 -I)
 
 die() { echo "fuse-e2e: $*" >&2; exit 2; }
@@ -61,7 +66,9 @@ while (($#)); do
 	--keep) keep=1 ;;
 	--evict) evict=1 ;;
 	--no-overwrite) noow=--no-overwrite ;;
-	-h | --help) sed -n '3,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	--format) format=${2:?}; shift ;;
+	--profile) profile=${2:?}; shift ;;
+	-h | --help) sed -n '3,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) die "unknown argument: $1" ;;
 	esac
 	shift
@@ -107,9 +114,11 @@ cp --sparse=always "$image" "$vol" && chmod u+w "$vol" || die "copy failed"
 if [[ -z $step ]]; then
 	step=$out/step.txt
 	p=${prefix#@}
+	v2=()
+	[[ $format == v2 ]] && v2=(--format v2 --profile "$profile")
 	"${py[@]}" "$w20/step.py" gen --seed "$seed" --ops "$ops" \
 		--version "$version" ${maxsize:+--max-size "$maxsize"} \
-		${p:+--prefix "$p"} $noow >"$step" ||
+		${p:+--prefix "$p"} $noow "${v2[@]}" >"$step" ||
 		die "step gen failed"
 	if [[ $prefix == @* ]]; then	# the folder exists: no mkdir of it
 		sed -i "\\|^mkdir */$p\$|d" "$step"
@@ -176,7 +185,8 @@ fi
 rm -rf "$out/extract"
 
 # the model of the operations that returned ok
-W20=$w20 "${py[@]}" - "$step" "$out/ops.json" "$out/before.json" "$out/live.json" \
+W20=$w20 WFUZZ=$repo/tests/lab/wfuzz PROFILE=$profile "${py[@]}" - "$step" \
+	"$out/ops.json" "$out/before.json" "$out/live.json" \
 	"$out/after.json" "$out/reader.json" "$version" "$out/expected.json" \
 	>>"$out/checks.txt" 2>&1 <<'PY'
 import json, sys, os
@@ -201,6 +211,11 @@ st = steplib.read_step(filt)
 try:
     m = steplib.load_manifest(bef, steplib.RULES[ver]())
     m.apply_step(st)
+    # the end of the step: run-step.py exits and refs-fuse unmounts with
+    # every file closed, so a handle the step left held is closed and a
+    # file deleted while held goes at that last close (034 FR-027); the
+    # same rule as wfuzz.py judge() (corpus 0004-held-delete-at-finish)
+    m.close_held()
     want = m.manifest()
 except (steplib.ModelError, steplib.StepError) as e:
     # the ops that returned ok no longer form a valid sequence for the
@@ -233,6 +248,20 @@ for name, a, b in (("live", live, after), ("reader", reader, after_nr),
     print("%s: %s" % (name, "equal" if not d else "%d differences: %s"
                       % (len(d), "; ".join(d[:5]))))
     bad |= bool(d)
+if head and head[0].startswith("step v2"):
+    # spec 044 FR-003: every operation as the rules say
+    sys.path.insert(0, os.environ["WFUZZ"])
+    import wfuzz
+    full = steplib.read_step(stepf)
+    unfollowed = []
+    mism = wfuzz.errno_check(full, ver, bef,
+                             {r["index"]: r["return"] for r in recs},
+                             os.environ.get("PROFILE", "mixed"), unfollowed)
+    print("errno: %s" % ("ok" if not mism else "%d differences: %s"
+                         % (len(mism), "; ".join(mism[:3]))))
+    for u in unfollowed:
+        print("errno: checked up to %s" % u)
+    bad |= bool(mism)
 res = {}
 for r in recs:
     res[r["return"]] = res.get(r["return"], 0) + 1
@@ -246,6 +275,7 @@ PY
 grep -q "^live: equal" "$out/checks.txt" &&
 	grep -q "^reader: equal" "$out/checks.txt" &&
 	grep -qE "^model: (equal|skipped)" "$out/checks.txt" || fail=1
+grep -q "^errno: [0-9]" "$out/checks.txt" && fail=1
 model=$(grep -q "^model: skipped" "$out/checks.txt" && echo " model-skipped")
 commits=$(grep -o '[0-9]* commit(s)' "$out/fuse.log" | head -1)
 printf '%s v%s seed=%s %s %s %.1fs %s\n' "$(basename "$image")" "$version" \

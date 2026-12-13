@@ -8,11 +8,23 @@
  * call holds the volume lock; a listing is read once at open, as for
  * real directories. A mirror's listing costs a stream check of every
  * entry, so it is built on the first open and kept on the inode for the
- * next ones (the volume never changes while mounted; spec 012 T008: a
- * warm tree walk of a 10,000-file volume parsed about 52,000 pages for
- * the mirrors alone).
+ * next ones (spec 012 T008: a warm tree walk of a 10,000-file volume
+ * parsed about 52,000 pages for the mirrors alone).
+ *
+ * Read-write mounts (spec 038; spec 042 FR-020): a commit of the writer
+ * changes the volume under these inodes. A mirror's listing is built again
+ * after one (mgen). A virtual inode keeps its owner's entry, which locates
+ * the owner's record by a name or a file number that a rename, a move or a
+ * second name of the owner changes (in the worst case to another file's
+ * record): after a commit, every use first finds the owner again by its
+ * identity (refs_sdir_owner(): a directory by its object ID, a file among
+ * the names of the directory it was found in), and an owner no longer
+ * there answers -ENOENT. The names of the stream folder are looked up
+ * again after a commit (refs_sdir_revalidate()), so a path names the
+ * owner that has that name now.
  */
 #include <linux/fs.h>
+#include <linux/namei.h>
 #include <linux/slab.h>
 
 #include "refs_fs.h"
@@ -131,7 +143,7 @@ static struct inode *refs_sdir_find(struct inode *dir, const struct qstr *name,
 			if (!has_snapshots(sbi, &ri->e))
 				return ERR_PTR(-ENOENT);
 			return refs_iget_virt(dir->i_sb, REFS_K_SNAPLIST, &ri->e,
-					      NULL, 0, 0);
+					      ri->odir, NULL, 0, 0);
 		}
 		ret = find_named(sbi, &ri->e, snap, name->name, name->len,
 				 name16, &sunits, &ssize);
@@ -139,13 +151,14 @@ static struct inode *refs_sdir_find(struct inode *dir, const struct qstr *name,
 			return ERR_PTR(ret);
 		return refs_iget_virt(dir->i_sb,
 				      snap ? REFS_K_SNAPFILE : REFS_K_SFILE,
-				      &ri->e, name16, sunits, ssize);
+				      &ri->e, ri->odir, name16, sunits, ssize);
 	}
 	/* a mirror: its ":" folder, a subfolder, a file's folder */
 	if (name->len == 1 && name->name[0] == ':') {
 		if (!refs_has_streams(sbi, &ri->e))
 			return ERR_PTR(-ENOENT);
-		return refs_iget_virt(dir->i_sb, REFS_K_SLIST, &ri->e, NULL, 0, 0);
+		return refs_iget_virt(dir->i_sb, REFS_K_SLIST, &ri->e, 0, NULL,
+				      0, 0);
 	}
 	if (refs_display_to_utf16(name->name, name->len, name16,
 				  REFS_NS_NAME_MAX, &units) || !units)
@@ -156,18 +169,89 @@ static struct inode *refs_sdir_find(struct inode *dir, const struct qstr *name,
 	if (ret)
 		return ERR_PTR(ret);
 	if (e.is_dir && !refs_entry_is_link(&e))
-		return refs_iget_virt(dir->i_sb, REFS_K_MIRROR, &e, NULL, 0, 0);
+		return refs_iget_virt(dir->i_sb, REFS_K_MIRROR, &e, 0, NULL, 0,
+				      0);
 	if (!refs_has_streams(sbi, &e))
 		return ERR_PTR(-ENOENT);
-	return refs_iget_virt(dir->i_sb, REFS_K_SLIST, &e, NULL, 0, 0);
+	return refs_iget_virt(dir->i_sb, REFS_K_SLIST, &e,
+			      e.is_dir ? 0 : ri->e.dir_id, NULL, 0, 0);
 }
+
+#ifdef REFS_FS_WRITE
+/**
+ * refs_sdir_owner() - a virtual inode's owner as the volume has it now
+ * @inode: an inode of the stream folder (others: nothing to do)
+ *
+ * Spec 042 FR-020 item 5: the owner's entry is found again when a commit
+ * changed the volume since it was found (refs_sb_info.vgen): a directory
+ * by its object ID (renames and moves keep it, F-NS-020), a file by its
+ * identity among the names of the directory it was found in
+ * (refs_ns_find_id(): a rename there or a second name keeps the identity).
+ * The record's creation time must be the one it had: a deleted owner's
+ * IDs given to a new file (3.4 numbers again) do not count. An owner not
+ * found (deleted, or moved to another directory, which gives it a new
+ * identity there) leaves the inode answering -ENOENT; its streams are
+ * then reached through the owner's new place in the stream folder. A
+ * read-only mount's volume never changes: nothing to do.
+ *
+ * Context: holds the volume lock.
+ * Return: 0, -ENOENT, or another error of the core (tried again next time).
+ */
+int refs_sdir_owner(struct inode *inode)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_entry e;
+	u8 *buf;
+	int ret;
+
+	if (ri->kind == REFS_K_REAL)
+		return 0;
+	if (ri->ogen == sbi->vgen)
+		return ri->ogone ? -ENOENT : 0;
+	if (ri->e.is_dir) {
+		struct refs_record r;
+
+		ret = refs_ns_stat_dir(sbi->ns, ri->e.dir_id, &r);
+		if (!ret && !ri->e.rec_err && r.t.creation != ri->e.rec.t.creation)
+			ret = -ENOENT;
+		if (!ret) {
+			ri->e.rec = r;
+			ri->e.rec_err = 0;
+		}
+	} else {
+		buf = kmalloc(2 * REFS_NS_NAME_MAX, GFP_NOFS);
+		if (!buf)
+			return -ENOMEM;
+		ret = refs_ns_find_id(sbi->ns, ri->odir ? ri->odir : ri->e.dir_id,
+				      &ri->id, ri->e.name, ri->e.name_len, &e,
+				      buf);
+		if (!ret && (e.rec_err ||
+			     (!ri->e.rec_err &&
+			      e.rec.t.creation != ri->e.rec.t.creation)))
+			ret = e.rec_err && e.rec_err != -ENOENT ? e.rec_err :
+			      -ENOENT;
+		if (!ret)
+			refs_kns_set_entry(inode, &e);
+		kfree(buf);
+	}
+	if (ret && ret != -ENOENT && ret != -ENOTDIR)
+		return ret;
+	ri->ogen = sbi->vgen;
+	ri->ogone = ret != 0;
+	return ri->ogone ? -ENOENT : 0;
+}
+#endif
 
 static struct dentry *refs_sdir_lookup(struct inode *dir, struct dentry *dentry,
 				       unsigned int flags)
 {
 	struct refs_sb_info *sbi = REFS_SB(dir->i_sb);
 	struct inode *inode;
+	struct dentry *res;
+	unsigned long gen;
 	u8 *name16;
+	int ret;
 
 	if (dentry->d_name.len > NAME_BYTES)
 		return ERR_PTR(-ENAMETOOLONG);
@@ -175,16 +259,65 @@ static struct dentry *refs_sdir_lookup(struct inode *dir, struct dentry *dentry,
 	if (!name16)
 		return ERR_PTR(-ENOMEM);
 	mutex_lock(&sbi->lock);
-	inode = refs_sdir_find(dir, &dentry->d_name, name16,
+#ifdef REFS_FS_WRITE
+	refs_kns_settle(dir);	/* the owner's streams as committed now */
+#endif
+	/* spec 042 FR-020: the folder's owner as the volume has it now */
+	ret = refs_sdir_owner(dir);
+	inode = ret ? ERR_PTR(ret) :
+		refs_sdir_find(dir, &dentry->d_name, name16,
 			       name16 + 2 * REFS_NS_NAME_MAX);
+	gen = (unsigned long)sbi->vgen;
 	mutex_unlock(&sbi->lock);
 	kfree(name16);
+	/* the volume this name was looked up in (refs_sdir_revalidate()) */
+	dentry->d_fsdata = (void *)gen;
 	if (inode == ERR_PTR(-ENOENT))
 		return d_splice_alias(NULL, dentry);
 	if (IS_ERR(inode) && PTR_ERR(inode) == -EUCLEAN)
 		return ERR_PTR(-EIO);
-	return d_splice_alias(inode, dentry);
+	res = d_splice_alias(inode, dentry);
+	if (!IS_ERR_OR_NULL(res))
+		res->d_fsdata = (void *)gen;
+	return res;
 }
+
+#ifdef REFS_FS_WRITE
+/**
+ * refs_sdir_revalidate() - is a name of the stream folder still right
+ * @dir: its folder, an inode of the stream folder
+ * @dentry: the name
+ * @flags: the lookup flags
+ *
+ * Spec 042 FR-020: a name of the stream folder names an owner or a stream
+ * as the volume had them at its lookup; a rename or a move of an owner
+ * gives its name to another file or to none. Such a name is looked up
+ * again (0) when a commit changed the volume since, or when the open
+ * transaction holds changes (the lookup commits them first), as the
+ * folder's listings are read again (refs_sdir_open()).
+ *
+ * Return: 1 when it is still right, 0 to look it up again, or -ECHILD
+ * from an RCU walk that would have to take the volume lock.
+ */
+int refs_sdir_revalidate(struct inode *dir, struct dentry *dentry,
+			 unsigned int flags)
+{
+	struct refs_sb_info *sbi = REFS_SB(dentry->d_sb);
+	unsigned long gen = (unsigned long)dentry->d_fsdata;
+	bool valid;
+
+	if (gen != (unsigned long)READ_ONCE(sbi->vgen))
+		return 0;
+	if (sb_rdonly(dentry->d_sb))
+		return 1;
+	if (flags & LOOKUP_RCU)
+		return -ECHILD;
+	mutex_lock(&sbi->lock);
+	valid = gen == (unsigned long)sbi->vgen && !refs_kns_changed(dir);
+	mutex_unlock(&sbi->lock);
+	return valid;
+}
+#endif
 
 const struct inode_operations refs_sdir_iops = {
 	.lookup = refs_sdir_lookup,
@@ -310,6 +443,24 @@ static int refs_sdir_open(struct inode *inode, struct file *file)
 	int ret;
 
 	mutex_lock(&sbi->lock);
+#ifdef REFS_FS_WRITE
+	/*
+	 * a read-write mount: the open changes first (an inode of the stream
+	 * folder counts as changed while anything is open), and a mirror
+	 * listing of an older volume is built again, as refs_dir_open()
+	 */
+	refs_kns_settle(inode);
+	if (ri->mirror && ri->mgen != sbi->vgen) {
+		refs_dirlist_free(ri->mirror);
+		ri->mirror = NULL;
+	}
+#endif
+	/* spec 042 FR-020: the owner as the volume has it now */
+	ret = refs_sdir_owner(inode);
+	if (ret) {
+		mutex_unlock(&sbi->lock);
+		return ret;
+	}
 	/* a mirror's listing is built once and shared (spec 012 T008) */
 	if (ri->kind == REFS_K_MIRROR && ri->mirror) {
 		file->private_data = refs_dirlist_get(ri->mirror);
@@ -325,14 +476,17 @@ static int refs_sdir_open(struct inode *inode, struct file *file)
 	sc.owner = &ri->e;
 	if (ri->kind == REFS_K_MIRROR) {
 		ret = mirror_list(sbi, ri, l);
-		if (!ret)
+		if (!ret) {
 			ri->mirror = refs_dirlist_get(l);
+			ri->mgen = sbi->vgen;
+		}
 	} else {
 		ret = slist_list(sbi, ri, &sc);
 	}
 	mutex_unlock(&sbi->lock);
 	if (ret) {
 		refs_dirlist_free(l);
+		refs_report_err(inode, ret);	/* spec 093 */
 		return ret == -EUCLEAN ? -EIO : ret;
 	}
 	file->private_data = l;

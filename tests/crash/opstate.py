@@ -115,9 +115,32 @@ def trunc_views(step, states):
 
 
 def build_states(step, before, version, results):
+    return build_history(step, before, version, results)[0]
+
+
+def file_ids(model, alive, serial):
+    """path -> serial number of the file (model node) it names; a node keeps
+    its number across renames and moves (@alive keeps the nodes, so no id()
+    is used twice)."""
+    out = {}
+    for path, node in model.walk():
+        if node.kind != "file":
+            continue
+        if id(node) not in serial:
+            alive.append(node)
+            serial[id(node)] = len(serial)
+        out[path[1:]] = serial[id(node)]
+    return out
+
+
+def build_history(step, before, version, results):
+    """The tree after each operation (as view()) and, per state, which file
+    each path names (file_ids())."""
     rules = steplib.RULES[version]()
     model = steplib.load_manifest(before, rules)
+    alive, serial = [], {}
     states = [view(model.manifest())]
+    ids = [file_ids(model, alive, serial)]
     for i, op in enumerate(step["ops"]):
         res = results.get(i)
         if res in ("ok", "unsupported", None):
@@ -129,7 +152,8 @@ def build_states(step, before, version, results):
                                              % (i, steplib.format_op(op), e))
                 # never ran, and an earlier failure made it invalid: no state
         states.append(view(model.manifest()))
-    return states
+        ids.append(file_ids(model, alive, serial))
+    return states, ids
 
 
 def verdicts(states, observed, between=None):
@@ -216,7 +240,7 @@ def durable_ops(step, records, returned):
             continue
         if records.get(s, "ok") != "ok":
             continue
-        if op["op"] == "sync":
+        if op["op"] in ("sync", "commit"):   # commit: step v2 (spec 044)
             covered.update(range(s))
         elif op["op"] == "fsync":
             want = steplib.op_path(op).lstrip("/").split(":")[0]
@@ -226,14 +250,108 @@ def durable_ops(step, records, returned):
     return covered
 
 
+PAGE = 4096
+
+
+def legal_paths(states, ids, between, observed, durable, last):
+    """The rule of the unsynced-earlier cuts (owner, 2026-12-12; specs/044
+    plan.md Part G): every path of the image must show a state the path legally
+    had after an operation that was not durable at the cut.  @last is the
+    last state that may be on the disk (the state after the first operation
+    that did not return: it may be under way; later ones never started);
+    @durable the operations durable at the cut.
+
+    Per path p, the states k from lo(p) (one after the last durable
+    operation that changed p or the file it names) to @last are allowed for
+    the name: absent where p was absent; for a file, the file F that p
+    names in such a state, with a content F had in a state k' from lo(F)
+    (one after the last durable operation that changed F's content) to
+    @last.  So a name may be newer than the data (rename metadata committed,
+    the data of a later write, append or truncate not written back: POSIX
+    gives no order between them without fsync), and a rename or move that
+    did not return or is not durable may show the source's content at the
+    target or the target's own earlier content.  Data not written back may
+    also show the file at size 0 or a whole number of pages, no larger than
+    F was in the window (037 Open 2, the kernel's writeback granularity).
+    Nothing else: no content of another file, nothing older than a durable
+    point, no synced data lost.
+
+    Returns (explained, illegal): lines naming how each path not equal to
+    a state of its own path is explained, and the paths no rule explains.
+    """
+    nst = last + 1
+    content = []            # per state: file serial -> (type, size, sha, ro)
+    for k in range(nst):
+        content.append({f: states[k][p][:4] for p, f in ids[k].items()})
+    alt = {}                # serial -> [(k, content)] of overwrites under way
+    for i, v in (between or {}).items():
+        if i + 1 < nst:
+            for p, f in ids[i].items():
+                if v.get(p) is not None and v[p] != states[i].get(p):
+                    alt.setdefault(f, []).append((i + 1, v[p][:4]))
+    lo_path, lo_file = {}, {}
+    for i in sorted(durable):
+        if i + 1 >= len(states):
+            continue
+        for p in set(states[i]) | set(states[i + 1]):
+            if states[i].get(p) != states[i + 1].get(p) or \
+                    ids[i].get(p) != ids[i + 1].get(p):
+                lo_path[p] = i + 1
+        if i + 1 < nst:
+            for f in set(content[i]) | set(content[i + 1]):
+                if content[i].get(f) != content[i + 1].get(f):
+                    lo_file[f] = i + 1
+    paths = set(observed)
+    for k in range(nst):
+        paths |= set(states[k])
+    explained, illegal = [], []
+    for p in sorted(paths):
+        win = range(min(lo_path.get(p, 0), nst), nst)
+        obs = observed.get(p)
+        if any(states[k].get(p) == obs for k in win):
+            continue                    # a state of its own path
+        why = None
+        if obs is not None and obs[0] == "file":
+            for k in win:
+                f = ids[k].get(p)
+                if f is None:
+                    continue
+                lo = lo_file.get(f, 0)
+                cands = [(j, content[j][f]) for j in range(lo, nst)
+                         if f in content[j]]
+                cands += [c for c in alt.get(f, []) if c[0] >= lo]
+                hit = [j for j, c in cands if c == obs[:4]]
+                if hit:
+                    why = ("the content of file %d after op %d, named here "
+                           "after op %d" % (f, hit[0] - 1, k - 1))
+                    break
+                top = max([c[1] for _, c in cands] + [0])
+                if obs[1] % PAGE == 0 and \
+                        obs[1] <= (top + PAGE - 1) // PAGE * PAGE and \
+                        any(c[3] == obs[3] for _, c in cands):
+                    why = ("file %d with its data not written back (%d "
+                           "bytes), named here after op %d"
+                           % (f, obs[1], k - 1))
+                    break
+        elif obs is not None:
+            if any(states[k].get(p) is not None and
+                   states[k][p][:4] == obs[:4] for k in win):
+                why = "a %s here after an op not durable" % obs[0]
+        if why:
+            explained.append("path %s: %s" % (p, why))
+        else:
+            illegal.append(p)
+    return explained, illegal
+
+
 def classify(step, ops_records, before, observed, version, log=None, cut=None):
     """The report: a dict with per-op lines and the violations."""
     results = {r["index"]: r["return"] for r in ops_records}
     ends = {r["index"]: r["end_ns"] for r in ops_records}
-    states = build_states(step, before, version, results)
+    states, ids = build_history(step, before, version, results)
     seen = view(observed)
-    per_op, unexplained, drifted, mode = verdicts(
-        states, seen, trunc_views(step, states))
+    between = trunc_views(step, states)
+    per_op, unexplained, drifted, mode = verdicts(states, seen, between)
 
     cut_time = None
     if log is not None and cut is not None and cut < len(log.events):
@@ -244,6 +362,16 @@ def classify(step, ops_records, before, observed, version, log=None, cut=None):
         returned.append(bool(done and (cut_time is None or
                                        ends[i] <= cut_time)))
     durable = durable_ops(step, results, returned)
+    # the first operation after the last one that ended before the cut may
+    # be under way (whatever it returned); the later ones never started.
+    # The operations run one after the other, so one without a record
+    # before a later one that ended (a result line the harness did not
+    # catch) ended too: build_history() applies it, and it must not end
+    # the window of legal states there
+    ended = [i for i in ends if i < len(step["ops"]) and
+             (cut_time is None or ends[i] <= cut_time)]
+    first = max(ended) + 1 if ended else 0
+    last = min(first + 1, len(step["ops"]))
 
     lines, violations = [], []
     for i, op in enumerate(step["ops"]):
@@ -262,8 +390,14 @@ def classify(step, ops_records, before, observed, version, log=None, cut=None):
         violations.append("path %s matches no state of the step" % p)
     for p in drifted:
         violations.append("path %s changed but no operation touches it" % p)
-    return {"cut": cut, "mode": mode, "ops": lines, "violations": sorted(set(violations)),
-            "ok": not violations}
+    rep = {"cut": cut, "mode": mode, "ops": lines,
+           "violations": sorted(set(violations)), "ok": not violations}
+    if violations:
+        explained, illegal = legal_paths(states, ids, between, seen, durable,
+                                         last)
+        rep["unsynced"] = {"explained": explained, "illegal": illegal,
+                           "ok": not illegal}
+    return rep
 
 
 def print_report(rep):
@@ -274,6 +408,15 @@ def print_report(rep):
                  "yes" if line["durable"] else "no", line["state"]))
     for v in rep["violations"]:
         print("VIOLATION: %s" % v)
+    u = rep.get("unsynced")
+    if u is not None:
+        for e in u["explained"]:
+            print("UNSYNCED-EARLIER: %s" % e)
+        for p in u["illegal"]:
+            print("NOT-LEGAL: path %s: no legal state of it" % p)
+        print("unsynced-earlier: %s" % (
+            "every path legal" if u["ok"] else
+            "%d path(s) not legal" % len(u["illegal"])))
     states = {}
     for line in rep["ops"]:
         states[line["state"]] = states.get(line["state"], 0) + 1

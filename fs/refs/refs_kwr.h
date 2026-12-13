@@ -113,6 +113,12 @@ int refs_kwr_freeze(struct super_block *sb);
 int refs_kwr_unfreeze(struct super_block *sb);
 void refs_kwr_free(struct refs_sb_info *sbi);
 int refs_kwr_reload(struct super_block *sb);
+
+/* The log replay of a mount (refs_kreplay.c, spec 041) */
+struct fs_context;
+int refs_kreplay_r1(struct super_block *sb, struct fs_context *fc);
+int refs_kreplay_rw(struct super_block *sb, struct fs_context *fc, u64 *clock);
+int refs_kreplay_remount(struct super_block *sb, struct fs_context *fc);
 struct refs_wpend *refs_kwr_pend(struct refs_sb_info *sbi);
 void refs_kwr_ctx(struct super_block *sb, struct refs_wns_ctx *c);
 u64 refs_kwr_now(void);

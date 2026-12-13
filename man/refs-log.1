@@ -50,7 +50,18 @@ back as the log still has them; those lines are not marked with
 One JSON object per record: lsn, after_checkpoint, batch, record, op,
 operation, path, detail.
 .TP
-.BR \-\-offset ", " \-\-partition ", " \-\-partitions ", " \-\-raw ", " \-\-parent ", " \-\-checkpoint
+.B \-\-replay\-plan
+What a log replay would do (2.0.0-beta3): one line per transaction of the
+replay window with its log position, its first object, its operation
+codes and
+.BR applied ,
+.B skipped
+(the object table, a flushed LSN, the allocator clock, no commit, no
+object row) or the reason it refuses the replay; then the reason of the
+first refusal.
+Exit status 1 when the replay would be refused.
+.TP
+.BR \-\-offset ", " \-\-partition ", " \-\-partitions ", " \-\-raw ", " \-\-parent ", " \-\-checkpoint ", " \-\-replay ", " \-\-unverified
 As in
 .BR refs-info (1).
 .TP

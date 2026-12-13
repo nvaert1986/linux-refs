@@ -690,7 +690,6 @@ int refs_wobj_remove(struct refs_wtx *tx, u64 id)
 {
 	struct refs_wobj_tx *o;
 	u8 key[REFS_OBJ_KEY_LEN];
-	u32 i;
 	int ret;
 
 	if (!tx)
@@ -701,12 +700,9 @@ int refs_wobj_remove(struct refs_wtx *tx, u64 id)
 	 * patches by key: a row that is gone would fail the commit.
 	 */
 	refs_wobj_key(key, id);
-	for (i = 0; i < tx->nfix; i++)
-		if (tx->fix[i].klen == sizeof(key) &&
-		    !memcmp(tx->fix[i].key, key, sizeof(key)) &&
-		    (tx->fix[i].table_id == REFS_TID_OBJECT ||
-		     tx->fix[i].table_id == REFS_TID_OBJECT2))
-			return -EBUSY;
+	if (refs_wtx_slotted(tx, REFS_TID_OBJECT, key, sizeof(key)) ||
+	    refs_wtx_slotted(tx, REFS_TID_OBJECT2, key, sizeof(key)))
+		return -EBUSY;
 	o = refs_zalloc(sizeof(*o));
 	if (!o)
 		return -ENOMEM;
@@ -719,6 +715,25 @@ int refs_wobj_remove(struct refs_wtx *tx, u64 id)
 		refs_wobj_cancel(o);
 	refs_free(o);
 	return ret;
+}
+
+/**
+ * refs_wobj_unfix() - forget the root reference slots of an object's row
+ * @tx: the transaction
+ * @id: the object ID
+ *
+ * For a caller that removes an object whose table this transaction
+ * changed (the log replay's 0x0F, spec 041): its root page is dropped
+ * first (refs_wtx_drop()), so the slot naming it in the object-table row
+ * has nothing to patch; then refs_wobj_remove() may remove the row.
+ */
+void refs_wobj_unfix(struct refs_wtx *tx, u64 id)
+{
+	u8 key[REFS_OBJ_KEY_LEN];
+
+	refs_wobj_key(key, id);
+	refs_wtx_unslot(tx, REFS_TID_OBJECT, key, sizeof(key));
+	refs_wtx_unslot(tx, REFS_TID_OBJECT2, key, sizeof(key));
 }
 
 /**

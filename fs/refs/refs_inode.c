@@ -65,6 +65,11 @@ struct inode *refs_alloc_inode(struct super_block *sb)
 	atomic_set(&ri->nopen, 0);
 	ri->pending = false;
 	ri->intg = false;
+	ri->cz_known = false;	/* spec 090 */
+	ri->cz = false;
+	ri->odir = 0;		/* spec 042 */
+	ri->ogen = 0;
+	ri->ogone = false;
 	return &ri->vfs_inode;
 }
 
@@ -405,14 +410,42 @@ static void refs_set_times(struct inode *inode, const struct refs_record *r)
 	inode_set_ctime_to_ts(inode, ts);
 }
 
+/**
+ * refs_report_err() - report damage and read errors to fanotify
+ *	(FAN_FS_ERROR, spec 093), as ext4 and XFS do
+ * @inode: the inode concerned
+ * @ret: the core's result: -EUCLEAN (damaged metadata) and -EIO (a data
+ *	checksum mismatch or a device read error) are reported; refusals,
+ *	missing entries and the rest are not
+ *
+ * The errno the caller returns does not change. The writer's failures
+ * are reported in refs_kwr.c.
+ */
+void refs_report_err(struct inode *inode, int ret)
+{
+	if (ret == -EUCLEAN || ret == -EIO)
+		refs_fs_error(inode->i_sb, inode, -ret, false);
+}
+
 int refs_getattr(struct mnt_idmap *idmap, const struct path *path,
 		 struct kstat *stat, u32 request_mask, unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
+	struct refs_inode_info *ri = REFS_I(inode);
 
 	generic_fillattr(idmap, request_mask, inode, stat);
+	/*
+	 * Compressed (spec 090 FR-005): only once a marker walk told it, so a
+	 * plain stat reads nothing more; until then the bit stays out of the
+	 * mask ("not known")
+	 */
+	if (S_ISREG(inode->i_mode) && READ_ONCE(ri->cz_known)) {
+		stat->attributes_mask |= STATX_ATTR_COMPRESSED;
+		if (READ_ONCE(ri->cz))
+			stat->attributes |= STATX_ATTR_COMPRESSED;
+	}
 	if (request_mask & STATX_BTIME) {
-		refs_ft_ts(REFS_I(inode)->e.rec.t.creation, &stat->btime);
+		refs_ft_ts(ri->e.rec.t.creation, &stat->btime);
 		stat->result_mask |= STATX_BTIME;
 	}
 	return 0;
@@ -549,6 +582,9 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
  * @sb: the superblock
  * @kind: one of the virtual kinds (enum refs_kind)
  * @owner: the entry it belongs to (its record resolved)
+ * @odir: for a file's owner, the directory its name was found in (the
+ *	owner is found there again after a commit, refs_sdir_owner()); 0
+ *	for a directory owner, or to keep what a cached inode has
  * @sname: a stream or snapshot file's name as stored, or NULL
  * @slen: its length in code units
  * @ssize: a stream or snapshot file's size
@@ -559,8 +595,8 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
  * Return: the inode, or an ERR_PTR.
  */
 struct inode *refs_iget_virt(struct super_block *sb, u8 kind,
-			     const struct refs_entry *owner, const u8 *sname,
-			     u16 slen, u64 ssize)
+			     const struct refs_entry *owner, u64 odir,
+			     const u8 *sname, u16 slen, u64 ssize)
 {
 	struct refs_iget_key k = { .ino = refs_virt_ino(kind, owner, sname,
 							slen),
@@ -573,10 +609,24 @@ struct inode *refs_iget_virt(struct super_block *sb, u8 kind,
 	inode = iget5_locked(sb, k.ino, refs_iget_test, refs_iget_set, &k);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
-	if (!refs_inode_is_new(inode))
-		return inode;
 	ri = REFS_I(inode);
+	if (!refs_inode_is_new(inode)) {
+		/*
+		 * spec 042 FR-020: an inode of an older volume takes the
+		 * owner's entry the caller found now (the same identity)
+		 */
+		if (ri->ogen != sbi->vgen || ri->ogone) {
+			refs_set_entry(ri, owner);
+			if (odir)
+				ri->odir = odir;
+			ri->ogen = sbi->vgen;
+			ri->ogone = false;
+		}
+		return inode;
+	}
 	refs_set_entry(ri, owner);
+	ri->odir = odir;
+	ri->ogen = sbi->vgen;
 	ri->stream = NULL;
 	inode->i_uid = sbi->opts.uid;
 	inode->i_gid = sbi->opts.gid;
@@ -675,7 +725,25 @@ static int refs_d_compare(const struct dentry *dentry, unsigned int len,
 				name->name, name->len);
 }
 
+#ifdef REFS_FS_WRITE
+/*
+ * Spec 042 FR-020: a name of the stream folder is looked up again after a
+ * commit (refs_sdir_revalidate()); the writer keeps the other names right
+ * itself (rename, unlink and create change them in the dcache)
+ */
+static int refs_d_revalidate(struct inode *dir, const struct qstr *name,
+			     struct dentry *dentry, unsigned int flags)
+{
+	if (REFS_I(dir)->kind == REFS_K_REAL)
+		return 1;
+	return refs_sdir_revalidate(dir, dentry, flags);
+}
+#endif
+
 const struct dentry_operations refs_dentry_ops = {
+#ifdef REFS_FS_WRITE
+	.d_revalidate = refs_d_revalidate,
+#endif
 	.d_hash = refs_d_hash,
 	.d_compare = refs_d_compare,
 };

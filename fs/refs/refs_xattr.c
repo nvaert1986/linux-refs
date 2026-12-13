@@ -13,6 +13,7 @@
 #include <linux/xattr.h>
 
 #include "refs_fs.h"
+#include "refs_volinfo.h"
 #include "refs_ea.h"
 #include "refs_reparse.h"
 
@@ -65,8 +66,10 @@ static int refs_xattr_user_get(const struct xattr_handler *handler,
 	}
 	mutex_unlock(&sbi->lock);
 	kfree(name16);
-	if (ret)
+	if (ret) {
+		refs_report_err(inode, ret);	/* spec 093 */
 		return ret == -EUCLEAN ? -EIO : ret;
+	}
 	return len;
 }
 
@@ -80,6 +83,10 @@ static int refs_xattr_ea_get(struct refs_sb_info *sbi,
 	int ret;
 
 	mutex_lock(&sbi->lock);
+#ifdef REFS_FS_WRITE
+	/* the record where it is now (a link or a move may have moved it) */
+	refs_kns_prepare_read(&ri->vfs_inode);
+#endif
 	ret = refs_ea_read(sbi->ns, &ri->e, &set);
 	if (!ret) {
 		ea = refs_ea_get(&set, (const u8 *)ea_name, strlen(ea_name));
@@ -94,7 +101,83 @@ static int refs_xattr_ea_get(struct refs_sb_info *sbi,
 		refs_ea_free(&set);
 	}
 	mutex_unlock(&sbi->lock);
+	if (ret < 0)
+		refs_report_err(&ri->vfs_inode, ret);	/* spec 093 */
 	return ret == -EUCLEAN ? -EIO : ret;
+}
+
+/*
+ * system.refs_compressed and system.refs_shared (spec 090 FR-007): bytes of
+ * a file's data in compressed containers or in clusters other files name
+ * too, in decimal; read by name, not listed (as the attribute xattrs)
+ */
+static int refs_xattr_marker(struct inode *inode, bool shared, void *buffer,
+			     size_t size)
+{
+	struct refs_markers m;
+	char val[24];
+	int len, ret;
+
+	if (!S_ISREG(inode->i_mode))
+		return -ENODATA;
+	ret = refs_file_markers(inode, &m, shared);
+	if (ret)
+		return ret;
+	if (shared && !m.shared_known)
+		return -ENODATA;
+	len = scnprintf(val, sizeof(val), "%llu",
+			(unsigned long long)(shared ? m.shared : m.compressed));
+	if (buffer) {
+		if (size < len)
+			return -ERANGE;
+		memcpy(buffer, val, len);
+	}
+	return len;
+}
+
+/*
+ * system.ntfs_security (spec 096, as ntfs3 names it): the entry's Windows
+ * security descriptor, self-relative (F-WR-044, F-REC-016); ReFS 3.4, 3.7
+ * and 3.14 only; read by name, not listed. On a writable mount the record
+ * is the volume's now (refs_kns_prepare_read(): a file the writer made or
+ * changed commits first), so a new file shows the descriptor row the
+ * writer gave it (refs_wsd.c, spec 034). Setting it is refused
+ * (refs_xattr_system_set(): EOPNOTSUPP; EROFS on a read-only mount).
+ */
+static int refs_xattr_sd(struct inode *inode, void *buffer, size_t size)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	u8 *sd;
+	u32 len;
+	int ret;
+
+	if (ri->kind != REFS_K_REAL)
+		return -ENODATA;
+	sd = kvmalloc(REFS_SD_MAX, GFP_KERNEL);
+	if (!sd)
+		return -ENOMEM;
+	mutex_lock(&sbi->lock);
+#ifdef REFS_FS_WRITE
+	refs_kns_prepare_read(inode);
+#endif
+	ret = refs_security_get(sbi->vol, ri->e.rec.sec_hash,
+				ri->e.rec.sec_index, sd, REFS_SD_MAX, &len);
+	mutex_unlock(&sbi->lock);
+	if (!ret && buffer) {
+		if (size < len)
+			ret = -ERANGE;
+		else
+			memcpy(buffer, sd, len);
+	}
+	kvfree(sd);
+	if (ret == -EOPNOTSUPP)
+		return -ENODATA;
+	if (ret) {
+		refs_report_err(inode, ret);	/* spec 093 */
+		return ret == -EUCLEAN ? -EIO : ret;
+	}
+	return len;
 }
 
 static int refs_xattr_system_get(const struct xattr_handler *handler,
@@ -120,6 +203,9 @@ static int refs_xattr_system_get(const struct xattr_handler *handler,
 		if (!refs_has_raw_reparse(ri))
 			return -ENODATA;
 		mutex_lock(&sbi->lock);
+#ifdef REFS_FS_WRITE
+		refs_kns_prepare_read(inode);
+#endif
 		ret = refs_reparse_read(sbi->ns, &ri->e, &rp);
 		if (!ret) {
 			len = rp.buf_len;
@@ -130,10 +216,18 @@ static int refs_xattr_system_get(const struct xattr_handler *handler,
 			refs_reparse_free(&rp);
 		}
 		mutex_unlock(&sbi->lock);
-		if (ret)
+		if (ret) {
+			refs_report_err(inode, ret);	/* spec 093 */
 			return ret == -EUCLEAN ? -EIO : ret;
+		}
 		return len;
 	}
+	if (!strcmp(name, "ntfs_security"))
+		return refs_xattr_sd(inode, buffer, size);
+	if (!strcmp(name, "refs_compressed"))
+		return refs_xattr_marker(inode, false, buffer, size);
+	if (!strcmp(name, "refs_shared"))
+		return refs_xattr_marker(inode, true, buffer, size);
 	snprintf(full, sizeof(full), "%s%s", XATTR_SYSTEM_PREFIX, name);
 	a = refs_map_attrib_of(full);
 	if (a < 0)
@@ -305,5 +399,7 @@ ssize_t refs_listxattr(struct dentry *dentry, char *buf, size_t size)
 			memcpy(buf, x.buf, x.len);
 	}
 	kfree(x.buf);
+	if (ret < 0)
+		refs_report_err(inode, ret);	/* spec 093 */
 	return ret == -EUCLEAN ? -EIO : ret;
 }

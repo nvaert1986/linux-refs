@@ -10,12 +10,13 @@
  * whose key differs from its value.
  *
  * The code must end with an error or a correct result, without a crash, a
- * hang or a leak, and an ID it hands out must be above every ID the object
- * table holds. The row functions run on every row the table delivers, on
- * copies in exact-size buffers so that AddressSanitizer sees any write
- * outside them.
+ * hang or a leak, and on a volume the write gate takes an ID it hands out
+ * must be above every ID the object table holds. The row functions run on
+ * every row the table delivers, on copies in exact-size buffers so that
+ * AddressSanitizer sees any write outside them.
  */
 #include "fuzz_common.h"
+#include "refs_wgate.h"
 #include "refs_wobj.h"
 #include "tests/refs_overlay.h"
 
@@ -140,6 +141,18 @@ static void check(struct refs_volume *vol)
 		FUZZ_ASSERT(f0.last_id == f5.last_id && f0.last_id >= pol->id_floor);
 	if (ret)
 		return;
+	/*
+	 * the session that owns the ID source starts only on a volume the
+	 * write gate took (refs_wgate_mount_replayed() before
+	 * refs_wsess_start(), in the kernel and refs-fuse): its walk parses
+	 * every object row, and a key whose high u64 is not 0 (F-OBJ-002)
+	 * refuses the volume. Such a row sorts after every real one, so the
+	 * rightmost row is not the highest ID (gate 2026-12-13 segment 3).
+	 */
+	if (refs_wgate_volume(vol, NULL, 0)) {
+		refs_wids_abort(&ids);
+		return;
+	}
 	/*
 	 * an ID handed out is above every ID of the table, and never reused;
 	 * a table whose last ID is already the highest refuses (-ENOSPC, the

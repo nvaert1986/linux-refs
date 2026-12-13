@@ -4,12 +4,18 @@
 # write-gate-itest.sh: the mount gates of the kernel writer in the test VM
 # (spec 038 T003, FR-001, FR-002). One VM, one disk per refusal, each
 # mounted read-only first, remounted read-write with experimental_write
-# (reconfigure), which must fail with the mount staying read-only, then
-# mounted read-write with experimental_write (fill_super), which must
-# fail too (init.c gate_checks()):
-#   unclean   a volume left by a crash (a kill run's whole write log
-#             replayed onto its seed, tests/crash/replay.py): "not shut
-#             down cleanly"
+# (reconfigure; an alias of rw since 2.2, spec 042), which must fail with
+# the mount staying read-only, then mounted read-write with
+# experimental_write (fill_super), which must fail too (init.c
+# gate_checks()):
+#   unclean   an unclean volume whose replay is still refused: the
+#             upgraded 3.14 cut g16u314 (REPLAY_LAB_DIR/suff22/g16,
+#             FR-021: no replay of an upgraded volume, G-16): at the
+#             mount spec 041's read-write replay refuses ("volume not
+#             shut down cleanly; log replay refused: REASON", REASON the
+#             tools' own, refs-ls --replay), and at the remount "the
+#             volume needs its redo log replayed: unmount it and mount it
+#             with -o rw" (spec 042 FR-013, with 041 FR-005's reason)
 #   version   the lab's ReFS 3.1 base image: "not supported yet"
 #   rodev     a fresh mkfs.refs volume attached read-only (the block
 #             layer refuses to open it for writing: EACCES, no line of
@@ -18,15 +24,26 @@
 #             flags 0x0A): "a 3.1 or 3.2 volume upgraded to 3.7"
 #   w11       3.4 upgraded to 3.14 by Windows 11 (q108u b34-w11,
 #             checkpoint flags 0x602): "a Windows 11 upgrade to 3.14"
-#   srv25     3.7 upgraded to 3.14 by Server 2025 (upgrade series
-#             up37-314.m2): "a 3.7 volume upgraded to 3.14 by Server 2025"
-#   vbrflags  the same upgrade after its first mount (up37-314.m1, VBR
+#   vbrflags  3.7 upgraded to 3.14 by Server 2025 after its first mount
+#             (upgrade series up37-314.m1, VBR
 #             flags 0xA6, the allow-list): "unknown VBR flags 0xa6"
 #   cstate    3.3 upgraded to 3.7 (up33-37.m1, the allow-list): "unknown
 #             container state 0x201"
 # Afterwards: every image byte-identical to its source, and the kernel's
 # log names the reason twice (the remount and the mount; rodev: the
-# block layer refuses both, EACCES). The images of the Q-108 paths are
+# block layer refuses both, EACCES).
+# One volume must pass instead (spec 041 FR-002, FR-005; init.c
+# gate_checks(), rw=gatereplay):
+#   replay    Windows' unclean 3.14 capture exp044_cut (cache/unclean),
+#             whose replay the tools perform: the remount is refused as
+#             for unclean, then the read-write mount (-o rw, without
+#             unverified=replay) replays the log and mounts; the kernel
+#             walks it and unmounts it cleanly. Afterwards the image has
+#             changed, is shut down cleanly, refs-info --check --strict
+#             is clean, and both the kernel's listing (listing-check.py)
+#             and the tools' listing and data of the copy
+#             (manifest-check.py, extract-check.py) equal Windows'
+#             replayed manifest (cache/replayed), as replay-itest.sh rw. The images of the Q-108 paths are
 # copies (REFS_GATE_Q108U, REFS_GATE_UPGRADE); the cases whose image is
 # missing are skipped and named. The other allow-list refusals and the
 # log position stay KUnit cases (refs_wgate, refs_wallow); a metadata
@@ -36,15 +53,17 @@
 #
 # --nowrite (spec 038 T028, FR-021): BZIMAGE and REFS_MODULE are a build
 # without CONFIG_REFS_FS_WRITE (build-kernel.sh VERSION nowrite): every
-# disk must be refused with "experimental_write: built without write
-# support (CONFIG_REFS_FS_WRITE)" instead of its own reason (rodev: the
-# block layer, as above), and stay unchanged.
+# disk must be refused with "read-write: built without write support
+# (CONFIG_REFS_FS_WRITE)" instead of its own reason (rodev: the block
+# layer, as above), and stay unchanged.
 #
 # Usage: tests/kernel/write-gate-itest.sh BZIMAGE [--nowrite]
-# REFS_MODULE and REFS_APPEND pass through to run.sh; the unclean seed and
-# log come from REFS_GATE_SEED and REFS_GATE_LOG (default: round-trip set
-# 2's 3.14-4k seed and the 3.14-4k-kill16 crash run). Exit status: 0
-# passed, 1 not, 2 setup.
+# REFS_MODULE and REFS_APPEND pass through to run.sh; the refused unclean
+# image is REFS_GATE_UNCLEAN (default: REPLAY_LAB_DIR's g16u314.cut.raw,
+# REPLAY_LAB_DIR default /mnt/vm/linux-refs), the replayed one
+# REFS_GATE_REPLAY with Windows' manifest REFS_GATE_REPLAY_MANIFEST
+# (default: the cache's exp044_cut). --nowrite refuses both the same
+# way. Exit status: 0 passed, 1 not, 2 setup.
 set -uo pipefail
 # the boot runs every KUnit suite first: on a loaded machine that alone
 # came near run.sh's default of 300 s (spec 039 trial)
@@ -55,31 +74,64 @@ nowrite=0
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 tools=${REFS_TOOLS:-$repo/userspace/build}
 C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
-seed=${REFS_GATE_SEED:-/mnt/vm/linux-refs-w21/roundtrip-2/3.14-4k/seed.raw}
-wlog=${REFS_GATE_LOG:-/mnt/vm/linux-refs-w21/kcrash/3.14-4k-kill16/run.wlog}
+lab=${REPLAY_LAB_DIR:-/mnt/vm/linux-refs}
+unclean=${REFS_GATE_UNCLEAN:-$lab/suff22/g16/g16u314.cut.raw}
+replay=${REFS_GATE_REPLAY:-$C/unclean/exp044_cut.raw}
+replay_man=${REFS_GATE_REPLAY_MANIFEST:-$C/replayed/exp044_cut.replayed.manifest.json}
 mkdir -p /mnt/vm/linux-refs-work
 work=$(mktemp -d -p /mnt/vm/linux-refs-work wgate.XXXXXX)
 trap 'rm -rf "$work"' EXIT
-[[ -f $seed && -f $wlog ]] || { echo "write-gate-itest: no seed or log"; exit 2; }
-n=$(python3 -I "$repo/tests/crash/replay.py" info "$wlog" | awk '$1 == "events" { print $2 }')
-# replay.py copies the seed with its mode: a writable copy first
-cp --sparse=always "$seed" "$work/seed.raw" && chmod u+w "$work/seed.raw" || exit 2
-python3 -I "$repo/tests/crash/replay.py" cut "$work/seed.raw" "$wlog" --out "$work/unclean.raw" \
-	--cut "$n" --loss none >/dev/null || { echo "write-gate-itest: replay failed"; exit 2; }
-"$tools/refs-info" "$work/unclean.raw" | grep -q 'Shut down cleanly: *no' ||
-	{ echo "write-gate-itest: the replayed image is clean"; exit 2; }
+for t in refs-info refs-ls refs-extract mkfs.refs; do
+	[[ -x $tools/$t ]] || { echo "write-gate-itest: no $tools/$t"; exit 2; }
+done
+# the tools' verdict on the replay of $1, with the kernel's default (no
+# unverified=replay): "ok" or the reason of the refusal
+verdict() {
+	local rc r
+	"$tools/refs-ls" -R --json --replay "$1" >/dev/null 2>"$work/verdict"
+	rc=$?
+	r=$(grep -o 'log replay refused: .*' "$work/verdict" | head -1)
+	if ((rc == 0)); then
+		echo ok
+	elif [[ -n $r ]]; then
+		echo "${r#log replay refused: }"
+	else
+		echo "tools-fail: $(head -1 "$work/verdict")"
+	fi
+}
+for c in "unclean|$unclean" "replay|$replay"; do
+	IFS='|' read -r n src <<<"$c"
+	[[ -f $src ]] || { echo "write-gate-itest: no $n image ($src)"; exit 2; }
+	cp --sparse=always "$src" "$work/$n.raw" && chmod u+w "$work/$n.raw" || exit 2
+	"$tools/refs-info" "$work/$n.raw" | grep -q 'Shut down cleanly: *no' ||
+		{ echo "write-gate-itest: the $n image is clean"; exit 2; }
+done
+[[ -f $replay_man ]] || { echo "write-gate-itest: no manifest $replay_man"; exit 2; }
+unclean_why=$(verdict "$work/unclean.raw")
+case $unclean_why in
+ok | tools-fail*)
+	echo "write-gate-itest: the tools do not refuse the replay of $unclean: $unclean_why"
+	exit 2
+	;;
+esac
+replay_why=$(verdict "$work/replay.raw")
+[[ $replay_why == ok ]] ||
+	{ echo "write-gate-itest: the tools do not replay $replay: $replay_why"; exit 2; }
 cp --sparse=always "$C/refs-3.1/base_c4k_14393.1884.vhd" "$work/version.vhd" &&
 	chmod u+w "$work/version.vhd" || exit 2
 "$tools/mkfs.refs" -q -V 3.14 -c 4096 --size $((1152 << 20)) "$work/rodev.raw" || exit 2
-names=(unclean version rodev)
-files=("$work/unclean.raw" "$work/version.vhd" "$work/rodev.raw")
-want=("not shut down cleanly" "not supported yet: writing ReFS 3.1" "")
+names=(unclean replay version rodev)
+files=("$work/unclean.raw" "$work/replay.raw" "$work/version.vhd" "$work/rodev.raw")
+want=("read-write refused: volume not shut down cleanly; log replay refused: $unclean_why"
+	"" "read-write refused: not supported yet: writing ReFS 3.1" "")
+# the remount's own line where it differs from the mount's (spec 042 FR-013)
+remount_why="the volume needs its redo log replayed: unmount it and mount it with -o rw (log replay needs a fresh read-write mount)"
+wantre=("$remount_why" "$remount_why" "" "")
 q108u=${REFS_GATE_Q108U:-/mnt/vm/linux-refs/w20run/q108u}
 upg=${REFS_GATE_UPGRADE:-/mnt/vm/linux-refs/upgrade}
 for c in \
 	"path31|$q108u/b31-srv2022/after.raw|not supported yet: writing a 3.1 or 3.2 volume upgraded to 3.7 (boot sector flags 0xa)" \
 	"w11|$q108u/b34-w11/after.raw|not supported yet: writing a Windows 11 upgrade to 3.14 (checkpoint flags 0x602)" \
-	"srv25|$upg/up37-314.m2.raw|not supported yet: writing a 3.7 volume upgraded to 3.14 by Server 2025" \
 	"vbrflags|$upg/up37-314.m1.raw|not supported yet: unknown VBR flags 0xa6" \
 	"cstate|$upg/up33-37.m1.raw|not supported yet: unknown container state 0x201"; do
 	IFS='|' read -r n src w <<<"$c"
@@ -90,12 +142,15 @@ for c in \
 	cp --sparse=always "$src" "$work/$n.raw" && chmod u+w "$work/$n.raw" || exit 2
 	names+=("$n")
 	files+=("$work/$n.raw")
-	want+=("$w")
+	want+=("read-write refused: $w")
+	wantre+=("")
 done
 if ((nowrite)); then
+	# every disk is refused, the replay one too (rodev: the block layer)
 	for i in "${!want[@]}"; do
-		[[ -n ${want[i]} ]] &&
-			want[i]="experimental_write: built without write support (CONFIG_REFS_FS_WRITE)"
+		[[ ${names[i]} != rodev ]] &&
+			want[i]="read-write: built without write support (CONFIG_REFS_FS_WRITE)"
+		wantre[i]=""
 	done
 fi
 for f in "${files[@]}"; do
@@ -105,6 +160,8 @@ args=()
 for i in "${!files[@]}"; do
 	if [[ ${names[i]} == rodev ]]; then
 		args+=("${files[i]}::rw=gatero")
+	elif [[ ${names[i]} == replay ]] && ((!nowrite)); then
+		args+=("${files[i]}::rw=gatereplay")
 	else
 		args+=("${files[i]}::rw=gate")
 	fi
@@ -113,9 +170,71 @@ fail=0
 "$repo/tests/kernel/run.sh" "$bz" "${args[@]}" >"$work/run.txt" 2>&1 || fail=1
 grep -E '^run:' "$work/run.txt"
 log=$(sed -n 's/.*(console: \(.*\))$/\1/p' "$work/run.txt" | head -1)
+
+letters=abcdefghijklmnopqrstuvwxyz
+
+# the replayed copy $1 (disk $2, serial $3): the remount refused, the
+# replay logged, the image changed, clean, strict clean, and the kernel's
+# and the tools' views equal to Windows' replayed manifest (as
+# replay-itest.sh rw); prints the result, status 1 on a failure
+replay_check() {
+	local f=$1 d=$2 s=$3 r="" bad=0
+	if cmp -s "$f" "$f.before"; then
+		r+="image UNCHANGED, "
+		bad=1
+	else
+		r+="image changed, "
+	fi
+	if ! grep -a "refs: ${d}[0-9]*: " "$log" | grep -qF -- "$remount_why"; then
+		r+="no remount refusal \"$remount_why\", "
+		bad=1
+	fi
+	if ! grep -a "refs: ${d}[0-9]*: " "$log" | grep -qF -- "log replay: window"; then
+		r+="no \"log replay: window\" line, "
+		bad=1
+	fi
+	if ! "$tools/refs-info" "$f" 2>/dev/null | grep -q 'Shut down cleanly: *yes'; then
+		r+="not shut down cleanly, "
+		bad=1
+	fi
+	if ! "$tools/refs-info" --check --strict "$f" >"$work/strict" 2>&1; then
+		r+="strict checker: $(grep -v '^ ' "$work/strict" | tail -1), "
+		bad=1
+	fi
+	if python3 -I "$repo/tests/kernel/listing-check.py" --rw --disk "$s" "$replay_man" \
+		"$log.listing" >"$work/kc" 2>&1; then
+		r+="kernel listing: $(tail -1 "$work/kc"), "
+	else
+		r+="kernel listing differs: $(head -3 "$work/kc" | paste -sd ' ' -), "
+		bad=1
+	fi
+	rm -rf "$work/ours"
+	if "$tools/refs-ls" -R --json "$f" >"$work/ls.json" 2>/dev/null &&
+		"$tools/refs-extract" "$f" / "$work/ours" >/dev/null 2>&1 &&
+		python3 -I "$repo/tests/lab/manifest-check.py" "$replay_man" \
+			"$work/ls.json" >"$work/mc" 2>&1 &&
+		python3 -I "$repo/tests/lab/extract-check.py" "$replay_man" \
+			"$work/ours" >>"$work/mc" 2>&1; then
+		r+="the tools' listing and data equal Windows'"
+	else
+		r+="the tools' view differs: $(head -2 "$work/mc" 2>/dev/null | paste -sd ' ' -)"
+		bad=1
+	fi
+	rm -rf "$work/ours"
+	((bad)) && r="FAIL: $r"
+	echo "$r"
+	return $bad
+}
 for i in "${!names[@]}"; do
 	f=${files[i]}
-	d=vd$(printf "\\x$(printf %x $((97 + i)))")
+	d=vd${letters:i:1}
+	if [[ ${names[i]} == replay ]] && ((!nowrite)); then
+		r=$(replay_check "$f" "$d" "rwgatereplay$i") || fail=1
+		info=$(grep -a "REFS-INFO: rwgatereplay$i: " "$log" |
+			sed "s/.*REFS-INFO: rwgatereplay$i: //" | paste -sd ';' -)
+		echo "write-gate-itest: replay: $info; $r"
+		continue
+	fi
 	if cmp -s "$f" "$f.before"; then
 		r="unchanged"
 	else
@@ -127,8 +246,17 @@ for i in "${!names[@]}"; do
 		paste -sd ';' -)
 	if [[ -n ${want[i]} ]]; then
 		nl=$(grep -a "refs: ${d}[0-9]*: " "$log" | grep -cF -- "${want[i]}")
-		if ((nl < 2)); then
-			r+=", $nl log lines with \"${want[i]}\" (2 wanted: remount, mount)"
+		need=2
+		[[ -n ${wantre[i]} ]] && need=1
+		if ((nl < need)); then
+			r+=", $nl log lines with \"${want[i]}\" ($need wanted: remount, mount)"
+			fail=1
+		fi
+	fi
+	if [[ -n ${wantre[i]} ]]; then
+		nl=$(grep -a "refs: ${d}[0-9]*: " "$log" | grep -cF -- "${wantre[i]}")
+		if ((nl < 1)); then
+			r+=", no log line with \"${wantre[i]}\" (the remount)"
 			fail=1
 		fi
 	fi

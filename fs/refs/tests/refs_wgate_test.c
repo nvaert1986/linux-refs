@@ -3,8 +3,9 @@
  * refs_wgate_test.c - KUnit tests of the writer's mount gates and policy
  * tables (spec 034 T001, T003, T003a, T003b): the namespace policy per
  * version, every allow-list item with values on and off the list, the
- * order of the mount gates on builder volumes (the opt-in, the clean
- * payload, read-only devices, 030's refusals, then the allow-list), and
+ * order of the mount gates on builder volumes (the request for writing,
+ * read-only devices, the clean payload, 030's refusals, then the
+ * allow-list), the rule of spec 042 for asking for writing, and
  * the poison path with a page corrupted under the writer. The walks of
  * real volumes are tested on the Windows captures in userspace
  * (refs_wgate_grid_test.c). Invented data only.
@@ -65,6 +66,35 @@ static void wgate_ns_policy(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(bad); i++)
 		KUNIT_EXPECT_EQ(test, refs_wns_policy_get(bad[i], &p),
 				-EOPNOTSUPP);
+}
+
+/*
+ * Spec 045 part D: which volumes may hold old-form records the writer
+ * converts (flags word 0x06 on 3.7 and 3.14, 0x26 on 3.14)
+ */
+static void wgate_old_forms(struct kunit *test)
+{
+	static const struct {
+		u8 minor;
+		u32 flags;
+		bool up37, old;
+	} c[] = {
+		{ 4, 0x06, false, false }, { 7, 0x26, false, false },
+		{ 14, 0x66, false, false }, { 7, 0x06, false, true },
+		{ 14, 0x06, false, true }, { 14, 0x26, true, true },
+		{ 14, 0xA6, false, false }, { 7, 0xA6, false, false },
+	};
+	struct refs_vbr v = {};
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		v.minor = c[i].minor;
+		v.flags = c[i].flags;
+		KUNIT_EXPECT_EQ_MSG(test, refs_wns_up37(&v), c[i].up37,
+				    "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, refs_wns_old_forms(&v), c[i].old,
+				    "case %u", i);
+	}
 }
 
 /* T003: each item on and off the list, per version */
@@ -130,9 +160,13 @@ static void wgate_allow_items(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, refs_wallow_schema_row(14, 0x06, 0x2602, 0xE0F0));
 	KUNIT_EXPECT_TRUE(test, refs_wallow_schema_row(14, 0x06, 0x2602, 0xE140));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_schema_row(14, 0x06, 0x2602, 0x1234));
-	/* the Windows 11 form (0x602) and 3.7's path are not this one */
+	/* the Windows 11 form (0x602) is not this one */
 	KUNIT_EXPECT_FALSE(test, refs_wallow_schema_row(14, 0x06, 0x602, 0x4));
-	KUNIT_EXPECT_FALSE(test, refs_wallow_schema_row(14, 0x26, 0x2602, 0x4));
+	/* 3.7 upgraded to 3.14 keeps 3.7's rows, 3.4's among them (F-WR-126) */
+	KUNIT_EXPECT_TRUE(test, refs_wallow_schema_row(14, 0x26, 0x2602, 0x4));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_schema_row(14, 0x26, 0x2602, 0x1C0));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_schema_row(14, 0x26, 0x2602, 0x1234));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_schema_row(14, 0x26, 0x2682, 0x4));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_schema_row(14, 0x0A, 0x2602, 0x4));
 	KUNIT_EXPECT_TRUE(test, refs_wallow_schema_row(7, 0x06, 0x2, 0x4));
 	/* objects (F-WR-068, F-WR-025) */
@@ -196,16 +230,16 @@ static void wgate_mount_order(struct kunit *test)
 
 		wfx_mem(w);
 		wfx_open(w);
-		/* without the opt-in: the message names the option */
+		/* without the request: the message names rw */
 		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, 0, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
-		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "rw,experimental_write"));
+		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "-o rw"));
 		/* a read-only device or a Storage Spaces space */
-		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_OPTIN |
+		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_RW |
 						       REFS_WGATE_RODEV, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
 		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "Storage Spaces"));
-		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_OPTIN |
+		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_RW |
 						       REFS_WGATE_SPACES, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
 		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "Storage Spaces"));
@@ -213,7 +247,7 @@ static void wgate_mount_order(struct kunit *test)
 		 * 3.4 and 3.7 at 64 KiB pass the cluster size (F-WR-115); the
 		 * builder's invented volume is not on the list
 		 */
-		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_OPTIN,
+		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_RW,
 						       msg, REFS_WGATE_MSG_LEN),
 				-EROFS);
 		KUNIT_EXPECT_NULL(test, strstr(msg, "64 KiB"));
@@ -221,20 +255,59 @@ static void wgate_mount_order(struct kunit *test)
 		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "not supported yet: "));
 		wfx_free(w);
 
-		/* not shut down cleanly: refused before the device checks */
+		/*
+		 * not shut down cleanly (spec 042 FR-006): the checks a replay
+		 * cannot change come first (the device), then the hook spec
+		 * 041 replaces, before the allow-list
+		 */
 		w = wfx_make(test, l);
 		make_unclean(w);
 		wfx_mem(w);
 		wfx_open(w);
 		KUNIT_ASSERT_TRUE(test, w->vol->ck.unclean);
-		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_OPTIN |
+		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_RW |
 						       REFS_WGATE_RODEV, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
+		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "Storage Spaces"));
+		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_RW, msg,
+						       REFS_WGATE_MSG_LEN), -EROFS);
+		KUNIT_EXPECT_EQ(test, strcmp(msg,
+					     "not supported yet: volume not shut down cleanly"),
+				0);
+		KUNIT_EXPECT_EQ(test, refs_wgate_unclean(w->vol, 0, msg,
+							 REFS_WGATE_MSG_LEN),
+				-EROFS);
 		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "not shut down cleanly"));
-		/* the opt-in still comes first */
+		/* the gates before spec 041's replay pass it */
+		KUNIT_EXPECT_EQ(test, refs_wgate_early(w->vol, REFS_WGATE_RW, msg,
+						       REFS_WGATE_MSG_LEN), 0);
+		KUNIT_EXPECT_EQ(test, refs_wgate_early(w->vol, REFS_WGATE_RW |
+						       REFS_WGATE_RODEV, msg,
+						       REFS_WGATE_MSG_LEN), -EROFS);
+		/*
+		 * 041 FR-003: the discard checkpoint of the mount's own replay
+		 * is accepted, any other clock refused
+		 */
+		KUNIT_EXPECT_EQ(test, refs_wgate_unclean(w->vol,
+							 w->vol->ck.clock + 1,
+							 msg, REFS_WGATE_MSG_LEN),
+				-EROFS);
+		KUNIT_EXPECT_EQ(test, refs_wgate_unclean(w->vol, w->vol->ck.clock,
+							 msg, REFS_WGATE_MSG_LEN),
+				0);
+		refs_wgate_mount_replayed(w->vol, REFS_WGATE_RW, w->vol->ck.clock,
+					  msg, REFS_WGATE_MSG_LEN);
+		KUNIT_EXPECT_NULL(test, strstr(msg, "not shut down cleanly"));
+		KUNIT_EXPECT_EQ(test, refs_wgate_mount_replayed(w->vol,
+								REFS_WGATE_RW, 0,
+								msg,
+								REFS_WGATE_MSG_LEN),
+				-EROFS);
+		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "not shut down cleanly"));
+		/* the request still comes first */
 		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, 0, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
-		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "experimental_write"));
+		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "-o rw"));
 		wfx_free(w);
 	}
 	/* other versions: refused naming the version */
@@ -243,20 +316,50 @@ static void wgate_mount_order(struct kunit *test)
 
 		vol.vbr.major = 3;
 		vol.vbr.minor = 1;
-		KUNIT_EXPECT_EQ(test, refs_wgate_mount(&vol, REFS_WGATE_OPTIN, msg,
+		KUNIT_EXPECT_EQ(test, refs_wgate_mount(&vol, REFS_WGATE_RW, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
 		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "ReFS 3.1"));
 		vol.vbr.minor = 9;
-		KUNIT_EXPECT_EQ(test, refs_wgate_mount(&vol, REFS_WGATE_OPTIN, msg,
+		KUNIT_EXPECT_EQ(test, refs_wgate_mount(&vol, REFS_WGATE_RW, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
 		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "ReFS 3.9"));
 		vol.vbr.v1x = true;
 		vol.vbr.major = 1;
 		vol.vbr.minor = 2;
-		KUNIT_EXPECT_EQ(test, refs_wgate_mount(&vol, REFS_WGATE_OPTIN, msg,
+		KUNIT_EXPECT_EQ(test, refs_wgate_mount(&vol, REFS_WGATE_RW, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
 		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "ReFS 1.2"));
 	}
+}
+
+/*
+ * Spec 042 FR-002, FR-008, FR-010 (T004): a mount writes only when it
+ * asked for writing (rw, or the alias experimental_write), and ro wins.
+ * The kernel's inputs: ro is SB_RDONLY in the flags (MS_RDONLY, "ro" in
+ * the data or the new mount API's flag), rw is SB_RDONLY in the mask
+ * without it in the flags ("rw" in the data or the new mount API's flag);
+ * a plain mount sets neither.
+ */
+static void wgate_asked(struct kunit *test)
+{
+	static const struct {
+		bool ro, rw, alias, want;
+	} t[] = {
+		{ false, false, false, false },	/* plain mount, defaults */
+		{ false, true, false, true },	/* -o rw */
+		{ true, false, false, false },	/* -o ro */
+		{ false, false, true, true },	/* experimental_write alone */
+		{ false, true, true, true },	/* rw,experimental_write (2.1) */
+		{ true, false, true, false },	/* ro,experimental_write */
+		{ true, true, false, false },	/* refs-fuse rw,ro (refused there) */
+		{ true, true, true, false },
+	};
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(t); i++)
+		KUNIT_EXPECT_EQ_MSG(test, refs_wgate_asked(t[i].ro, t[i].rw,
+							   t[i].alias),
+				    t[i].want, "case %u", i);
 }
 
 /*
@@ -341,10 +444,13 @@ static void wgate_upgrade_paths(struct kunit *test)
 		{ 14, 0x06, 0x602, 0x38, -EROFS, "Windows 11 upgrade" },
 		{ 14, 0x06, 0x602, 0x40, -EROFS, "Windows 11 upgrade" },
 		{ 14, 0x06, 0x2602, 0x38, -EROFS, "Windows 11 upgrade" },
-		/* 3.7 upgraded by Server 2025 */
-		{ 14, 0x26, 0x2602, 0x40, -EROFS, "3.7 volume upgraded to 3.14" },
+		/* 3.7 upgraded by Server 2025 or refs-upgrade U3 (spec 045) */
+		{ 14, 0x26, 0x2602, 0x40, 0, NULL },
+		{ 14, 0x26, 0x2602, 0x38, -EROFS, "log is not in the 3.14 form" },
+		{ 14, 0x26, 0x2682, 0x40, -EROFS, "checkpoint flags 0x2682" },
 		/* the Server 2025 form with its log unreadable */
 		{ 14, 0x06, 0x2602, 0, -EROFS, "log is not in the 3.14 form" },
+		{ 14, 0x26, 0x2602, 0, -EROFS, "log is not in the 3.14 form" },
 		/* known values, unknown combinations */
 		{ 14, 0x06, 0x2682, 0x40, -EROFS, "checkpoint flags 0x2682" },
 		{ 14, 0x66, 0x2602, 0x40, -EROFS, "boot sector flags 0x66" },
@@ -369,9 +475,11 @@ static void wgate_upgrade_paths(struct kunit *test)
 
 static struct kunit_case refs_wgate_test_cases[] = {
 	KUNIT_CASE(wgate_ns_policy),
+	KUNIT_CASE(wgate_old_forms),
 	KUNIT_CASE(wgate_allow_items),
 	KUNIT_CASE(wgate_upgrade_paths),
 	KUNIT_CASE(wgate_mount_order),
+	KUNIT_CASE(wgate_asked),
 	KUNIT_CASE(wgate_poison),
 	{}
 };

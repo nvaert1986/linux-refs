@@ -3,19 +3,22 @@
  * refs_super.c - the filesystem type "refs", mount options and the
  * superblock (spec 008 FR-001 to FR-003, T006).
  *
- * Without the writer's opt-in every mount is read-only (Principle I):
- * SB_RDONLY is forced, as for other read-only filesystems, because the
- * kernel cannot tell an explicit "rw" from a plain mount; a remount that
- * would clear it is refused with EROFS and a message naming the opt-in.
- * Nothing is written to the device then.
+ * Read-only is the default (Principle I): a mount writes only when it
+ * asked for writing (spec 042 FR-002), by the VFS "rw" flag of the new
+ * mount API (fsconfig(FSCONFIG_SET_FLAG, "rw"), which util-linux 2.39 and
+ * later send for -o rw), by "rw" in the mount(2) data (the VFS parses it
+ * into the same flag) or by the 2.1 opt-in "experimental_write", an alias
+ * of rw since 2.2 (FR-008, one notice per mount). "ro" in any form wins.
+ * Every other mount gets SB_RDONLY forced and the device opened read-only,
+ * and nothing is written to it.
  *
- * The writer's opt-in (spec 034 FR-033, spec 038 FR-001, FR-002, release
- * 2.1): with "experimental_write" a mount is read-write unless "ro" is
- * given. A module built without CONFIG_REFS_FS_WRITE refuses it; with
- * the writer, nocsum and force_version are refused, the volume goes
+ * A request for writing (spec 034 FR-033, spec 038 FR-001, FR-002): a
+ * module built without CONFIG_REFS_FS_WRITE refuses it; with the writer,
+ * nocsum, force_version and checkpoint=older are refused, the volume goes
  * through the mount gates (refs_wgate_mount()) and a refusal names its
- * reason; then the writer starts (refs_kwr.c). The remount rules are
- * spec 038's plan table (refs_reconfigure()).
+ * reason (EROFS, never a silent read-only mount, FR-004); then the writer
+ * starts (refs_kwr.c). The remount rules are spec 038's plan table with
+ * spec 042 FR-013 (refs_reconfigure()).
  */
 #include <linux/blkdev.h>
 #include <linux/ctype.h>
@@ -30,7 +33,8 @@
 #include "refs_kernel.h"
 #include "refs_name.h"
 #include "refs_upcase.h"
-#include "refs_wgate.h"	/* REFS_WGATE_OPTION, also in the read-only build */
+#include "refs_volinfo.h"
+#include "refs_wgate.h"	/* refs_wgate_asked(), also in the read-only build */
 #ifdef REFS_FS_WRITE
 #include "refs_kwr.h"
 #endif
@@ -41,7 +45,8 @@
 enum {
 	OPT_UID, OPT_GID, OPT_UMASK, OPT_FMASK, OPT_DMASK, OPT_FORCE_VERSION,
 	OPT_DRIVELETTER, OPT_NOCSUM, OPT_STREAMS, OPT_STREAMDIR,
-	OPT_CACHE_MB, OPT_WSL, OPT_EXP_WRITE, OPT_COMMIT,
+	OPT_CACHE_MB, OPT_WSL, OPT_EXP_WRITE, OPT_COMMIT, OPT_CHECKPOINT,
+	OPT_REPLAY, OPT_UNVERIFIED,
 };
 
 /* commit= seconds (spec 038 FR-001, F-WR-040 rule 7): default and range */
@@ -54,6 +59,13 @@ static const struct constant_table refs_streams_modes[] = {
 	{ "folder", REFS_MAP_FOLDER },
 	{ "xattr", REFS_MAP_XATTR },
 	{ "none", REFS_MAP_NONE },
+	{}
+};
+
+/* checkpoint= (spec 091): the newest (default) or the older copy */
+static const struct constant_table refs_ckpt_modes[] = {
+	{ "newest", 0 },
+	{ "older", 1 },
 	{}
 };
 
@@ -72,6 +84,9 @@ static const struct fs_parameter_spec refs_param_spec[] = {
 	fsparam_flag("wsl", OPT_WSL),
 	fsparam_flag("experimental_write", OPT_EXP_WRITE),
 	fsparam_u32("commit", OPT_COMMIT),
+	fsparam_enum("checkpoint", OPT_CHECKPOINT, refs_ckpt_modes),
+	fsparam_flag("replay", OPT_REPLAY),
+	fsparam_string("unverified", OPT_UNVERIFIED),
 	{}
 };
 
@@ -117,7 +132,7 @@ static int refs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 	case OPT_WSL:		/* spec 015 T004 */
 		o->wsl = true;
 		break;
-	case OPT_EXP_WRITE:	/* spec 034 FR-033 */
+	case OPT_EXP_WRITE:	/* spec 034 FR-033; an alias of rw, spec 042 */
 		o->exp_write = true;
 		break;
 	case OPT_COMMIT:	/* spec 038 FR-001 */
@@ -129,6 +144,17 @@ static int refs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		break;
 	case OPT_STREAMS:
 		o->mode = result.uint_32;
+		break;
+	case OPT_CHECKPOINT:	/* spec 091 */
+		o->older_ckpt = result.uint_32;
+		break;
+	case OPT_REPLAY:	/* spec 041 FR-004 */
+		o->replay = true;
+		break;
+	case OPT_UNVERIFIED:	/* spec 041 FR-007 */
+		if (strcmp(param->string, "replay"))
+			return invalfc(fc, "unverified takes \"replay\"");
+		o->unverified_replay = true;
 		break;
 	case OPT_CACHE_MB:	/* spec 012 T007 */
 		if (result.uint_32 > REFS_KPCACHE_MAX_MB)
@@ -201,6 +227,8 @@ static int refs_show_options(struct seq_file *m, struct dentry *root)
 		seq_puts(m, ",nocsum");
 	if (o->wsl)
 		seq_puts(m, ",wsl");
+	if (o->older_ckpt)
+		seq_puts(m, ",checkpoint=older");
 	if (o->mode != REFS_MAP_FOLDER)
 		seq_printf(m, ",streams=%s",
 			   o->mode == REFS_MAP_XATTR ? "xattr" : "none");
@@ -208,8 +236,17 @@ static int refs_show_options(struct seq_file *m, struct dentry *root)
 		seq_show_option(m, "streamdir", o->sdir);
 	if (o->cache_mb != REFS_PCACHE_DEFAULT_MB)
 		seq_printf(m, ",cache_mb=%u", o->cache_mb);
-	if (o->exp_write)
-		seq_printf(m, ",experimental_write,commit=%u", o->commit_s);
+	/*
+	 * spec 042 FR-016: rw or ro comes from the VFS; commit= on writing
+	 * mounts only and never the alias, so the options shown can be given
+	 * to a remount unchanged
+	 */
+	if (!sb_rdonly(root->d_sb))
+		seq_printf(m, ",commit=%u", o->commit_s);
+	if (o->replay)
+		seq_puts(m, ",replay");
+	if (o->unverified_replay)
+		seq_puts(m, ",unverified=replay");
 	return 0;
 }
 
@@ -275,21 +312,35 @@ static int refs_sdir_check(struct super_block *sb,
 
 /*
  * A read-write mount or remount (spec 038 FR-002, spec 034 FR-033 to
- * FR-036): refused without the writer, with nocsum or force_version, or
- * by the mount gates; each refusal is logged with its reason. Then the
- * writer starts on the volume and namespace of @sb.
+ * FR-036, spec 042 FR-004, FR-005, FR-014): refused without the writer,
+ * with nocsum, force_version or checkpoint=older, or by the mount gates;
+ * each refusal is one line naming its reason, and the mount fails with
+ * EROFS. Then the writer starts on the volume and namespace of @sb and
+ * one info line says so.
  */
 static int refs_write_start(struct super_block *sb, struct fs_context *fc)
 {
+	/*
+	 * spec 091 on 2.x: the older checkpoint is a read-only view; the
+	 * writer would start on the newest one (IMPL-NOTES-2x.md)
+	 */
+	if (REFS_SB(sb)->opts.older_ckpt) {
+		errorfc(fc,
+			"%pg: read-write refused: not supported yet: checkpoint=older; mount with -o ro to read",
+			sb->s_bdev);
+		return -EROFS;
+	}
 #ifdef REFS_FS_WRITE
 	struct refs_sb_info *sbi = REFS_SB(sb);
-	unsigned int flags = REFS_WGATE_OPTIN;
+	unsigned int flags = REFS_WGATE_RW;
+	u64 clock = 0;
 	char *msg;
 	int ret;
 
 	if (sbi->opts.nocsum || sbi->opts.force_version) {
-		errorfc(fc, "%pg: %s: not supported yet: %s with writing", sb->s_bdev,
-			REFS_WGATE_OPTION, sbi->opts.nocsum ? "nocsum" : "force_version");
+		errorfc(fc,
+			"%pg: read-write refused: not supported yet: %s with writing; mount with -o ro to read",
+			sb->s_bdev, sbi->opts.nocsum ? "nocsum" : "force_version");
 		return -EROFS;
 	}
 	msg = kzalloc(REFS_WGATE_MSG_LEN, GFP_KERNEL);
@@ -298,29 +349,86 @@ static int refs_write_start(struct super_block *sb, struct fs_context *fc)
 	if (bdev_read_only(sb->s_bdev))
 		flags |= REFS_WGATE_RODEV;
 	mutex_lock(&sbi->lock);
-	ret = refs_wgate_mount(sbi->vol, flags, msg, REFS_WGATE_MSG_LEN);
+	/*
+	 * spec 042 FR-006, spec 041 FR-002: the refusals a replay cannot
+	 * change first; then a volume not shut down cleanly is replayed
+	 * (a refusal fails the mount with 041's line, the volume left as it
+	 * was, or as at a cut before the discard); then the gates on the
+	 * replayed state, where
+	 * refs_wgate_unclean() refuses what the replay does not cover and
+	 * accepts the discard checkpoint the replay wrote (041 FR-003)
+	 */
+	ret = refs_wgate_early(sbi->vol, flags, msg, REFS_WGATE_MSG_LEN);
+	if (!ret) {
+		ret = refs_kreplay_rw(sb, fc, &clock);
+		if (ret)
+			goto out;
+		ret = refs_wgate_mount_replayed(sbi->vol, flags, clock, msg,
+						REFS_WGATE_MSG_LEN);
+	}
 	if (ret) {
-		errorfc(fc, "%pg: %s", sb->s_bdev, msg[0] ? msg : "write gates failed");
+		errorfc(fc, "%pg: read-write refused: %s; mount with -o ro to read",
+			sb->s_bdev, msg[0] ? msg : "the write gates failed");
 		ret = -EROFS;
 	} else {
+		sbi->replay_clock = clock;
 		ret = refs_kwr_start(sb);
+		sbi->replay_clock = 0;
 		if (ret) {
-			errorfc(fc, "%pg: %s: not supported yet: %s (%d)", sb->s_bdev,
-				REFS_WGATE_OPTION, ret == -EUCLEAN ?
+			errorfc(fc,
+				"%pg: read-write refused: not supported yet: %s (%d); mount with -o ro to read",
+				sb->s_bdev, ret == -EUCLEAN ?
 				"a volume that was not shut down cleanly" :
 				ret == -EOPNOTSUPP ? "writing this volume" :
 				"the writer could not start", ret);
 			ret = -EROFS;
 		}
 	}
+	if (!ret)
+		pr_info("refs: %pg: mounted read-write (ReFS %u.%u, commit=%u s)\n",
+			sb->s_bdev, sbi->vol->vbr.major, sbi->vol->vbr.minor,
+			sbi->opts.commit_s);
+out:
 	mutex_unlock(&sbi->lock);
 	kfree(msg);
 	return ret;
 #else
-	errorfc(fc, "%pg: experimental_write: built without write support (CONFIG_REFS_FS_WRITE)",
+	errorfc(fc, "%pg: read-write: built without write support (CONFIG_REFS_FS_WRITE)",
 		sb->s_bdev);
 	return -EROFS;
 #endif
+}
+
+/* Spec 042 FR-008: one notice for each mount that gives the alias */
+static void refs_alias_notice(struct super_block *sb, bool ro)
+{
+	pr_notice("refs: %pg: %s is no longer needed: it is an alias of rw since 2.2%s\n",
+		  sb->s_bdev, REFS_WGATE_OPTION, ro ? "; ignored with ro" : "");
+}
+
+/*
+ * Spec 095: the volume label for FS_IOC_GETFSLABEL (3.4, 3.7, 3.14; ""
+ * elsewhere or when it cannot be read, logged by the core) and the UUID
+ * for FS_IOC_GETFSUUID: the volume serial number (F-VBR-015), 8 bytes.
+ * Read once at mount; the writer changes neither (setting the label is
+ * out of scope, spec 095 FR-005).
+ */
+static void refs_mount_volinfo(struct super_block *sb)
+{
+	struct refs_sb_info *sbi = REFS_SB(sb);
+	u8 l16[2 * REFS_LABEL_MAX_UNITS], serial[8];
+	u32 units = 0;
+	int i;
+
+	sbi->label[0] = 0;
+	mutex_lock(&sbi->lock);
+	if (!refs_volume_label(sbi->vol, l16, &units))
+		refs_utf16_to_display(l16, units, sbi->label,
+				      sizeof(sbi->label));
+	for (i = 0; i < 8; i++)
+		serial[i] = sbi->vol->vbr.serial >> (8 * i);
+	mutex_unlock(&sbi->lock);
+	super_set_uuid(sb, serial, sizeof(serial));
 }
 
 static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
@@ -328,6 +436,7 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 	struct refs_mount_opts *o = fc->fs_private;
 	struct refs_open_opts oo = { .force_version = o->force_version,
 				     .nocsum = o->nocsum,
+				     .older_ckpt = o->older_ckpt,
 				     .pcache = &refs_kpcache_ops,
 				     .pcache_bytes = (u64)o->cache_mb << 20 };
 	static const u8 none[2];
@@ -349,7 +458,7 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sbi->ra_buf = kvmalloc(REFS_RA_BUF, GFP_KERNEL);
 	sb->s_fs_info = sbi;
 	sb->s_flags |= SB_NOATIME;
-	if (!o->exp_write)
+	if (!o->want_rw)
 		sb->s_flags |= SB_RDONLY;	/* refs_get_tree() made it so */
 	/* no device node of a volume ever opens a host device (spec 018) */
 	sb->s_iflags |= SB_I_NODEV;
@@ -357,10 +466,28 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_op = &refs_sops;
 	set_default_d_op(sb, &refs_dentry_ops);
 	sb->s_xattr = refs_xattr_handlers;
+	/*
+	 * spec 094: file handles; also on a writable mount, where fanotify's
+	 * FAN_FS_ERROR (spec 093) needs them, but no handle resolves while
+	 * the writer runs (refs_export.c, IMPL-NOTES-2x.md)
+	 */
+	sb->s_export_op = &refs_export_ops;
 	sb->s_time_gran = 100;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 
 	ret = refs_bdev_create(sb->s_bdev, &sbi->dev);
+	/* spec 041 R1: a read-only mount with replay reads the overlay */
+	if (!ret && o->replay && !o->want_rw) {
+		if (o->older_ckpt)
+			return invalfc(fc, "replay is not with checkpoint=older");
+#ifdef REFS_FS_WRITE
+		ret = refs_kreplay_r1(sb, fc);
+#else
+		errorfc(fc, "%pg: replay: built without write support (CONFIG_REFS_FS_WRITE)",
+			sb->s_bdev);
+		ret = -EROFS;
+#endif
+	}
 	if (!ret)
 		ret = refs_volume_open(sbi->dev, &oo, &sbi->vol);
 	if (ret) {
@@ -370,8 +497,10 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 				ret);
 		return ret;
 	}
-#ifndef REFS_FS_WRITE
 	if (o->exp_write)
+		refs_alias_notice(sb, o->ro_said);
+#ifndef REFS_FS_WRITE
+	if (o->want_rw)
 		return refs_write_start(sb, fc);
 #endif
 	ret = refs_ns_open(sbi->vol, &sbi->ns);
@@ -409,9 +538,26 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (sbi->opts.nocsum)
 		pr_warn("refs: %pg: mounted with nocsum: data checksums are not verified\n",
 			sb->s_bdev);
+	refs_mount_volinfo(sb);
+	/* spec 091: the copy and both clocks, as refs-info names them */
+	if (o->older_ckpt)
+		pr_info("refs: %pg: mounted as of the older checkpoint (copy %d, clock %llu; newest clock %llu)\n",
+			sb->s_bdev, sbi->vol->ck.copy,
+			(unsigned long long)sbi->vol->ck.clock,
+			(unsigned long long)sbi->vol->ck.other_clock);
 	ret = refs_sdir_check(sb, &root);
 	if (!ret && !sb_rdonly(sb))
 		ret = refs_write_start(sb, fc);
+#ifdef REFS_FS_WRITE
+	/*
+	 * spec 042 FR-003: mount(2) cannot tell rw from nothing (mount(8)
+	 * in its legacy mode strips it); such a plain mount says how to
+	 * write. A read-only build's plain mounts say nothing (FR-004).
+	 */
+	if (!ret && fc->oldapi && !o->ro_said && !o->want_rw)
+		pr_info("refs: %pg: mounted read-only; mount(2) cannot pass rw: add -o %s to write\n",
+			sb->s_bdev, REFS_WGATE_OPTION);
+#endif
 	return ret;
 }
 
@@ -442,24 +588,42 @@ static int refs_sdir_check(struct super_block *sb, const struct refs_entry *root
 	return 0;
 }
 
+/*
+ * Spec 042 FR-002: the mount asked for writing when it gave the VFS flag
+ * "rw" (the new mount API's flag, or "rw" in the mount(2) data: SB_RDONLY
+ * in the mask, not in the flags) or the alias experimental_write, and not
+ * "ro". Otherwise the device is opened read-only (FR-001).
+ */
 static int refs_get_tree(struct fs_context *fc)
 {
 	struct refs_mount_opts *o = fc->fs_private;
+	bool ro = fc->sb_flags & SB_RDONLY;
 
-	/* without the opt-in the device is opened read-only (FR-001) */
-	if (!o->exp_write)
+	o->ro_said = ro;
+	o->want_rw = refs_wgate_asked(ro, fc->sb_flags_mask & SB_RDONLY,
+				      o->exp_write);
+	if (!o->want_rw)
 		fc->sb_flags |= SB_RDONLY;
 	return get_tree_bdev(fc, refs_fill_super);
 }
 
 /*
- * Remount (spec 038 plan, remount rules): options were checked by
- * refs_parse_param(); only experimental_write and commit= are applied.
- *   ro -> rw: refused with EROFS unless the mount or the remount has
- *     experimental_write; then FR-002's checks and the writer start;
+ * Remount (spec 038 plan, remount rules; spec 042 FR-013): options were
+ * checked by refs_parse_param(); only the request for writing and commit=
+ * are applied. A remount asks for writing with the VFS flag "rw" (the new
+ * mount API's flag; a mount(2) remount without MS_RDONLY states it by
+ * definition) or the alias experimental_write; "ro" wins; a remount that
+ * says neither keeps ro or rw. This is the super block's mode: a
+ * reconfigure through fspick() leaves the mount's own read-only flag (set
+ * by a mount(2) remount with MS_RDONLY) to mount_setattr(), as for any
+ * file system.
+ *   ro -> rw: FR-002's checks and the writer start; a volume that was not
+ *     shut down cleanly is refused (its redo log is replayed only by a
+ *     fresh mount, Q-007);
  *   rw -> ro: write back, commit, the clean dismount (FR-004);
  *   rw -> rw: commit= may change;
- *   any -> rw with nocsum or force_version: refused with EROFS.
+ *   any -> rw with nocsum, force_version or checkpoint=older: refused
+ *     with EROFS.
  */
 static int refs_reconfigure(struct fs_context *fc)
 {
@@ -467,34 +631,72 @@ static int refs_reconfigure(struct fs_context *fc)
 	struct refs_mount_opts *o = fc->fs_private;
 	struct refs_sb_info *sbi = REFS_SB(sb);
 	bool is_rw = !sb_rdonly(sb), want_rw = is_rw;
+	bool ro = (fc->sb_flags_mask & SB_RDONLY) && (fc->sb_flags & SB_RDONLY);
 	int ret;
 
-	if (fc->sb_flags_mask & SB_RDONLY)
-		want_rw = !(fc->sb_flags & SB_RDONLY);
+	if (fc->sb_flags_mask & SB_RDONLY) {
+		want_rw = !ro;
+	} else if (o->exp_write) {
+		/*
+		 * the alias asks for writing (a reconfigure of the new mount
+		 * API that set no rw flag): the VFS applies it as that flag
+		 * after this call, so the super block's mode follows the writer
+		 */
+		want_rw = true;
+		fc->sb_flags &= ~SB_RDONLY;
+		fc->sb_flags_mask |= SB_RDONLY;
+	}
+	if (o->exp_write)
+		refs_alias_notice(sb, ro);
 	/* the plan's remount table: nocsum or force_version with rw */
 	if (want_rw && (o->nocsum || o->force_version)) {
-		errorfc(fc, "%pg: %s: not supported yet: %s with writing", sb->s_bdev,
-			REFS_WGATE_OPTION, o->nocsum ? "nocsum" : "force_version");
+		errorfc(fc,
+			"%pg: read-write refused: not supported yet: %s with writing; mount with -o ro to read",
+			sb->s_bdev, o->nocsum ? "nocsum" : "force_version");
+		return -EROFS;
+	}
+	/* spec 091: a mount of the older checkpoint stays read-only */
+	if (want_rw && (o->older_ckpt || sbi->opts.older_ckpt)) {
+		errorfc(fc,
+			"%pg: read-write refused: not supported yet: checkpoint=older; mount with -o ro to read",
+			sb->s_bdev);
 		return -EROFS;
 	}
 	if (want_rw && !is_rw) {
-		if (!o->exp_write && !sbi->opts.exp_write) {
-			errorfc(fc, "read-write needs -o rw,experimental_write");
-			return -EROFS;
-		}
 #ifdef REFS_FS_WRITE
+		bool unclean;
+
 		refs_kwr_free(sbi);
-		/* the gates read the last writer's clean dismount */
+		/*
+		 * the gates read the last writer's clean dismount: until the
+		 * reload the super block's volume is the checkpoint before it,
+		 * without a payload, which looks like a volume that needs a
+		 * replay
+		 */
 		mutex_lock(&sbi->lock);
 		ret = refs_kwr_reload(sb);
+		unclean = !ret && sbi->vol->ck.unclean;
 		mutex_unlock(&sbi->lock);
 		if (ret) {
 			errorfc(fc, "%pg: the volume cannot be opened again (%d)",
 				sb->s_bdev, ret);
 			return -EROFS;
 		}
+		/* spec 041 FR-005: a replay needs a fresh read-write mount */
+		ret = refs_kreplay_remount(sb, fc);
+		if (ret)
+			return ret;
+		/*
+		 * FR-013, Q-007: a replay would change what the read-only
+		 * mount has cached; only a fresh read-write mount replays
+		 */
+		if (unclean) {
+			errorfc(fc,
+				"%pg: the volume needs its redo log replayed: unmount it and mount it with -o rw",
+				sb->s_bdev);
+			return -EROFS;
+		}
 #endif
-		sbi->opts.exp_write = true;
 		if (o->commit_s)
 			sbi->opts.commit_s = o->commit_s;
 		ret = refs_write_start(sb, fc);
@@ -573,6 +775,10 @@ struct file_system_type refs_fs_type = {
 	.init_fs_context = refs_init_fs_context,
 	.parameters = refs_param_spec,
 	.kill_sb = refs_kill_sb,
-	.fs_flags = FS_REQUIRES_DEV,
+	/*
+	 * idmapped mounts (spec 092): getattr, permission and setattr take
+	 * the idmap; the writer stores no owners (IMPL-NOTES-2x.md)
+	 */
+	.fs_flags = FS_REQUIRES_DEV | FS_ALLOW_IDMAP,
 };
 MODULE_ALIAS_FS("refs");

@@ -33,9 +33,19 @@
 # must show /p/held again with its content (a crash brings the file
 # back), /p/kept unchanged.
 #
+# --format v2 [--profile P] (spec 044 T017, the kernel executor of the
+# writer fuzzer): the step is step format v2 (held handles, fallocate,
+# attributes, renameat2, refusals; the init's v2 runner), and every
+# operation must end as the model of the writer fuzzer says (wfuzz.py
+# errno_check(): ok or the rule's errno; EOPNOTSUPP counted as not
+# supported yet; "refusals" in the summary). --step FILE runs a given
+# step (a corpus step of tests/lab/wfuzz/corpus) instead of a generated
+# one.
+#
 # Usage: kernel-crash.sh BZIMAGE --image SEED --version V --out DIR
 #                        [--seed N] [--ops M] [--cuts K] [--loss L]
 #                        [--prefix P] [--kill | --pending | --poison N]
+#                        [--format v1|v2] [--profile P] [--step FILE]
 #        kernel-crash.sh --classify OUT   (sort an earlier run's cuts again)
 # REFS_MODULE and REFS_APPEND pass through to run.sh (KUnit is switched
 # off for these boots). Takes the VM lock through run.sh.
@@ -50,29 +60,38 @@ logdev=${REFS_LOGDEV:-$repo/tests/crash/build/logdev}
 bz=${1:-}
 shift || true
 image='' version='' out='' seed=1 ops=40 cuts=50 loss=tear prefix='' kill=0
-pending=0 poison=''
+pending=0 poison='' format=v1 profile=mixed given=''
 py=(python3 -I)
 
 die() { echo "kernel-crash: $*" >&2; exit 2; }
 
-# Sort the violations of every cut of OUT: "prefix" = only files whose
-# size at the cut is 0 or a whole number of pages (buffered data of a
-# create, write, append or sparse not yet written back at the cut, the
-# kernel's form of 037's Open 2), and operations "half done" only
-# because they touch such a file (a rename over it, its delete);
-# "lost" = an fsynced or synced operation missing; "other" = the rest.
+# Sort the violations of every cut of OUT: "lost" = an fsynced or synced
+# operation missing (always a failure); "prefix" = only files whose size
+# at the cut is 0 or a whole number of pages (buffered data of a create,
+# write, append or sparse not yet written back at the cut, the kernel's
+# form of 037's Open 2), and operations "half done" only because they
+# touch such a file (a rename over it, its delete); "unsynced-earlier" =
+# every path in a state it legally had after an operation not durable at
+# the cut (opstate.py legal_paths(), owner 2026-12-12, specs/044
+# plan.md Part G: an earlier content of the same file, or what a rename or
+# move not durable puts on its target); "other" = the rest. Where the
+# judge wrote its legal-state verdict (the "unsynced-earlier:" line), a
+# cut passes only when every path is legal, so "prefix" needs it too.
 classify() {
 	"${py[@]}" - "$1/cuts" <<'PY' >"$1/classes.txt"
 import glob, json, os, re, sys
-tot = {"prefix": 0, "lost": 0, "other": 0, "clean": 0}
+tot = {"prefix": 0, "unsynced-earlier": 0, "lost": 0, "other": 0, "clean": 0}
 for d in sorted(glob.glob(os.path.join(sys.argv[1], "cut-*"))):
     try:
-        v = [l for l in open(d + "/ops.txt") if l.startswith("VIOLATION")]
+        lines = open(d + "/ops.txt").read().splitlines()
     except OSError:
         continue
+    v = [l for l in lines if l.startswith("VIOLATION")]
     if not v:
         tot["clean"] += 1
         continue
+    legal = [l for l in lines if l.startswith("unsynced-earlier: ")]
+    legal = None if not legal else legal[-1].endswith(": every path legal")
     try:
         m = json.load(open(d + "/observed.json"))
         ents = m["entries"] if isinstance(m, dict) else m
@@ -99,9 +118,15 @@ for d in sorted(glob.glob(os.path.join(sys.argv[1], "cut-*"))):
                 cls = "other"
         elif not l.startswith("VIOLATION: path "):
             cls = "other"
+    if cls != "lost" and legal is not None:
+        if not legal:
+            cls = "other"
+        elif cls == "other":
+            cls = "unsynced-earlier"
     tot[cls] += 1
     print(os.path.basename(d), cls)
-print("classes: clean %(clean)d, prefix %(prefix)d, lost %(lost)d, other %(other)d" % tot)
+print("classes: clean %(clean)d, prefix %(prefix)d, unsynced-earlier "
+      "%(unsynced-earlier)d, lost %(lost)d, other %(other)d" % tot)
 PY
 }
 
@@ -125,7 +150,10 @@ while (($#)); do
 	--kill) kill=1 ;;
 	--pending) pending=1 ;;
 	--poison) poison=${2:?}; shift ;;
-	-h | --help) sed -n '3,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	--format) format=${2:?}; shift ;;
+	--profile) profile=${2:?}; shift ;;
+	--step) given=${2:?}; shift ;;
+	-h | --help) sed -n '3,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) die "unknown argument: $1" ;;
 	esac
 	shift
@@ -158,12 +186,16 @@ trap cleanup EXIT
 # Stamp the console's REFS-OP lines with the host clock; kill QEMU (the
 # process whose serial file is this console log) at op KILLAT, or at
 # REFS-KILLME. Writes "NS SERIAL INDEX RESULT" lines. Runs in the
-# background; stpid is its PID.
+# background; stpid is its PID. A kernel message printed into the middle
+# of a REFS-OP line is taken out and the line joined again
+# (tests/crash/conslines.py): such a line was lost or misread before.
 stamper() {
-	"${py[@]}" - "$console" "$1" "$2" <<'PY' >"$out/stamps.txt" &
-import os, re, signal, subprocess, sys, time
+	"${py[@]}" - "$console" "$1" "$2" "$repo/tests/crash" <<'PY' >"$out/stamps.txt" &
+import os, signal, subprocess, sys, time
 log, killat, delay = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
-pat = re.compile(r"REFS-OP: (\S+) (\d+) (\S+)")
+sys.path.insert(0, sys.argv[4])
+import conslines
+join = conslines.Joiner()
 def qemu_pids():
     ps = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True,
                         text=True).stdout
@@ -184,11 +216,13 @@ while True:
     buf += data
     *lines, buf = buf.split(b"\n")
     for idx, raw in enumerate(lines):
-        line = raw.decode(errors="replace")
-        m = pat.search(line)
+        line = join.feed(raw.decode(errors="replace"))
+        if line is None:
+            continue
+        m = conslines.op_result(line)
         if m:
-            print(now, m.group(1), m.group(2), m.group(3), flush=True)
-        if (m and killat >= 0 and int(m.group(2)) >= killat) or \
+            print(now, m[0], m[1], m[2], flush=True)
+        if (m and killat >= 0 and m[1] >= killat) or \
            (killat == -2 and "REFS-KILLME" in line):
             time.sleep(delay)
             for p in qemu_pids():
@@ -204,9 +238,10 @@ while True:
                 f.seek(pos)
                 rest = b"\n".join(lines[idx + 1:] + [buf]) + f.read()
             for raw in rest.split(b"\n"):
-                m = pat.search(raw.decode(errors="replace"))
+                line = join.feed(raw.decode(errors="replace"))
+                m = conslines.op_result(line) if line is not None else None
                 if m:
-                    print(killed, m.group(1), m.group(2), m.group(3))
+                    print(killed, m[0], m[1], m[2])
             print("killed", killed, flush=True)
             sys.exit(0)
 PY
@@ -255,9 +290,16 @@ PY
 fi
 
 p=${prefix#@}
-"${py[@]}" "$w20/step.py" gen --seed "$seed" --ops "$ops" --version "$version" \
-	${p:+--prefix "$p"} >"$out/step.txt" || die "step gen failed"
-[[ $prefix == @* ]] && sed -i "\\|^mkdir */$p\$|d" "$out/step.txt"
+if [[ -n $given ]]; then
+	cp "$given" "$out/step.txt" || die "no step $given"
+else
+	v2=()
+	[[ $format == v2 ]] && v2=(--format v2 --profile "$profile")
+	"${py[@]}" "$w20/step.py" gen --seed "$seed" --ops "$ops" \
+		--version "$version" ${p:+--prefix "$p"} "${v2[@]}" \
+		>"$out/step.txt" || die "step gen failed"
+	[[ $prefix == @* ]] && sed -i "\\|^mkdir */$p\$|d" "$out/step.txt"
+fi
 "${py[@]}" "$repo/tests/kernel/step-flat.py" "$out/step.txt" \
 	>"$out/steps/rwstep0.ops" || die "step-flat failed"
 
@@ -318,20 +360,20 @@ fi
 # ops.json in run-step.py's form, end_ns from the stamps
 # (--poison: only the operations before the first EIO or EROFS; a sync
 # after the device failed returns 0 without making anything durable)
-"${py[@]}" - "$out/step.txt" "$out/stamps.txt" "$out/ops.json" "$w20" "${poison:+1}" <<'PY' ||
-import errno, json, sys
+"${py[@]}" - "$out/step.txt" "$out/stamps.txt" "$out/ops.json" "$w20" "${poison:+1}" \
+	"$repo/tests/crash" <<'PY' ||
+import json, sys
 sys.path.insert(0, sys.argv[4])
+sys.path.insert(0, sys.argv[6])
+import conslines
 import step as steplib
 st = steplib.read_step(sys.argv[1])
-ends = {}
-for line in open(sys.argv[2]):
-    f = line.split()
-    if len(f) == 4 and f[1] == "rwstep0":
-        r = f[3]
-        r = "ok" if r == "ok0" else "unsupported" if r == "u0" else \
-            errno.errorcode.get(int(r[1:]), "errno" + r[1:])
-        ends[int(f[2])] = (int(f[0]), r)
-if len(sys.argv) > 5 and sys.argv[5]:
+try:
+    with open(sys.argv[2]) as f:
+        ends = conslines.stamped_results(f)
+except ValueError as e:
+    sys.exit("kernel-crash: %s" % e)
+if sys.argv[5]:
     bad = [i for i in ends if ends[i][1] in ("EIO", "EROFS")]
     if bad:
         ends = {i: v for i, v in ends.items() if i < min(bad)}
@@ -349,6 +391,27 @@ PY
 	--tools "$tools" --data-in-place --no-readonly >"$out/crash.txt" 2>&1
 rc=$?
 classify "$out"
+# step v2: every refusal as its expect= says (spec 044 FR-003); the
+# header is the first "step" line, as fuse-e2e.sh takes it (corpus steps
+# begin with comments)
+if grep -m1 '^step ' "$out/step.txt" | grep -q '^step v2' &&
+	[[ -z $poison ]]; then
+	"${py[@]}" - "$out/step.txt" "$out/ops.json" "$out/cuts/before.json" \
+		"$version" "$profile" "$repo/tests/lab/wfuzz" <<'PY' >"$out/refusals.txt"
+import json, sys
+sys.path.insert(0, sys.argv[6])
+import wfuzz
+st = wfuzz.steplib.read_step(sys.argv[1])
+res = {r["index"]: r["return"] for r in json.load(open(sys.argv[2]))}
+unfollowed = []
+bad = wfuzz.errno_check(st, sys.argv[4], sys.argv[3], res, sys.argv[5],
+                        unfollowed)
+print("\n".join(bad + ["checked up to " + u for u in unfollowed]))
+print("refusals: %s" % ("FAIL, %d operation(s)" % len(bad) if bad else "ok"))
+sys.exit(1 if bad else 0)
+PY
+	(($? == 0)) || rc=1
+fi
 rm -f "$work" "$base"
 n=$(grep -c '^cut ' "$out/crash.txt")
 bad=$(grep -c '^cut .*FAIL' "$out/crash.txt")
@@ -361,6 +424,7 @@ printf '%s v%s seed=%s %s: %s ops run, %s cuts, %s failed; %s%s\n' \
 		echo "poison@$poison ($(sed 's/.*: //' "$out/poison.txt" | tr '\n' ' '))"; } ||
 		echo "log/$loss")" \
 	"$(grep -c rwstep0 "$out/stamps.txt")" "$n" "$bad" \
-	"$(tail -1 "$out/classes.txt")" \
+	"$(tail -1 "$out/classes.txt")$([[ -f $out/refusals.txt ]] &&
+		echo "; $(tail -1 "$out/refusals.txt")")" \
 	"$( ((rc == 2)) && echo " (harness error, see crash.txt)")" | tee "$out/summary.txt"
 exit $rc

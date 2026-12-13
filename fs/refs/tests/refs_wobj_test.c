@@ -11,6 +11,7 @@
 #include "../refs_le.h"
 #include "../refs_ns.h"
 #include "../refs_util.h"
+#include "../refs_wgate.h"
 #include "../refs_wobj.h"
 #include "refs_wchk.h"
 #include "refs_wfix.h"
@@ -813,7 +814,63 @@ static void wobj_set_root_then_remove(struct kunit *test)
 	wfx_free(w);
 }
 
+/*
+ * Gate 2026-12-13 segment 3 (fuzz_wobj): an object table row whose key has
+ * a high u64 other than 0 (F-OBJ-002: 0 on every row) sorts after every
+ * real row, so the rightmost row refs_wids_open() reads is not the highest
+ * object ID and a 3.4 ID source would start below rows that exist. The
+ * write path never starts the ID source on such a volume: the gate's walk
+ * parses every row (refs_obj_parse()) and refuses it. The forged row goes
+ * into both copies (the writer keeps them equal); its ID is invented.
+ */
+static void wobj_key_high_gate(struct kunit *test)
+{
+	char *msg = kunit_kzalloc(test, REFS_WGATE_MSG_LEN, GFP_KERNEL);
+	int lay;
+
+	KUNIT_ASSERT_NOT_NULL(test, msg);
+	for (lay = 0; lay < NLAY; lay++) {
+		struct wfx *w = make_vol(test, lay, false);
+		struct refs_wobj_tx *o = kunit_kzalloc(test, sizeof(*o),
+						       GFP_KERNEL);
+		struct refs_wobjrow r = { .id = 0x100, .lsn = T_LSN };
+		struct refs_wobjroot a, b;
+		struct refs_object ob;
+		u8 key[REFS_OBJ_KEY_LEN], val[256];
+		u32 len, i;
+
+		KUNIT_ASSERT_NOT_NULL(test, o);
+		KUNIT_EXPECT_EQ(test, refs_wgate_volume(w->vol, msg,
+							REFS_WGATE_MSG_LEN), 0);
+		KUNIT_ASSERT_EQ(test, refs_obj_lookup(w->vol, 0x500, &ob), 0);
+		r.root = ob.root;
+		KUNIT_ASSERT_EQ(test, wfx_begin(w), 0);
+		KUNIT_ASSERT_EQ(test, refs_wobj_open(o, &w->tx), 0);
+		KUNIT_ASSERT_EQ(test, refs_wobj_build(o->wp, &r, val, sizeof(val),
+						      &len), 0);
+		refs_wobj_key(key, r.id);
+		refs_put_le64(key + REFS_OBJ_KEY_HI_OFF, 0x7E9400);
+		for (i = 0; i < 2; i++)
+			KUNIT_ASSERT_EQ(test, refs_wtree_insert(&o->c[i].wt, key,
+								sizeof(key), val,
+								len, 0), 0);
+		KUNIT_ASSERT_EQ(test, refs_wobj_close(o), 0);
+		finish(w);
+		/* the rightmost row of both copies is the forged one */
+		KUNIT_ASSERT_EQ(test, root_fields(w, REFS_ROOT_OBJECT, &a), 0);
+		KUNIT_ASSERT_EQ(test, root_fields(w, REFS_ROOT_OBJECT2, &b), 0);
+		KUNIT_EXPECT_EQ(test, a.highest, 0x100ULL);
+		KUNIT_EXPECT_EQ(test, b.highest, 0x100ULL);
+		KUNIT_EXPECT_EQ(test, a.rows, 4ULL);
+		KUNIT_EXPECT_EQ(test, refs_wgate_volume(w->vol, msg,
+							REFS_WGATE_MSG_LEN),
+				-REFS_EFSCORRUPTED);
+		wfx_free(w);
+	}
+}
+
 static struct kunit_case refs_wobj_test_cases[] = {
+	KUNIT_CASE(wobj_key_high_gate),
 	KUNIT_CASE(wobj_set_root_then_remove),
 	KUNIT_CASE(wobj_set_root_then_split),
 	KUNIT_CASE(wobj_build),

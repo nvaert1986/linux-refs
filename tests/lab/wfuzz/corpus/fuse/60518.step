@@ -1,0 +1,128 @@
+# class: fuse-corpus.txt seed 60518 (class B of 2026-12-07)
+# found: fuse-fuzz.sh (spec 037), 2026-12-07 to 2026-12-08
+# fixed: see tests/lab/w21/fuse-corpus.txt (the step file of today's
+#   generator for the seed, fuse-e2e.sh --no-overwrite, ops 120)
+# image: w20:exp229_step01.raw
+# version: 3.14
+# profile: mixed
+step v1 seed=60518
+fsync   /seq010
+create  /seq010/f1 size=975413 pattern=lab seed=598048
+sync
+append  /seq010/f1 len=5264 seed=768392
+fsync   /seq010
+stream  /seq010/f1:s3 size=23413 seed=720119
+create  /seq010/f2 size=792499 pattern=lab seed=501124
+create  /seq010/f3 size=0 pattern=lab seed=457037
+create  /seq010/f4 size=0 pattern=lab seed=138874
+create  /seq010/f5 size=226656 pattern=lab seed=374774
+write   /seq010/f1 off=661605 len=3947 seed=496615
+trunc   /seq010/f1 size=3985
+write   /seq010/f5 off=62298 len=5301 seed=661061
+delete  /seq010/f2
+mkdir   /seq010/d6
+sparse  /seq010/d6/f7 size=291249 zero=279599,7966;6945,37336 seed=837225
+sparse  /seq010/f4 size=73171 zero=58321,14296 seed=803814
+create  /seq010/f8 size=1136 pattern=lab seed=846932
+create  /seq010/d6/f9 size=528281 pattern=lab seed=159009
+setattr /seq010/d6/f9 readonly=1
+settime /seq010/d6 mtime=2024-07-12T05:40:44Z
+stream  /seq010/f3:s3 size=58825 seed=793068
+write   /seq010/d6/f7 off=225992 len=4447 seed=980939
+write   /seq010/d6/f7 off=265315 len=7738 seed=535140
+create  /seq010/f10 size=3762 pattern=lab seed=229144
+create  /seq010/f11 size=882467 pattern=lab seed=772250
+delete  /seq010/f3:s3
+sync
+write   /seq010/f4 off=26723 len=4275 seed=106728
+append  /seq010/f3 len=3797 seed=949012
+mkdir   /seq010/d6/d12
+link    /seq010/f11 /seq010/d6/d12/l13
+setattr /seq010/f10 readonly=1
+mkdir   /seq010/d14
+fsync   /seq010/f10
+create  /seq010/f15 size=3273 pattern=lab seed=66165
+sparse  /seq010/f5 size=320093 zero=197255,30796 seed=899208
+delete  /seq010/f5
+append  /seq010/f15 len=3378 seed=759147
+sparse  /seq010/d6/d12/l13 size=163955 zero=154901,1773;146363,6218 seed=535403
+create  /seq010/d6/d12/f16 size=899163 pattern=lab seed=131211
+write   /seq010/f4 off=6750 len=268 seed=191669
+write   /seq010/f4 off=10420 len=6039 seed=559720
+create  /seq010/d6/d12/f17 size=0 pattern=lab seed=535300
+mkdir   /seq010/d6/d18
+fsync   /seq010/f4
+rename  /seq010/f15 /seq010/d6/d18/f19
+create  /seq010/d6/d18/f20 size=1316 pattern=lab seed=218831
+create  /seq010/f21 size=971604 pattern=lab seed=317917
+sparse  /seq010/d6/d18/f20 size=572229 zero=61453,32016 seed=642595
+fsync   /seq010/d6/f7
+stream  /seq010/f3:s3 size=0 seed=708314
+append  /seq010/f8 len=3109 seed=181828
+create  /seq010/f22 size=1412 pattern=lab seed=169047
+create  /seq010/d6/f23 size=878139 pattern=lab seed=677942
+settime /seq010/f22 atime=2028-08-18T14:58:06Z mtime=2024-01-19T22:33:18Z
+create  /seq010/d6/f24 size=0 pattern=lab seed=796124
+delete  /seq010/f1
+write   /seq010/d6/f7 off=208133 len=3211 seed=960840
+write   /seq010/f4 off=17928 len=7221 seed=133893
+create  /seq010/d14/f25 size=125246 pattern=lab seed=915569
+write   /seq010/d6/d12/f16 off=581661 len=6361 seed=135338
+settime /seq010/d6/f24 mtime=2024-10-01T15:42:27Z
+create  /seq010/d6/d12/f26 size=541172 pattern=lab seed=688018
+append  /seq010/f21 len=195 seed=653821
+sparse  /seq010/d6/d12/f27 size=818241 zero=554508,19913;45255,49561 seed=278942
+append  /seq010/f21 len=2569 seed=957592
+write   /seq010/f8 off=2058 len=2030 seed=613828
+write   /seq010/d6/d12/f16 off=373728 len=7107 seed=642436
+write   /seq010/f11 off=44622 len=1176 seed=243405
+settime /seq010/f8 mtime=2022-05-03T08:30:21Z
+sparse  /seq010/d6/d12/f28 size=163750 zero=121828,8742 seed=991958
+stream  /seq010/f21:s1 size=1195 seed=432050
+link    /seq010/d6/d12/f27 /seq010/d6/d18/l29
+setattr /seq010/d6/d12/f16 readonly=1
+write   /seq010/d6/f24 off=0 len=6173 seed=782539
+write   /seq010/d6/f7 off=248831 len=2259 seed=445655
+write   /seq010/f11 off=63048 len=3649 seed=251570
+create  /seq010/f30 size=1228 pattern=lab seed=774678
+trunc   /seq010/d6/d12/l13 size=0
+delete  /seq010/d6/d12/f28
+delete  /seq010/f4
+write   /seq010/d6/d18/l29 off=549329 len=5989 seed=403852
+append  /seq010/f22 len=2005 seed=360994
+create  /seq010/d6/f31 size=336727 pattern=lab seed=735274
+fsync   /seq010/d6
+stream  /seq010/d6/d18/f20:s2 size=251 seed=828979
+create  /seq010/d14/f32 size=605705 pattern=lab seed=154000
+setattr /seq010/d6/f31 readonly=1
+trunc   /seq010/d6/d18/l29 size=0
+write   /seq010/d14/f32 off=136675 len=5434 seed=752965
+setattr /seq010/d6/d18/f19 readonly=1
+create  /seq010/d6/f33 size=5548 pattern=lab seed=323551
+append  /seq010/d6/d12/f26 len=4125 seed=622250
+create  /seq010/d6/d12/f34 size=398973 pattern=lab seed=247345
+write   /seq010/f8 off=318 len=2629 seed=242673
+delete  /seq010/d6/d12/f34
+write   /seq010/f8 off=3566 len=6402 seed=747520
+settime /seq010/d6/f24 atime=2026-10-11T10:28:03Z mtime=2026-11-04T08:22:24Z
+mkdir   /seq010/d6/d18/d35
+create  /seq010/f36 size=1827 pattern=lab seed=536822
+rmdir   /seq010/d6/d18/d35
+sync
+write   /seq010/d6/d12/f27 off=0 len=4671 seed=394677
+create  /seq010/d6/d18/f37 size=959097 pattern=lab seed=893082
+link    /seq010/d6/d18/f37 /seq010/d6/d18/l38
+append  /seq010/f11 len=6574 seed=206144
+create  /seq010/d6/d18/f39 size=362 pattern=lab seed=307834
+write   /seq010/d6/d12/f26 off=332922 len=4659 seed=348967
+create  /seq010/d6/d12/f40 size=3663 pattern=lab seed=687366
+rename  /seq010/d14/f25 /seq010/d6/f41
+setattr /seq010/d6/d12/f26 readonly=1
+delete  /seq010/f30
+stream  /seq010/d6/f33:s1 size=2983 seed=779836
+stream  /seq010/f36:s1 size=1266 seed=677348
+create  /seq010/d6/d18/f42 size=971598 pattern=lab seed=642475
+write   /seq010/f36 off=1653 len=2909 seed=78831
+fsync   /seq010/d6/f24
+rename  /seq010/d6/d18/f37 /seq010/d6/d18/f43
+rename  /seq010/d6/d12/f27 /seq010/d6/d18/f44

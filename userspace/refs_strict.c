@@ -30,6 +30,7 @@
 #include "refs_page.h"
 #include "refs_stream.h"
 #include "refs_strict.h"
+#include "refs_upgrade.h"
 #include "refs_util.h"
 #include "refs_wsd.h"
 
@@ -107,6 +108,7 @@ struct strict {
 	u8 *owned;		/* one bit per cluster: a page, extent or fixed part */
 	u64 nclusters;
 	bool s8_off;		/* something S8 cannot account for: skipped */
+	bool upg_half;		/* a half-done refs-upgrade (S-UPG) */
 	const char *s8_why;
 	struct arow *rows;
 	u32 nrows;
@@ -283,6 +285,47 @@ static void check_ckpt(struct strict *st)
 		    "VBR flag 0x80: an upgrade is pending; a writer must not write");
 }
 
+/*
+ * S-UPG: a half-done refs-upgrade (spec 043 FR-022, T037): the VBR names the
+ * target while a checkpoint is still of the source's version and form. The
+ * two states a run of ours leaves between its lines are one warning; any
+ * other checkpoint of a version other than the VBR's is an error
+ * (F-CKPT-005). Only looked into when the two copies differ.
+ */
+static void check_upgrade(struct strict *st)
+{
+	struct refs_volume *vol = st->vol;
+	struct refs_upg_class c;
+	u8 minor = vol->vbr.minor;
+	u8 *buf;
+	bool same;
+
+	if (minor != 7 && minor != 14)
+		return;
+	buf = malloc(vol->vbr.cluster_size);
+	if (!buf)
+		return;
+	same = !refs_read_cluster(vol->dev, &vol->vbr,
+				  vol->sb.ckpt_lcn[1 - vol->ck.copy], buf) &&
+	       refs_le16(buf + REFS_CKPT_MINOR_OFF) == vol->ck.minor &&
+	       refs_le32(buf + REFS_CKPT_REF_SIZE_OFF) == vol->ck.ref_size;
+	free(buf);
+	if (same && vol->ck.minor == minor)
+		return;
+	if (refs_upg_classify(vol->dev, minor, &c))
+		return;
+	if (c.state == REFS_UPG_HALF_VBR || c.state == REFS_UPG_HALF_CK)
+		st->upg_half = true;
+	if (st->upg_half)
+		add(st->r, REFS_STRICT_WARN, "S-UPG", "F-CKPT-005",
+		    "half-done refs-upgrade from 3.%u to 3.%u: run refs-upgrade --to 3.%u again",
+		    c.step->from, c.step->to, c.step->to);
+	else if (c.state != REFS_UPG_TARGET && vol->ck.minor != minor)
+		add(st->r, REFS_STRICT_ERR, "S-UPG", "F-CKPT-005",
+		    "checkpoint of version 3.%u under a 3.%u VBR: %s",
+		    vol->ck.minor, minor, c.text);
+}
+
 /* S11: entries the checkpoint's position would replay (F-WR-036) */
 struct after_walk {
 	u64 records;
@@ -332,6 +375,18 @@ static void check_log(struct strict *st)
 	if (!li.have_ctl) {
 		add(st->r, REFS_STRICT_ERR, "S11", "F-WR-036",
 		    "log control area unreadable");
+	} else if ((pos < li.ctl_lsn[0] || pos < li.ctl_lsn[1]) &&
+		   st->upg_half) {
+		/*
+		 * refs-upgrade writes the new log after the VBR and before the
+		 * checkpoints that name it (F-WR-126 "Order"): the S-UPG state
+		 */
+		add(st->r, REFS_STRICT_WARN, "S11", "F-WR-126",
+		    "checkpoint log position 0x%llx below the new log's 0x%llx/0x%llx of a half-done refs-upgrade",
+		    (unsigned long long)pos,
+		    (unsigned long long)li.ctl_lsn[0],
+		    (unsigned long long)li.ctl_lsn[1]);
+		return;
 	} else if (pos < li.ctl_lsn[0] || pos < li.ctl_lsn[1]) {
 		add(st->r, REFS_STRICT_ERR, "S11", "F-WR-003",
 		    "checkpoint log position 0x%llx below the log control area's 0x%llx/0x%llx (Server 2019/2022 refuse the mount)",
@@ -442,7 +497,8 @@ static const char *ctl_rule(const struct strict *st,
 	 * a Windows 11 upgrade keeps the 0x38 log (boot sector flag 0x20 and
 	 * checkpoint flag 0x2000 clear, F-WR-125): ctl_block() warns
 	 */
-	if (st->vol->vbr.minor == 14 && poff != 0x40 && !kept_log38(st, poff))
+	if (st->vol->vbr.minor == 14 && poff != 0x40 && !kept_log38(st, poff) &&
+	    !(st->upg_half && poff == 0x38))
 		return "payload offset not 0x40 (3.14)";
 	if (refs_le32(b + LOGB_REC + 0x30) != 1)
 		return "record type not 1 (control)";
@@ -478,7 +534,12 @@ static void ctl_block(struct strict *st, const struct refs_log_info *li,
 		add(st->r, REFS_STRICT_ERR, "S15", "F-LOG-009",
 		    "log control block %d holds sequence 0x%llx: odd ones go to the first block",
 		    i, (unsigned long long)seq);
-	if (kept_log38(st, refs_le32(b + LOGB_REC + 0x28)))
+	if (st->upg_half && !kept_log38(st, 0x38) && st->vol->vbr.minor == 14 &&
+	    refs_le32(b + LOGB_REC + 0x28) == 0x38)
+		add(st->r, REFS_STRICT_WARN, "S15", "F-WR-126",
+		    "log control block %d (cluster 0x%llx): payload offset 0x38, the old log of a half-done refs-upgrade (the second run writes the new one)",
+		    i, (unsigned long long)li->control[i]);
+	else if (kept_log38(st, refs_le32(b + LOGB_REC + 0x28)))
 		add(st->r, REFS_STRICT_WARN, "S15", "F-WR-125",
 		    "log control block %d (cluster 0x%llx): payload offset 0x38 on 3.14, the log a Windows 11 upgrade keeps (Windows 11 mounts it, Server 2025 replaces it at its first mount)",
 		    i, (unsigned long long)li->control[i]);
@@ -873,8 +934,12 @@ static void check_alloc_table(struct strict *st, int root)
 			    "table 0x21: root says %llu clusters, the volume has %llu",
 			    (unsigned long long)total,
 			    (unsigned long long)vol->vbr.clusters);
-		/* 3.7, 3.14: rows for the whole volume (F-WR-017) */
-		if (vol->vbr.minor != 4 &&
+		/*
+		 * 3.7, 3.14: rows for the whole volume (F-WR-017); the tables
+		 * are of the checkpoint's version (a half-done refs-upgrade
+		 * has the source's under the target's VBR)
+		 */
+		if (vol->ck.minor != 4 &&
 		    (a.gap || a.next != vol->vbr.clusters))
 			add(st->r, REFS_STRICT_ERR, "S6", "F-WR-017",
 			    "table 0x21: rows do not cover the volume (end 0x%llx of 0x%llx%s)",
@@ -1259,7 +1324,7 @@ static void check_exact(struct strict *st)
 			k++;
 		if (k < (int)st->nrows && st->rows[k].start <= c)
 			r21 = &st->rows[k];
-		used = r21 ? r21->used : vol->vbr.minor == 4;
+		used = r21 ? r21->used : vol->ck.minor == 4;
 		if (used != own_c) {
 			note(st, &m, runs, c, own_c);
 			bad++;
@@ -1880,6 +1945,9 @@ static void check_sd(struct strict *st)
 			       .table_id = 0x530, .cmp = refs_wsd_key_cmp };
 	const struct refs_vbr *v = &st->vol->vbr;
 	bool upgraded34 = v->minor > 4 && !(v->flags & REFS_VBR_FLAG_LINKS);
+	/* 3.14 without flag 0x40 (F-VBR-023): a 3.7 volume upgraded */
+	bool upgraded37 = v->minor == 14 && (v->flags & REFS_VBR_FLAG_LINKS) &&
+			  !(v->flags & REFS_VBR_FLAG_CSUM_TYPE);
 	struct sdtab tab = {};
 	struct refs_object o;
 	u32 i, j, h;
@@ -1920,6 +1988,14 @@ static void check_sd(struct strict *st)
 		    tab.r[i].hash)
 			h = tab.r[i].hash;
 		if (h != tab.r[i].hash && v->minor == 4 &&
+		    refs_wsd_hash_ver(tab.r[i].sd, tab.r[i].len, 7) ==
+		    tab.r[i].hash)
+			h = tab.r[i].hash;
+		/*
+		 * the upgrade to 3.14 leaves object 0x530 as 3.7 wrote it
+		 * (F-WR-126 "Other tables"): a row of 3.7's rule stays
+		 */
+		if (h != tab.r[i].hash && upgraded37 &&
 		    refs_wsd_hash_ver(tab.r[i].sd, tab.r[i].len, 7) ==
 		    tab.r[i].hash)
 			h = tab.r[i].hash;
@@ -1965,6 +2041,7 @@ int refs_strict_run(struct refs_volume *vol, struct refs_strict_report *r)
 	vol->pc.seen_ctx = &st;
 
 	check_ckpt(&st);
+	check_upgrade(&st);
 	check_log(&st);
 	check_log_blocks(&st);
 	check_cont_roots(&st);

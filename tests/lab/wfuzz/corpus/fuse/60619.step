@@ -1,0 +1,128 @@
+# class: fuse-corpus.txt seed 60619 (class A of 2026-12-07)
+# found: fuse-fuzz.sh (spec 037), 2026-12-07 to 2026-12-08
+# fixed: see tests/lab/w21/fuse-corpus.txt (the step file of today's
+#   generator for the seed, fuse-e2e.sh --no-overwrite, ops 120)
+# image: w20:exp212_step01.raw
+# version: 3.7
+# profile: mixed
+step v1 seed=60619
+create  /plain/f1 size=384 pattern=lab seed=159721
+write   /plain/f1 off=13 len=7624 seed=918661
+write   /plain/f1 off=1295 len=5954 seed=290084
+append  /plain/f1 len=1760 seed=156685
+rename  /plain/f1 /plain/f2
+delete  /plain/f2
+sync
+fsync   /plain
+fsync   /plain
+create  /plain/f3 size=3269 pattern=lab seed=589011
+create  /plain/f4 size=2826 pattern=lab seed=974222
+create  /plain/f5 size=0 pattern=lab seed=456704
+trunc   /plain/f4 size=3780
+delete  /plain/f3
+create  /plain/f6 size=923668 pattern=lab seed=353646
+write   /plain/f4 off=1385 len=6752 seed=724248
+sparse  /plain/f6 size=485968 zero=350048,27244;295554,48304 seed=657351
+settime /plain mtime=2025-01-03T16:38:45Z
+mkdir   /plain/d7
+create  /plain/d7/f8 size=0 pattern=lab seed=966934
+setattr /plain/f6 readonly=1
+create  /plain/f9 size=3711 pattern=lab seed=987013
+mkdir   /plain/d7/d10
+mkdir   /plain/d7/d10/d11
+mkdir   /plain/d7/d10/d12
+trunc   /plain/f5 size=320
+create  /plain/f13 size=0 pattern=lab seed=657390
+stream  /plain/f9:s3 size=833 seed=463151
+link    /plain/f9 /plain/d7/l14
+rmdir   /plain/d7/d10/d11
+link    /plain/d7/l14 /plain/d7/d10/l15
+append  /plain/f13 len=6933 seed=752484
+create  /plain/d7/f16 size=267372 pattern=lab seed=724420
+write   /plain/d7/f16 off=7452 len=3804 seed=301739
+fsync   /plain/d7/f8
+write   /plain/f9 off=2843 len=6304 seed=516717
+write   /plain/f4 off=517 len=160 seed=765594
+delete  /plain/d7/f16
+append  /plain/f13 len=2808 seed=971277
+trunc   /plain/f9 size=0
+rename  /plain/d7/f8 /plain/f17
+create  /plain/d7/d10/f18 size=295570 pattern=lab seed=739404
+trunc   /plain/d7/d10/f18 size=2857
+mkdir   /plain/d19
+write   /plain/d7/d10/f18 off=997 len=8078 seed=629771
+sparse  /plain/f5 size=894207 zero=483440,52930;190919,47863 seed=49864
+stream  /plain/f4:s2 size=1679 seed=611001
+setattr /plain/d7/l14 readonly=1
+rmdir   /plain/d19
+delete  /plain/f17
+write   /plain/f5 off=167090 len=7467 seed=824214
+stream  /plain/f4:s2 size=37609 seed=677640
+write   /plain/d7/d10/f18 off=8052 len=3288 seed=432757
+create  /plain/d7/d10/f20 size=1676 pattern=lab seed=104084
+settime /plain/d7/d10/d12 mtime=2028-11-03T06:40:45Z
+stream  /plain/d7/d10/f18:s3 size=0 seed=90928
+write   /plain/f5 off=835712 len=2082 seed=740093
+rmdir   /plain/d7/d10/d12
+delete  /plain/d7/d10/f20
+write   /plain/f5 off=886827 len=2919 seed=889677
+rename  /plain/d7/d10/l15 /plain/f13
+write   /plain/f4 off=4584 len=6916 seed=597445
+append  /plain/f4 len=4739 seed=239668
+stream  /plain/f5:s3 size=61140 seed=507920
+setattr /plain/f6 readonly=0
+write   /plain/f5 off=94280 len=5503 seed=318844
+mkdir   /plain/d7/d21
+create  /plain/d7/d21/f22 size=1335 pattern=lab seed=645960
+sparse  /plain/d7/d10/f18 size=651859 zero=511392,61116;426688,60897 seed=194848
+create  /plain/f23 size=892222 pattern=lab seed=19298
+delete  /plain/d7/d10/f18
+mkdir   /plain/d24
+create  /plain/d24/f25 size=0 pattern=lab seed=297290
+write   /plain/f4 off=16109 len=6748 seed=781084
+trunc   /plain/d7/d21/f22 size=3759
+settime /plain atime=2024-01-22T06:59:27Z mtime=2027-06-18T00:30:35Z
+link    /plain/f9 /plain/d7/d21/l26
+delete  /plain/d7/d21/f22
+delete  /plain/f5
+create  /plain/d7/f27 size=643731 pattern=lab seed=111012
+sparse  /plain/f4 size=781156 zero=416308,10399;353270,41414 seed=139480
+rmdir   /plain/d7/d10
+rename  /plain/d24 /plain/d28
+rename  /plain/d7/f27 /plain/d7/f29
+trunc   /plain/f23 size=966383
+trunc   /plain/f4 size=0
+sparse  /plain/f4 size=362232 zero=302511,3605;319585,40094 seed=46063
+stream  /plain/d28/f25:s1 size=37565 seed=470751
+write   /plain/f23 off=14563 len=5156 seed=41594
+link    /plain/d7/l14 /plain/l30
+rename  /plain/l30 /plain/f31
+link    /plain/f6 /plain/d7/d21/l32
+append  /plain/f23 len=2025 seed=278759
+settime /plain/f4 mtime=2020-07-02T14:27:07Z
+setattr /plain/d7/f29 readonly=1
+create  /plain/d28/f33 size=95778 pattern=lab seed=428419
+sync
+create  /plain/d7/d21/f34 size=493 pattern=lab seed=916116
+write   /plain/d28/f33 off=21594 len=6770 seed=546380
+write   /plain/d28/f33 off=93716 len=3109 seed=331647
+trunc   /plain/f23 size=356810
+sparse  /plain/d7/d21/f35 size=625361 zero=238558,12275 seed=999537
+delete  /plain/f4
+write   /plain/d7/d21/f35 off=347165 len=3121 seed=862774
+setattr /plain/f9 readonly=0
+settime /plain/d7/d21/f35 atime=2026-05-24T09:06:52Z mtime=2023-09-19T19:58:49Z
+write   /plain/d7/d21/l26 off=0 len=6901 seed=443069
+append  /plain/d7/d21/l32 len=3147 seed=109500
+link    /plain/d28/f33 /plain/d28/l36
+fsync   /plain/d7/f29
+delete  /plain/f13:s3
+setattr /plain/d7/l14 readonly=1
+settime /plain/d7/d21/f34 mtime=2020-10-19T19:35:37Z
+rename  /plain/f6 /plain/d7/f37
+write   /plain/d7/d21/l32 off=130669 len=2042 seed=29980
+stream  /plain/d28/f25:s2 size=2587 seed=223897
+link    /plain/f13 /plain/l38
+delete  /plain/d28/f25
+append  /plain/d7/d21/l32 len=2362 seed=139398
+append  /plain/d7/f37 len=6338 seed=965050

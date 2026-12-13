@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * refs_wgate.c - the mount gates of the writer (spec 034 T002, T003a,
- * T003b; FR-002, FR-033, FR-034, FR-036): the opt-in, the volume
+ * T003b; FR-002, FR-033, FR-034, FR-036): the request for writing
+ * (spec 042, the 2.1 opt-in before), the volume
  * refusals in a fixed order, the walk for records of an older version and
  * the poison state of a mount. Every refusal comes before anything is
  * written and names what refused.
@@ -10,9 +11,12 @@
  * library.
  *
  * Writer choices, not format facts:
- *  - the order of the checks is the plan's (034 plan "The mount gates"):
- *    option, version, clean payload, Storage Spaces, 030's refusals, FR-002,
- *    the allow-list; the first failure is the one reported;
+ *  - the order of the checks is the plan's (034 plan "The mount gates"),
+ *    with the clean payload moved after the checks a replay cannot change
+ *    (spec 042 FR-006): request, version, Storage Spaces, the metadata
+ *    checksum (refs_wgate_early()), then the drivers run spec 041's
+ *    replay, then the clean payload, the log position, the upgrade path,
+ *    FR-002, the allow-list; the first failure is the one reported;
  *  - a device that cannot be written is refused with the Storage Spaces
  *    message as well: linux-storage-spaces serves its spaces read-only
  *    (dm-sspaces, sspaces-export), and a caller that cannot tell what the
@@ -21,13 +25,19 @@
  *    rows must have the version's directory schema, those of 0x30
  *    sub-type 1 and 0x40 rows its file schema (F-NS-006, F-REC-003,
  *    F-REC-004); a record of an older version marks an upgraded volume
- *    (F-REC-083).
+ *    (F-REC-083). Spec 045: on a 3.4 volume upgraded to 3.7 or 3.14 a
+ *    0x180 or 0x190 record in a 0x30 or 0x10 row is accepted, the writer
+ *    converts it before it changes it (F-WR-129, refs_wconv.c), and so is
+ *    any older record of object 0x520, which the writer never changes
+ *    (F-WR-126: leaving a record unconverted is a state Windows leaves);
+ *    on a 3.7 volume upgraded to 3.14 a 0x1C0 or 0x1D0 record.
  */
 #include "refs_btree.h"
 #include "refs_le.h"
 #include "refs_obj.h"
 #include "refs_util.h"
 #include "refs_wckpt.h"
+#include "refs_wconv.h"
 #include "refs_wgate.h"
 #include "refs_wns.h"
 #include "refs_wtx.h"
@@ -53,6 +63,7 @@ struct wg_rec {
 	const struct refs_wns_policy *pol;
 	u64 cur;		/* the directory walked */
 	bool upgraded34;	/* 3.7 or 3.14 with boot sector flag 0x20 clear */
+	bool upgraded37;	/* 3.14 with 3.7's flags word 0x26 */
 	bool old;
 	bool noname;
 	int ret;
@@ -141,6 +152,37 @@ static bool sys520_kept(const struct wg_rec *c, const struct refs_row *row,
 	return false;
 }
 
+/*
+ * Spec 045 FR-001: the older records a volume may hold for writing. On a
+ * 3.4 volume upgraded to 3.7 or 3.14 (flag 0x20 clear, F-WR-125): a 3.4
+ * file or directory record (0x180, 0x190) in a 0x30 or 0x10 row, which
+ * the writer converts when it changes it (F-WR-129; a record the
+ * conversion does not cover is refused then, per operation); and any 3.4
+ * or 3.7 record of object 0x520, which the writer never changes. On a 3.7
+ * volume upgraded to 3.14 (flags word 0x26, F-WR-126): a 3.7 record
+ * (0x1C0, 0x1D0) in a 0x30, 0x40 or 0x10 row, any folder's included
+ * (F-WR-129 "From 3.7 to 3.14", the pair nos37-314, whose 0x40 record
+ * Windows converted the same way). Not: a 3.1 record (only a 3.1
+ * source holds one, F-WR-125 path table, refused by refs_wgate_path()), a
+ * 3.7 record of a user folder on a 3.4 volume upgraded to 3.14 (the fifth
+ * path, F-WR-126 G-10: F-WR-129's 3.7 to 3.14 pair is a 3.7 source's, and
+ * no conversion of a record Server 2022 made from 3.4 was seen), any
+ * older 0x40 row of a 3.4-origin volume (3.4 has none).
+ */
+static bool old_ok(const struct wg_rec *c, u16 type, u32 schema)
+{
+	enum refs_wconv_from f;
+
+	f = refs_wconv_kind(c->vol->vbr.minor, schema, type == WG_KEY_OWN);
+	if (c->upgraded37)
+		return f == REFS_WCONV_FROM37;
+	if (!c->upgraded34 || type == WG_KEY_REC40)
+		return false;
+	if (c->cur == WG_OBJ_SYS520)
+		return f == REFS_WCONV_FROM34 || f == REFS_WCONV_FROM37;
+	return f == REFS_WCONV_FROM34 && (schema == 0x180 || schema == 0x190);
+}
+
 static int rec_row(void *ctx, const struct refs_row *row)
 {
 	struct wg_rec *c = ctx;
@@ -162,7 +204,8 @@ static int rec_row(void *ctx, const struct refs_row *row)
 		c->ret = -REFS_EFSCORRUPTED;
 		return c->ret;
 	}
-	if (ir.schema != want && !sys520_kept(c, row, type)) {
+	if (ir.schema != want && !sys520_kept(c, row, type) &&
+	    !old_ok(c, type, ir.schema)) {
 		c->old = true;
 		return REFS_ITER_STOP;
 	}
@@ -212,7 +255,8 @@ static int rec_dir(void *ctx, const struct refs_object *o)
  * leaves on records nobody opened since (F-REC-083), refuses writing; so
  * does, on a 3.4 volume upgraded to 3.7 or 3.14, a directory record
  * without a name row (dir_has_name()). Exempt: the three 0x520 records
- * Server 2025 leaves at the old schema (sys520_kept()).
+ * Server 2025 leaves at the old schema (sys520_kept()), and since spec 045
+ * the older records old_ok() names, which the writer converts.
  *
  * Return: 0, -EROFS with @msg set, -EOPNOTSUPP for a version other than
  * 3.4, 3.7, 3.14, or the reader's error.
@@ -229,6 +273,7 @@ int refs_wgate_volume(struct refs_volume *vol, char *msg, size_t len)
 		return ret;
 	c.upgraded34 = vol->vbr.minor > 4 &&
 		       !(vol->vbr.flags & REFS_VBR_FLAG_LINKS);
+	c.upgraded37 = refs_wns_up37(&vol->vbr);
 	ret = refs_obj_iter(vol, rec_dir, &c);
 	if (c.ret)
 		return c.ret;
@@ -270,6 +315,13 @@ static const struct {
 	{ 7, 0x06, 0x2, WG_LOG_ANY },
 	/* 3.4 (or 3.3) upgraded to 3.14 by Server 2025 (F-WR-125) */
 	{ 14, 0x06, 0x2602, 0x40 },
+	/*
+	 * 3.7 upgraded to 3.14 by Server 2025 or refs-upgrade U3: 3.7's flags
+	 * word, the upgrade's checkpoint flags, a new log in the 0x40 form
+	 * (F-WR-126 "Order", "The log", "Windows on refs-upgrade's own
+	 * results"; spec 045 Open 2)
+	 */
+	{ 14, 0x26, 0x2602, 0x40 },
 };
 
 /**
@@ -313,10 +365,7 @@ int refs_wgate_path(u8 minor, u32 vbr, u32 ck, u32 log, char *msg,
 				 ck);
 		return -EROFS;
 	}
-	if (minor == 14 && vbr == 0x26 && ck == 0x2602)
-		return say(msg, len,
-			   "writing a 3.7 volume upgraded to 3.14 by Server 2025");
-	if (minor == 14 && vbr == 0x06 && ck == 0x2602)
+	if (minor == 14 && (vbr == 0x06 || vbr == 0x26) && ck == 0x2602)
 		return say(msg, len,
 			   "writing a Server 2025 upgrade whose log is not in the 3.14 form");
 	if (!refs_wallow_vbr_flags(minor, vbr) ||
@@ -354,7 +403,14 @@ static int log_row(void *ctx, const struct refs_row *row)
 	return REFS_ITER_STOP;
 }
 
-static u32 log_poff(struct refs_volume *vol)
+/**
+ * refs_wgate_log_poff() - the payload offset of the log control records
+ * @vol: the open volume
+ *
+ * Return: 0x38 or 0x40 as both control records hold it (F-LOG-004), or 0
+ * when they cannot be read or differ.
+ */
+u32 refs_wgate_log_poff(struct refs_volume *vol)
 {
 	u8 b[WG_LOG_REC + WG_LOG_POFF + 4];
 	u64 ctl[2] = {};
@@ -385,40 +441,66 @@ static u32 log_poff(struct refs_volume *vol)
 }
 
 /**
- * refs_wgate_mount() - may this mount write
+ * refs_wgate_unclean() - a read-write mount of a volume that was not shut
+ *	down cleanly (spec 042 FR-006), after spec 041's replay hook
  * @vol: the volume, opened by the reader
- * @flags: REFS_WGATE_OPTIN when -o rw,experimental_write was given;
- *	REFS_WGATE_SPACES for a Storage Spaces space; REFS_WGATE_RODEV for a
- *	device that cannot be written
+ * @clock: the clock of the discard checkpoint the mount's read-write
+ *	replay wrote (refs_replay_prepare(), struct refs_replay @clock), or 0
  * @msg: gets the reason of a refusal, for the caller to print
  * @len: room in @msg (REFS_WGATE_MSG_LEN)
  *
- * In this order (034 FR-033, FR-034): the opt-in (without it -EROFS and a
- * message naming the option); a version other than 3.4, 3.7, 3.14; a
- * volume not shut down cleanly (newest checkpoint without the clean
- * payload, F-WR-006, F-CKPT-048); a Storage Spaces space or a read-only
- * device; 030's refusals (a metadata checksum other than CRC-64,
- * F-VBR-012; 3.4 and 3.7 at 64 KiB clusters; a log position a writer
- * cannot keep, F-WR-003); an upgrade path the writer does not take
- * (refs_wgate_path()); an upgraded volume (FR-002); then the
- * allow-list (FR-035). Nothing is written; a refused volume can still be
- * mounted read-only.
+ * The newest checkpoint without the clean payload (F-WR-006, F-CKPT-048)
+ * means the redo log holds work Windows did not finish. The drivers run
+ * spec 041's replay for such a volume before these gates (kernel
+ * refs_kreplay_rw(), refs-fuse write_start()); a replay refusal ends the
+ * mount there with 041's line. What is left for this check:
+ *  - the discard checkpoint of the mount's own replay (041 FR-003,
+ *    FR-037: newest, no payload) is accepted when @clock names it;
+ *  - every other volume without the payload is refused: one the replay
+ *    does not cover (refs_replay_needed() false), one opened before the
+ *    replay wrote, and every caller that did not replay (@clock 0).
+ * A read-only mount never replays and still reads the last checkpoint.
+ * See specs/042-plain-rw/IMPL-NOTES.md, "The merged flow".
  *
- * Return: 0 when writing may start; -EROFS with @msg set; or the reader's
- * error.
+ * Return: 0 for a clean volume or the replay's own checkpoint; -EROFS
+ * with @msg set.
  */
-int refs_wgate_mount(struct refs_volume *vol, unsigned int flags, char *msg,
+int refs_wgate_unclean(struct refs_volume *vol, u64 clock, char *msg,
+		       size_t len)
+{
+	if (!vol->ck.unclean)
+		return 0;
+	if (clock && vol->ck.clock == clock)
+		return 0;
+	return say(msg, len, "volume not shut down cleanly");
+}
+
+/**
+ * refs_wgate_early() - the mount gates a replay cannot change
+ * @vol: the volume, opened by the reader
+ * @flags: as refs_wgate_mount()
+ * @msg: gets the reason of a refusal, for the caller to print
+ * @len: room in @msg (REFS_WGATE_MSG_LEN)
+ *
+ * Spec 042 FR-006: decided before spec 041's replay, so a volume the
+ * writer refuses is never replayed: the request (without it -EROFS); a
+ * version other than 3.4, 3.7, 3.14; a half-done refs-upgrade (the newest
+ * checkpoint's version is not the boot sector's, spec 043 FR-022); a
+ * Storage Spaces space or a read-only device; a metadata checksum other
+ * than CRC-64 (F-VBR-012).
+ *
+ * Return: 0, -EROFS with @msg set, or -EINVAL without a volume.
+ */
+int refs_wgate_early(struct refs_volume *vol, unsigned int flags, char *msg,
 		     size_t len)
 {
 	const struct refs_vbr *v;
-	int ret;
 
 	if (msg && len)
 		msg[0] = 0;
-	if (!(flags & REFS_WGATE_OPTIN)) {
+	if (!(flags & REFS_WGATE_RW)) {
 		if (msg && len)
-			snprintf(msg, len, "read-write needs -o rw,%s",
-				 REFS_WGATE_OPTION);
+			snprintf(msg, len, "writing was not asked for (-o rw)");
 		return -EROFS;
 	}
 	if (!vol)
@@ -430,25 +512,85 @@ int refs_wgate_mount(struct refs_volume *vol, unsigned int flags, char *msg,
 				 v->major, v->minor);
 		return -EROFS;
 	}
-	if (vol->ck.unclean)
-		return say(msg, len, "volume not shut down cleanly");
+	/* the newest checkpoint of a half-done refs-upgrade (spec 043 FR-022) */
+	if (vol->ck.major != v->major || vol->ck.minor != v->minor)
+		return say(msg, len,
+			   "half-done refs-upgrade; run refs-upgrade again");
 	if (flags & (REFS_WGATE_SPACES | REFS_WGATE_RODEV))
 		return say(msg, len,
 			   "Storage Spaces space or read-only device");
 	if (refs_wr_vbr_csum_check(v))
 		return say(msg, len, "metadata checksum other than CRC-64");
+	return 0;
+}
+
+/**
+ * refs_wgate_mount_replayed() - may this mount write, after its replay
+ * @vol: the volume, opened by the reader (again, after a replay that wrote)
+ * @flags: as refs_wgate_mount()
+ * @clock: the discard checkpoint's clock of the mount's own read-write
+ *	replay, or 0 (refs_wgate_unclean())
+ * @msg: gets the reason of a refusal, for the caller to print
+ * @len: room in @msg (REFS_WGATE_MSG_LEN)
+ *
+ * In this order (034 FR-033, FR-034; spec 042 FR-006; spec 041):
+ * refs_wgate_early(); a volume not shut down cleanly
+ * (refs_wgate_unclean()); the other refusals of 030 (3.4 and 3.7 at
+ * 64 KiB clusters; a log position a writer cannot keep, F-WR-003); an
+ * upgrade path the writer does not take (refs_wgate_path()); an upgraded
+ * volume (FR-002); then the allow-list (FR-035). Nothing is written; a
+ * refused volume can still be mounted read-only.
+ *
+ * Return: 0 when writing may start; -EROFS with @msg set; or the reader's
+ * error.
+ */
+int refs_wgate_mount_replayed(struct refs_volume *vol, unsigned int flags,
+			      u64 clock, char *msg, size_t len)
+{
+	const struct refs_vbr *v;
+	int ret;
+
+	ret = refs_wgate_early(vol, flags, msg, len);
+	if (ret)
+		return ret;
+	v = &vol->vbr;
+	ret = refs_wgate_unclean(vol, clock, msg, len);
+	if (ret)
+		return ret;
 	/* 64 KiB clusters on 3.4 and 3.7 are written as at 4 KiB (F-WR-115) */
 	if (refs_wckpt_log_ok(vol->ck.log_lsn, 0))
 		return say(msg, len, "log position");
 	ret = refs_wgate_path(v->minor, v->flags, vol->ck.flags,
-			      v->minor == 14 && !(v->flags & REFS_VBR_FLAG_LINKS) ?
-			      log_poff(vol) : WG_LOG_ANY, msg, len);
+			      v->minor == 14 && (!(v->flags & REFS_VBR_FLAG_LINKS) ||
+						 refs_wns_up37(v)) ?
+			      refs_wgate_log_poff(vol) : WG_LOG_ANY, msg, len);
 	if (ret)
 		return ret;
 	ret = refs_wgate_volume(vol, msg, len);
 	if (ret)
 		return ret;
 	return refs_wallow_volume(vol, msg, len);
+}
+
+/**
+ * refs_wgate_mount() - may this mount write
+ * @vol: the volume, opened by the reader
+ * @flags: REFS_WGATE_RW when writing was asked for (refs_wgate_asked());
+ *	REFS_WGATE_SPACES for a Storage Spaces space; REFS_WGATE_RODEV for a
+ *	device that cannot be written
+ * @msg: gets the reason of a refusal, for the caller to print
+ * @len: room in @msg (REFS_WGATE_MSG_LEN)
+ *
+ * refs_wgate_mount_replayed() without a replay: a volume not shut down
+ * cleanly is refused.
+ *
+ * Return: 0 when writing may start; -EROFS with @msg set; or the reader's
+ * error.
+ */
+int refs_wgate_mount(struct refs_volume *vol, unsigned int flags, char *msg,
+		     size_t len)
+{
+	return refs_wgate_mount_replayed(vol, flags, 0, msg, len);
 }
 
 /**

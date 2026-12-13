@@ -685,11 +685,11 @@ static bool emb_delta(const struct refs_wbulk *a, const struct refs_row *rows,
  * The embedded value from the root page @pg of @n rows: the same bytes as
  * the page's root part (index root, area, index header, rows), the key
  * index moved to the end of the value and the free gap in between
- * (F-WR-095); the size by the version's rule (refs_wbulk_emb_size())
+ * (F-WR-095); the size by the version's rule (refs_wbulk_emb_size()) or
+ * @a->emb_size
  */
-static int emb_from_page(const struct refs_wpage *pg, u8 minor, u32 schema,
-			 u32 tsa_len, u16 root16, u32 n, u8 *out, u32 outmax,
-			 u32 *len)
+static int emb_from_page(const struct refs_wpage *pg, const struct refs_wbulk *a,
+			 u32 tsa_len, u32 n, u8 *out, u32 outmax, u32 *len)
 {
 	u32 ptr, head, size, used, ks;
 	u8 *h;
@@ -699,7 +699,13 @@ static int emb_from_page(const struct refs_wpage *pg, u8 minor, u32 schema,
 	ptr = REFS_IROOT_MIN_FIXED + tsa_len;
 	head = ptr + pg->rows_end;
 	used = head + REFS_KIDX_ENTRY_SIZE * n;
-	ret = refs_wbulk_emb_size(minor, schema, used, &size);
+	if (a->emb_size) {
+		size = a->emb_size;
+		ret = size % 8 || size > REFS_WBULK_EMB_MAX ? -EINVAL :
+		      used > size ? -E2BIG : 0;
+	} else {
+		ret = refs_wbulk_emb_size(a->v->minor, a->schema, used, &size);
+	}
 	if (!ret && size > outmax)
 		ret = -ENOSPC;
 	if (ret)
@@ -710,7 +716,7 @@ static int emb_from_page(const struct refs_wpage *pg, u8 minor, u32 schema,
 	memcpy(out + ptr + ks,
 	       pg->data + pg->ihdr + (pg->size - pg->ihdr) -
 	       REFS_KIDX_ENTRY_SIZE * n, REFS_KIDX_ENTRY_SIZE * n);
-	refs_put_le16(out + WB_IROOT16_OFF, root16);
+	refs_put_le16(out + WB_IROOT16_OFF, a->root16);
 	h = out + ptr;
 	refs_put_le32(h + WB_IHDR_FREE_OFF, ks - pg->rows_end);
 	refs_put_le32(h + REFS_IHDR_KIDX_START_OFF, ks);
@@ -771,7 +777,7 @@ int refs_wbulk_embedded(const struct refs_wbulk *a, const struct refs_row *rows,
 	pa.tree_rows = n;
 	pa.tsa = a->tsa;
 	pa.tsa_len = tsa_len;
-	pa.delta_keys = emb_delta(a, rows, n);
+	pa.delta_keys = !a->plain_keys && emb_delta(a, rows, n);
 	ret = refs_wpage_init(&pg, &pa);
 	for (i = 0; !ret && i < n; i++) {
 		ret = name_row(a, &rows[i]) ?
@@ -784,8 +790,7 @@ int refs_wbulk_embedded(const struct refs_wbulk *a, const struct refs_row *rows,
 	if (!ret)
 		ret = refs_wpage_seal(&pg);
 	if (!ret)
-		ret = emb_from_page(&pg, a->v->minor, a->schema, tsa_len,
-				    a->root16, n, out, outmax, len);
+		ret = emb_from_page(&pg, a, tsa_len, n, out, outmax, len);
 	refs_wpage_free(&pg);
 	return ret;
 }
@@ -831,9 +836,13 @@ int refs_wnode_emit_emb(const struct refs_wnode *n, u8 *out, u32 outmax,
 		ret = -E2BIG;
 	if (!ret)
 		ret = refs_wpage_seal(&pg);
-	if (!ret)
-		ret = emb_from_page(&pg, n->v->minor, n->schema, n->tsa_len,
-				    n->root16, n->nrows, out, outmax, len);
+	if (!ret) {
+		struct refs_wbulk a = { .v = n->v, .schema = n->schema,
+					.root16 = n->root16 };
+
+		ret = emb_from_page(&pg, &a, n->tsa_len, n->nrows, out, outmax,
+				    len);
+	}
 	refs_wpage_free(&pg);
 	return ret;
 }

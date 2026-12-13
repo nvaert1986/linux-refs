@@ -160,6 +160,25 @@ static int parse_root_list(const u8 *buf, u32 size, struct refs_ckpt *ck,
 	return 0;
 }
 
+/*
+ * A half-done refs-upgrade (spec 043 FR-022, the states after line 3 and
+ * line 4; our own tool's state, no Windows writes it): the VBR already names
+ * the step's target version while a checkpoint still has the source's
+ * version and form: 3.4 under a 3.7 or 3.14 VBR, 3.7 under 3.14, with the
+ * source's reference size 0x68 (F-CKPT-007, F-CSUM-008). Such a checkpoint is
+ * read like the source's own; the strict checker reports the state and no
+ * writer takes the volume (refs_wtx_begin(), refs_wgate_mount() compare the
+ * two versions). Any other mismatch stays refused (F-CKPT-005).
+ */
+static bool ckpt_upg_half(const struct refs_vbr *v, u16 major, u16 minor,
+			  u32 ref_size)
+{
+	if (major != 3 || v->major != 3 || ref_size != REFS_REF_SIZE_LARGE)
+		return false;
+	return (minor == 4 && (v->minor == 7 || v->minor == 14)) ||
+	       (minor == 7 && v->minor == 14);
+}
+
 /**
  * refs_ckpt_parse() - check one checkpoint copy
  * @buf: the cluster read from @lcn (v->cluster_size bytes); on 1.x the
@@ -171,8 +190,9 @@ static int parse_root_list(const u8 *buf, u32 size, struct refs_ckpt *ck,
  * Checks: signature and header version (F-CKPT-001, F-BTREE-002), self LCN
  * and header clock (F-CKPT-003), reference size (F-CKPT-007), self
  * reference and self checksum (F-CKPT-006, F-CKPT-018, F-CSUM-013), the
- * same version as the VBR (F-CKPT-005; upgraded volumes are refused until
- * Q-003 is answered), root count 13 (F-CKPT-015), root list and roots
+ * same version as the VBR (F-CKPT-005; the one exception is the
+ * half-done refs-upgrade of ckpt_upg_half()), root count 13 (F-CKPT-015),
+ * root list and roots
  * (F-CKPT-016 to F-CKPT-022), payload (F-CKPT-013, F-CKPT-014,
  * F-CKPT-023).
  *
@@ -223,7 +243,8 @@ int refs_ckpt_parse(const u8 *buf, const struct refs_vbr *v, u64 lcn,
 	ck->major = refs_le16(buf + REFS_CKPT_MAJOR_OFF);
 	ck->minor = refs_le16(buf + REFS_CKPT_MINOR_OFF);
 	ck->flags = refs_le32(buf + REFS_CKPT_FLAGS_OFF);
-	if (ck->major != v->major || ck->minor != v->minor)
+	if ((ck->major != v->major || ck->minor != v->minor) &&
+	    !ckpt_upg_half(v, ck->major, ck->minor, ck->ref_size))
 		return -EOPNOTSUPP;
 
 	if (refs_le32(buf + REFS_CKPT_ROOT_COUNT_OFF) != REFS_CKPT_ROOT_COUNT)

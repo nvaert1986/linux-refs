@@ -1,0 +1,22 @@
+# class: errno: a move back over a name in the moved file's original folder
+#   failed the transaction (EIO) on a 3.4 volume Windows upgraded to 3.14:
+#   the target was deleted first, then the 3.4 form's check of the
+#   original folder (orig_taken(), F-WR-125 Q-109) saw that folder changed
+#   in the same transaction and asked for a commit (-EAGAIN) too late
+# found: 2026-12-11, wfuzz.py run on the upgraded seed set of spec 045,
+#   seed 8 (profile mixed), minimized by wmin.py to 9 operations
+# fixed: refs_wns.c move_file(): the 3.4 form's checks before the target
+#   goes; move_file_34() does not repeat them after a replace (044 F5)
+# image: rset:3.14-upg34q
+# version: 3.14u
+# profile: mixed
+step v2 seed=8 gen=2
+mkdir   /wf8
+fsync   /wf8
+sparse  /wf8/f3 size=194413 zero=173791,8466 seed=101888
+create  /wf8/f7 size=199466 pattern=lab seed=358420
+mkdir   /wf8/d9
+move    /wf8/f7 /wf8/d9/f10
+create  /wf8/f22 size=192020 pattern=lab seed=868688
+move    /wf8/f22 /wf8/d9/f10 exchange=1 expect=EINVAL
+move    /wf8/d9/f10 /wf8/f22

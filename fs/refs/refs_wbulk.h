@@ -38,6 +38,12 @@
  *	0 except on the format-time roots of object 0x520 F-WR-037 names
  * @fill_pct: share of a page a leaf or inner node is filled to, 1 to 100;
  *	0 is REFS_WBULK_FILL_DEFAULT
+ * @emb_size: an embedded root of exactly this size, a multiple of 8, in
+ *	place of the version's rule (a converted record or stream table keeps
+ *	the length F-WR-129 gives it, spec 045); 0 for the rule
+ * @plain_keys: an embedded root keeps the plain key index even where a
+ *	3.14 stream table would get delta keys (a converted stream table keeps
+ *	its index header, F-WR-129)
  */
 struct refs_wbulk {
 	const struct refs_vbr *v;
@@ -53,6 +59,8 @@ struct refs_wbulk {
 	u16 vol_value;
 	u16 root16;
 	u8 fill_pct;
+	u32 emb_size;
+	bool plain_keys;
 };
 
 int refs_wbulk_tsa_len(u32 schema, u32 *len);

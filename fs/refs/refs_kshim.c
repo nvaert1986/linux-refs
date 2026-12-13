@@ -10,6 +10,7 @@
 #include <linux/pagemap.h>
 #include <linux/printk.h>
 #include <linux/ratelimit.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 
 #include <linux/crc32.h>
@@ -61,6 +62,20 @@ void *refs_alloc(size_t size)
 void refs_free(void *ptr)
 {
 	kvfree(ptr);
+}
+
+/**
+ * refs_cond_resched() - let other tasks run in a long loop of the core
+ *
+ * Every core call runs in process context under the superblock's mutex
+ * (struct refs_sb_info @lock) or in a KUnit thread, never under a spinlock:
+ * the core allocates with GFP_KERNEL throughout.
+ *
+ * Context: may sleep.
+ */
+void refs_cond_resched(void)
+{
+	cond_resched();
 }
 
 /**

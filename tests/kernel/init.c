@@ -34,8 +34,12 @@
  * intg_checks()); "rwcopy" is the target of a freeze check's copy;
  * "rwpend" waits to be killed with a pending delete (pend_checks());
  * "rwusn" runs the F-USN-010 sequences on a journal image (usn_checks());
- * "rwgate" and "rwgatero" must be refused read-write (gate_checks());
- * "rwsoak" disks run the soak commands, all at once (soak_disk()).
+ * "rwgate" and "rwgatero" must be refused read-write, "rwgatereplay"
+ * refused at the remount and replayed by the mount (gate_checks());
+ * "rwsoak" disks run the soak commands, all at once (soak_disk());
+ * "rwreplay" is mounted read-write with the log replay of spec 041 and
+ * walked (replay_rw()). A read-only disk whose serial holds "replay" is
+ * mounted with replay (R1) and walked; "replayref" must be refused.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -45,6 +49,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <sched.h>
 #include <signal.h>
 #include <dirent.h>
 #include <sys/ioctl.h>
@@ -61,11 +66,31 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/dm-ioctl.h>
+#include <linux/fanotify.h>
+#include <linux/fiemap.h>
+#include <sys/fanotify.h>
 
 #include "refs_sha256.h"
 
 #define REFS_MAGIC	0x52654653
 #define CHUNK		(1 << 20)
+/* <linux/fs.h> clashes with <sys/mount.h>: the two values (uapi) */
+#ifndef FS_IOC_GETFLAGS
+#define FS_IOC_GETFLAGS	_IOR('f', 1, long)
+#endif
+#ifndef FS_IOC_FIEMAP
+#define FS_IOC_FIEMAP	_IOWR('f', 11, struct fiemap)
+#endif
+#ifndef FS_IOC_GETFSLABEL
+#define FS_IOC_GETFSLABEL	_IOR(0x94, 49, char[256])
+#endif
+struct refs_fsuuid2 {			/* <linux/fs.h> struct fsuuid2 */
+	__u8 len;
+	__u8 uuid[16];
+};
+#ifndef FS_IOC_GETFSUUID
+#define FS_IOC_GETFSUUID	_IOR(0x15, 0, struct refs_fsuuid2)
+#endif
 
 static int fails;
 
@@ -134,6 +159,162 @@ static void option_check(const char *dev, const char *opts, const char *dir,
 	umount("/mnt");
 }
 
+/*
+ * 1.6, spec 091: checkpoint=older mounts and is shown, or is refused:
+ * EOPNOTSUPP on ReFS 1.x and the versions without F-CKPT-049, ENOENT when
+ * the volume has no older copy (one valid copy or both with the same
+ * clock, spec 023 story 2; the tools say "not found" there too);
+ * checkpoint=bogus is refused
+ */
+static void ckpt_checks(const char *dev)
+{
+	int r = mount(dev, "/mnt", "refs", MS_RDONLY, "checkpoint=older");
+
+	if (r) {
+		check("checkpoint=older: mounted or refused (not supported, no older copy)",
+		      errno == EOPNOTSUPP || errno == ENOENT, strerror(errno));
+	} else {
+		check("checkpoint=older: shown",
+		      strstr(mount_line("/mnt"), "checkpoint=older") != NULL,
+		      mount_line("/mnt"));
+		DIR *dp = opendir("/mnt");
+
+		check("checkpoint=older: root lists", dp != NULL,
+		      strerror(errno));
+		if (dp)
+			closedir(dp);
+		umount("/mnt");
+	}
+	r = mount(dev, "/mnt", "refs", MS_RDONLY, "checkpoint=bogus");
+	check("checkpoint=bogus refused", r == -1, "accepted");
+	if (!r)
+		umount("/mnt");
+}
+
+/*
+ * 1.6, spec 092: an idmapped bind mount (a user namespace mapping 0 to
+ * 1000) shows the volume's owner 0 as 1000; the plain mount keeps 0. With
+ * umask=077 (the root folder 0700) a process of uid 1000 may enter the
+ * idmapped mount and not the plain one.
+ */
+/* uid 1000 enters the idmapped root (0700, mapped owner) only */
+static void idmap_access(void)
+{
+	pid_t pid;
+	int st;
+
+	fflush(stdout);
+	pid = fork();
+	if (!pid) {
+		if (setgid(1000) || setuid(1000))
+			_exit(3);
+		if (access("/mnt-idmap", R_OK | X_OK))
+			_exit(1);
+		if (!access("/mnt", X_OK) || errno != EACCES)
+			_exit(2);
+		_exit(0);
+	}
+	st = -1;
+	if (pid > 0)
+		waitpid(pid, &st, 0);
+	check("idmap: uid 1000 enters the idmapped mount only",
+	      WIFEXITED(st) && WEXITSTATUS(st) == 0,
+	      !WIFEXITED(st) ? "child failed" : WEXITSTATUS(st) == 1 ?
+	      "no access through the idmapped mount" : WEXITSTATUS(st) == 2 ?
+	      "access to the plain mount" : "setuid failed");
+}
+
+static void idmap_check(const char *dev)
+{
+	struct mount_attr {
+		__u64 attr_set, attr_clr, propagation, userns_fd;
+	} attr = {};
+	int pfd[2], tree = -1, ns = -1, r;
+	char path[64];
+	struct stat st;
+	pid_t pid;
+
+	/* a kernel without user namespaces (a restore-VM kernel) */
+	if (access("/proc/self/ns/user", F_OK)) {
+		printf("REFS-INFO: idmap: skipped, the kernel has no user namespaces\n");
+		return;
+	}
+	if (mount(dev, "/mnt", "refs", MS_RDONLY, "umask=077")) {
+		check("idmap: mount", 0, strerror(errno));
+		return;
+	}
+	mkdir("/mnt-idmap", 0755);
+	if (pipe(pfd)) {
+		check("idmap: pipe", 0, strerror(errno));
+		goto out;
+	}
+	pid = fork();
+	if (!pid) {		/* holds the namespace until the pipe closes */
+		char c;
+
+		close(pfd[1]);
+		if (unshare(CLONE_NEWUSER))
+			_exit(1);
+		if (read(pfd[0], &c, 1) < 0)
+			_exit(1);
+		_exit(0);
+	}
+	close(pfd[0]);
+	usleep(200000);
+	snprintf(path, sizeof(path), "/proc/%d/uid_map", (int)pid);
+	r = open(path, O_WRONLY);
+	if (r < 0 || write(r, "0 1000 1", 8) != 8)
+		check("idmap: uid_map", 0, strerror(errno));
+	if (r >= 0)
+		close(r);
+	snprintf(path, sizeof(path), "/proc/%d/gid_map", (int)pid);
+	r = open(path, O_WRONLY);
+	if (r < 0 || write(r, "0 1000 1", 8) != 8)
+		check("idmap: gid_map", 0, strerror(errno));
+	if (r >= 0)
+		close(r);
+	snprintf(path, sizeof(path), "/proc/%d/ns/user", (int)pid);
+	ns = open(path, O_RDONLY);
+	tree = syscall(SYS_open_tree, AT_FDCWD, "/mnt", 1 /* OPEN_TREE_CLONE */ |
+		       O_CLOEXEC);
+	attr.attr_set = 0x00100000;	/* MOUNT_ATTR_IDMAP */
+	attr.userns_fd = ns;
+	r = ns < 0 || tree < 0 ? -1 :
+	    syscall(SYS_mount_setattr, tree, "", 0x1000 /* AT_EMPTY_PATH */,
+		    &attr, sizeof(attr));
+	check("idmap: mount_setattr MOUNT_ATTR_IDMAP", r == 0, strerror(errno));
+	if (!r) {
+		r = syscall(SYS_move_mount, tree, "", AT_FDCWD, "/mnt-idmap",
+			    0x4 /* MOVE_MOUNT_F_EMPTY_PATH */);
+		check("idmap: move_mount", r == 0, strerror(errno));
+		/*
+		 * the open_tree() file holds the mount: closed before the
+		 * umount, or that fails with EBUSY and the volume stays
+		 * mounted (the module cannot be unloaded)
+		 */
+		close(tree);
+		tree = -1;
+		if (!r) {
+			check("idmap: owner mapped",
+			      stat("/mnt-idmap", &st) == 0 && st.st_uid == 1000 &&
+			      st.st_gid == 1000, "owner not 1000:1000");
+			check("idmap: plain mount unchanged",
+			      stat("/mnt", &st) == 0 && st.st_uid == 0, "owner");
+			idmap_access();
+			check("idmap: umount", umount("/mnt-idmap") == 0,
+			      strerror(errno));
+		}
+	}
+	close(pfd[1]);
+	waitpid(pid, NULL, 0);
+out:
+	if (tree >= 0)
+		close(tree);
+	if (ns >= 0)
+		close(ns);
+	umount("/mnt");
+}
+
 /* Spec 009: streams=, streamdir=, nocsum */
 static void option_checks(const char *dev)
 {
@@ -156,6 +337,8 @@ static void option_checks(const char *dev)
 	check("unverified=crc64 refused", r == -1, "accepted");
 	if (!r)
 		umount("/mnt");
+	ckpt_checks(dev);
+	idmap_check(dev);
 }
 
 static void mount_checks(const char *dev)
@@ -299,11 +482,290 @@ static int mx_check(const char *path)
 static void drop_caches(void);
 
 /*
+ * The kernel's log lines from now on (spec 042: its log lines): kmsg_mark()
+ * before, kmsg_since() after, then kmsg_count() of a text in them
+ */
+static char kmsg_buf[1 << 16];
+
+static int kmsg_mark(void)
+{
+	int fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+
+	if (fd >= 0)
+		lseek(fd, 0, SEEK_END);
+	return fd;
+}
+
+static void kmsg_since(int fd)
+{
+	size_t len = 0;
+	ssize_t n;
+
+	kmsg_buf[0] = 0;
+	while (fd >= 0 && len < sizeof(kmsg_buf) - 1) {
+		n = read(fd, kmsg_buf + len, sizeof(kmsg_buf) - 1 - len);
+		if (n < 0 && errno == EPIPE)
+			continue;	/* records overwritten: go on */
+		if (n <= 0)
+			break;
+		len += n;
+	}
+	kmsg_buf[len] = 0;
+	if (fd >= 0)
+		close(fd);
+}
+
+static int kmsg_count(const char *s)
+{
+	const char *p = kmsg_buf;
+	int c = 0;
+
+	while ((p = strstr(p, s))) {
+		c++;
+		p += strlen(s);
+	}
+	return c;
+}
+
+/* The super block options of @dir from mountinfo ("rw,uid=0,..."), or "" */
+static const char *super_opts(const char *dir)
+{
+	static char line[1024], opts[512];
+	char pat[128], *p;
+	FILE *f = fopen("/proc/self/mountinfo", "r");
+
+	snprintf(pat, sizeof(pat), " %s ", dir);
+	opts[0] = 0;
+	while (f && fgets(line, sizeof(line), f)) {
+		if (!strstr(line, pat) || !(p = strstr(line, " - refs ")))
+			continue;
+		p = strchr(p + 8, ' ');	/* after the source */
+		if (p && sscanf(p, " %511s", opts) != 1)
+			opts[0] = 0;
+		break;
+	}
+	if (f)
+		fclose(f);
+	return opts;
+}
+
+/*
+ * A mount through the new mount API (fsopen, fsconfig, fsmount,
+ * move_mount): @flag "rw", "ro", "experimental_write" or NULL (nothing
+ * said). Return: 0 or -1 with errno.
+ */
+static int api_mount(const char *dev, const char *mnt, const char *flag)
+{
+	int fd = fsopen("refs", FSOPEN_CLOEXEC), m = -1, r = -1, e;
+
+	if (fd < 0)
+		return -1;
+	if (!fsconfig(fd, FSCONFIG_SET_STRING, "source", dev, 0) &&
+	    (!flag || !fsconfig(fd, FSCONFIG_SET_FLAG, flag, NULL, 0)) &&
+	    !fsconfig(fd, FSCONFIG_CMD_CREATE, NULL, NULL, 0))
+		m = fsmount(fd, FSMOUNT_CLOEXEC, 0);
+	if (m >= 0)
+		r = move_mount(m, "", AT_FDCWD, mnt, MOVE_MOUNT_F_EMPTY_PATH);
+	e = errno;
+	if (m >= 0)
+		close(m);
+	close(fd);
+	errno = e;
+	return r;
+}
+
+/* A reconfigure through the new mount API: @flag and/or commit=@commit */
+static int api_remount(const char *mnt, const char *flag, const char *commit)
+{
+	int fd = fspick(AT_FDCWD, mnt, FSPICK_CLOEXEC), r = -1, e;
+
+	if (fd < 0)
+		return -1;
+	if ((!flag || !fsconfig(fd, FSCONFIG_SET_FLAG, flag, NULL, 0)) &&
+	    (!commit || !fsconfig(fd, FSCONFIG_SET_STRING, "commit", commit, 0)))
+		r = fsconfig(fd, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0);
+	e = errno;
+	close(fd);
+	errno = e;
+	return r;
+}
+
+/* The super block of @mnt is read-write (mountinfo's super options) */
+static bool super_rw(const char *mnt)
+{
+	const char *s = super_opts(mnt);
+
+	return !strncmp(s, "rw", 2) && (s[2] == ',' || !s[2]);
+}
+
+/*
+ * A reconfigure (api_remount()) changes the super block's mode only; the
+ * mount's own read-only flag, which a mount(2) remount with MS_RDONLY set,
+ * is cleared by mount_setattr(), as util-linux's mount -o remount,rw does
+ * after the reconfigure. Return: 0 or -1 with errno.
+ */
+static int mnt_clear_ro(const char *mnt)
+{
+	struct mount_attr {
+		__u64 attr_set, attr_clr, propagation, userns_fd;
+	} attr = { .attr_clr = 0x1 /* MOUNT_ATTR_RDONLY */ };
+
+	return syscall(SYS_mount_setattr, AT_FDCWD, mnt, 0, &attr, sizeof(attr));
+}
+
+/*
+ * Spec 042 (T001, T004, T005, T007, T008, SC-001, SC-005) on writable
+ * disk @dev, nothing changed on the volume: what asks for writing through
+ * mount(2) and through the new mount API, ro winning, the alias with its
+ * notice, the legacy line, /proc/mounts, and the remounts.
+ */
+static void plainrw_checks(const char *dev, const char *serial)
+{
+	static const struct {
+		const char *what;
+		unsigned long flags;
+		const char *data;
+		int api;		/* through fsopen with data as the flag */
+		bool rw;
+	} t[] = {
+		{ "mount(2) data rw", 0, "rw", 0, true },
+		{ "mount(2) nothing said", 0, NULL, 0, false },
+		{ "mount(2) MS_RDONLY", MS_RDONLY, NULL, 0, false },
+		{ "mount(2) data ro", 0, "ro", 0, false },
+		{ "mount(2) the alias", 0, "experimental_write", 0, true },
+		{ "mount(2) the alias with ro", MS_RDONLY, "experimental_write", 0,
+		  false },
+		{ "mount(2) rw and the alias", 0, "rw,experimental_write", 0, true },
+		{ "fsconfig rw", 0, "rw", 1, true },
+		{ "fsconfig nothing said", 0, NULL, 1, false },
+		{ "fsconfig ro", 0, "ro", 1, false },
+		{ "fsconfig the alias", 0, "experimental_write", 1, true },
+	};
+	const char *mnt = "/wmnt", *l;
+	char name[200], det[600];
+	int i, r, km;
+
+	for (i = 0; i < (int)(sizeof(t) / sizeof(t[0])); i++) {
+		int notice, legacy, rwline, km = kmsg_mark();
+
+		r = t[i].api ? api_mount(dev, mnt, t[i].data) :
+			       mount(dev, mnt, "refs", t[i].flags, t[i].data);
+		kmsg_since(km);
+		notice = kmsg_count("experimental_write is no longer needed");
+		legacy = kmsg_count("mount(2) cannot pass rw");
+		rwline = kmsg_count("mounted read-write (ReFS 3.");
+		l = r ? strerror(errno) : mount_line(mnt);
+		snprintf(det, sizeof(det), "%s", l);
+		snprintf(name, sizeof(name), "%s: 042 %s: %s", serial, t[i].what,
+			 t[i].rw ? "read-write" : "read-only");
+		check(name, !r && strstr(det, t[i].rw ? " refs rw," : " refs ro,") &&
+		      !strstr(det, "experimental_write") &&
+		      !strstr(det, "commit=") == !t[i].rw, det);
+		snprintf(name, sizeof(name), "%s: 042 %s: log lines", serial,
+			 t[i].what);
+		snprintf(det, sizeof(det), "notice %d, legacy line %d, rw line %d",
+			 notice, legacy, rwline);
+		check(name, notice == (t[i].data &&
+				       strstr(t[i].data, "experimental_write")) &&
+		      legacy == (!t[i].api && !t[i].flags && !t[i].data) &&
+		      rwline == t[i].rw, det);
+		if (r)
+			continue;
+		/* T008: a remount with exactly the options shown changes nothing */
+		snprintf(det, sizeof(det), "%s", super_opts(mnt));
+		r = mount(NULL, mnt, NULL, MS_REMOUNT | (t[i].rw ? 0 : MS_RDONLY),
+			  det);
+		snprintf(name, sizeof(name), "%s: 042 %s: remount with the options shown",
+			 serial, t[i].what);
+		check(name, !r && !strcmp(det, super_opts(mnt)),
+		      r ? strerror(errno) : super_opts(mnt));
+		check("umount", umount(mnt) == 0, strerror(errno));
+	}
+	/* remounts (FR-013): other options only keep ro or rw */
+	r = mount(dev, mnt, "refs", 0, "rw");
+	snprintf(name, sizeof(name), "%s: 042 remounts: mount rw", serial);
+	check(name, r == 0, strerror(errno));
+	if (r)
+		return;
+	r = mount(NULL, mnt, NULL, MS_REMOUNT, "commit=9");
+	snprintf(name, sizeof(name), "%s: 042 remount commit=9 keeps rw", serial);
+	check(name, !r && strstr(mount_line(mnt), " refs rw,") &&
+	      strstr(mount_line(mnt), "commit=9"), r ? strerror(errno) : mount_line(mnt));
+	r = api_remount(mnt, NULL, "7");
+	snprintf(name, sizeof(name), "%s: 042 fsconfig commit=7 keeps rw", serial);
+	check(name, !r && strstr(mount_line(mnt), " refs rw,") &&
+	      strstr(mount_line(mnt), "commit=7"), r ? strerror(errno) : mount_line(mnt));
+	r = api_remount(mnt, "ro", NULL);
+	snprintf(name, sizeof(name), "%s: 042 fsconfig ro remounts read-only", serial);
+	check(name, !r && strstr(mount_line(mnt), " refs ro,") &&
+	      !strstr(mount_line(mnt), "commit="), r ? strerror(errno) : mount_line(mnt));
+	r = api_remount(mnt, NULL, NULL);
+	snprintf(name, sizeof(name), "%s: 042 fsconfig nothing said keeps ro", serial);
+	check(name, !r && strstr(mount_line(mnt), " refs ro,"),
+	      r ? strerror(errno) : mount_line(mnt));
+	r = mount(NULL, mnt, NULL, MS_REMOUNT | MS_RDONLY, "cache_mb=128");
+	snprintf(name, sizeof(name), "%s: 042 remount cache_mb=128 keeps ro", serial);
+	check(name, !r && strstr(mount_line(mnt), " refs ro,"),
+	      r ? strerror(errno) : mount_line(mnt));
+	km = kmsg_mark();
+	r = api_remount(mnt, "rw", NULL);
+	kmsg_since(km);
+	/*
+	 * the super block follows the reconfigure; the mount keeps the read-only
+	 * flag of the remount above until mnt_clear_ro(), so /proc/mounts shows
+	 * ro until then; access(W_OK) needs both writable (nothing is changed)
+	 */
+	snprintf(name, sizeof(name), "%s: 042 fsconfig rw makes the super block read-write",
+		 serial);
+	check(name, !r && super_rw(mnt) &&
+	      kmsg_count("mounted read-write (ReFS 3.") == 1,
+	      r ? strerror(errno) : super_opts(mnt));
+	r = r ? r : mnt_clear_ro(mnt);
+	snprintf(name, sizeof(name), "%s: 042 fsconfig rw remounts read-write", serial);
+	check(name, !r && strstr(mount_line(mnt), " refs rw,") &&
+	      !access(mnt, W_OK), r ? strerror(errno) : mount_line(mnt));
+	r = mount(NULL, mnt, NULL, MS_REMOUNT | MS_RDONLY, NULL);
+	snprintf(name, sizeof(name), "%s: 042 remount ro", serial);
+	check(name, r == 0, strerror(errno));
+	/* a mount(2) remount without MS_RDONLY states rw by definition */
+	r = mount(NULL, mnt, NULL, MS_REMOUNT, NULL);
+	snprintf(name, sizeof(name), "%s: 042 mount(2) remount without MS_RDONLY writes",
+		 serial);
+	check(name, !r && strstr(mount_line(mnt), " refs rw,"),
+	      r ? strerror(errno) : mount_line(mnt));
+	r = mount(NULL, mnt, NULL, MS_REMOUNT | MS_RDONLY, NULL);
+	check("remount ro", r == 0, strerror(errno));
+	r = mount(NULL, mnt, NULL, MS_REMOUNT, "experimental_write");
+	snprintf(name, sizeof(name), "%s: 042 remount with the alias writes", serial);
+	check(name, !r && strstr(mount_line(mnt), " refs rw,") &&
+	      !strstr(mount_line(mnt), "experimental_write"),
+	      r ? strerror(errno) : mount_line(mnt));
+	r = mount(NULL, mnt, NULL, MS_REMOUNT | MS_RDONLY, NULL);
+	check("remount ro", r == 0, strerror(errno));
+	/* the alias alone through fsconfig: the super block follows */
+	r = api_remount(mnt, "experimental_write", NULL);
+	snprintf(name, sizeof(name), "%s: 042 fsconfig alias makes the super block read-write",
+		 serial);
+	check(name, !r && super_rw(mnt) && strstr(super_opts(mnt), "commit="),
+	      r ? strerror(errno) : super_opts(mnt));
+	r = r ? r : mnt_clear_ro(mnt);
+	snprintf(name, sizeof(name), "%s: 042 fsconfig alias remounts read-write", serial);
+	check(name, !r && strstr(mount_line(mnt), " refs rw,") &&
+	      strstr(mount_line(mnt), "commit=") && !access(mnt, W_OK),
+	      r ? strerror(errno) : mount_line(mnt));
+	snprintf(name, sizeof(name), "%s: 042 umount", serial);
+	check(name, umount(mnt) == 0, strerror(errno));
+}
+
+/*
  * The write checks of spec 038 on writable disk @dev (serial @serial):
  * the opt-in mounts read-write, the refusals of FR-001 and FR-002, statfs,
  * sync, the remount rules, unmount. Nothing is changed on the volume, so
  * the caller expects the image unchanged (FR-003, F-WR-011).
  */
+/* defined below: the output disk */
+static FILE *listing;
+
 static void write_checks(const char *dev, const char *serial)
 {
 	const char *mnt = "/wmnt";
@@ -333,6 +795,7 @@ static void write_checks(const char *dev, const char *serial)
 	       strstr(mount_line(mnt), " refs ro,"), r ? err : mount_line(mnt));
 	if (!r)
 		umount(mnt);
+	plainrw_checks(dev, serial);
 	r = mount(dev, mnt, "refs", 0, "experimental_write,commit=7");
 	snprintf(err, sizeof(err), "%s", strerror(errno));
 	WCHECK("mount read-write", r == 0, err);
@@ -340,15 +803,26 @@ static void write_checks(const char *dev, const char *serial)
 		return;
 	l = mount_line(mnt);
 	printf("REFS-INFO: %s", l);
+	/* spec 042 FR-016: rw and commit=, never the alias */
 	WCHECK("mounted read-write", strstr(l, " refs rw,") &&
-	       strstr(l, "experimental_write") && strstr(l, "commit=7"), l);
+	       !strstr(l, "experimental_write") && strstr(l, "commit=7"), l);
 	WCHECK("statfs free space", statfs(mnt, &sf) == 0 && sf.f_bfree > 0 &&
 	       sf.f_bfree <= sf.f_blocks && sf.f_bavail == sf.f_bfree,
 	       "f_bfree");
-	/* T019: the host compares it with refs-fuse on the same image */
+	/*
+	 * T019: the host compares it with refs-fuse on the same image; also
+	 * in the listing, because a kernel message can split the console line
+	 */
 	printf("REFS-INFO: %s: statfs %llu %llu %llu\n", serial,
 	       (unsigned long long)sf.f_bsize, (unsigned long long)sf.f_blocks,
 	       (unsigned long long)sf.f_bfree);
+	if (listing) {
+		fprintf(listing, "{\"disk\":\"%s\",\"statfs\":[%llu,%llu,%llu]}\n",
+			serial, (unsigned long long)sf.f_bsize,
+			(unsigned long long)sf.f_blocks,
+			(unsigned long long)sf.f_bfree);
+		fflush(listing);
+	}
 	fd = open(mnt, O_RDONLY | O_DIRECTORY);
 	WCHECK("fsync of the root", fd >= 0 && fsync(fd) == 0, strerror(errno));
 	WCHECK("syncfs", fd >= 0 && syncfs(fd) == 0, strerror(errno));
@@ -377,12 +851,17 @@ static void write_checks(const char *dev, const char *serial)
 	       strstr(mount_line(mnt), " refs ro,"), r ? strerror(errno) : "accepted");
 	WCHECK("umount", umount(mnt) == 0, strerror(errno));
 	r = mount(dev, mnt, "refs", 0, NULL);
-	WCHECK("without the opt-in read-only", !r &&
+	WCHECK("without rw read-only", !r &&
 	       strstr(mount_line(mnt), " refs ro,"), r ? strerror(errno) : mount_line(mnt));
 	if (!r) {
+		/*
+		 * spec 042 FR-013: a mount(2) remount without MS_RDONLY asks
+		 * for writing (2.1 refused it without the opt-in)
+		 */
 		r = mount(NULL, mnt, NULL, MS_REMOUNT, NULL);
-		WCHECK("remount rw without the opt-in refused",
-		       r == -1 && errno == EROFS, r ? strerror(errno) : "accepted");
+		WCHECK("remount rw without the alias writes",
+		       !r && strstr(mount_line(mnt), " refs rw,"),
+		       r ? strerror(errno) : mount_line(mnt));
 		umount(mnt);
 	}
 	if (!strncmp(serial, "rwkeep", 6))
@@ -931,6 +1410,131 @@ static int put_hex(const char *path, const char *hex)
 	return close(fd) || r ? -1 : 0;
 }
 
+/* the held handles of a step v2 (spec 044): hold H P ... close H */
+#define STEP_HANDLES	16
+static int step_hfd[STEP_HANDLES] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+				       -1, -1, -1, -1, -1, -1 };
+
+/*
+ * Handle @h, which must be held (@open_one: close, write_h, ...) or free
+ * (a hold); EBADF otherwise, as the model of step.py says
+ */
+static int step_handle(const char *h, bool open_one)
+{
+	int k = atoi(h);
+	bool held;
+
+	if (k < 0 || k >= STEP_HANDLES)
+		return errno = EBADF, -1;
+	held = step_hfd[k] >= 0;
+	if (held != open_one)
+		return errno = EBADF, -1;
+	return k;
+}
+
+/*
+ * The rule above, before a step runs: a hold of a free handle goes on, a
+ * second hold and a close of a free handle are EBADF (every hold of the
+ * beta3 gate's kernel runs was EBADF before)
+ */
+static void step_handle_check(const char *serial)
+{
+	char name[128];
+	int ok;
+
+	ok = step_handle("0", false) == 0 && step_handle("0", true) < 0 &&
+	     errno == EBADF && step_handle("16", false) < 0;
+	step_hfd[0] = 0;	/* as if held; nothing is closed below */
+	ok = ok && step_handle("0", true) == 0 &&
+	     step_handle("0", false) < 0 && errno == EBADF;
+	step_hfd[0] = -1;
+	snprintf(name, sizeof(name), "%s: step handle rule", serial);
+	check(name, ok, "hold, close and their EBADF");
+}
+
+/* The operations of step format v2 (spec 044, step-flat.py --v2) */
+static int step_one_v2(char **f, int nf, const char *a, const char *b,
+		       const char *mnt)
+{
+	struct stat st;
+	int fd, k, r;
+
+	if (!strcmp(f[0], "move") && nf == 4)
+		return renameat2(AT_FDCWD, a, AT_FDCWD, b, atoi(f[3]));
+	if (!strcmp(f[0], "falloc") && nf == 4) {
+		fd = open(a, O_WRONLY);
+		if (fd < 0)
+			return -1;
+		r = fallocate(fd, atoi(f[3]), 0, strtoll(f[2], NULL, 10));
+		k = errno;
+		close(fd);
+		return errno = k, r;
+	}
+	if (!strcmp(f[0], "attrib") && nf == 3) {
+		unsigned char v = (unsigned char)atoi(f[2]);
+
+		return setxattr(a, "system.dos_attrib", &v, 1, 0);
+	}
+	/*
+	 * an explicit commit point (spec 044): every operation before it
+	 * durable, as the core executor's session commit and refs-fuse's
+	 * fsync of the root folder (its writes reach the core at once) make
+	 * it. Here that is syncfs, which writes back every dirty folio and
+	 * commits (038 FR-011); the folder's fsync only commits, so the data
+	 * of other files still in the page cache was judged lost
+	 */
+	if (!strcmp(f[0], "commit") && nf == 1) {
+		fd = open(mnt, O_RDONLY | O_DIRECTORY);
+		if (fd < 0)
+			return -1;
+		r = syncfs(fd);
+		k = errno;
+		close(fd);
+		return errno = k, r;
+	}
+	if (!strcmp(f[0], "symlink") && nf == 2)
+		return symlink("target", a);
+	if (!strcmp(f[0], "mknod") && nf == 2)
+		return mknod(a, S_IFIFO | 0644, 0);
+	if (!strcmp(f[0], "hold") && nf == 3) {
+		static char p[4200];
+
+		k = step_handle(f[1], false);
+		if (k < 0)
+			return -1;
+		snprintf(p, sizeof(p), "%.64s%.4096s", mnt, f[2]);
+		step_hfd[k] = open(p, O_WRONLY);
+		return step_hfd[k] < 0 ? -1 : 0;
+	}
+	if (!strcmp(f[0], "close") && nf == 2) {
+		k = step_handle(f[1], true);
+		if (k < 0)
+			return -1;
+		r = close(step_hfd[k]);
+		step_hfd[k] = -1;
+		return r;
+	}
+	/* through a held handle: H P ..., P is the content key */
+	if (nf < 4 || strncmp(f[0] + strlen(f[0]) - 2, "_h", 2))
+		return errno = EINVAL, -1;
+	k = step_handle(f[1], true);
+	if (k < 0)
+		return -1;
+	fd = step_hfd[k];
+	if (!strcmp(f[0], "write_h") && nf == 6)
+		return lab_write(fd, f[5], f[2], strtoull(f[3], NULL, 10),
+				 strtoull(f[4], NULL, 10), 0);
+	if (!strcmp(f[0], "append_h") && nf == 5)
+		return fstat(fd, &st) ? -1 :
+		       lab_write(fd, f[4], f[2], st.st_size,
+				 strtoull(f[3], NULL, 10), 0);
+	if (!strcmp(f[0], "trunc_h") && nf == 4)
+		return ftruncate(fd, strtoll(f[3], NULL, 10));
+	if (!strcmp(f[0], "falloc_h") && nf == 4)
+		return fallocate(fd, 0, 0, strtoll(f[3], NULL, 10));
+	return errno = EINVAL, -1;
+}
+
 static int step_one(char **f, int nf, const char *mnt)
 {
 	char a[512], b[512];
@@ -1092,7 +1696,7 @@ static int step_one(char **f, int nf, const char *mnt)
 		sync();
 		return 0;
 	}
-	return errno = EINVAL, -1;
+	return step_one_v2(f, nf, a, b, mnt);
 }
 
 static int step_reads, step_errs;
@@ -1253,6 +1857,7 @@ static void step_disk(const char *dev, const char *serial)
 	check(name, ops != NULL, path);
 	if (!ops)
 		return;
+	step_handle_check(serial);
 	mkdir(mnt, 0755);
 	r = mount(dev, mnt, "refs", 0, "experimental_write,commit=5");
 	snprintf(name, sizeof(name), "%s: step mount", serial);
@@ -1299,6 +1904,12 @@ static void step_disk(const char *dev, const char *serial)
 			(*progress)++;	/* the watchdog */
 	}
 	fclose(ops);
+	/* handles a step v2 left open (a run cut short) close before the end */
+	for (r = 0; r < STEP_HANDLES; r++)
+		if (step_hfd[r] >= 0) {
+			close(step_hfd[r]);
+			step_hfd[r] = -1;
+		}
 	/* the time the operations took (write performance, 2.1 baseline) */
 	clock_gettime(CLOCK_MONOTONIC, &t1);
 	printf("REFS-INFO: %s: %d operations in %ld ms\n", serial, index,
@@ -1450,23 +2061,67 @@ static void file_content(const char *path, off_t size)
 	close(fd);
 }
 
+/* CPU seconds the walker (pid 1, the init) has used, user and system */
+static long walker_cpu(void)
+{
+	unsigned long ut = 0, st = 0;
+	char buf[512], *p;
+	FILE *f = fopen("/proc/1/stat", "r");
+	long hz = sysconf(_SC_CLK_TCK);
+
+	if (!f)
+		return -1;
+	p = fgets(buf, sizeof(buf), f);
+	fclose(f);
+	/* after the name: state and fields 4 to 13, then utime and stime */
+	p = p ? strrchr(buf, ')') : NULL;
+	if (!p || hz <= 0 ||
+	    sscanf(p + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu",
+		   &ut, &st) != 2)
+		return -1;
+	return (long)((ut + st) / (unsigned long)hz);
+}
+
 /*
  * The watchdog: no new entry for 30 s is a hang; every task's stack goes
  * to the console (sysrq t) and the check fails. A killable or
  * interruptible wait escapes the kernel's hung-task detector.
+ *
+ * One call can take longer without hanging: a read-write mount replays
+ * the redo log inside mount(2) (tens of thousands of transactions in
+ * suff22/g16, about a minute on a KASAN kernel). Such a call keeps the
+ * init on a CPU, a hang does not: a period with no new entry in which the
+ * init used at least half its time in CPU is waited out, at most
+ * WATCHDOG_BUSY_MAX times in a row (10 minutes), each with a line.
  */
+#define WATCHDOG_PERIOD		30
+#define WATCHDOG_BUSY_MAX	20
+
 static pid_t watchdog(void)
 {
 	unsigned long last = (unsigned long)-1;
 	pid_t pid = fork();
-	int fd;
+	long cpu = -1, now;
+	int fd, busy = 0;
 
 	if (pid)
 		return pid;
 	for (;;) {
-		sleep(30);
+		sleep(WATCHDOG_PERIOD);
+		now = walker_cpu();
 		if (*progress != last) {
 			last = *progress;
+			cpu = now;
+			busy = 0;
+			continue;
+		}
+		if (cpu >= 0 && now >= 0 && now - cpu >= WATCHDOG_PERIOD / 2 &&
+		    busy < WATCHDOG_BUSY_MAX) {
+			busy++;
+			printf("REFS-INIT: no new entry for %d s, %ld s of CPU: a long call\n",
+			       busy * WATCHDOG_PERIOD, now - cpu);
+			fflush(stdout);
+			cpu = now;
 			continue;
 		}
 		check("progress", 0, "no new entry for 30 s, task stacks follow");
@@ -1536,6 +2191,229 @@ static void xattrs(const char *path)
 		}
 	}
 	fputc(']', listing);
+	/* 1.6, spec 096: the Windows security descriptor, as SHA-256 */
+	v = lgetxattr(path, "system.ntfs_security", chunk, CHUNK);
+	if (v < 0) {
+		fprintf(listing, ",\"sd\":%d", -errno);
+	} else {
+		refs_sha256_init(&c);
+		refs_sha256_update(&c, chunk, v);
+		refs_sha256_final(&c, dig);
+		refs_sha256_hex(dig, hx);
+		fprintf(listing, ",\"sd\":\"%s\"", hx);
+	}
+}
+
+/*
+ * 1.6, spec 090: the file's flags (lsattr), a FIEMAP summary and the two
+ * marker xattrs, compared on the host (listing-check.py)
+ */
+#define FM_EXT	256
+
+static void markers(const char *path)
+{
+	static char fbuf[sizeof(struct fiemap) +
+			 FM_EXT * sizeof(struct fiemap_extent)];
+	struct fiemap *fm = (struct fiemap *)fbuf;
+	unsigned long long ext = 0, enc = 0, shr = 0, inl = 0, start = 0;
+	static const char * const mx[] = { "system.refs_compressed",
+					   "system.refs_shared" };
+	int fd = open(path, O_RDONLY | O_NOFOLLOW), fl = 0, last = 0, k;
+	unsigned int i;
+	char v[32];
+	ssize_t n;
+
+	if (fd < 0) {
+		fprintf(listing, ",\"markers_errno\":%d", errno);
+		return;
+	}
+	if (ioctl(fd, FS_IOC_GETFLAGS, &fl))
+		fprintf(listing, ",\"flags_errno\":%d", errno);
+	else
+		fprintf(listing, ",\"flags\":%d", fl);
+	while (!last) {
+		memset(fm, 0, sizeof(*fm));
+		fm->fm_start = start;
+		fm->fm_length = ~0ULL;
+		fm->fm_extent_count = FM_EXT;
+		if (ioctl(fd, FS_IOC_FIEMAP, fm)) {
+			fprintf(listing, ",\"fiemap_errno\":%d", errno);
+			break;
+		}
+		if (!fm->fm_mapped_extents)
+			break;
+		for (i = 0; i < fm->fm_mapped_extents; i++) {
+			const struct fiemap_extent *e = &fm->fm_extents[i];
+
+			ext++;
+			if (e->fe_flags & FIEMAP_EXTENT_ENCODED)
+				enc += e->fe_length;
+			if (e->fe_flags & FIEMAP_EXTENT_SHARED)
+				shr += e->fe_length;
+			if (e->fe_flags & FIEMAP_EXTENT_DATA_INLINE)
+				inl += e->fe_length;
+			if (e->fe_flags & FIEMAP_EXTENT_LAST)
+				last = 1;
+			start = e->fe_logical + e->fe_length;
+		}
+	}
+	fprintf(listing, ",\"fiemap\":{\"extents\":%llu,\"encoded\":%llu,"
+		"\"shared\":%llu,\"inline\":%llu}", ext, enc, shr, inl);
+	close(fd);
+	for (k = 0; k < 2; k++) {
+		n = lgetxattr(path, mx[k], v, sizeof(v) - 1);
+		fprintf(listing, ",\"%s\":", k ? "x_shared" : "x_compressed");
+		if (n < 0) {
+			fprintf(listing, "%d", -errno);
+		} else {
+			v[n] = 0;
+			fprintf(listing, "\"%s\"", v);
+		}
+	}
+}
+
+/*
+ * 1.6, spec 094: every entry's file handle opens the same inode at once
+ * ("fh"), and a sample of them again after the caches were dropped
+ * ("cold" lines after the walk): the NFS export path without nfsd
+ */
+#define FH_SAMPLE	2000
+
+static void drop_caches(void);
+
+static int walk_mfd = -1;
+static struct {
+	struct file_handle *h;
+	unsigned long long ino;
+	char type;
+	char *path;
+} fh_keep[FH_SAMPLE];
+static unsigned int fh_n;
+
+static void handle(const char *path, unsigned long long ino, char type)
+{
+	struct file_handle *h = malloc(sizeof(*h) + MAX_HANDLE_SZ);
+	struct stat st;
+	int mid, fd;
+
+	if (!h)
+		return;
+	h->handle_bytes = MAX_HANDLE_SZ;
+	if (name_to_handle_at(AT_FDCWD, path, h, &mid, 0)) {
+		fprintf(listing, ",\"fh\":%d", -errno);
+		free(h);
+		return;
+	}
+	fd = open_by_handle_at(walk_mfd, h, O_PATH | O_NOFOLLOW);
+	if (fd < 0) {
+		fprintf(listing, ",\"fh\":%d", -errno);
+		free(h);
+		return;
+	}
+	fprintf(listing, ",\"fh\":%d",
+		fstat(fd, &st) ? -errno : st.st_ino == ino ? 0 : -1);
+	close(fd);
+	if (fh_n < FH_SAMPLE) {
+		fh_keep[fh_n].h = h;
+		fh_keep[fh_n].ino = ino;
+		fh_keep[fh_n].type = type;
+		fh_keep[fh_n].path = strdup(path + walk_root + 1);
+		fh_n++;
+	} else {
+		free(h);
+	}
+}
+
+/* The kept handles after drop_caches: one JSON line each */
+static void handles_cold(void)
+{
+	struct stat st;
+	unsigned int i;
+	int fd, r;
+
+	drop_caches();
+	for (i = 0; i < fh_n; i++) {
+		fd = open_by_handle_at(walk_mfd, fh_keep[i].h,
+				       O_PATH | O_NOFOLLOW);
+		r = fd < 0 ? -errno : fstat(fd, &st) ? -errno :
+		    st.st_ino == fh_keep[i].ino ? 0 : -1;
+		if (fd >= 0)
+			close(fd);
+		fprintf(listing, "{\"disk\":\"%s\",\"cold\":", walk_disk);
+		json_str(listing, fh_keep[i].path ? fh_keep[i].path : "");
+		fprintf(listing, ",\"type\":\"%c\",\"fh\":%d}\n",
+			fh_keep[i].type, r);
+		free(fh_keep[i].h);
+		free(fh_keep[i].path);
+	}
+	fh_n = 0;
+}
+
+/*
+ * 1.6, spec 093: FAN_FS_ERROR events of the walked mount, one JSON line
+ * per disk; damaged copies must have some, clean disks none
+ */
+static int fan_open(const char *mnt)
+{
+	int fd = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK,
+			       O_RDONLY);
+	int err;
+
+	if (fd < 0)
+		return -errno;
+	if (fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_FS_ERROR,
+			  AT_FDCWD, mnt)) {
+		err = -errno;
+		close(fd);
+		return err;
+	}
+	return fd;
+}
+
+/* 1.6, spec 095: the label and UUID of the walked mount, one JSON line */
+static void volinfo_report(void)
+{
+	struct refs_fsuuid2 u = { .len = 0 };
+	char label[256] = "";
+	int i;
+
+	fprintf(listing, "{\"disk\":\"%s\",\"label\":", walk_disk);
+	if (ioctl(walk_mfd, FS_IOC_GETFSLABEL, label))
+		fprintf(listing, "%d", -errno);
+	else
+		json_str(listing, label);
+	fputs(",\"uuid\":", listing);
+	if (ioctl(walk_mfd, FS_IOC_GETFSUUID, &u)) {
+		fprintf(listing, "%d}\n", -errno);
+		return;
+	}
+	fputc('"', listing);
+	for (i = 0; i < u.len && i < 16; i++)
+		fprintf(listing, "%02x", u.uuid[i]);
+	fputs("\"}\n", listing);
+}
+
+static void fan_report(int fd)
+{
+	static char buf[8192];
+	unsigned int events = 0;
+	ssize_t n;
+
+	if (fd < 0) {	/* -errno: -ENOSYS on a kernel without fanotify */
+		fprintf(listing, "{\"disk\":\"%s\",\"fs_errors\":%d}\n",
+			walk_disk, fd);
+		return;
+	}
+	while ((n = read(fd, buf, sizeof(buf))) > 0) {
+		struct fanotify_event_metadata *m = (void *)buf;
+
+		for (; FAN_EVENT_OK(m, n); m = FAN_EVENT_NEXT(m, n))
+			if (m->mask & FAN_FS_ERROR)
+				events++;
+	}
+	close(fd);
+	fprintf(listing, "{\"disk\":\"%s\",\"fs_errors\":%u}\n", walk_disk,
+		events);
 }
 
 static int walk_one(const char *path, const struct stat *st, int flag,
@@ -1571,7 +2449,9 @@ static int walk_one(const char *path, const struct stat *st, int flag,
 	ts(listing, "ctime", sx.stx_ctime);
 	ts(listing, "btime", sx.stx_btime);
 	xattrs(path);
+	handle(path, sx.stx_ino, type);
 	if (type == 'f') {
+		markers(path);
 		file_content(path, sx.stx_size);
 	} else if (type == 'l') {
 		static char target[4097];
@@ -1592,7 +2472,9 @@ static int walk_one(const char *path, const struct stat *st, int flag,
 /*
  * Mount disk @d (its partitions first, then the whole disk) at @mnt; a disk
  * whose serial ends in "nocsum" with that option (spec 009 FR-041), one
- * whose serial ends in "wsl" with that option (spec 015 T004)
+ * whose serial ends in "wsl" with that option (spec 015 T004), one whose
+ * serial ends in "older" with checkpoint=older (1.6, spec 091), one whose
+ * serial holds "replay" with the log replay into memory (R1, spec 041)
  */
 static int mount_disk(const char *d, char *dev, size_t size, const char *mnt)
 {
@@ -1602,7 +2484,10 @@ static int mount_disk(const char *d, char *dev, size_t size, const char *mnt)
 
 	disk_serial(d, serial, sizeof(serial));
 	opts = strstr(serial, "nocsum") ? "driveletter=D,nocsum" :
-	       strstr(serial, "wsl") ? "driveletter=D,wsl" : "driveletter=D";
+	       strstr(serial, "wsl") ? "driveletter=D,wsl" :
+	       strstr(serial, "older") ? "driveletter=D,checkpoint=older" :
+	       strstr(serial, "replay") ?
+	       "driveletter=D,replay,unverified=replay" : "driveletter=D";
 	for (i = 1; i <= 8; i++) {
 		snprintf(dev, size, "/dev/%s%d", d, i);
 		if (access(dev, F_OK) == 0 &&
@@ -1930,6 +2815,28 @@ static void bench_disk(const char *d, const char *serial)
 #define WALKERS		4	/* disks walked at once (4 vCPUs) */
 
 /* Walk disk @d (serial @serial) in a child; its listing in /walk-<d> */
+/*
+ * Spec 041 T027: a volume whose replay the tools refuse; the R1 mount
+ * (replay, unverified=replay) must be refused too, with EROFS; the host
+ * compares the kernel's reason line with the tools'
+ */
+static void replay_refused(const char *d, const char *serial)
+{
+	char dev[32], mnt[32], name[96];
+	int r, e;
+
+	snprintf(mnt, sizeof(mnt), "/mnt-%s", d);
+	mkdir(mnt, 0755);
+	r = mount_disk(d, dev, sizeof(dev), mnt);
+	e = errno;
+	if (!r)
+		umount(mnt);
+	printf("REFS-INFO: %s: replay: %s\n", serial,
+	       r ? strerror(e) : "mounted");
+	snprintf(name, sizeof(name), "%s: log replay refused", serial);
+	check(name, r == -1 && e == EROFS, r ? strerror(e) : "mounted");
+}
+
 static pid_t walk_child(const char *d, const char *serial)
 {
 	char dev[32], mnt[32], path[32];
@@ -1948,6 +2855,8 @@ static pid_t walk_child(const char *d, const char *serial)
 	}
 	if (!strncmp(serial, "hostile", 7)) {
 		hostile_disk(d, serial);
+	} else if (strstr(serial, "replayref")) {
+		replay_refused(d, serial);
 	} else {
 		snprintf(mnt, sizeof(mnt), "/mnt-%s", d);
 		mkdir(mnt, 0755);
@@ -1956,10 +2865,18 @@ static pid_t walk_child(const char *d, const char *serial)
 		} else {
 			printf("REFS-INFO: %s (%s) mounted from %s\n", serial, d,
 			       dev);
+			int fan = fan_open(mnt);
+
 			walk_disk = serial;
 			walk_root = strlen(mnt);
+			walk_mfd = open(mnt, O_RDONLY | O_DIRECTORY);
 			check(serial, nftw(mnt, walk_one, 64, FTW_PHYS) == 0,
 			      "walk failed");
+			handles_cold();
+			volinfo_report();
+			fan_report(fan);
+			close(walk_mfd);
+			walk_mfd = -1;
 			umount(mnt);
 		}
 	}
@@ -2232,8 +3149,13 @@ static pid_t space_child(char *line, int idx)
 		       space);
 		walk_disk = name;
 		walk_root = strlen(mnt);
+		/* open_by_handle_at() needs a descriptor of this mount */
+		walk_mfd = open(mnt, O_RDONLY | O_DIRECTORY);
 		check(name, nftw(mnt, walk_one, 64, FTW_PHYS) == 0,
 		      "walk failed");
+		handles_cold();
+		close(walk_mfd);
+		walk_mfd = -1;
 		check(name, umount(mnt) == 0, strerror(errno));
 		/*
 		 * spec 034 FR-034, 039 FR-005: writing to a space is
@@ -2728,6 +3650,370 @@ static void usn_checks(const char *dev, const char *serial)
 }
 
 /*
+ * 2.2: the 1.6 features on a writable mount (serial rwp16<N>, a fresh
+ * volume attached writable; specs 091 to 096, IMPL-NOTES-2x.md of each).
+ * The host checks the volume afterwards (strict checker, clean payload,
+ * the tree: /q/p16/f2 and /q/p16/g, nothing else of p16).
+ */
+#define FS_IOC_SETFSLABEL_P16	_IOW(0x94, 50, char[256])
+
+/* An idmapped mount (0 shown as 1000) of @src at @dst; *@pid holds it */
+static int p16_idmap(const char *src, const char *dst, pid_t *pid, int *wfd)
+{
+	struct mount_attr {
+		__u64 attr_set, attr_clr, propagation, userns_fd;
+	} attr = {};
+	int pfd[2], tree, ns, r, i;
+	char path[64];
+
+	*pid = -1;
+	*wfd = -1;
+	if (pipe(pfd))
+		return -1;
+	fflush(stdout);
+	*pid = fork();
+	if (!*pid) {
+		char c;
+
+		close(pfd[1]);
+		if (unshare(CLONE_NEWUSER))
+			_exit(1);
+		if (read(pfd[0], &c, 1) < 0)
+			_exit(1);
+		_exit(0);
+	}
+	close(pfd[0]);
+	*wfd = pfd[1];
+	usleep(200000);
+	for (i = 0; i < 2; i++) {
+		snprintf(path, sizeof(path), "/proc/%d/%s", (int)*pid,
+			 i ? "gid_map" : "uid_map");
+		r = open(path, O_WRONLY);
+		if (r < 0 || write(r, "0 1000 1", 8) != 8) {
+			if (r >= 0)
+				close(r);
+			return -1;
+		}
+		close(r);
+	}
+	snprintf(path, sizeof(path), "/proc/%d/ns/user", (int)*pid);
+	ns = open(path, O_RDONLY);
+	tree = syscall(SYS_open_tree, AT_FDCWD, src, 1 /* OPEN_TREE_CLONE */ |
+		       O_CLOEXEC);
+	attr.attr_set = 0x00100000;	/* MOUNT_ATTR_IDMAP */
+	attr.userns_fd = ns;
+	r = ns < 0 || tree < 0 ? -1 :
+	    syscall(SYS_mount_setattr, tree, "", 0x1000 /* AT_EMPTY_PATH */,
+		    &attr, sizeof(attr));
+	if (!r) {
+		mkdir(dst, 0755);
+		r = syscall(SYS_move_mount, tree, "", AT_FDCWD, dst,
+			    0x4 /* MOVE_MOUNT_F_EMPTY_PATH */);
+	}
+	if (tree >= 0)
+		close(tree);
+	if (ns >= 0)
+		close(ns);
+	return r;
+}
+
+static void p16_idmap_done(pid_t pid, int wfd)
+{
+	if (wfd >= 0)
+		close(wfd);
+	if (pid > 0)
+		waitpid(pid, NULL, 0);
+}
+
+/*
+ * Through the idmapped mount as uid 1000: a new file shows the mapped
+ * owner, chown to that owner is no change (allowed), to another EPERM
+ */
+static int p16_idmap_child(const char *dir)
+{
+	char path[192];
+	struct stat st;
+	int fd;
+
+	if (setgid(1000) || setuid(1000))
+		return 10;
+	snprintf(path, sizeof(path), "%s/g", dir);
+	fd = open(path, O_CREAT | O_WRONLY | O_EXCL, 0644);
+	if (fd < 0)
+		return 11;
+	close(fd);
+	if (stat(path, &st) || st.st_uid != 1000 || st.st_gid != 1000)
+		return 12;
+	if (chown(path, 1000, 1000))
+		return 13;
+	/*
+	 * a refusal: EPERM from the owner rules, or EOVERFLOW from the VFS
+	 * when the target id has no mapping in the idmapped mount
+	 */
+	if (!chown(path, 1001, -1))
+		return 14;
+	if (errno != EPERM && errno != EOVERFLOW)
+		return 15;
+	return 0;
+}
+
+static void p16_checks(const char *dev, const char *serial)
+{
+	const char *mnt = "/wmnt", *imnt = "/wmnt-idmap";
+	struct file_handle *hd = NULL, *hf = NULL, *hx = NULL;
+	char name[160], det[32], label[256] = "", sd[4096], path[160];
+	struct refs_fsuuid2 u = { .len = 0 };
+	struct stat st, st2;
+	int r, mfd = -1, fd, fan, mid, older_ro, older_err, wfd;
+	ssize_t n;
+	pid_t pid;
+
+	mkdir(mnt, 0755);
+#define PCHECK(what, ok, detail) do { \
+		snprintf(name, sizeof(name), "%s: %s", serial, what); \
+		check(name, ok, detail); \
+	} while (0)
+	/*
+	 * spec 091: checkpoint=older stays read-only; a volume without an
+	 * older copy refuses it with ENOENT (1.6), the writer's request then
+	 * the same way, since the volume is opened before the write gates
+	 */
+	older_ro = mount(dev, mnt, "refs", MS_RDONLY, "checkpoint=older");
+	older_err = older_ro ? errno : 0;
+	if (!older_ro) {
+		r = mount(NULL, mnt, NULL, MS_REMOUNT, "experimental_write");
+		PCHECK("checkpoint=older: remount rw refused",
+		       r == -1 && errno == EROFS &&
+		       strstr(mount_line(mnt), " refs ro,"),
+		       r ? strerror(errno) : "remounted");
+		umount(mnt);
+	}
+	r = mount(dev, mnt, "refs", 0, "experimental_write,checkpoint=older");
+	PCHECK("checkpoint=older with writing refused",
+	       r == -1 && (older_ro ? errno == older_err &&
+				      (errno == EOPNOTSUPP || errno == ENOENT) :
+				      errno == EROFS),
+	       r ? strerror(errno) : "mounted");
+	if (!r)
+		umount(mnt);
+
+	/* spec 094: handles of a read-only mount, then the writer */
+	r = mount(dev, mnt, "refs", MS_RDONLY, "experimental_write");
+	PCHECK("mount read-only with the opt-in", r == 0, strerror(errno));
+	if (r)
+		return;
+	r = mount(NULL, mnt, NULL, MS_REMOUNT, "experimental_write");
+	PCHECK("remount read-write", r == 0, strerror(errno));
+	r = mkdir("/wmnt/p16", 0755);
+	fd = open("/wmnt/p16/f", O_CREAT | O_WRONLY, 0644);
+	if (fd >= 0) {
+		r |= write(fd, "p16", 3) != 3;
+		close(fd);
+	}
+	fd = open("/wmnt/p16/del", O_CREAT | O_WRONLY, 0644);
+	if (fd >= 0)
+		close(fd);
+	PCHECK("files made", !r && fd >= 0, strerror(errno));
+	r = mount(NULL, mnt, NULL, MS_REMOUNT | MS_RDONLY, NULL);
+	PCHECK("remount read-only", r == 0, strerror(errno));
+	mfd = open(mnt, O_RDONLY | O_DIRECTORY);
+	hd = malloc(sizeof(*hd) + MAX_HANDLE_SZ);
+	hf = malloc(sizeof(*hf) + MAX_HANDLE_SZ);
+	hx = malloc(sizeof(*hx) + MAX_HANDLE_SZ);
+	if (!hd || !hf || !hx || mfd < 0)
+		goto out;
+	hd->handle_bytes = hf->handle_bytes = hx->handle_bytes = MAX_HANDLE_SZ;
+	r = name_to_handle_at(AT_FDCWD, "/wmnt/p16", hd, &mid, 0) ||
+	    name_to_handle_at(AT_FDCWD, "/wmnt/p16/f", hf, &mid, 0) ||
+	    name_to_handle_at(AT_FDCWD, "/wmnt/p16/del", hx, &mid, 0);
+	PCHECK("handles of a read-only mount", r == 0, strerror(errno));
+	if (r)
+		goto out;
+	fd = open_by_handle_at(mfd, hf, O_RDONLY);
+	PCHECK("handle opens on a read-only mount", fd >= 0, strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	r = mount(NULL, mnt, NULL, MS_REMOUNT, "experimental_write");
+	PCHECK("remount read-write again", r == 0, strerror(errno));
+	fd = open_by_handle_at(mfd, hf, O_RDONLY);
+	PCHECK("handles stale while writable", fd < 0 && errno == ESTALE,
+	       fd < 0 ? strerror(errno) : "opened");
+	if (fd >= 0)
+		close(fd);
+	r = rename("/wmnt/p16/f", "/wmnt/p16/f2") || unlink("/wmnt/p16/del") ||
+	    mkdir("/wmnt/q", 0755) || rename("/wmnt/p16", "/wmnt/q/p16");
+	PCHECK("rename, unlink, move", r == 0, strerror(errno));
+	r = mount(NULL, mnt, NULL, MS_REMOUNT | MS_RDONLY, NULL);
+	PCHECK("remount read-only after the changes", r == 0, strerror(errno));
+	drop_caches();
+	fd = open_by_handle_at(mfd, hd, O_RDONLY | O_DIRECTORY);
+	PCHECK("moved directory: its handle still opens",
+	       fd >= 0 && !fstat(fd, &st) && !stat("/wmnt/q/p16", &st2) &&
+	       st.st_ino == st2.st_ino, fd < 0 ? strerror(errno) : "another");
+	if (fd >= 0)
+		close(fd);
+	fd = open_by_handle_at(mfd, hf, O_RDONLY);
+	PCHECK("renamed file: the same file or ESTALE",
+	       fd < 0 ? errno == ESTALE :
+	       !fstat(fd, &st) && !stat("/wmnt/q/p16/f2", &st2) &&
+	       st.st_ino == st2.st_ino, fd < 0 ? strerror(errno) : "another");
+	if (fd >= 0)
+		close(fd);
+	fd = open_by_handle_at(mfd, hx, O_RDONLY);
+	PCHECK("deleted file: ESTALE", fd < 0 && errno == ESTALE,
+	       fd < 0 ? strerror(errno) : "opened");
+	if (fd >= 0)
+		close(fd);
+	close(mfd);
+	mfd = -1;
+	umount(mnt);
+
+	/*
+	 * a read-write mount: handles encode (fanotify's filesystem mark
+	 * needs export operations) and do not resolve while writing
+	 */
+	r = mount(dev, mnt, "refs", 0, "experimental_write");
+	PCHECK("mount read-write", r == 0, strerror(errno));
+	if (r)
+		goto out;
+	fan = fan_open(mnt);
+	if (fan == -ENOSYS)
+		printf("REFS-INFO: %s: fanotify: skipped, the kernel has no fanotify\n",
+		       serial);
+	else
+		PCHECK("fanotify FAN_FS_ERROR mark on a read-write mount",
+		       fan >= 0, fan < 0 ? strerror(-fan) : "");
+	mfd = open(mnt, O_RDONLY | O_DIRECTORY);
+	hf->handle_bytes = MAX_HANDLE_SZ;
+	r = name_to_handle_at(AT_FDCWD, "/wmnt/q/p16/f2", hf, &mid, 0);
+	PCHECK("handle encoded on a read-write mount", r == 0, strerror(errno));
+	fd = r || mfd < 0 ? -1 : open_by_handle_at(mfd, hf, O_RDONLY);
+	PCHECK("not resolved on a read-write mount (no NFS export)",
+	       !r && fd < 0 && errno == ESTALE,
+	       fd < 0 ? strerror(errno) : "opened");
+	if (fd >= 0)
+		close(fd);
+
+	/* spec 095: label and UUID; setting the label is not offered */
+	PCHECK("FS_IOC_GETFSLABEL", mfd >= 0 &&
+	       !ioctl(mfd, FS_IOC_GETFSLABEL, label), strerror(errno));
+	PCHECK("FS_IOC_GETFSUUID: 8 bytes", mfd >= 0 &&
+	       !ioctl(mfd, FS_IOC_GETFSUUID, &u) && u.len == 8,
+	       strerror(errno));
+	r = mfd < 0 ? -1 : ioctl(mfd, FS_IOC_SETFSLABEL_P16, "P16");
+	PCHECK("FS_IOC_SETFSLABEL refused", r == -1 && errno == ENOTTY,
+	       r ? strerror(errno) : "accepted");
+
+	/* spec 096: the descriptor of a new file; setting it refused */
+	fd = open("/wmnt/q/p16/sd", O_CREAT | O_WRONLY, 0644);
+	if (fd >= 0)
+		close(fd);
+	n = getxattr("/wmnt/q/p16/sd", "system.ntfs_security", sd, sizeof(sd));
+	PCHECK("new file: system.ntfs_security, revision 1, self-relative",
+	       n >= 20 && sd[0] == 1 && (sd[3] & 0x80),
+	       n < 0 ? strerror(errno) : "form");
+	n = getxattr("/wmnt", "system.ntfs_security", sd, sizeof(sd));
+	PCHECK("root: system.ntfs_security", n >= 20 && sd[0] == 1,
+	       n < 0 ? strerror(errno) : "form");
+	r = setxattr("/wmnt/q/p16/sd", "system.ntfs_security", sd,
+		     n > 0 ? n : 20, 0);
+	PCHECK("setting system.ntfs_security refused",
+	       r == -1 && errno == EOPNOTSUPP, r ? strerror(errno) : "set");
+	r = removexattr("/wmnt/q/p16/sd", "system.ntfs_security");
+	PCHECK("removing system.ntfs_security refused",
+	       r == -1 && errno == EOPNOTSUPP, r ? strerror(errno) : "removed");
+	r = unlink("/wmnt/q/p16/sd");
+	PCHECK("unlink sd", r == 0, strerror(errno));
+
+	/* spec 092: an idmapped mount of the read-write mount */
+	pid = -1;
+	wfd = -1;
+	if (access("/proc/self/ns/user", F_OK)) {
+		/* a kernel without user namespaces (a restore-VM kernel) */
+		printf("REFS-INFO: %s: idmap: skipped, the kernel has no user namespaces\n",
+		       serial);
+		r = -1;
+	} else {
+		r = p16_idmap(mnt, imnt, &pid, &wfd);
+		PCHECK("idmapped mount of a read-write mount", r == 0,
+		       strerror(errno));
+	}
+	if (!r) {
+		int stw = -1;
+		pid_t c;
+
+		snprintf(path, sizeof(path), "%s/q/p16", imnt);
+		fflush(stdout);
+		c = fork();
+		if (!c)
+			_exit(p16_idmap_child(path));
+		if (c > 0)
+			waitpid(c, &stw, 0);
+		snprintf(det, sizeof(det), "exit %d",
+			 WIFEXITED(stw) ? WEXITSTATUS(stw) : -1);
+		PCHECK("idmap: create, owner, chown through the idmapped mount",
+		       WIFEXITED(stw) && WEXITSTATUS(stw) == 0, det);
+		PCHECK("idmap: the plain mount shows owner 0",
+		       !stat("/wmnt/q/p16/g", &st) && st.st_uid == 0, "owner");
+		r = chown("/wmnt/q/p16/g", 0, 0);
+		PCHECK("chown to the owner on the plain mount", r == 0,
+		       strerror(errno));
+		r = chown("/wmnt/q/p16/g", 5, -1);
+		PCHECK("chown to another owner refused", r == -1 &&
+		       errno == EPERM, r ? strerror(errno) : "changed");
+		umount(imnt);
+	}
+	p16_idmap_done(pid, wfd);
+
+	/* spec 093: a clean session reports nothing */
+	if (fan >= 0) {
+		static char buf[4096];
+		unsigned int events = 0;
+
+		while ((n = read(fan, buf, sizeof(buf))) > 0) {
+			struct fanotify_event_metadata *m = (void *)buf;
+
+			for (; FAN_EVENT_OK(m, n); m = FAN_EVENT_NEXT(m, n))
+				events += !!(m->mask & FAN_FS_ERROR);
+		}
+		close(fan);
+		snprintf(det, sizeof(det), "%u", events);
+		PCHECK("no error events in a clean session", !events, det);
+	}
+	if (mfd >= 0)
+		close(mfd);
+	mfd = -1;
+	PCHECK("umount", umount(mnt) == 0, strerror(errno));
+out:
+	if (mfd >= 0)
+		close(mfd);
+	umount(mnt);	/* EINVAL when not mounted */
+	free(hd);
+	free(hf);
+	free(hx);
+#undef PCHECK
+}
+
+/*
+ * A read-write mount of @serial at @mnt: walked into the listing as disk
+ * @serial, then unmounted (the clean dismount; the host checks the image)
+ */
+static void rw_walk(const char *mnt, const char *serial)
+{
+	char name[96];
+
+	walk_disk = serial;
+	walk_root = strlen(mnt);
+	walk_mfd = open(mnt, O_RDONLY | O_DIRECTORY);
+	snprintf(name, sizeof(name), "%s: walk", serial);
+	check(name, nftw(mnt, walk_one, 64, FTW_PHYS) == 0, "walk failed");
+	close(walk_mfd);
+	walk_mfd = -1;
+	snprintf(name, sizeof(name), "%s: clean unmount", serial);
+	check(name, umount(mnt) == 0, strerror(errno));
+}
+
+/*
  * Spec 038 T003: a volume the gates refuse (serial rwgate<N>, attached
  * writable; rwgatero<N>: attached read-only). The ReFS volume (the
  * whole disk or a partition) must mount read-only, the remount to
@@ -2735,10 +4021,16 @@ static void usn_checks(const char *dev, const char *serial)
  * read-only and readable, and the read-write mount (fill_super) must be
  * refused; the reason is the kernel's log line of each (the host checks
  * both and that the image did not change).
+ * rwgatereplay<N> (spec 041 FR-002, FR-005): a volume whose redo log the
+ * kernel replays; the remount is refused the same way (a replay needs a
+ * fresh read-write mount), then the read-write mount (rw, no
+ * unverified=replay) must replay and succeed: walked into the listing
+ * and unmounted cleanly (the host checks the image against Windows').
  */
 static void gate_checks(const char *dev, const char *serial)
 {
 	const char *mnt = "/gmnt";
+	bool replay = strstr(serial, "replay");
 	char name[160], cand[40], info[64];
 	int i, r = -1, e;
 
@@ -2775,16 +4067,66 @@ static void gate_checks(const char *dev, const char *serial)
 			closedir(dh);
 	}
 	umount(mnt);
-	r = mount(cand, mnt, "refs", 0, "experimental_write");
+	r = mount(cand, mnt, "refs", 0, replay ? "rw" : "experimental_write");
 	e = errno;
-	if (!r)
-		umount(mnt);
 	printf("REFS-INFO: %s: %s read-write: %s\n", serial, cand,
 	       r ? strerror(e) : "mounted");
+	if (replay) {
+		snprintf(name, sizeof(name), "%s: read-write mount replays", serial);
+		check(name, r == 0, r ? strerror(e) : "mounted");
+		if (!r)
+			rw_walk(mnt, serial);
+		return;
+	}
+	if (!r)
+		umount(mnt);
 	snprintf(info, sizeof(info), "%s", r ? strerror(e) : "mounted");
 	snprintf(name, sizeof(name), "%s: read-write refused", serial);
 	check(name, r == -1 && (e == EROFS || (!strncmp(serial, "rwgatero", 8) &&
 					       e == EACCES)), info);
+}
+
+/*
+ * Spec 041 T033: rwreplay<N> (attached writable, a copy of an unclean
+ * volume): the read-write mount (rw,unverified=replay) replays the redo
+ * log (spec 042's flow), the replayed volume is walked into the listing
+ * as disk rwreplay<N> and unmounted cleanly; rwreplayref<N> must be
+ * refused read-write with EROFS (the host checks the image, the reason
+ * line and, for a replay, the volume with the tools)
+ */
+static void replay_rw(const char *dev, const char *serial)
+{
+	const char *mnt = "/rpmnt";
+	char name[96], cand[40];
+	bool ref = strstr(serial, "replayref") != NULL;
+	int i, r = -1, e = 0;
+
+	mkdir(mnt, 0755);
+	for (i = 0; i <= 4 && r; i++) {
+		if (i)
+			snprintf(cand, sizeof(cand), "%s%d", dev, i);
+		else
+			snprintf(cand, sizeof(cand), "%s", dev);
+		if (i && access(cand, F_OK))
+			continue;
+		/* spec 042: mount(2) without "rw" in its data mounts read-only */
+		r = mount(cand, mnt, "refs", 0, "rw,unverified=replay");
+		e = errno;
+	}
+	printf("REFS-INFO: %s: %s read-write replay: %s\n", serial, cand,
+	       r ? strerror(e) : "mounted");
+	if (ref) {
+		if (!r)
+			umount(mnt);
+		snprintf(name, sizeof(name), "%s: read-write replay refused",
+			 serial);
+		check(name, r == -1 && e == EROFS, r ? strerror(e) : "mounted");
+		return;
+	}
+	snprintf(name, sizeof(name), "%s: read-write replay mounts", serial);
+	check(name, r == 0, strerror(e));
+	if (!r)
+		rw_walk(mnt, serial);
 }
 
 static void walk_disks(void)
@@ -2903,6 +4245,10 @@ static void walk_disks(void)
 			usn_checks(dev, serial);
 		else if (!strncmp(serial, "rwgate", 6))
 			gate_checks(dev, serial);
+		else if (!strncmp(serial, "rwp16", 5))
+			p16_checks(dev, serial);
+		else if (!strncmp(serial, "rwreplay", 8))
+			replay_rw(dev, serial);
 		else if (!strncmp(serial, "rwcopy", 6) ||
 			 !strncmp(serial, "rwsoak", 6))
 			;	/* freeze_checks() writes it; soaked above */
@@ -2990,10 +4336,20 @@ static void module_load(void)
 
 static void module_unload(void)
 {
+	char ref[32] = "?";
+	FILE *f;
 	int r;
 
 	if (!have_module)
 		return;
+	/* the module's users: 0 when every volume is unmounted */
+	f = fopen("/sys/module/refs/refcnt", "r");
+	if (f) {
+		if (fgets(ref, sizeof(ref), f))
+			ref[strcspn(ref, "\n")] = 0;
+		fclose(f);
+	}
+	printf("REFS-INFO: refs module refcount before unload: %s\n", ref);
 	r = syscall(SYS_delete_module, "refs", O_NONBLOCK) ? errno : 0;
 	check("module unload", !r, strerror(r));
 }

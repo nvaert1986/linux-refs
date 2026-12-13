@@ -327,52 +327,121 @@ static void map_first_allocation_refused(struct kunit *test)
 	refs_alloc_release(alp);
 }
 
-/* T009: free into a used row without bitmap or a rowless 3.4 range */
+/*
+ * T009, Q-115 G-25: a free into a used row without bitmap turns it into a
+ * bitmap row in place (+0x16 kept, 0xFFFF becomes 0); a free into a 3.4
+ * range with no 0x21 row adds a bitmap row for the container (+0x16 the
+ * clock of the commit's checkpoint); table 0x20 rows and overlapped 3.4
+ * ranges stay refused
+ */
 static void map_free_unknown_states(struct kunit *test)
 {
 	struct refs_alloc *alp = fx_new(test);
 	struct refs_arow *r;
+	u64 set;
 
 	KUNIT_ASSERT_EQ(test, refs_alloc_init(alp, 14, 0x20000, 0x4000), 0);
 	KUNIT_ASSERT_EQ(test, fx_whole(alp, REFS_AT_MEDIUM, 0x4000, 0x4000, true),
 			0);
+	/* a used row of the format-time container: +0x16 its metadata */
+	KUNIT_ASSERT_EQ(test, fx_whole(alp, REFS_AT_MEDIUM, 0x8000, 0x4000, true),
+			0);
+	row(alp, REFS_AT_MEDIUM, 1)->nc = 0x7C;
 	fx_sums(alp);
-	r = row(alp, REFS_AT_MEDIUM, 0);
+	alp->sum[REFS_AT_MEDIUM].meta = 0x7C;
 	KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0x4100, 4, false),
-			-EOPNOTSUPP);
+			0);
+	r = row(alp, REFS_AT_MEDIUM, 0);
+	KUNIT_ASSERT_NOT_NULL(test, r->bm);
+	KUNIT_EXPECT_EQ(test, r->start, 0x4000);
+	KUNIT_EXPECT_EQ(test, r->len, 0x4000);
+	KUNIT_EXPECT_EQ(test, r->flags, REFS_AF_BITMAP);
+	KUNIT_EXPECT_EQ(test, r->bmoff, REFS_AROW_BMOFF_BITMAP);
+	KUNIT_EXPECT_EQ(test, r->free, 4);
+	KUNIT_EXPECT_EQ(test, r->nc, 0);
+	KUNIT_EXPECT_EQ(test, refs_arow_count(r, 0x4000, 0x4000, &set), 0);
+	KUNIT_EXPECT_EQ(test, set, 0x4000 - 4);
+	KUNIT_EXPECT_EQ(test, refs_arow_count(r, 0x4100, 4, &set), 0);
+	KUNIT_EXPECT_EQ(test, set, 0);
+	KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].free, 4);
+	/* a metadata page freed in the format-time container: +0x16 counts */
+	KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0x8010, 2, true),
+			0);
+	r = row(alp, REFS_AT_MEDIUM, 1);
+	KUNIT_EXPECT_EQ(test, r->flags, REFS_AF_BITMAP);
+	KUNIT_EXPECT_EQ(test, r->free, 2);
+	KUNIT_EXPECT_EQ(test, r->nc, 0x7C - 2);
+	KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].free, 6);
+	KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+	/* a failed free in an open transaction takes the expansion back */
+	KUNIT_ASSERT_EQ(test, fx_whole(alp, REFS_AT_MEDIUM, 0xC000, 0x4000, true),
+			0);
+	fx_sums(alp);
+	KUNIT_ASSERT_EQ(test, refs_alloc_begin(alp), 0);
+	KUNIT_EXPECT_NE(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0xFFFE, 4, false),
+			0);
+	r = row(alp, REFS_AT_MEDIUM, 2);
+	KUNIT_EXPECT_NULL(test, r->bm);
+	KUNIT_EXPECT_EQ(test, r->flags, REFS_AF_WHOLE);
+	KUNIT_EXPECT_EQ(test, r->nc, REFS_AROW_NC_USED);
+	refs_alloc_commit(alp);
+	/* table 0x20: still refused */
+	KUNIT_ASSERT_EQ(test, fx_whole(alp, REFS_AT_CONTAINER, 0x10000, 0x4000,
+				       true), 0);
+	fx_sums(alp);
+	KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_CONTAINER, 0x10100, 4,
+						false), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, alp->why, REFS_AQ_FREE_USED);
 	KUNIT_EXPECT_NOT_NULL(test, refs_alloc_qtext(alp->why));
-	KUNIT_EXPECT_NULL(test, r->bm);
-	KUNIT_EXPECT_EQ(test, r->free, 0);
-	KUNIT_EXPECT_EQ(test, r->flags, REFS_AF_WHOLE);
-	KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].free, 0);
 	KUNIT_EXPECT_FALSE(test, alp->txn.active);
-	KUNIT_EXPECT_EQ(test, alp->txn.n, 0);
-	/* the same inside an open transaction: the log stays empty */
-	KUNIT_ASSERT_EQ(test, refs_alloc_begin(alp), 0);
-	KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0x4100, 4, false),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, alp->txn.n, 0);
-	refs_alloc_commit(alp);
 	refs_alloc_release(alp);
 
 	/* 3.4: a range with no 0x21 row is allocated (F-WR-100) */
 	KUNIT_ASSERT_EQ(test, refs_alloc_init(alp, 4, 0x20000, 0x4000), 0);
+	alp->clock = 0x52;
 	KUNIT_ASSERT_EQ(test, fx_bitmap(alp, REFS_AT_MEDIUM, 0x8000, 0x4000), 0);
 	fx_sums(alp);
 	KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0x100, 4, false),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, alp->why, REFS_AQ_FREE_ROWLESS);
-	KUNIT_EXPECT_EQ(test, alp->txn.n, 0);
-	/* a clear across a bitmap row and the gap behind it: all or nothing */
+			0);
+	KUNIT_ASSERT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 2);
+	r = row(alp, REFS_AT_MEDIUM, 0);
+	KUNIT_ASSERT_NOT_NULL(test, r->bm);
+	KUNIT_EXPECT_EQ(test, r->start, 0);
+	KUNIT_EXPECT_EQ(test, r->len, 0x4000);
+	KUNIT_EXPECT_EQ(test, r->flags, REFS_AF_BITMAP);
+	KUNIT_EXPECT_EQ(test, r->bmoff, REFS_AROW_BMOFF_BITMAP);
+	KUNIT_EXPECT_EQ(test, r->fmt, 1);
+	KUNIT_EXPECT_EQ(test, r->free, 4);
+	KUNIT_EXPECT_EQ(test, r->nc, 0x53);
+	KUNIT_EXPECT_EQ(test, r->bm_len, 2048);
+	KUNIT_EXPECT_EQ(test, refs_arow_count(r, 0, 0x4000, &set), 0);
+	KUNIT_EXPECT_EQ(test, set, 0x4000 - 4);
+	KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].free, 0x4000 + 4);
+	KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+	/* a clear across a bitmap row and the rowless range behind it */
 	KUNIT_ASSERT_EQ(test, refs_atable_set(alp, REFS_AT_MEDIUM, 0xBFFC, 4, false), 0);
 	KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0xBFFC, 8, false),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 0)->free, 0x4000 - 4);
-	KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].free, 0x4000 - 4);
+			0);
+	KUNIT_ASSERT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 3);
+	r = row(alp, REFS_AT_MEDIUM, 2);
+	KUNIT_EXPECT_EQ(test, r->start, 0xC000);
+	KUNIT_EXPECT_EQ(test, r->free, 4);
+	KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 1)->free, 0x4000);
+	KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].free, 0x4000 + 8);
 	/* setting a rowless range is a double allocation */
-	KUNIT_EXPECT_EQ(test, refs_atable_set(alp, REFS_AT_MEDIUM, 0x100, 4, false),
+	KUNIT_EXPECT_EQ(test, refs_atable_set(alp, REFS_AT_MEDIUM, 0x10100, 4, false),
 			-EINVAL);
+	refs_alloc_release(alp);
+
+	/* 3.4: a short row in the container's range: refused, nothing changed */
+	KUNIT_ASSERT_EQ(test, refs_alloc_init(alp, 4, 0x20000, 0x4000), 0);
+	KUNIT_ASSERT_EQ(test, fx_bitmap(alp, REFS_AT_MEDIUM, 0x4000, 0x100), 0);
+	fx_sums(alp);
+	KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0x5000, 4, false),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, alp->why, REFS_AQ_FREE_ROWLESS);
+	KUNIT_EXPECT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 1);
+	KUNIT_EXPECT_EQ(test, alp->txn.n, 0);
 	refs_alloc_release(alp);
 
 	/* 3.7: a gap in the rows is damage, not "allocated" */

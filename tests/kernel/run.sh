@@ -14,9 +14,10 @@
 # image's manifest. OPT: manifest=FILE (another manifest), refused=N
 # (exactly N files refused as not supported), damaged=PATH (that file
 # must fail with EIO, every other file read), extra_hashes=META (files
-# the manifest lacks, named in META with their SHA-256), hostile (a
-# fault-injected volume: mounted and walked, no manifest; only a kernel
-# report, hang or write counts), nocsum (mounted with nocsum: with damaged=,
+# the manifest lacks, named in META with their SHA-256), refs_version=V
+# (the image's ReFS version, when the manifest is of another stage),
+# hostile (a fault-injected volume: mounted and walked, no manifest; only
+# a kernel report, hang or write counts), nocsum (mounted with nocsum: with damaged=,
 # that file must read, only its content differs; spec 009 FR-041),
 # rw (spec 038: the image is attached writable, serial rw<N>; the init
 # runs its write checks and namespace changes on it, no listing; the
@@ -28,10 +29,24 @@
 # (writes into a bad integrity unit), rw=usn7 and rw=usn14 (F-USN-010 on
 # a journal image of that version), rw=pend (killed with a pending
 # delete, kernel-crash.sh --pending), rw=gate and rw=gatero (the gates
-# must refuse read-write; gatero attached read-only), rw=soak (serial
+# must refuse read-write; gatero attached read-only), rw=gatereplay
+# (serial rwgatereplay<N>: the remount to read-write refused, the
+# read-write mount replays the log, walked, unmounted cleanly), rw=soak (serial
 # rwsoak<N>: the soak commands of REFS_SOAK_ROOT run on it, all soak disks
-# at once; tests/soak/kernel-soak.sh), nbd (with rw=...: IMAGE is the
-# unix socket of an NBD server, tests/crash/logdev), bench=refs or bench=ntfs3 (spec 012 T003: timed by the init with that
+# at once; tests/soak/kernel-soak.sh), rw=p16 (serial rwp16<N>: the 1.6
+# features on a writable mount, 2.2; write-itest.sh checks the image),
+# nbd (with rw=...: IMAGE is the
+# unix socket of an NBD server, tests/crash/logdev), older (1.6, spec
+# 091: mounted with checkpoint=older, compared by older-check.py with
+# the tools' view of that checkpoint, no manifest), replay (spec 041
+# T027: mounted with replay,unverified=replay, R1; compared with
+# manifest=FILE, or with oracle=IMAGE: the tools' view of that image,
+# Windows' replayed volume, by older-check.py --plain), replay=ref (the
+# R1 mount must be refused; the caller checks the reason), rw=replay
+# (serial rwreplay<N>: the read-write mount replays the log, walked,
+# unmounted cleanly; the caller checks the image), rw=replayref (that
+# mount must be refused), bench=refs or
+# bench=ntfs3 (spec 012 T003: timed by the init with that
 # file system, no manifest; the records are in the listing,
 # LOGDIR/vm-<kernel>.log.listing, as {"bench":...} lines).
 # REFS_NO_KUNIT=1: no KUnit results expected (campaign boots, spec 010).
@@ -74,6 +89,9 @@ for arg in "$@"; do
 	[[ $arg == *::hostile* ]] && serial=hostile$i
 	[[ $arg == *::nocsum* ]] && serial=img${i}nocsum
 	[[ $arg == *::wsl* ]] && serial=img${i}wsl
+	[[ $arg == *::older* ]] && serial=img${i}older
+	[[ $arg == *::replay* ]] && serial=img${i}replay
+	[[ $arg == *::replay=ref* ]] && serial=img${i}replayref
 	[[ $arg == *::bench=refs* ]] && serial=bench-refs$i
 	[[ $arg == *::bench=ntfs3* ]] && serial=bench-ntfs3$i
 	ro=on
@@ -89,9 +107,13 @@ for arg in "$@"; do
 		[[ $arg == *::rw=usn7* ]] && serial=rwusn7x$i
 		[[ $arg == *::rw=usn14* ]] && serial=rwusn14x$i
 		[[ $arg == *::rw=soak* ]] && serial=rwsoak$i
+		[[ $arg == *::rw=p16* ]] && serial=rwp16$i
+		[[ $arg == *::rw=replay* ]] && serial=rwreplay$i
+		[[ $arg == *::rw=replayref* ]] && serial=rwreplayref$i
 		ro=off
 		[[ $arg == *::rw=gate* ]] && serial=rwgate$i
 		[[ $arg == *::rw=gatero* ]] && { serial=rwgatero$i; ro=on; }
+		[[ $arg == *::rw=gatereplay* ]] && serial=rwgatereplay$i
 	fi
 	serials[i]=$serial
 	if [[ $img == ZERO ]]; then
@@ -226,6 +248,14 @@ if grep -q '^REFS-TEST: FAIL' "$log"; then
 	fail=1
 fi
 ((tests)) && echo "run: $tests init checks passed"
+# the init's own count: kernel lines on the same console can split a
+# check's line, so a FAIL may not start a line (the counts above vary
+# for the same reason)
+nfail=$(sed -n 's/^.*REFS-INIT: done, \([0-9]*\) failed.*$/\1/p' "$log" | tail -1)
+if [[ -n $nfail && $nfail != 0 ]]; then
+	echo "run: the init counted $nfail failed checks"
+	fail=1
+fi
 if grep -qE 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only|possible (circular|recursive) locking|inconsistent lock state|sleeping function called' "$log"; then
 	echo "run: kernel report:"
 	grep -E -m5 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only|possible (circular|recursive) locking|inconsistent lock state|sleeping function called' "$log"
@@ -254,6 +284,33 @@ for arg in "$@"; do
 	[[ $img == ZERO || $arg == *::hostile* || $arg == *::bench=* ||
 		$arg == *::rw* ]] &&
 		continue
+	if [[ $arg == *::replay* ]]; then
+		[[ $arg == *::replay=ref* ]] && continue
+		oracle=$(sed -n 's/.*::oracle=\([^:]*\).*/\1/p' <<<"$arg")
+		if [[ -n $oracle ]]; then
+			if ! python3 -I "$repo/tests/kernel/older-check.py" --plain \
+				--disk "$d" "$repo/userspace/build" "$oracle" \
+				"$log.listing" >"$work/lc" 2>&1; then
+				echo "run: FAIL $d ($(basename "$img"), replay):"
+				sed 's/^/    /' "$work/lc" | head -10
+				fail=1
+			else
+				echo "run: $d ($(basename "$img"), replay): $(cat "$work/lc")"
+			fi
+			continue
+		fi
+	fi
+	if [[ $arg == *::older* ]]; then
+		if ! python3 -I "$repo/tests/kernel/older-check.py" --disk "$d" \
+			"$repo/userspace/build" "$img" "$log.listing" >"$work/lc" 2>&1; then
+			echo "run: FAIL $d ($(basename "$img"), older):"
+			sed 's/^/    /' "$work/lc" | head -10
+			fail=1
+		else
+			echo "run: $d ($(basename "$img"), older): $(cat "$work/lc")"
+		fi
+		continue
+	fi
 	man=${img%.*}.manifest.json
 	extra=()
 	rest=${arg#"$img"}
@@ -265,8 +322,10 @@ for arg in "$@"; do
 		manifest=*) man=${opt#manifest=} ;;
 		refused=* | damaged=*) extra+=("--${opt%%=*}" "${opt#*=}") ;;
 		extra_hashes=*) extra+=(--extra-hashes "${opt#*=}") ;;
+		refs_version=*) extra+=(--refs-version "${opt#*=}") ;;
 		nocsum) extra+=(--nocsum) ;;
 		wsl) extra+=(--wsl) ;;
+		replay) ;;
 		*) echo "run: unknown option $opt"; exit 1 ;;
 		esac
 	done

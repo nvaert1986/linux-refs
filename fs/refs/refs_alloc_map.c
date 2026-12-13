@@ -933,10 +933,13 @@ static int row_replace(struct refs_alloc *al, enum refs_atab tbl,
 }
 
 /*
- * F-WR-100: a used row without bitmap of a data container becomes a bitmap
- * row with every bit set before a free; +0x16 0 (data only, F-WR-042)
+ * A free into a used row without bitmap of table 0x21 (F-WR-100, Q-115
+ * G-25, V): the same row (key and length) becomes a bitmap row with every
+ * bit set before the clear, flags 0x1, +0x14 0x18; +0x16 is kept (V: 0x7C
+ * on the 3.7 row of the format-time container), except the 0xFFFF of a
+ * used data row, which becomes 0 (H: data never counts, F-WR-016)
  */
-static int data_row_expand(struct refs_alloc *al, enum refs_atab tbl,
+static int used_row_expand(struct refs_alloc *al, enum refs_atab tbl,
 			   struct refs_arow *r)
 {
 	struct refs_arow nr = *r;
@@ -952,8 +955,55 @@ static int data_row_expand(struct refs_alloc *al, enum refs_atab tbl,
 		   REFS_AF_BITMAP;
 	nr.bmoff = REFS_AROW_BMOFF_BITMAP;
 	nr.free = 0;
-	nr.nc = 0;
+	if (nr.nc == REFS_AROW_NC_USED)
+		nr.nc = 0;
 	ret = row_replace(al, tbl, r, &nr);
+	if (ret)
+		refs_free(nr.bm);
+	return ret;
+}
+
+/*
+ * A free into a 3.4 range with no table 0x21 row (a full container,
+ * F-WR-100; Q-115 G-25, V): a new bitmap row for the container, key its
+ * start and its length, every bit set before the clear, flags 0x1, +0x14
+ * 0x18, +0x15 1, +0x16 the low bits of the clock of the checkpoint the
+ * commit writes (H, F-WR-016). The container comes from the container
+ * table; without one the range of @al->cont_clusters around @lcn. A range
+ * another row overlaps refuses (-EOPNOTSUPP).
+ */
+static int rowless_row(struct refs_alloc *al, enum refs_atab tbl, u64 lcn)
+{
+	struct refs_arow nr = {};
+	u32 k = refs_acont_lower(al, lcn);
+	int ret;
+
+	if (k < al->ncont && al->cont[k].start <= lcn) {
+		nr.start = al->cont[k].start;
+		nr.len = al->cont[k].len;
+	} else if (!al->ncont && al->cont_clusters) {
+		nr.start = lcn - lcn % al->cont_clusters;
+		nr.len = al->cont_clusters;
+	} else {
+		return -EOPNOTSUPP;
+	}
+	if (nr.len > (al->cont_clusters ? al->cont_clusters :
+		      REFS_AROW_BM_MAX) ||
+	    (al->clusters && nr.start + nr.len > al->clusters))
+		return -EOPNOTSUPP;
+	nr.table = tbl;
+	nr.minor = al->minor;
+	nr.fmt = refs_arow_fmt(al->minor, tbl);
+	nr.flags = REFS_AF_BITMAP;
+	nr.bmoff = REFS_AROW_BMOFF_BITMAP;
+	nr.nc = (u16)(al->clock + al->seq + 1);
+	ret = refs_arow_make_bitmap(&nr);
+	if (ret)
+		return ret;
+	fill_bits(nr.bm, 0, nr.len, true);
+	ret = refs_atable_insert(al, tbl, &nr);
+	if (ret == -EEXIST)
+		ret = -EOPNOTSUPP;
 	if (ret)
 		refs_free(nr.bm);
 	return ret;
@@ -1029,12 +1079,19 @@ static int table_bits(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 			if (rowless && set) {
 				ret = -EINVAL;
 			} else if (rowless) {
-				al->why = REFS_AQ_FREE_ROWLESS;
-				ret = -EOPNOTSUPP;
+				ret = rowless_row(al, tbl, lcn);
+				if (ret == -EOPNOTSUPP)
+					al->why = REFS_AQ_FREE_ROWLESS;
+				if (!ret) {
+					i = refs_atable_lookup(t, lcn);
+					if (i < 0)
+						ret = -REFS_EFSCORRUPTED;
+				}
 			} else {
 				ret = -ENOENT;
 			}
-			break;
+			if (ret)
+				break;
 		}
 		r = &t->rows[i];
 		if (set && !r->bm && r->free && r->len > refs_arow_bmax(r)) {
@@ -1048,9 +1105,9 @@ static int table_bits(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 		}
 		piece = (u64)n < r->start + r->len - lcn ?
 			n : (u32)(r->start + r->len - lcn);
-		if (!set && !meta && refs_arow_is_used(r) &&
-		    data_row(al, tbl, r)) {
-			ret = data_row_expand(al, tbl, r);
+		if (!set && refs_arow_is_used(r) && tbl == REFS_AT_MEDIUM &&
+		    !r->pinned) {
+			ret = used_row_expand(al, tbl, r);
 			if (ret)
 				break;
 		}
@@ -1149,4 +1206,186 @@ int refs_atable_clear(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 		      u32 n, bool meta)
 {
 	return table_bits(al, tbl, lcn, n, false, meta);
+}
+
+/*
+ * spec 043: the all-free row without bitmap @i, a whole number of
+ * containers long and aligned to them, becomes one all-free row per
+ * container: flags kept (0x2), free = the container's clusters, +0x15 2,
+ * +0x16 0 (F-WR-016: 0 on a row of format 2 without set bits)
+ */
+static int upg_cut(struct refs_alloc *al, u32 i, u64 cc)
+{
+	struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	struct refs_arow old = t->rows[i], piece;
+	u32 np = (u32)(old.len / cc), k;
+	void *n;
+	int ret;
+
+	ret = refs_atxn_reserve(&al->txn, np);
+	if (ret)
+		return ret;
+	n = refs_alloc_grow(t->rows, &t->cap, sizeof(*t->rows), t->n + np - 1);
+	if (!n)
+		return -ENOMEM;
+	t->rows = n;
+	ret = refs_alloc_sum_row(al, REFS_AT_MEDIUM, &old, false);
+	if (ret)
+		return ret;
+	refs_atxn_push_row(&al->txn, REFS_AU_REPLACE, &old);
+	memmove(&t->rows[i + np], &t->rows[i + 1],
+		(size_t)(t->n - i - 1) * sizeof(*t->rows));
+	t->n += np - 1;
+	for (k = 0; k < np; k++) {
+		piece = old;
+		piece.start = old.start + k * cc;
+		piece.len = cc;
+		piece.free = refs_arow_free_of(cc, 0, false, false);
+		piece.fmt = 2;
+		piece.nc = 0;
+		t->rows[i + k] = piece;
+		refs_alloc_sum_row(al, REFS_AT_MEDIUM, &piece, true);
+		if (k)
+			refs_atxn_push_row(&al->txn, REFS_AU_INSERT, &piece);
+	}
+	return 0;
+}
+
+/*
+ * spec 043: container @c has no row in table 0x21 (3.4 counts it as used:
+ * the log area, the ranges of tables 0x20 and 0x22): it gets an all-used
+ * row without bitmap, free 0, flags 0x2, +0x15 2, +0x16 0xFFFF (F-WR-016:
+ * the value of a row of format 2 without bitmap that is all used)
+ */
+static int upg_fill(struct refs_alloc *al, const struct refs_acont *c)
+{
+	struct refs_arow r = {
+		.start = c->start, .len = c->len,
+		.free = refs_arow_free_of(c->len, c->len, false, true),
+		.flags = REFS_AF_WHOLE, .fmt = 2, .nc = REFS_AROW_NC_USED,
+		.table = REFS_AT_MEDIUM,
+	};
+
+	return refs_atable_insert(al, REFS_AT_MEDIUM, &r);
+}
+
+/*
+ * spec 043: the rows of table 0x21 inside container @c tile it exactly
+ * (true), or no row touches it (*none); anything else is a layout the
+ * fact does not describe
+ */
+static bool upg_tiles(const struct refs_alloc *al, const struct refs_acont *c,
+		      bool *none)
+{
+	const struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	u64 end = c->start + c->len, cur = c->start;
+	u32 i = refs_atable_lower(t, c->start);
+
+	*none = i >= t->n || t->rows[i].start >= end;
+	if (*none)
+		return true;
+	for (; i < t->n && t->rows[i].start < end; i++) {
+		if (t->rows[i].start != cur ||
+		    t->rows[i].start + t->rows[i].len > end)
+			return false;
+		cur += t->rows[i].len;
+	}
+	return cur == end;
+}
+
+/**
+ * refs_alloc_upg_rows() - table 0x21 of a 3.4 volume as Windows' upgrade
+ *	leaves it (spec 043 G-2, G-3)
+ * @al: the allocator of a 3.4 volume with a transaction open, its rows as
+ *	the step's other changes left them
+ *
+ * F-WR-126 "Table 0x21" (Server 2022 and Server 2025 from 3.4, V; the same
+ * at 64 KiB): the 6 rows of 3.4 become one per container: the bitmap rows
+ * and the all-free reserve rows are kept, the all-free tail row without
+ * bitmap is cut into one row per container (flags 0x2, free = the
+ * container's clusters), every container without a row gets an all-used
+ * row (flags 0x2, free 0), and every row gets +0x15 = 2 (3.4: 1). The
+ * summary does not change (no cluster changes state). Choices, not facts:
+ * +0x16 of the cut rows 0 and of the added rows 0xFFFF, F-WR-016's values
+ * for rows of format 2 without set bits and all used; +0x16 of the kept
+ * rows as found ("kept"), but at most the row's set bits, which F-WR-016
+ * verifies for every row of format 2 (3.4's values, which nothing reads
+ * there, can be above: 1 on an empty reserve row). Call it after the last
+ * bit change of table 0x21 in the transaction (the settle does,
+ * refs_aupg): +0x16 of a kept row counts metadata clusters from then on.
+ *
+ * Return: 0; -EINVAL without an open transaction, on another version or
+ * without the container size; -EOPNOTSUPP for a layout the fact does not
+ * describe (a long row that is used or not aligned to the containers, a
+ * container its rows cover in part, a row outside every container);
+ * -ENOMEM. On an error the transaction must be aborted.
+ */
+int refs_alloc_upg_rows(struct refs_alloc *al)
+{
+	struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	u64 cc = al->cont_clusters, covered = 0, rows = 0;
+	u32 i, k;
+	bool none;
+	int ret;
+
+	if (!al->txn.active || al->minor != 4 || !cc || !al->ncont)
+		return -EINVAL;
+	for (i = 0; i < t->n;) {
+		struct refs_arow *r = &t->rows[i];
+
+		if (r->bm || r->len <= cc) {
+			i++;
+			continue;
+		}
+		if (!r->free || r->start % cc || r->len % cc)
+			return -EOPNOTSUPP;
+		k = (u32)(r->len / cc);
+		ret = upg_cut(al, i, cc);
+		if (ret)
+			return ret;
+		i += k;
+	}
+	for (k = 0; k < al->ncont; k++) {
+		if (!upg_tiles(al, &al->cont[k], &none))
+			return -EOPNOTSUPP;
+		if (none) {
+			ret = upg_fill(al, &al->cont[k]);
+			if (ret)
+				return ret;
+		}
+		covered += al->cont[k].len;
+	}
+	for (i = 0; i < t->n; i++) {
+		struct refs_arow nr = t->rows[i];
+		u64 set;
+
+		rows += nr.len;
+		if (nr.fmt == 2)
+			continue;
+		nr.fmt = 2;
+		set = nr.bm ? nr.len - nr.free : nr.free ? 0 : nr.len;
+		if (!nr.bm && !nr.free)
+			nr.nc = REFS_AROW_NC_USED;
+		else if (nr.nc > set)
+			nr.nc = (u16)set;
+		if (nr.bm) {
+			nr.bm = refs_alloc(nr.bm_len);
+			if (!nr.bm)
+				return -ENOMEM;
+			memcpy(nr.bm, t->rows[i].bm, nr.bm_len);
+		}
+		ret = row_replace(al, REFS_AT_MEDIUM, &t->rows[i], &nr);
+		if (ret) {
+			refs_free(nr.bm);
+			return ret;
+		}
+	}
+	/* every row lies in a container: the rows cover what the containers do */
+	if (rows != covered)
+		return -EOPNOTSUPP;
+#ifdef REFS_ALLOC_DEBUG
+	if (refs_alloc_check(al, NULL))
+		return -REFS_EFSCORRUPTED;
+#endif
+	return 0;
 }

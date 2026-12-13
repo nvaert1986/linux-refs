@@ -46,7 +46,15 @@
  *    overrides it for tests) with -EDEADLK; each page gets its place once
  *    in the transaction, so a table with few pages needs three rounds;
  *  - a transaction that changed no row and made no page dirty settles to
- *    nothing at all (an empty commit stays empty).
+ *    nothing at all (an empty commit stays empty);
+ *  - the one commit of a refs-upgrade step from 3.4 (spec 043, struct
+ *    refs_aupg) first rewrites table 0x21 into one row per container
+ *    (refs_alloc_upg_rows(); the transaction's own pages took their bits
+ *    already, the settle's go to the ranges of tables 0x20 and 0x22), then
+ *    every round gives every container of root 7 its status bits from
+ *    table 0x21, and the containers whose row a round rewrites for their
+ *    counters get them in root 8 too; the flags word and Server 2025's
+ *    words go into both roots' areas after the last round (F-WR-126).
  */
 #include "refs_alloc.h"
 #include "refs_format.h"
@@ -353,6 +361,27 @@ out:
 	return ret;
 }
 
+static int touch_root(struct sctx *c, struct stab *s);
+
+/*
+ * spec 043: the state word @word of container @k with the status bits of
+ * an upgrade from 3.4 (F-WR-126): 0x4000 exactly when table 0x21 has no
+ * free cluster in it, 0x2000 exactly when it has no allocated one (a range
+ * with no row counts as used); the other bits kept
+ */
+static u32 upg_state(const struct refs_alloc *al, u32 k, u32 word)
+{
+	const struct refs_acont *ct = &al->cont[k];
+	u64 alloc = refs_alloc_cont_alloc(al, ct->start, ct->len);
+
+	word &= ~(u32)(REFS_CF_EMPTY | REFS_CF_FULL);
+	if (!alloc)
+		word |= REFS_CF_EMPTY;
+	else if (alloc == ct->len)
+		word |= REFS_CF_FULL;
+	return word;
+}
+
 /*
  * Container @k in both copies of the container table: the counters on 3.4,
  * the state word of a data container on 3.7 and 3.14 (written only when it
@@ -400,6 +429,11 @@ static int write_cont(struct sctx *c, u32 k)
 			/* only the counters are the allocator's: the state stays */
 			memcpy(nv + REFS_CONT_FLAGS_OFF,
 			       val + REFS_CONT_FLAGS_OFF, 4);
+			/* an upgrade's status bits go with a rewritten row */
+			if (!ret && c->al->upg.status && memcmp(nv, val, olen))
+				refs_put_le32(nv + REFS_CONT_FLAGS_OFF,
+					      upg_state(c->al, k,
+							refs_le32(val + REFS_CONT_FLAGS_OFF)));
 		} else {
 			refs_put_le32(nv + REFS_CONT_FLAGS_OFF, st);
 		}
@@ -407,10 +441,97 @@ static int write_cont(struct sctx *c, u32 k)
 			continue;
 		ret = refs_wtree_update(&s->wt, key, sizeof(key), nv, olen, 0);
 	}
+	/*
+	 * the two roots change together (F-WR-022): on a 3.4 volume upgraded
+	 * by Windows the second copy may already hold the new state word
+	 * where the first does not (the upgrade sets the status bits in the
+	 * first copy only, F-WR-126 "Container table"), so the copy without a
+	 * row change gets its root written as it is
+	 */
+	if (!ret && !live) {
+		struct stab *a = tab_of(c, roots[0]), *b = tab_of(c, roots[1]);
+
+		if (a && b && a->wt.root_changed != b->wt.root_changed)
+			ret = touch_root(c, a->wt.root_changed ? b : a);
+	}
 	if (!ret && !live)
 		c->al->cont[k].flags = st;
 	refs_free(val);
 	return ret;
+}
+
+/*
+ * spec 043: the status bits of every container in root 7 (F-WR-126: the
+ * first copy gets them for every container); rows already right are left
+ */
+static int upg_status_all(struct sctx *c)
+{
+	u8 key[REFS_CONT_KEY_LEN] = {}, okey[REFS_CONT_KEY_LEN];
+	struct stab *s = tab_of(c, REFS_ROOT_CONTAINER);
+	u32 k, olen, old, st;
+	u8 *val;
+	int ret = 0;
+
+	if (!s)
+		return -EINVAL;
+	val = refs_alloc(CONT_VMAX);
+	if (!val)
+		return -ENOMEM;
+	memcpy(key + REFS_CONT_KEY_TAIL_OFF, REFS_CONT_KEY_TAIL, 8);
+	for (k = 0; !ret && k < c->al->ncont; k++) {
+		refs_put_le64(key + REFS_CONT_KEY_ID_OFF, c->al->cont[k].id);
+		ret = tree_row(c, s, c->al->cont[k].id, okey, val, CONT_VMAX,
+			       &olen);
+		if (ret)
+			break;
+		if (olen < REFS_CONT_FLAGS_OFF + 4 ||
+		    memcmp(okey, key, sizeof(key))) {
+			ret = -REFS_EFSCORRUPTED;
+			break;
+		}
+		old = refs_le32(val + REFS_CONT_FLAGS_OFF);
+		st = upg_state(c->al, k, old);
+		if (st == old)
+			continue;
+		refs_put_le32(val + REFS_CONT_FLAGS_OFF, st);
+		ret = refs_wtree_update(&s->wt, key, sizeof(key), val, olen, 0);
+	}
+	refs_free(val);
+	return ret;
+}
+
+/* Container table root area (F-FEAT-051, F-WR-126): flags word, 3.14 words */
+#define UPG_AREA_FLAGS		0x28
+#define UPG_AREA_W58		0x58
+#define UPG_AREA_W78		0x78
+#define UPG_AREA_W80		0x80
+#define UPG_AREA_MIN		0x88
+
+/* spec 043: the flags word (and Server 2025's words) in both roots' areas */
+static int upg_cont_area(struct sctx *c)
+{
+	static const unsigned int roots[2] = { REFS_ROOT_CONTAINER,
+					       REFS_ROOT_CONTAINER2 };
+	const struct refs_aupg *u = &c->al->upg;
+	u32 i;
+
+	for (i = 0; i < 2; i++) {
+		struct stab *s = tab_of(c, roots[i]);
+		struct refs_wnode *n;
+
+		if (!s)
+			return -EINVAL;
+		n = refs_wtx_dirty_node(c->tx, s->tbl.table_id, &s->wt.root);
+		if (!n || !n->tsa || n->tsa_len < UPG_AREA_MIN)
+			return -EINVAL;
+		refs_put_le32(n->tsa + UPG_AREA_FLAGS, u->cont_flags);
+		if (u->words314) {
+			refs_put_le64(n->tsa + UPG_AREA_W58, 1);
+			refs_put_le64(n->tsa + UPG_AREA_W78, 0x1400069780ULL);
+			refs_put_le64(n->tsa + UPG_AREA_W80, 0x258);
+		}
+	}
+	return 0;
 }
 
 /* The root as it is, in a new place: the commit needs the root to change */
@@ -486,6 +607,8 @@ static int settle_rounds(struct sctx *c, u32 max)
 				ret = write_row(c, c->dk[i].tbl, c->dk[i].start);
 		for (i = 0; !ret && i < c->ncd; i++)
 			ret = write_cont(c, c->cd[i]);
+		if (!ret && al->upg.status)
+			ret = upg_status_all(c);
 		if (ret)
 			return ret;
 		/* nothing was taken or freed by this round: a fixed point */
@@ -544,8 +667,15 @@ int refs_alloc_settle(struct refs_alloc *al, struct refs_wtx *tx)
 	for (i = 0; !ret && i < c->ntab; i++)
 		if (!c->tab[i].wt.root_changed)
 			ret = touch_root(c, &c->tab[i]);
+	/* spec 043: table 0x21 of an upgrade, after its last bit change */
+	if (!ret && al->upg.rows) {
+		ret = refs_alloc_upg_rows(al);
+		al->upg.rows = false;
+	}
 	if (!ret)
 		ret = settle_rounds(c, max);
+	if (!ret && al->upg.cont_flags)
+		ret = upg_cont_area(c);
 	if (!ret)
 		ret = write_area(c, REFS_AT_MEDIUM);
 	if (!ret)

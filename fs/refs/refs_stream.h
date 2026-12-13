@@ -76,6 +76,43 @@ typedef int (*refs_stream_fn)(void *ctx, const struct refs_stream_ent *se);
  */
 typedef int (*refs_extent_fn)(void *ctx, u32 layer, u64 vcn, u32 count,
 			      u64 vlcn, u16 flags);
+/**
+ * struct refs_extent - the piece of a stream that holds a byte offset
+ * @len: bytes from the offset in one piece (cut where the clusters stop
+ *	being contiguous on the disk)
+ * @vlcn: virtual LCN of the offset's cluster; U64_MAX when resident or
+ *	not mapped
+ * @lcn: real LCN of that cluster (the block on ReFS 1.x); U64_MAX when
+ *	resident, compressed or not mapped
+ * @phys: byte address of the offset on the device; U64_MAX as @lcn
+ * @mapped: written data (false: a hole or an unwritten range, zeros)
+ * @resident: the data is in the record
+ * @compressed: the data is in a compressed container (spec 013)
+ * @csum: the data carries checksums that a read verifies
+ */
+struct refs_extent {
+	u64 len;
+	u64 vlcn;
+	u64 lcn;
+	u64 phys;
+	bool mapped;
+	bool resident;
+	bool compressed;
+	bool csum;
+};
+
+/**
+ * struct refs_markers - compressed and shared bytes of a stream (spec 090)
+ * @compressed: bytes in compressed containers
+ * @shared: bytes in clusters that other files name too (whole clusters)
+ * @shared_known: @shared is counted (asked for, and the volume version
+ *	allows it)
+ */
+struct refs_markers {
+	u64 compressed;
+	u64 shared;
+	bool shared_known;
+};
 
 struct refs_stream;
 
@@ -101,6 +138,12 @@ int refs_stream_extents(struct refs_stream *s, refs_extent_fn fn, void *ctx);
 int refs_stream_rows(struct refs_stream *s, refs_row_fn fn, void *ctx);
 int refs_stream_rows_info(struct refs_stream *s, refs_row_fn fn, void *ctx,
 			  struct refs_tree_info *info);
+int refs_stream_extent(struct refs_stream *s, u64 off, struct refs_extent *x);
+void refs_stream_markers_init(const struct refs_stream *s,
+			      struct refs_markers *m, bool shared);
+int refs_stream_markers(struct refs_stream *s, struct refs_markers *m);
+int refs_stream_markers_step(struct refs_stream *s, struct refs_markers *m,
+			     u64 *off, u32 max_runs);
 int refs_stream_list_rec(struct refs_volume *vol, const struct refs_recval *rv,
 			 refs_stream_fn fn, void *ctx);
 int refs_stream_list(struct refs_ns *ns, const struct refs_entry *e,

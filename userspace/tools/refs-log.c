@@ -7,6 +7,7 @@
  * nothing is applied.
  *
  * Usage: refs-log [--offset BYTES | --partition N] [--all] [--json] IMAGE
+ *        refs-log --replay-plan IMAGE (spec 041 FR-045)
  */
 #include <errno.h>
 #include <getopt.h>
@@ -18,6 +19,7 @@
 #include "refs_format.h"
 #include "refs_le.h"
 #include "refs_log.h"
+#include "refs_replay.h"
 #include "refs_tool.h"
 #include "refs_user.h"
 #include "refs_utf.h"
@@ -28,6 +30,7 @@
 static struct refs_tool tool = {
 	.name = "refs-log",
 	.usage = "refs-log [--offset BYTES | --partition N] [--all] [--json] IMAGE\n"
+		 "       refs-log --replay-plan IMAGE\n"
 		 "       refs-log --partitions IMAGE",
 	.help = "List what the redo log of a ReFS volume (3.4 to 3.14) records after\n"
 		"its newest checkpoint: the changes that a crash or power loss kept\n"
@@ -36,8 +39,76 @@ static struct refs_tool tool = {
 		"IMAGE is read read-only. File contents are not in the log.\n\n"
 		"  --all              also the older entries the checkpoint already\n"
 		"                     holds (as far back as the log still has them)\n"
-		"  --json             one JSON object per record\n",
+		"  --json             one JSON object per record\n"
+		"  --replay-plan      what a log replay would do: every transaction\n"
+		"                     of the window with its first object, its\n"
+		"                     operation codes and \"applied\", \"skipped\" (and\n"
+		"                     why) or the reason the replay is refused\n",
 };
+
+/* FR-045: the plan of a replay, one line per transaction */
+static int replay_plan(struct refs_volume *vol, const char *image)
+{
+	struct refs_rplan *p = calloc(1, sizeof(*p));
+	u32 i, op;
+	int ret;
+
+	if (!p)
+		return -ENOMEM;
+	ret = refs_rplan_build(vol, tool.unverified_replay ?
+			       REFS_REPLAY_UNVERIFIED : 0, p);
+	if (ret) {
+		refs_rplan_free(p);
+		free(p);
+		return ret;
+	}
+	printf("# replay window: %u entries", p->win.n);
+	if (p->win.n)
+		printf(", LSN 0x%llx to 0x%llx",
+		       (unsigned long long)p->win.lsn[0],
+		       (unsigned long long)p->win.lsn[p->win.n - 1]);
+	printf(", end: %s; log start 0x%llx, discard position 0x%llx\n",
+	       refs_mlog_end_text(p->win.end),
+	       (unsigned long long)p->log.start_lsn,
+	       (unsigned long long)p->discard);
+	if (p->win.dropped)
+		printf("# the entry at LSN 0x%llx is damaged; %u later entries %s\n",
+		       (unsigned long long)p->win.end_lsn, p->win.dropped,
+		       "are ignored, as Windows does");
+	for (i = 0; i < p->ntx; i++) {
+		const struct refs_rtx *t = &p->tx[i];
+		char codes[3 * 64 + 1] = "";
+		size_t n = 0;
+
+		for (op = 0; op < 64 && n + 4 < sizeof(codes); op++)
+			if (t->ops & (1ULL << op))
+				n += snprintf(codes + n, sizeof(codes) - n,
+					      "%s%02x", n ? "," : "", op);
+		printf("0x%010llx  object 0x%-6llx  codes %-20s %s",
+		       (unsigned long long)t->lsn, (unsigned long long)t->obj,
+		       codes, refs_rtx_fate_text(t->fate));
+		if (t->fate == REFS_RTX_SKIP_FLUSHED)
+			printf(" (LSN 0x%llx)", (unsigned long long)t->flushed);
+		if (t->fate == REFS_RTX_REFUSE) {
+			char why[REFS_RWHY_LEN];
+
+			refs_rwhy_format(t->why, t->detail, why, sizeof(why));
+			printf(": %s", why);
+		}
+		printf("\n");
+	}
+	printf("# %u transactions: %u to apply, %u skipped\n", p->ntx,
+	       p->applied, p->skipped);
+	if (p->why != REFS_RWHY_OK) {
+		printf("# log replay refused: %s\n", p->text);
+		fprintf(stderr, "refs-log: %s: log replay refused: %s\n", image,
+			p->text);
+	}
+	ret = p->why != REFS_RWHY_OK ? 1 : 0;
+	refs_rplan_free(p);
+	free(p);
+	return ret;
+}
 
 struct ctx {
 	bool json;
@@ -181,13 +252,14 @@ int main(int argc, char **argv)
 	static const struct option lopts[] = {
 		{ "all", no_argument, NULL, 'a' },
 		{ "json", no_argument, NULL, 'j' },
+		{ "replay-plan", no_argument, NULL, 'p' },
 		{ NULL, 0, NULL, 0 },
 	};
 	struct ctx c = { 0 };
 	struct refs_log_info li;
 	struct refs_volume *vol = NULL;
 	struct refs_dev *dev;
-	bool all = false;
+	bool all = false, plan = false;
 	int opt, ret;
 
 	while ((opt = refs_tool_getopt(&tool, argc, argv, "", lopts)) != -1) {
@@ -198,11 +270,16 @@ int main(int argc, char **argv)
 		case 'j':
 			c.json = true;
 			break;
+		case 'p':
+			plan = true;
+			break;
 		default:
 			refs_tool_usage(&tool);
 		}
 	}
 	refs_tool_args(&tool, argc, argv, 1, 1);
+	if (plan && (tool.older_ckpt || tool.replay || all || c.json))
+		refs_tool_usage(&tool);
 	if (refs_tool_open(&tool, argv[optind], &dev))
 		return REFS_EXIT_START;
 	ret = refs_volume_open(dev, &(struct refs_open_opts){
@@ -222,6 +299,18 @@ int main(int argc, char **argv)
 		refs_volume_close(vol);
 		refs_dev_put(dev);
 		return REFS_EXIT_START;
+	}
+	if (plan) {
+		ret = vol->ck.unclean ? replay_plan(vol, argv[optind]) : 0;
+		if (!vol->ck.unclean)
+			printf("# the volume was shut down cleanly: no replay\n");
+		if (ret < 0)
+			fprintf(stderr, "refs-log: %s: %s (%d)\n", argv[optind],
+				refs_tool_errtext(ret), ret);
+		refs_volume_close(vol);
+		refs_dev_put(dev);
+		return ret < 0 ? REFS_EXIT_START :
+		       ret ? REFS_EXIT_SOME : REFS_EXIT_OK;
 	}
 	if (!c.json)
 		printf("# log: clusters %llu to %llu, %llu blocks;",

@@ -7,11 +7,14 @@
  * kept with its inode until eviction. Every core call holds the volume
  * lock (FR-032).
  */
+#include <linux/fiemap.h>
+#include <linux/fileattr.h>
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/writeback.h>
 
 #include "refs_fs.h"
@@ -20,7 +23,9 @@
 #include "refs_wrec.h"
 #endif
 #include "refs_name.h"
+#include "refs_refcount.h"
 #include "refs_reparse.h"
+#include "refs_util.h"
 
 #define LINK_UNITS	4096	/* longest target, in UTF-16 code units */
 
@@ -38,12 +43,27 @@ static int refs_user_err(int ret)
 	}
 }
 
+/*
+ * As refs_user_err(), but a stream file whose owner is gone answers
+ * -ENOENT (refs_stream_get(), spec 042 FR-020)
+ */
+static int refs_read_err(struct inode *inode, int ret)
+{
+	if (ret == -ENOENT && REFS_I(inode)->kind != REFS_K_REAL)
+		return ret;
+	return refs_user_err(ret);
+}
+
 /* A rate-limited line naming the file and the reason (spec 008 US2) */
 static void refs_file_warn(struct inode *inode, const char *what, int ret)
 {
 	struct refs_inode_info *ri = REFS_I(inode);
 	char name[96];
 
+	/* a stream file whose owner is gone (spec 042, refs_sdir_owner()) */
+	if (ret == -ENOENT && ri->kind != REFS_K_REAL)
+		return;
+	refs_report_err(inode, ret);	/* spec 093 */
 	if (ri->e.name)
 		refs_utf16_to_display(ri->e.name, ri->e.name_len, name,
 				      sizeof(name));
@@ -74,6 +94,15 @@ static int refs_stream_get(struct inode *inode, struct refs_stream **s)
 	if (!ri->stream && REFS_SB(inode->i_sb)->kwr)
 		refs_kns_refresh(inode);
 #endif
+	/*
+	 * a stream file: its owner as the volume has it now (spec 042
+	 * FR-020); -ENOENT when it is gone
+	 */
+	if (!ri->stream && ri->kind != REFS_K_REAL) {
+		ret = refs_sdir_owner(inode);
+		if (ret)
+			return ret;
+	}
 	if (!ri->stream) {
 		ri->sgen = REFS_SB(inode->i_sb)->vgen;
 		/* a stream or snapshot file of the stream folder */
@@ -133,7 +162,7 @@ static int refs_fill_folio(struct inode *inode, struct folio *folio)
 	}
 	if (ret) {
 		refs_file_warn(inode, "read", ret);
-		ret = refs_user_err(ret);
+		ret = refs_read_err(inode, ret);
 	}
 	folio_end_read(folio, !ret);
 	return ret;
@@ -195,6 +224,11 @@ static void refs_readahead(struct readahead_control *rac)
 
 		if (ret || !sbi->ra_buf) {
 			refs_fill_folio(inode, folio);	/* fails it, or reads */
+			/* it fetched the stream itself: ours again (a commit
+			 * there would have reopened the volume)
+			 */
+			ret = refs_stream_get(inode, &s);
+			have = false;
 			continue;
 		}
 		if (!have || pos + folio_size(folio) > start + REFS_RA_BUF) {
@@ -205,10 +239,12 @@ static void refs_readahead(struct readahead_control *rac)
 			have = pos >= size ||
 			       !refs_stream_read(s, pos, sbi->ra_buf, len, &valid);
 		}
-		if (have)
+		if (have) {
 			refs_copy_folio(folio, sbi->ra_buf, start, valid);
-		else
+		} else {
 			refs_fill_folio(inode, folio);
+			ret = refs_stream_get(inode, &s);	/* as above */
+		}
 	}
 	mutex_unlock(&sbi->lock);
 }
@@ -243,6 +279,14 @@ static int refs_write_precheck(struct inode *inode, loff_t pos,
 	int i, ret;
 
 	mutex_lock(&sbi->lock);
+	/*
+	 * a file made in the open transaction has nothing stored to check;
+	 * decided here, under the lock, so a commit since cannot leave the
+	 * answer stale (review of the 2.x lock pattern)
+	 */
+	ret = 0;
+	if (REFS_I(inode)->wnew == sbi->vgen + 1)
+		goto out;
 	ret = refs_stream_get(inode, &s);
 	if (ret)
 		goto out;
@@ -290,15 +334,12 @@ static int refs_write_begin(const struct kiocb *iocb,
 	struct inode *inode = mapping->host;
 	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
 	struct folio *folio;
-	bool fresh;
 	int ret;
 
 	mutex_lock(&sbi->lock);
 	ret = refs_kns_space(inode->i_sb, len);
-	/* a file made in the open transaction has nothing stored to check */
-	fresh = REFS_I(inode)->wnew == sbi->vgen + 1;
 	mutex_unlock(&sbi->lock);
-	if (!ret && REFS_I(inode)->intg && !fresh)
+	if (!ret && REFS_I(inode)->intg)
 		ret = refs_write_precheck(inode, pos, len);
 	if (ret)
 		return ret;
@@ -604,7 +645,7 @@ static int refs_file_open(struct inode *inode, struct file *file)
 	mutex_unlock(&sbi->lock);
 	if (ret) {
 		refs_file_warn(inode, "open", ret);
-		return refs_user_err(ret);
+		return refs_read_err(inode, ret);
 	}
 #ifdef REFS_FS_WRITE
 opened:
@@ -761,9 +802,244 @@ static int refs_file_mmap(struct file *file, struct vm_area_struct *vma)
 }
 #endif
 
+/* ---------- compressed and shared markers, FIEMAP (spec 090) ---------- */
+
+/**
+ * refs_file_markers() - compressed and shared bytes of a file's data
+ * @inode: a file (or a file of the stream folder)
+ * @m: filled in
+ * @shared: count shared bytes too (reads the reference count table)
+ *
+ * One walk over the runs with the volume lock let go now and then, as
+ * SEEK_DATA does; whether the file is compressed is kept on the inode for
+ * statx (spec 090 FR-005).
+ *
+ * Return: 0 or a negative errno for the reader.
+ */
+int refs_file_markers(struct inode *inode, struct refs_markers *m,
+		      bool shared)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_stream *s;
+	u64 off = 0;
+	int ret;
+
+	memset(m, 0, sizeof(*m));
+	mutex_lock(&sbi->lock);
+	ret = refs_stream_get(inode, &s);
+	if (!ret)
+		refs_stream_markers_init(s, m, shared);
+	while (!ret) {
+		ret = refs_stream_markers_step(s, m, &off, SEEK_BATCH);
+		if (ret != 1)
+			break;
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			break;
+		}
+		mutex_unlock(&sbi->lock);
+		cond_resched();
+		mutex_lock(&sbi->lock);
+		/* a commit meanwhile reopened the volume: the stream again */
+		ret = refs_stream_get(inode, &s);
+	}
+	if (!ret) {
+		WRITE_ONCE(ri->cz, m->compressed != 0);
+		WRITE_ONCE(ri->cz_known, true);
+	}
+	mutex_unlock(&sbi->lock);
+	if (ret == -EINTR)
+		return ret;
+	if (ret)
+		refs_file_warn(inode, "markers", ret);
+	return ret ? refs_user_err(ret) : 0;
+}
+
+/**
+ * refs_fileattr_get() - the flags lsattr shows: c on a file with data in
+ *	a compressed container (spec 090 FR-004); nothing else
+ * @dentry: the entry
+ * @fa: filled in
+ *
+ * Return: 0 or a negative errno.
+ */
+int refs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
+{
+	struct inode *inode = d_inode(dentry);
+	struct refs_markers m;
+	int ret;
+
+	if (!S_ISREG(inode->i_mode)) {
+		fileattr_fill_flags(fa, 0);
+		return 0;
+	}
+	ret = refs_file_markers(inode, &m, false);
+	if (ret)
+		return ret;
+	fileattr_fill_flags(fa, m.compressed ? FS_COMPR_FL : 0);
+	return 0;
+}
+
+/**
+ * refs_ioctl() - FS_IOC_GETFSLABEL (spec 095): the volume label read at
+ *	mount; FS_IOC_GETFSUUID, the flags and FIEMAP the VFS answers itself
+ * @file: any open file or directory of the volume
+ * @cmd: the command
+ * @arg: the user buffer
+ *
+ * Setting the label (FS_IOC_SETFSLABEL) is out of scope on writable
+ * mounts too (spec 095 FR-005): -ENOIOCTLCMD, which the VFS gives as
+ * ENOTTY.
+ *
+ * Return: 0, -EFAULT, or -ENOIOCTLCMD for every other command.
+ */
+long refs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct refs_sb_info *sbi = REFS_SB(file_inode(file)->i_sb);
+	char label[FSLABEL_MAX] = {};
+
+	if (cmd != FS_IOC_GETFSLABEL)
+		return -ENOIOCTLCMD;
+	strscpy(label, sbi->label, sizeof(label));
+	return copy_to_user((char __user *)arg, label, sizeof(label)) ?
+	       -EFAULT : 0;
+}
+
+/* One extent waiting to be handed to FIEMAP (the last one gets _LAST) */
+struct refs_fiemap_pend {
+	bool have;
+	u64 logical, phys, len;
+	u32 flags;
+};
+
+/* Hand @p over without the volume lock (the copy to user can fault) */
+static int refs_fiemap_emit(struct refs_sb_info *sbi,
+			    struct fiemap_extent_info *fi,
+			    struct refs_fiemap_pend *p, u32 last)
+{
+	int ret;
+
+	if (!p->have)
+		return 0;
+	mutex_unlock(&sbi->lock);
+	ret = fiemap_fill_next_extent(fi, p->logical, p->phys, p->len,
+				      p->flags | last);
+	mutex_lock(&sbi->lock);
+	p->have = false;
+	return ret;
+}
+
+/*
+ * FIEMAP (spec 090 FR-006): each written piece of the data with its place
+ * on the disk; ENCODED (place unknown) in a compressed container, SHARED
+ * when another file names one of its clusters (F-WR-046, 3.4, 3.7, 3.14
+ * only), DATA_INLINE for data in the record; holes and unwritten ranges
+ * are not listed. The stream stays with the inode, which the caller holds.
+ *
+ * The volume is sbi->vol under the lock, read again after every point where
+ * the lock was let go: on a writable mount a commit in between frees the
+ * volume and opens it again (a use-after-free in refs_refcount_known() on
+ * the kept pointer, beta3 gate soak); refs_stream_get() then gives the
+ * stream of the new volume.
+ */
+static int refs_fiemap(struct inode *inode, struct fiemap_extent_info *fi,
+		       u64 start, u64 len)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	u64 size = i_size_read(inode), cs, off, end;
+	struct refs_fiemap_pend p = {};
+	struct refs_extent x;
+	struct refs_stream *s;
+	u32 steps = 0;
+	int ret;
+
+	ret = fiemap_prep(inode, fi, start, &len, 0);
+	if (ret)
+		return ret;
+	if (start >= size || !len)
+		return 0;
+	end = len > size - start ? size : start + len;
+	mutex_lock(&sbi->lock);
+	cs = sbi->vol->vbr.cluster_size;	/* the same on every reopen */
+	off = start - start % cs;
+	ret = refs_stream_get(inode, &s);
+	while (!ret && off < end) {
+		if (!(++steps % SEEK_BATCH)) {
+			if (fatal_signal_pending(current)) {
+				ret = -EINTR;
+				break;
+			}
+			mutex_unlock(&sbi->lock);
+			cond_resched();
+			mutex_lock(&sbi->lock);
+			/* a commit meanwhile reopened the volume */
+			ret = refs_stream_get(inode, &s);
+			if (ret)
+				break;
+		}
+		ret = refs_stream_extent(s, off, &x);
+		if (!ret && !x.len)
+			ret = -REFS_EFSCORRUPTED;
+		if (ret)
+			break;
+		if (x.mapped) {
+			u32 flags = 0;
+			u64 phys = 0, n;
+
+			if (x.resident) {
+				flags = FIEMAP_EXTENT_DATA_INLINE;
+			} else {
+				if (x.compressed)
+					flags = FIEMAP_EXTENT_ENCODED |
+						FIEMAP_EXTENT_UNKNOWN;
+				else
+					phys = x.phys;
+				/* not on compressed runs (review of 1.6, 9) */
+				if (!x.compressed &&
+				    refs_refcount_known(sbi->vol)) {
+					u64 nc = (off % cs + x.len + cs - 1) / cs;
+
+					ret = refs_refcount_shared(sbi->vol,
+								   x.vlcn, nc,
+								   &n);
+					if (ret)
+						break;
+					if (n)
+						flags |= FIEMAP_EXTENT_SHARED;
+				}
+			}
+			ret = refs_fiemap_emit(sbi, fi, &p, 0);
+			if (!ret)	/* the lock was let go for the copy */
+				ret = refs_stream_get(inode, &s);
+			if (ret)
+				break;
+			p = (struct refs_fiemap_pend){ .have = true,
+				.logical = off, .phys = phys, .len = x.len,
+				.flags = flags };
+		}
+		off += x.len;
+	}
+	if (!ret)
+		ret = refs_fiemap_emit(sbi, fi, &p,
+				       off >= size ? FIEMAP_EXTENT_LAST : 0);
+	mutex_unlock(&sbi->lock);
+	if (ret == 1)		/* the caller's array is full */
+		return 0;
+	if (ret == -EINTR)
+		return ret;
+	if (ret) {
+		refs_file_warn(inode, "fiemap", ret);
+		return refs_user_err(ret);
+	}
+	return 0;
+}
+
 const struct file_operations refs_file_fops = {
 	.open = refs_file_open,
 	.release = refs_file_release,
+	.unlocked_ioctl = refs_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 	.llseek = refs_file_llseek,
 	.read_iter = generic_file_read_iter,
 #ifdef REFS_FS_WRITE
@@ -786,6 +1062,9 @@ const struct inode_operations refs_file_iops = {
 	.setattr = refs_kns_setattr,
 	.permission = refs_kns_permission,
 #endif
+
+	.fileattr_get = refs_fileattr_get,
+	.fiemap = refs_fiemap,
 };
 
 /* ---------- links (FR-013) ---------- */
@@ -890,8 +1169,29 @@ static const char *refs_get_link(struct dentry *dentry, struct inode *inode,
 		return ERR_PTR(-ECHILD);	/* not in RCU walk: it may sleep */
 	sbi = REFS_SB(inode->i_sb);
 	mutex_lock(&sbi->lock);
-	ret = refs_link_target(inode, refs_dentry_depth(dentry), &target);
+#ifdef REFS_FS_WRITE
+	/* the record where it is now (a link or a move may have moved it) */
+	refs_kns_prepare_read(inode);
+#endif
+	if (IS_ROOT(dentry) && dentry != inode->i_sb->s_root) {
+		/*
+		 * disconnected: reached through a file handle (NFS, spec 094);
+		 * the depth from the directory that holds the link
+		 */
+		struct refs_inode_info *ri = REFS_I(inode);
+		u32 depth;
+
+		ret = refs_dir_depth(sbi, ri->wpdir ? ri->wpdir : ri->e.dir_id,
+				     &depth);
+		if (!ret)
+			ret = refs_link_target(inode, depth, &target);
+	} else {
+		ret = refs_link_target(inode, refs_dentry_depth(dentry),
+				       &target);
+	}
 	mutex_unlock(&sbi->lock);
+	if (ret == -ESTALE)	/* NFS: the client looks the name up again */
+		return ERR_PTR(ret);
 	if (ret < 0) {
 		refs_file_warn(inode, "link target", ret);
 		return ERR_PTR(refs_user_err(ret));

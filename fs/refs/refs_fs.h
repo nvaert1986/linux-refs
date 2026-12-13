@@ -35,8 +35,18 @@
  * @sdir: streamdir=, or NULL for the default name (kmalloc'd)
  * @cache_mb: cache_mb=, the verified-page cache in MiB (spec 012 T007)
  * @wsl: wsl, owner, group and permission bits from WSL's EAs (spec 015)
- * @exp_write: experimental_write, the writer's opt-in (spec 034 FR-033)
+ * @exp_write: experimental_write was given: the 2.1 opt-in, an alias of rw
+ *	since 2.2 (spec 042 FR-008), kept for its notice
+ * @want_rw: the mount asked for writing and is read-write (spec 042
+ *	FR-002, refs_get_tree())
+ * @ro_said: the mount said ro (spec 042: the alias's notice, FR-003)
  * @commit_s: commit= seconds of a read-write mount (spec 038 FR-001)
+ * @older_ckpt: checkpoint=older, read as of the older checkpoint copy
+ *	(spec 091; read-only mounts only)
+ * @replay: replay, R1: a read-only mount shows the volume as Windows does
+ *	after its log replay, built in memory (spec 041 FR-004)
+ * @unverified_replay: unverified=replay, the replay rules not verified
+ *	yet are allowed (spec 041 FR-007)
  */
 struct refs_mount_opts {
 	kuid_t uid;
@@ -51,7 +61,12 @@ struct refs_mount_opts {
 	unsigned int cache_mb;
 	bool wsl;
 	bool exp_write;
+	bool want_rw;
+	bool ro_said;
 	unsigned int commit_s;
+	bool older_ckpt;
+	bool replay;
+	bool unverified_replay;
 };
 
 /**
@@ -74,11 +89,15 @@ struct refs_mount_opts {
  * @kept: the pending deletes and open periods (F-USN-010) between two
  *	writers: a freeze or a remount to read-only ends the writer while
  *	files stay open; the next writer takes them over (refs_kwr_start())
+ * @replay_clock: while the writer starts after a log replay that wrote
+ *	the volume: the discard checkpoint's clock (spec 041 FR-003)
  * @kreload: a writer committed and ended (its clean dismount is newer
  *	than @vol): the volume opens again before the next writer
  *	(refs_kwr_reload())
  * @vgen: counts the volume reopens of the writer's commits: streams and
  *	listings opened before one are opened again (spec 038)
+ * @label: the volume label in display form, "" if none (spec 095; read
+ *	at mount)
  */
 struct refs_kwr;
 struct refs_sb_info {
@@ -96,8 +115,10 @@ struct refs_sb_info {
 	struct refs_kwr *kwr;
 	struct refs_wpend kept;
 	bool kreload;
+	u64 replay_clock;
 	u64 vgen;
 	u16 *upcase;	/* the volume's upcase table, for the dcache (below) */
+	char label[4 * 32 + 1];
 };
 
 /*
@@ -154,6 +175,13 @@ static inline struct refs_sb_info *REFS_SB(struct super_block *sb)
  *	deleted when the inode is evicted (FR-017, 034 FR-027)
  * @intg: its data stream carried data checksums at the last open (spec
  *	038 T017: writes check the units they carry over first)
+ * @cz_known: @cz is known (a marker walk ran, spec 090 FR-005)
+ * @cz: the file has data in a compressed container
+ * @odir: a virtual inode of a file's streams: the directory its owner's
+ *	name was found in (spec 042 FR-020 item 5); 0 for a directory owner
+ * @ogen: refs_sb_info.vgen when a virtual inode's owner entry (@e) was
+ *	found (refs_sdir_owner())
+ * @ogone: its owner was not found then: it answers -ENOENT
  * @vfs_inode: the VFS inode
  */
 struct refs_inode_info {
@@ -174,6 +202,11 @@ struct refs_inode_info {
 	atomic_t nopen;
 	bool pending;
 	bool intg;
+	bool cz_known;
+	bool cz;
+	u64 odir;
+	u64 ogen;
+	bool ogone;
 	struct inode vfs_inode;
 };
 
@@ -183,6 +216,8 @@ static inline struct refs_inode_info *REFS_I(struct inode *inode)
 }
 
 extern struct file_system_type refs_fs_type;
+extern const struct export_operations refs_export_ops;
+int refs_dir_depth(struct refs_sb_info *sbi, u64 dir, u32 *depth);
 extern const struct dentry_operations refs_dentry_ops;
 bool refs_display_eq(const u16 *upcase, bool ci, const char *a, size_t alen,
 		     const char *b, size_t blen);
@@ -208,11 +243,12 @@ bool refs_entry_is_link(const struct refs_entry *e);
 struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
 			u32 depth);
 struct inode *refs_iget_virt(struct super_block *sb, u8 kind,
-			     const struct refs_entry *owner, const u8 *sname,
-			     u16 slen, u64 ssize);
+			     const struct refs_entry *owner, u64 odir,
+			     const u8 *sname, u16 slen, u64 ssize);
 u64 refs_virt_ino(u8 kind, const struct refs_entry *owner, const u8 *sname,
 		  u16 slen);
 void refs_ft_ts(u64 ft, struct timespec64 *ts);
+void refs_report_err(struct inode *inode, int ret);
 int refs_getattr(struct mnt_idmap *idmap, const struct path *path,
 		 struct kstat *stat, u32 request_mask, unsigned int flags);
 
@@ -234,6 +270,10 @@ int refs_kns_create(struct mnt_idmap *idmap, struct inode *dir,
 		    struct dentry *dentry, umode_t mode, bool excl);
 struct dentry *refs_kns_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 			      struct dentry *dentry, umode_t mode);
+int refs_kns_symlink(struct mnt_idmap *idmap, struct inode *dir,
+		     struct dentry *dentry, const char *target);
+int refs_kns_mknod(struct mnt_idmap *idmap, struct inode *dir,
+		   struct dentry *dentry, umode_t mode, dev_t rdev);
 int refs_kns_unlink(struct inode *dir, struct dentry *dentry);
 void refs_kns_evict(struct inode *inode);
 int refs_kns_open(struct inode *inode, struct file *file);
@@ -300,11 +340,27 @@ int refs_dir_release(struct inode *inode, struct file *file);
 
 /* refs_sdir.c (callers hold the volume lock) */
 bool refs_has_streams(struct refs_sb_info *sbi, const struct refs_entry *e);
+#ifdef REFS_FS_WRITE
+int refs_sdir_owner(struct inode *inode);
+int refs_sdir_revalidate(struct inode *dir, struct dentry *dentry,
+			 unsigned int flags);
+#else
+/* the volume of a read-only build never changes (spec 042 FR-020) */
+static inline int refs_sdir_owner(struct inode *inode)
+{
+	return 0;
+}
+#endif
 int refs_find_stream(struct refs_sb_info *sbi, const struct refs_entry *e,
 		     const char *name, size_t len, u8 *name16, u16 *units,
 		     u64 *size);
 
 /* refs_xattr.c */
 ssize_t refs_listxattr(struct dentry *dentry, char *buf, size_t size);
+struct file_kattr;
+int refs_file_markers(struct inode *inode, struct refs_markers *m,
+		      bool shared);
+int refs_fileattr_get(struct dentry *dentry, struct file_kattr *fa);
+long refs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 
 #endif /* REFS_FS_H */

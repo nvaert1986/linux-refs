@@ -47,6 +47,11 @@ struct refs_wdirty {
  * @voff: offset of the 0x30-byte reference inside the row value
  * @target_lcn: first LCN of the dirty page the slot names (its new place)
  * @target_real: that page's LCNs are real
+ * @hnext: the next slot of the same hash bucket, as its index + 1; 0 ends
+ *	the chain (the index of struct refs_wtx @fix_head)
+ *
+ * A slot whose @key is NULL is forgotten (refs_wtx_unslot()): every walk
+ * of the array skips it until the array is compacted.
  */
 struct refs_wfix {
 	struct refs_wdirty *e;
@@ -58,6 +63,7 @@ struct refs_wfix {
 	u32 voff;
 	u64 target_lcn;
 	bool target_real;
+	u32 hnext;
 };
 
 struct refs_wdirty *refs_wtx_find_new(const struct refs_wtx *tx, bool real,

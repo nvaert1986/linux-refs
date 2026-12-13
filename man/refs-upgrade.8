@@ -1,0 +1,315 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH REFS-UPGRADE 8 2026-12-11 "linux-refs 2.0.0-beta3" "System Administration"
+.nh
+.SH NAME
+refs-upgrade \- upgrade an unmounted ReFS volume to a newer version
+.SH SYNOPSIS
+.B refs-upgrade
+.RB [ \-n | \-\-check ]
+.RB [ \-y ]
+.RB [ \-q ]
+.RB [ \-\-no\-check ]
+.RB [ \-\-partition
+.IR N ]
+.BR \-\-to " 3.7|3.14"
+.I TARGET
+.SH DESCRIPTION
+.B refs-upgrade
+brings an unmounted ReFS volume on a block device, a partition or an image
+file to a newer version, offline, the way the Windows of the target version
+upgrades it when it mounts the volume. The result is the volume that Windows
+would have made, so that the target Windows mounts it, finds it healthy and
+logs no ReFS error, and linux-refs reads it.
+.PP
+.B refs-upgrade
+is for moving a disk to a newer Windows. It is a beta tool: use it only on
+disks and images you have a copy of, and read
+.B NOT SUPPORTED YET
+below for the sources it refuses.
+.PP
+The volume must not be mounted or held by anything else. A request runs
+exactly one step of the table below; steps are never chained (3.4 to 3.14 is
+Server 2025's own single step, not 3.4 to 3.7 to 3.14). The tool takes only
+the steps a Windows takes itself and leaves everything a Windows leaves alone
+as it is.
+.PP
+Nothing is written before every check passed. The tool prints what it will
+change, asks for confirmation on the terminal (\fB\-y\fR answers yes), writes
+in an order that keeps the volume valid at every point where a crash can hit,
+and at the end runs the strict checker (see
+.BR refs\-info (1))
+on the result.
+.SS Steps
+.TS
+l l l l.
+Step	From	To	The Windows it imitates
+U1	3.4	3.7	Windows Server 2022
+U2	3.4	3.14	Windows Server 2025
+U3	3.7	3.14	Windows Server 2025
+.TE
+.PP
+Every other pair is refused: the volume's own version or a lower one, 3.5,
+3.6 and 3.8 to 3.13 as a target (Windows makes those only with a registry cap),
+anything above 3.14, and sources of 3.1 to 3.3 or of the intermediate
+versions (3.1 to 3.3 are planned for a later release). The message names the
+steps from the volume's version.
+.SH OPTIONS
+.TP
+.BR \-\-to " \fIVERSION\fR"
+The target version, 3.7 or 3.14. Required, there is no default. Without it
+the tool exits with status 2 and lists the steps.
+.TP
+.BR \-n ", " \-\-check
+Run every check, print the change list and the verdict, and write nothing:
+the device is opened read-only. See
+.BR "CHECK MODE" .
+.TP
+.BR \-y ", " \-\-yes
+Do not ask before writing. Without a terminal and without
+.B \-y
+the tool refuses (\(lqno terminal to ask; pass -y\(rq).
+.TP
+.BR \-q ", " \-\-quiet
+Print errors only.
+.TP
+.B \-\-no\-check
+Skip the strict check of the result, after the write. Every check before
+the write still runs.
+.TP
+.BI \-\-partition " N"
+The ReFS volume is in partition
+.I N
+of the disk image or device
+.IR TARGET .
+.TP
+.BR \-h ", " \-\-help
+Print the usage.
+.TP
+.B \-\-version
+Print the version of linux-refs.
+.SH WHAT IS CHANGED
+The change list printed before the question names, per structure, the old
+and the new value. It holds:
+.IP \(bu 2
+The boot sector (VBR) at sector 0: the minor version (offset 0x29) and its
+checksum. The flags word stays as it is. On U1 the backup copy in the last
+sector gets the same bytes, as Server 2022 writes both; on U2 and U3 it is
+left as it is.
+.IP \(bu 2
+The checkpoints, both copies: the version fields. On U2 and U3 also the form
+Server 2025 writes (a root list by indirection, a smaller reference size,
+the payload and an extra area at their new places, the flags 0x2602) and the
+position of the new log; the four USN values of the clean payload are kept
+unless the change journal restarts. On U1 the layout and the log position
+stay.
+.IP \(bu 2
+The schema table: the rows the target version has and the source lacks are
+added (three rows on U1, nine on U2, six on U3); the rows already there stay
+byte for byte.
+.IP \(bu 2
+No object is added: Server 2025 makes objects 0x30 and 0x40 at its first
+mount.
+.IP \(bu 2
+Row 0x520 of the volume information (objects 0x500 and 0x501): the version
+pair; on U2 and U3 also the value Server 2025 writes at +0xB0. On U1 and U2
+the two object table roots get the fields 3.7 and 3.14 have (1 and the
+highest object ID).
+.IP \(bu 2
+The log: on U2 and U3 a new log in the same area, as Server 2025 starts
+one: a new GUID, both control blocks in the 3.14 form, written right after
+the boot sector, at the old position with the wrap count one higher. On U1
+the log stays as it is.
+.IP \(bu 2
+On U1 and U2 the container table gets the allocation-status migration (the
+flags word 0xF in both copies, the status bits of every container from
+table 0x21, the counters kept), and table 0x21 one row per container.
+.IP \(bu 2
+An active change journal: kept on U1 and U3; on U2 it restarts as Server
+2025 restarts it (a new journal ID, the USN values 0, the stream kept).
+.PP
+The superblocks and every directory and file are not touched, except for
+the pages the step itself writes and frees.
+.PP
+.B Records are not converted.
+Windows converts each record to the new schema when it first opens it, and
+leaves the others in the old schema. The tool does the same: every record
+stays as it was. Object 0x30 (the volume's heat table) is not created: Windows
+creates it itself at its first mount of a 3.14 volume.
+.SH REFUSALS
+Every refusal happens before anything is written; the message ends with
+\(lqnothing was written\(rq and names what can be done.
+.TP
+.B in use
+The target is mounted, or held by another program or device (a block device
+is opened exclusively, an image file is locked).
+.TP
+.B not shut down cleanly
+The newest checkpoint is not the clean one, or the log is newer than it.
+The log is never dropped or cleared. Mount the volume read-write with
+linux-refs 2.2, or on the Windows of the source version (Server 2019 for
+3.4, Server 2022 for 3.7), to replay its log, then run
+.B refs-upgrade
+again.
+.TP
+.B no step, or a target that is not one
+For example \(lqno step from 3.A to 3.B; steps from 3.A: ...\(rq, or
+\(lqno step to \(aq3.9\(aq: \-\-to takes 3.7 or 3.14\(rq. See
+.BR Steps .
+.TP
+.B Windows' mark
+VBR flag 0x80: Windows has marked the volume for its own upgrade. Mount it
+on Server 2025 to finish it.
+.TP
+.B a volume the 3.14 driver wrote
+A 3.4 or 3.7 volume that Server 2025 or Windows 11 wrote to without upgrading
+it (a checkpoint with self offset 0xE8, or object 0x30 or 0x40 present).
+.TP
+.B 3.1 or 3.2 origin
+VBR flags 0x0A: a volume that began as 3.1 or 3.2. Planned for a later
+release.
+.TP
+.B a 3.4 volume Server 2022 upgraded
+A 3.7 volume with VBR flags 0x06. Server 2025's step from it is not known
+(gap G-10).
+.TP
+.B any other form
+A VBR, checkpoint, container table or log whose values are not those of a
+native volume of the source version.
+.TP
+.B 64 KiB clusters on 4096-byte sectors
+\(lqnot supported yet: upgrade of a 64 KiB cluster volume on 4096-byte
+sectors\(rq (gap G-7: Windows was not run on such volumes). 4 KiB clusters
+on 512- or 4096-byte sectors and 64 KiB clusters on 512-byte sectors are
+upgraded.
+.TP
+.B features the writer cannot write
+The same per-file policy as the linux-refs writer: any file or directory the
+writer would keep read-only is a refusal, for example \(lqnot supported yet:
+12 files with reparse points\(rq. This covers reparse points, extended
+attributes, EFS encryption, stream snapshots and records of another version,
+and also compression and deduplication. When the writer learns a feature,
+the upgrade accepts it.
+.TP
+.B checksum or consistency errors
+The strict checker found errors on the source; the message lists them.
+Warnings are printed and do not refuse.
+.TP
+.B Storage Spaces or a read-only device
+The writer's own check of the source refuses a volume on Storage Spaces and
+a device that is read-only.
+.TP
+.B not enough free space
+The pages the step writes, with the writer's margin, do not fit.
+.SH CHECK MODE
+.B \-\-check
+runs every check, prints the change list and the warnings, and the verdict:
+\(lqcheck only: the upgrade would run; nothing was written\(rq (exit 0) or the
+refusal (exit 1). The device is opened read-only and the image stays byte for
+byte the same. On a volume that is half upgraded (see below) it says what a
+run would finish; on a volume that is the target already it says
+\(lqnothing to do\(rq.
+.SH IRREVERSIBILITY
+The upgrade cannot be undone. Afterwards the Windows of the source version
+(Server 2019 for 3.4, Server 2022 for 3.7) cannot mount the volume. The change
+list ends with this sentence and the question repeats it. Keep a copy if you
+may need the old version again.
+.SH HALF-DONE STATES
+The tool writes in this order, each line ending with a device flush: the
+new pages; the boot sector (and on U1 the backup); the first checkpoint; the
+second checkpoint. A crash or power cut leaves the volume in one of these
+states, and each is readable by linux-refs:
+.TP
+.B before the boot sector
+Still the source. The written pages are free space. A run starts the step.
+.TP
+.B boot sector written, checkpoints not
+The version is the target, the checkpoints are of the source. A run finishes
+the pages and both checkpoints.
+.TP
+.B one checkpoint written
+The newest checkpoint is the target's, the older one the source's. A run
+finishes the second checkpoint.
+.TP
+.B both written
+The upgrade is complete.
+.PP
+Run
+.B refs-upgrade
+again with the same
+.B \-\-to
+to finish a half-done upgrade; it recognises the state and does exactly the
+rest, whatever the checks found. The strict checker
+.RB ( "refs\-info \-\-check \-\-strict" )
+reports a half-done upgrade as the warning
+.BR S\-UPG .
+A volume that is the target already is left alone (\(lqalready 3.N\(rq, exit
+0). Whether each half-done state is mounted by every Windows is still being
+tested: finish the upgrade before moving the disk.
+.SH THE LINUX-REFS WRITER AFTER AN UPGRADE
+The linux-refs writer (\fBmount \-o rw,experimental_write\fR, refs-fuse)
+refuses a volume that holds records of an older schema, and a 3.7 volume
+upgraded to 3.14. A volume made by
+.B refs-upgrade
+holds only old records, so linux-refs mounts it read-only until the target
+Windows has opened (and so converted) every record. To write it with
+linux-refs, mount it once on the target Windows and open the files, or wait
+for a later release.
+.SH NOT SUPPORTED YET
+A step whose format facts are still open is refused before the device is
+opened for writing, with the message \(lqnot supported yet: the step 3.A to
+3.B (U\fIn\fR, as ...) waits for:\(rq and the IDs. The checks of the source
+run first, so a volume that fails one of them is refused with that reason
+instead. No step waits for a fact in this release; these remain:
+.TP
+.B G-7
+64 KiB clusters on 4096-byte sectors (see REFUSALS).
+.TP
+.B G-10
+A 3.7 volume that is a 3.4 volume Server 2022 upgraded. Refused as a source of
+U3.
+.SH EXIT STATUS
+.TP
+.B 0
+Done, or with \-\-check the upgrade would run, or the volume is the target
+already.
+.TP
+.B 1
+Refused by a check, not confirmed, or no terminal to ask.
+.TP
+.B 2
+Usage error, for example no \-\-to or a target that does not exist.
+.TP
+.B 3
+I/O error, or the result failed the strict check. The message says whether
+the volume is unchanged, upgraded or half done, and that running the tool
+again finishes it.
+.SH EXAMPLES
+Check what a step would do, writing nothing:
+.PP
+.RS
+.nf
+refs-upgrade \-\-check \-\-to 3.14 disk.img
+.fi
+.RE
+.PP
+Upgrade a partition without the question:
+.PP
+.RS
+.nf
+refs-upgrade \-y \-\-to 3.7 /dev/sdX1
+.fi
+.RE
+.PP
+Upgrade the volume in partition 2 of a disk image, and finish it again if the
+first run was cut off:
+.PP
+.RS
+.nf
+refs-upgrade \-\-partition 2 \-\-to 3.14 disk.img
+refs-upgrade \-y \-\-partition 2 \-\-to 3.14 disk.img
+.fi
+.RE
+.SH SEE ALSO
+.BR mkfs.refs (8),
+.BR refs\-info (1),
+.BR refs\-fuse (1)

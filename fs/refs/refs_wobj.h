@@ -261,6 +261,7 @@ int refs_wobj_verify_pair(const struct refs_pctx *pc,
 int refs_wobj_add(struct refs_wtx *tx, const struct refs_wobjrow *r,
 		  u64 last_id);
 int refs_wobj_remove(struct refs_wtx *tx, u64 id);
+void refs_wobj_unfix(struct refs_wtx *tx, u64 id);
 int refs_wobj_set_root(struct refs_wtx *tx, u64 id,
 		       const struct refs_pageref *root);
 int refs_wobj_set_counter(struct refs_wtx *tx, u64 dir_id, u64 counter,
