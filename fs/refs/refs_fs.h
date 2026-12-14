@@ -13,6 +13,7 @@
 #include <linux/rbtree.h>
 #include <linux/uidgid.h>
 
+#include "refs_compat.h"
 #include "refs_map.h"
 #include "refs_ns.h"
 #include "refs_stream.h"
@@ -181,8 +182,9 @@ u64 refs_virt_ino(u8 kind, const struct refs_entry *owner, const u8 *sname,
 		  u16 slen);
 void refs_ft_ts(u64 ft, struct timespec64 *ts);
 void refs_report_err(struct inode *inode, int ret);
-int refs_getattr(struct mnt_idmap *idmap, const struct path *path,
-		 struct kstat *stat, u32 request_mask, unsigned int flags);
+int refs_getattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		 const struct path *path, struct kstat *stat,
+		 u32 request_mask, unsigned int flags);
 
 /* refs_file.c */
 void refs_file_evict(struct inode *inode);

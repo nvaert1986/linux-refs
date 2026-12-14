@@ -1,6 +1,6 @@
 # What linux-refs 1.6 supports
 
-This is the exact list of what release 1.6.0 reads, what it refuses and
+This is the exact list of what release 1.6.1 reads, what it refuses and
 what it does not do. "Tested" means: on volumes made by Windows, every
 file compared byte for byte with what Windows recorded
 ([TESTING.md](TESTING.md)).

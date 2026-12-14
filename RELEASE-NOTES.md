@@ -1,3 +1,41 @@
+# linux-refs 1.6.1 release notes
+
+Release date: 2026-12-14. Release gate: carried from 1.6.0 (passed on
+7f47747 on 2026-12-11). A fix in the kernel driver reruns only what covers
+the changed code: the module builds with W=1 against Linux 6.18.64,
+7.0.14, 7.3.5 and 7.4-rc6 (0 warnings), `make test` (33 suites) and
+`make quality` (checkpatch, kernel-doc, sparse, LTO), and one runtime
+check on 7.4-rc6: the kernel module in the test VM on the 36 volumes of
+lab batch a (module load, read-only mounts, every volume's listing equal
+to its manifest, the idmapped-mount checks, 28 KUnit suites).
+A fix release of the 1.6 series: no new features, nothing changes in how
+volumes are read.
+
+New:
+- **Preliminary support for the 7.4.x kernel series.** The kernel module
+  builds and works on Linux 7.4 (checked on 7.4-rc6: module load,
+  read-only mounts, listings, idmapped mounts and the KUnit suites in the
+  test VM). Preliminary because 7.4 is still a release candidate: it will
+  be checked again against 7.4 final.
+
+Fixed:
+- **The kernel module builds on Linux 7.4** (issue #2). Since 7.4-rc1
+  the kernel hands file systems a `const struct mnt_idmap *`, so the
+  module failed to build there (`-Wincompatible-pointer-types` on
+  `.getattr`). The build now detects the change from the kernel headers,
+  so kernels with a backport of it build as well.
+
+Good to know:
+- On kernels before 7.4 the module's machine code is unchanged: built
+  against 6.18.64, 7.0.14 and 7.3.5, the `.text` and `.rodata` sections of
+  refs.ko are byte-identical to 1.6.0, and so is the `.text` of every
+  object file (on 6.18.64 three WARN_ON condition texts, which 6.18
+  stores as strings, differ only in a compiler counter number). Every
+  earlier test and gate result stays valid there.
+- 7.4 is still a release candidate; it will be checked again against
+  7.4 final.
+- The tools and refs-fuse are unchanged apart from their version.
+
 # linux-refs 1.6.0 release notes
 
 Release date: 2026-12-11. Release gate: passed on 7f47747 on
@@ -42,6 +80,8 @@ Good to know:
 - A `checkpoint=older` mount of a volume with no older copy fails with
   `ENOENT` ("No such file or directory"); the reason is in `dmesg`.
 
+
+# linux-refs 1.5.3 release notes
 
 Release date: 2026-12-10. Release gate: passed on 8b63aae on
 2026-12-10 (checks, the Storage Spaces part and fuzzing segments 1 to 4

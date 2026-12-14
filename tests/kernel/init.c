@@ -219,6 +219,11 @@ static void idmap_check(const char *dev)
 	struct stat st;
 	pid_t pid;
 
+	/* a kernel without user namespaces (a restore-VM kernel) */
+	if (access("/proc/self/ns/user", F_OK)) {
+		printf("REFS-INFO: idmap: skipped, the kernel has no user namespaces\n");
+		return;
+	}
 	if (mount(dev, "/mnt", "refs", MS_RDONLY, "umask=077")) {
 		check("idmap: mount", 0, strerror(errno));
 		return;
@@ -760,13 +765,15 @@ static int fan_open(const char *mnt)
 {
 	int fd = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK,
 			       O_RDONLY);
+	int err;
 
 	if (fd < 0)
-		return -1;
+		return -errno;
 	if (fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_FS_ERROR,
 			  AT_FDCWD, mnt)) {
+		err = -errno;
 		close(fd);
-		return -1;
+		return err;
 	}
 	return fd;
 }
@@ -800,9 +807,9 @@ static void fan_report(int fd)
 	unsigned int events = 0;
 	ssize_t n;
 
-	if (fd < 0) {
-		fprintf(listing, "{\"disk\":\"%s\",\"fs_errors\":-1}\n",
-			walk_disk);
+	if (fd < 0) {	/* -errno: -ENOSYS on a kernel without fanotify */
+		fprintf(listing, "{\"disk\":\"%s\",\"fs_errors\":%d}\n",
+			walk_disk, fd);
 		return;
 	}
 	while ((n = read(fd, buf, sizeof(buf))) > 0) {

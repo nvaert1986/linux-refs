@@ -239,8 +239,8 @@ def check_volinfo(man, got, vi, diff):
 def check_fs_errors(a, fs_errors, diff):
     """FAN_FS_ERROR: some on a damaged copy read with checksums, none on
     a clean disk"""
-    if fs_errors is None:
-        return
+    if fs_errors is None or fs_errors == -38:
+        return  # no watch asked, or a kernel without fanotify (ENOSYS)
     if fs_errors < 0:
         diff("fanotify", "-", "no FAN_FS_ERROR watch")
     elif a.damaged and not a.nocsum:
