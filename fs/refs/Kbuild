@@ -13,6 +13,8 @@ ccflags-$(CONFIG_REFS_FS_FUZZ) += -DREFS_FUZZING
 # kernel differences (refs_compat.h), detected from the kernel's headers
 ccflags-y += $(if $(shell grep -s inode_state_read_once \
 	$(srctree)/include/linux/fs.h),-DREFS_HAVE_INODE_STATE_READ)
+ccflags-y += $(if $(shell grep -s 'const struct mnt_idmap nop_mnt_idmap' \
+	$(srctree)/include/linux/mnt_idmapping.h),-DREFS_HAVE_CONST_IDMAP)
 
 refs-y := refs_dev.o refs_crc.o refs_ref.o refs_vbr.o refs_supb.o \
 	refs_ckpt.o refs_page.o refs_cont.o refs_compress.o refs_btree.o refs_obj.o \

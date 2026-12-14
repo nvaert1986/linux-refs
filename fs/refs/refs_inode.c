@@ -304,8 +304,9 @@ static void refs_set_times(struct inode *inode, const struct refs_record *r)
 	inode_set_ctime_to_ts(inode, ts);
 }
 
-int refs_getattr(struct mnt_idmap *idmap, const struct path *path,
-		 struct kstat *stat, u32 request_mask, unsigned int flags)
+int refs_getattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		 const struct path *path, struct kstat *stat,
+		 u32 request_mask, unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
 
