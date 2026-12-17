@@ -179,6 +179,61 @@ class ScriptTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("MKFSTEST", r.stderr)
 
+    def marked_image(self):
+        t = tempfile.NamedTemporaryFile()
+        t.write(os.urandom(4096))
+        t.write(b"MKFSTEST")
+        t.flush()
+        return t
+
+    def test_accept_test_lets_a_marked_volume_through(self):
+        """T027: --accept-test passes the marker check (the run stops later:
+        the random file is no ReFS volume), and without it the volume is refused."""
+        with self.marked_image() as t:
+            r = subprocess.run(["bash", WINCHECK, t.name, "--accept-test"],
+                               capture_output=True, text=True, timeout=60)
+            plain = subprocess.run(["bash", WINCHECK, t.name],
+                                   capture_output=True, text=True, timeout=60)
+        self.assertNotIn("test-build mkfs image refused", r.stderr)
+        self.assertIn("test-build volume accepted", r.stderr)
+        self.assertRegex(r.stderr, r"cannot read the ReFS version|refs-info not built")
+        self.assertIn("test-build mkfs image refused", plain.stderr)
+        self.assertIn("--accept-test", plain.stderr)
+
+    def test_accept_test_on_an_unmarked_volume_says_nothing(self):
+        r = self.run_wincheck("--accept-test")
+        self.assertNotIn("test-build volume accepted", r.stderr)
+        self.assertNotIn("refused", r.stderr)
+
+    def test_accept_test_in_usage(self):
+        r = subprocess.run(["bash", WINCHECK, "--help"], capture_output=True, text=True)
+        self.assertIn("--accept-test", r.stderr)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_accept_test_recorded_in_result_json(self):
+        """The filter keeps result.json and adds test_build, accept_test and a
+        note; the exit status filter still judges the run by its stages."""
+        with open(WINCHECK) as f:
+            src = f.read()
+        m = re.search(r"^ACCEPT_TEST_FILTER='(.*)'$", src, re.M)
+        p = re.search(r"^PASS_FILTER='(.*)'$", src, re.M)
+        self.assertIsNotNone(m)
+        good = {"complete": True, "errors": [], "stages": {"mount-ro": {"ok": True}}}
+        r = subprocess.run(["jq", "-c", m.group(1)], input=json.dumps(good),
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertIs(out["test_build"], True)
+        self.assertIs(out["accept_test"], True)
+        self.assertIn("not a release gate result", out["evidence"])
+        for k, v in good.items():
+            self.assertEqual(out[k], v)
+        ok = subprocess.run(["jq", "-e", p.group(1)], input=r.stdout,
+                            capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0)
+        # the record goes in after the run and only for a marked volume
+        self.assertRegex(src, r"if \(\(test_build\)\); then\n\tjq \"\$ACCEPT_TEST_FILTER\"")
+
     def test_mount_only_in_usage_and_guest_script(self):
         r = subprocess.run(["bash", WINCHECK, "--help"], capture_output=True, text=True)
         self.assertIn("--mount-only", r.stderr)

@@ -500,7 +500,7 @@ static void print_strict_text(const struct refs_strict_report *r)
 {
 	u32 i;
 
-	printf("\nStrict checks (spec 029; ReFS 3.4, 3.7, 3.14)\n");
+	printf("\nStrict checks (specs 029, 049; ReFS 3.1 to 3.4, 3.7, 3.14)\n");
 	printf("  Clean payload:      %s\n", r->clean ? "yes" : "no");
 	printf("  Read:               %llu directories, %llu files, %llu names, %llu page reads\n",
 	       (unsigned long long)r->dirs, (unsigned long long)r->files,
@@ -668,7 +668,8 @@ static struct refs_tool tool = {
 		"  --check            walk every table and report damage (exit 1)\n"
 		"  --strict           --check, then what Windows does not check:\n"
 		"                     sizes, link counts, table copies, allocator\n"
-		"                     counts (ReFS 3.4, 3.7, 3.14; exit 1 on errors)\n"
+		"                     counts (ReFS 3.1 to 3.4, 3.7, 3.14; exit 1\n"
+		"                     on errors)\n"
 		"  --json             machine-readable output\n"
 		"  --force-version    accept a 3.x version outside 3.1 to 3.14\n",
 };
@@ -746,12 +747,13 @@ int main(int argc, char **argv)
 		if (!refs_strict_supported(vol)) {
 			fprintf(stderr, "refs-info: --strict: ReFS %u.%u %s\n",
 				vol->vbr.major, vol->vbr.minor,
-				"is not supported yet (3.4, 3.7, 3.14 are)");
+				"is not supported yet (3.1 to 3.4, 3.7, 3.14 are)");
 			free(c);
 			refs_volume_close(vol);
 			refs_dev_put(dev);
 			return REFS_EXIT_START;
 		}
+		sr.log_area = true;
 		ret = refs_strict_run(vol, &sr);
 		if (ret) {
 			fprintf(stderr, "refs-info: strict checks failed to run (%d)\n",

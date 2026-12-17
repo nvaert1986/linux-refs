@@ -4,7 +4,8 @@
  * is the newest one with the changes F-WR-022 lists: the clock, the
  * allocator clock, its own LCN, the changed root references and, as chosen,
  * the payload; everything else is copied as found, so the layout of the
- * driver that wrote the base (self offset 0xD0 or 0xE8, F-CKPT-006) stays.
+ * driver that wrote the base (self offset 0xD0 or 0xE8, F-CKPT-006; on 3.14
+ * also Windows 11's 0xE0, F-CKPT-052) stays.
  *
  * Shared core: compiled unchanged into the kernel module and the userspace
  * library. Marks: V = verified fact, D = driver rule, H = inferred.
@@ -58,9 +59,20 @@
  * The table of F-WR-022, F-CSUM-008 and F-CKPT-052, one entry per version.
  * Flags: 0x2 on 3.4 and 3.7, 0x2682 on 3.14 (V, F-WR-022). Self offset and
  * payload offset of the driver that formats the version itself: Server
- * 2019/2022 on 3.4/3.7, Server 2025 on 3.14 (V, F-CKPT-052).
+ * 2019/2022 on 3.4/3.7, Server 2025 on 3.14 (V, F-CKPT-052). 3.1 to 3.3
+ * (spec 046 FR-009, FR-010): references of 0x68 bytes from self offset 0xD0
+ * (F-V31-002, F-V32-004), the payload by F-CKPT-052's rule, flags 0 on 3.1
+ * and 0x2 on 3.2 and 3.3 (F-V31-009, F-V32-004), the roots of 3.4 (F-WR-087:
+ * the allocator tables and the container table change in nearly every
+ * step; every step is a choice F-WR-093 accepts).
  */
 static const struct refs_wckpt_ver wckpt_vers[] = {
+	{ 1, REFS_REF_SIZE_LARGE, 0x0, 0xD0, 0xD0 + 14 * REFS_REF_SIZE_LARGE,
+	  ALWAYS_ALL | V34_CONT, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) },
+	{ 2, REFS_REF_SIZE_LARGE, 0x2, 0xD0, 0xD0 + 14 * REFS_REF_SIZE_LARGE,
+	  ALWAYS_ALL | V34_CONT, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) },
+	{ 3, REFS_REF_SIZE_LARGE, 0x2, 0xD0, 0xD0 + 14 * REFS_REF_SIZE_LARGE,
+	  ALWAYS_ALL | V34_CONT, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) },
 	{ 4, REFS_REF_SIZE_LARGE, 0x2, 0xD0, 0xD0 + 14 * REFS_REF_SIZE_LARGE,
 	  ALWAYS_ALL | V34_CONT, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) },
 	{ 7, REFS_REF_SIZE_LARGE, 0x2, 0xD0, 0xD0 + 14 * REFS_REF_SIZE_LARGE,
@@ -73,7 +85,8 @@ static const struct refs_wckpt_ver wckpt_vers[] = {
  * refs_wckpt_ver_get() - the writer's table entry of a version
  * @minor: minor version of the volume
  *
- * Return: the entry for 3.4, 3.7 or 3.14, NULL for any other version.
+ * Return: the entry for 3.1, 3.2, 3.3, 3.4, 3.7 or 3.14, NULL for any other
+ * version.
  */
 const struct refs_wckpt_ver *refs_wckpt_ver_get(u8 minor)
 {
@@ -216,6 +229,56 @@ static int check_roots(const struct refs_vbr *v, const struct refs_wckpt_in *in)
 	return 0;
 }
 
+/**
+ * refs_wckpt_w11_layout() - is a 3.14 checkpoint in Windows 11's layout
+ * @ck: the start of the checkpoint
+ * @len: bytes at @ck (at least REFS_WCKPT_W11_END to say yes)
+ *
+ * Exactly as F-CKPT-052 "Windows 11's layout" gives it (V on Windows 11
+ * 24H2's checkpoints of Server 2025's volumes, flags 0x2682, and of its
+ * own upgrades, 0x602): self reference at 0xE0, references of 0x30, the
+ * indirect root list with its 0x38-byte offset array at +0xA8, 13 roots
+ * at 0x110 + i x 0x30, no payload or the clean one at 0x380 (0x20
+ * bytes), and with flag 0x2000 the extra area at +0xA4 = 0x3A8. Any other
+ * value is a layout the facts do not describe. The version is the
+ * caller's to check.
+ *
+ * Return: true for Windows 11's layout.
+ */
+bool refs_wckpt_w11_layout(const u8 *ck, u32 len)
+{
+	u32 flags, pl_len, i;
+
+	if (!ck || len < REFS_WCKPT_W11_END)
+		return false;
+	flags = refs_le32(ck + REFS_CKPT_FLAGS_OFF);
+	if (refs_le32(ck + REFS_CKPT_SELF_REF_OFF) != REFS_WCKPT_W11_SELF ||
+	    refs_le32(ck + REFS_CKPT_REF_SIZE_OFF) != REFS_WCKPT_W11_REF_SIZE ||
+	    !(flags & REFS_CKPT_FLAG_INDIRECT) ||
+	    refs_le32(ck + REFS_CKPT_ROOT_COUNT_OFF) != REFS_CKPT_ROOT_COUNT ||
+	    refs_le32(ck + REFS_CKPT_ROOT_LIST_OFF) != REFS_WCKPT_W11_ARR ||
+	    refs_le32(ck + REFS_CKPT_ROOT_ARRAY_LEN_OFF) != REFS_WCKPT_W11_ARR_LEN)
+		return false;
+	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++)
+		if (refs_le32(ck + REFS_WCKPT_W11_ARR + 4 * i) !=
+		    REFS_WCKPT_W11_ROOT0 + i * REFS_WCKPT_W11_REF_SIZE)
+			return false;
+	pl_len = refs_le32(ck + REFS_CKPT_PAYLOAD_LEN);
+	if (pl_len && (pl_len != REFS_WCKPT_PAYLOAD_LEN ||
+		       refs_le32(ck + REFS_CKPT_PAYLOAD_OFF) !=
+		       REFS_WCKPT_W11_PAYLOAD))
+		return false;
+	return !(flags & REFS_WCKPT_FLAG_EXTRA) ||
+	       refs_le32(ck + REFS_WCKPT_EXTRA_OFF_OFF) == REFS_WCKPT_W11_EXTRA;
+}
+
+/* Windows 11's layout on a 3.14 checkpoint of @size bytes */
+static bool w11_layout(const struct refs_wckpt_ver *ver, const u8 *ck,
+		       u32 size)
+{
+	return ver->minor == 14 && refs_wckpt_w11_layout(ck, size);
+}
+
 /* A byte range of the checkpoint cluster that the builder rewrites */
 struct ck_area {
 	u32 off;
@@ -239,12 +302,15 @@ static bool areas_disjoint(const struct ck_area *a, u32 n)
  * references and its payload (and extra area) lie in the cluster and do
  * not overlap, so that a root written into its slot can never land on
  * another field; the clean payload a commit writes at self offset + 14 x
- * reference size needs the version's own self offset (F-CKPT-052) and must
- * miss every reference as well
+ * reference size needs the version's own self offset or Windows 11's
+ * layout (@w11, F-CKPT-052) and must miss every reference as well. In
+ * Windows 11's layout +0xA8 is a root offset: the extra area is the
+ * 0x48 bytes at +0xA4, and the clean payload, the 8 bytes after it and
+ * the extra area are written as one range
  */
 static int check_layout(const u8 *base, u32 size, u32 flags, u32 ref_size,
 			const struct refs_wckpt_ver *ver,
-			enum refs_wckpt_payload pl)
+			enum refs_wckpt_payload pl, bool w11)
 {
 	struct ck_area a[REFS_CKPT_ROOT_COUNT + 4];
 	u32 n = 0, arr = root_array(base, flags), i, len;
@@ -263,7 +329,8 @@ static int check_layout(const u8 *base, u32 size, u32 flags, u32 ref_size,
 		a[n++].len = len;
 	}
 	if (flags & REFS_WCKPT_FLAG_EXTRA) {
-		len = refs_le32(base + REFS_WCKPT_EXTRA_LEN_OFF);
+		len = w11 ? REFS_WCKPT_EXTRA_LEN :
+		      refs_le32(base + REFS_WCKPT_EXTRA_LEN_OFF);
 		if (len) {
 			a[n].off = refs_le32(base + REFS_WCKPT_EXTRA_OFF_OFF);
 			a[n++].len = len;
@@ -276,21 +343,32 @@ static int check_layout(const u8 *base, u32 size, u32 flags, u32 ref_size,
 		return -EINVAL;
 	if (pl != REFS_WCKPT_PL_CLEAN)
 		return 0;
-	if (a[0].off != ver->self_off)
+	if (a[0].off != ver->self_off && !w11)
 		return -EINVAL;
 	/* the new payload (and extra area) against the references only */
 	n = 1 + REFS_CKPT_ROOT_COUNT;
-	a[n].off = ver->self_off + 14 * ref_size;
-	a[n++].len = REFS_WCKPT_PAYLOAD_LEN +
-		     ((flags & REFS_WCKPT_FLAG_EXTRA) ? REFS_WCKPT_EXTRA_LEN : 0);
+	a[n].off = a[0].off + 14 * ref_size;
+	if (!(flags & REFS_WCKPT_FLAG_EXTRA))
+		a[n].len = REFS_WCKPT_PAYLOAD_LEN;
+	else if (w11)
+		a[n].len = REFS_WCKPT_W11_END - a[n].off;
+	else
+		a[n].len = REFS_WCKPT_PAYLOAD_LEN + REFS_WCKPT_EXTRA_LEN;
+	n++;
 	if (!refs_in_bounds(size, a[n - 1].off, a[n - 1].len))
 		return -EINVAL;
 	return areas_disjoint(a, n) ? 0 : -EINVAL;
 }
 
-/* The payload, written before the self checksum (F-CKPT-048, F-CKPT-052) */
+/*
+ * The payload, written before the self checksum (F-CKPT-048, F-CKPT-052).
+ * With flag 0x2000 the extra area follows: right after the payload, its
+ * place in +0xA4 and +0xA8; in Windows 11's layout (@w11) 8 zero bytes
+ * after the payload, the area where +0xA4 puts it (0x3A8), +0xA4 and
+ * +0xA8 (a root offset there) as they are
+ */
 static int put_payload(const struct refs_wckpt_in *in, u8 *out, u32 size,
-		       u32 flags, u32 self_off, u32 ref_size)
+		       u32 flags, u32 self_off, u32 ref_size, bool w11)
 {
 	u32 off = refs_le32(out + REFS_CKPT_PAYLOAD_OFF);
 	u32 len = refs_le32(out + REFS_CKPT_PAYLOAD_LEN);
@@ -318,16 +396,25 @@ static int put_payload(const struct refs_wckpt_in *in, u8 *out, u32 size,
 	}
 	refs_put_le32(out + REFS_CKPT_PAYLOAD_OFF, off);
 	refs_put_le32(out + REFS_CKPT_PAYLOAD_LEN, REFS_WCKPT_PAYLOAD_LEN);
-	if (flags & REFS_WCKPT_FLAG_EXTRA) {
-		u32 x = off + REFS_WCKPT_PAYLOAD_LEN;
+	if (!(flags & REFS_WCKPT_FLAG_EXTRA))
+		return 0;
+	if (w11) {
+		u32 x = refs_le32(out + REFS_WCKPT_EXTRA_OFF_OFF);
+		u32 end = off + REFS_WCKPT_PAYLOAD_LEN;
 
-		if (!refs_in_bounds(size, x, REFS_WCKPT_EXTRA_LEN))
+		if (x < end || !refs_in_bounds(size, x, REFS_WCKPT_EXTRA_LEN))
 			return -EINVAL;
-		memset(out + x, 0, REFS_WCKPT_EXTRA_LEN);
+		memset(out + end, 0, x - end + REFS_WCKPT_EXTRA_LEN);
 		out[x] = REFS_WCKPT_EXTRA_LEN;
-		refs_put_le32(out + REFS_WCKPT_EXTRA_OFF_OFF, x);
-		refs_put_le32(out + REFS_WCKPT_EXTRA_LEN_OFF, REFS_WCKPT_EXTRA_LEN);
+		return 0;
 	}
+	off += REFS_WCKPT_PAYLOAD_LEN;
+	if (!refs_in_bounds(size, off, REFS_WCKPT_EXTRA_LEN))
+		return -EINVAL;
+	memset(out + off, 0, REFS_WCKPT_EXTRA_LEN);
+	out[off] = REFS_WCKPT_EXTRA_LEN;
+	refs_put_le32(out + REFS_WCKPT_EXTRA_OFF_OFF, off);
+	refs_put_le32(out + REFS_WCKPT_EXTRA_LEN_OFF, REFS_WCKPT_EXTRA_LEN);
 	return 0;
 }
 
@@ -345,7 +432,10 @@ static int put_payload(const struct refs_wckpt_in *in, u8 *out, u32 size,
  * checksum comes last (F-CSUM-013). The flags (+0x78), the version fields
  * and every unchanged root are copied as found. The base is parsed first,
  * so it must be a valid checkpoint of this volume; the result is parsed
- * again before it is returned. Nothing is written to a device.
+ * again before it is returned. Nothing is written to a device. The layout
+ * stays the base's: on 3.14 Server 2025's or Windows 11's (F-CKPT-052,
+ * refs_wckpt_w11_layout(); Windows 11 writes nothing else and both
+ * systems accept it from another writer, F-WR-125 "Q-119 (b)").
  *
  * Return: 0, -EINVAL for an input the facts refuse (a root outside
  * F-WR-022, a missing required root, a log position outside F-WR-003 or
@@ -354,7 +444,8 @@ static int put_payload(const struct refs_wckpt_in *in, u8 *out, u32 size,
  * allocator clock and needs a log position), a clock that does not rise, a
  * reference size that is not the version's, a base whose self reference,
  * root references and payload overlap or leave the cluster, a clean
- * payload asked for a base whose self offset is not the version's, a
+ * payload asked for a base whose self offset is not the version's and
+ * that is not in Windows 11's layout, a
  * dismount checkpoint with a changed root or without the clean payload),
  * -EOPNOTSUPP for a version or
  * checksum the writer does not produce, -ENOMEM, or the reader's error for
@@ -367,7 +458,7 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 	struct refs_ckpt *ck;
 	u32 size, ref_off, arr, i;
 	int type, ret;
-	bool replay, same;
+	bool replay, same, w11;
 
 	if (!v || !in || !in->base || !out || v->v1x)
 		return -EINVAL;
@@ -415,8 +506,9 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 		goto out;
 	if (check_roots(v, in))
 		goto out;
+	w11 = w11_layout(ver, in->base, size);
 	if (check_layout(in->base, size, ck->flags, ck->ref_size, ver,
-			 in->payload))
+			 in->payload, w11))
 		goto out;
 
 	memcpy(out, in->base, size);
@@ -437,7 +529,7 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 			goto out;
 	}
 	ref_off = refs_le32(out + REFS_CKPT_SELF_REF_OFF);
-	ret = put_payload(in, out, size, ck->flags, ref_off, ck->ref_size);
+	ret = put_payload(in, out, size, ck->flags, ref_off, ck->ref_size, w11);
 	if (ret)
 		goto out;
 	ret = refs_self_csum_seal(out, size, ref_off, ck->ref_size,
@@ -581,16 +673,20 @@ int refs_wckpt_format(const struct refs_vbr *v, const struct refs_wckpt_fmt *in,
  * A root reference of the 0x68 form read for its fields: it must be what
  * the writer itself would write for them (F-CSUM-008: the same fields, the
  * digest area padded with zeros), so a non-zero byte in the padding, or in
- * any byte the fields do not cover, refuses the conversion
+ * any byte the fields do not cover, refuses the conversion. With @any_pad
+ * (a 3.1 to 3.3 base, spec 048) only the fields are read: Windows 10 1709
+ * leaves other bytes in the padding of its references (seen on the seed
+ * EXP-439), which the KEEP form copies as they are and the 3.14 form drops
+ * (F-CSUM-008: the 0x30 form has no padding); a choice, not a fact
  */
-static int conv_ref(const u8 *p, u32 cpp, struct refs_pageref *r)
+static int conv_ref(const u8 *p, u32 cpp, bool any_pad, struct refs_pageref *r)
 {
 	u8 tmp[REFS_REF_SIZE_LARGE];
 	int ret;
 
 	ret = refs_pageref_parse(p, REFS_REF_SIZE_LARGE, REFS_REF_SIZE_LARGE,
 				 cpp, r);
-	if (ret)
+	if (ret || any_pad)
 		return ret;
 	ret = refs_pageref_put(tmp, REFS_REF_SIZE_LARGE, r);
 	if (ret)
@@ -639,13 +735,23 @@ static int conv_check_roots(const struct refs_vbr *v,
 	return 0;
 }
 
-/* Is (source, target, form, flags) one of the steps of spec 043 */
+/*
+ * Is (source, target, form, flags) one of the steps of spec 043 (3.4 to
+ * 3.7, 3.4 and 3.7 to 3.14) or spec 048 (3.1, 3.2, 3.3 to 3.4, 3.7, 3.14;
+ * F-WR-126: the 3.4 and 3.7 targets keep the layout with flags 0x2, the
+ * 3.14 target is the 3.14 form with 0x2602)
+ */
 static bool conv_step_ok(u8 from, const struct refs_wckpt_conv *in)
 {
-	if (from == 4 && in->to_minor == 7)
+	bool old = from >= 1 && from <= 3;
+
+	if (old && in->to_minor == 4)
 		return in->form == REFS_WCKPT_FORM_KEEP &&
 		       in->flags == CONV_SRC_FLAGS;
-	if ((from == 4 || from == 7) && in->to_minor == 14)
+	if ((old || from == 4) && in->to_minor == 7)
+		return in->form == REFS_WCKPT_FORM_KEEP &&
+		       in->flags == CONV_SRC_FLAGS;
+	if ((old || from == 4 || from == 7) && in->to_minor == 14)
 		return in->form == REFS_WCKPT_FORM_314 &&
 		       in->flags == CONV_314_FLAGS;
 	return false;
@@ -666,9 +772,12 @@ static int conv_base(const struct refs_vbr *v, const struct refs_wckpt_conv *in,
 	    ck->groots != refs_global_roots || ck->major != v->major ||
 	    ck->minor != v->minor)
 		return -EINVAL;
-	/* the source form exactly, with the clean payload (FR-010, FR-011) */
+	/*
+	 * the source form exactly, with the clean payload (FR-010, FR-011):
+	 * the version's own flags (0 on 3.1, spec 048 FR-004)
+	 */
 	if (refs_le32(b + REFS_CKPT_SELF_REF_OFF) != CONV_SRC_SELF ||
-	    ck->flags != CONV_SRC_FLAGS ||
+	    ck->flags != ver->flags ||
 	    ck->pl_off != ver->payload_off || ck->pl_len != REFS_WCKPT_PAYLOAD_LEN)
 		return -EINVAL;
 	if (in->clock <= ck->clock ||
@@ -677,7 +786,7 @@ static int conv_base(const struct refs_vbr *v, const struct refs_wckpt_conv *in,
 	    (in->log_lsn && in->log_lsn <= ck->log_lsn))
 		return -EINVAL;
 	return check_layout(b, v->cluster_size, ck->flags, ck->ref_size, ver,
-			    REFS_WCKPT_PL_KEEP);
+			    REFS_WCKPT_PL_KEEP, false);
 }
 
 /* The 3.14 layout around the roots, the base's payload and its log position */
@@ -738,16 +847,18 @@ static int conv_build_314(const struct refs_vbr *tv,
 
 /**
  * refs_wckpt_convert() - the first checkpoint of a refs-upgrade step
- * @v: geometry of the source volume (its version: 3.4 or 3.7)
+ * @v: geometry of the source volume (its version: 3.1 to 3.4, or 3.7)
  * @in: the base, the slot, the clocks, the new roots, the target form
  * @out: one cluster; the checkpoint of the target version, sealed
  *
  * A pure function from the source checkpoint to the target one (spec 043
  * FR-023): the base must be the source form exactly (self offset 0xD0,
- * reference size 0x68, flags 0x2, direct list, the clean payload at 0x680;
- * F-CKPT-052 row 1). KEEP (3.4 to 3.7, Server 2022) copies the base and
- * changes only the current version (+0x54, +0x56), the clocks, its own LCN
- * and the roots the step replaced (F-WR-067). 314 (to 3.14, Server 2025)
+ * reference size 0x68, the version's flags (0x2; 0 on 3.1), direct list,
+ * the clean payload at 0x680; F-CKPT-052 row 1). KEEP (to 3.4 or 3.7,
+ * Server 2019 and 2022) copies the base and changes only the current
+ * version (+0x54, +0x56), the flags (0 to 0x2 from 3.1, spec 048 FR-009),
+ * the clocks, its own LCN and the roots the step replaced (F-WR-067). 314
+ * (to 3.14, Server 2025)
  * writes the 3.14 layout: self offset 0xE8, every reference in the 0x30
  * form (the same LCNs, checksum type and digest; only the padding goes,
  * F-CSUM-008), the indirect list at 0xB0, the payload at 0x388 with the
@@ -780,7 +891,7 @@ int refs_wckpt_convert(const struct refs_vbr *v,
 
 	if (!v || !in || !in->base || !out || v->v1x)
 		return -EINVAL;
-	if ((v->minor != 4 && v->minor != 7) || !conv_step_ok(v->minor, in))
+	if (v->minor < 1 || v->minor > 7 || !conv_step_ok(v->minor, in))
 		return -EOPNOTSUPP;
 	tver = refs_wckpt_ver_get(in->to_minor);
 	ret = refs_wr_vbr_csum_check(v);
@@ -815,7 +926,7 @@ int refs_wckpt_convert(const struct refs_vbr *v,
 			continue;
 		}
 		ret = conv_ref(in->base + refs_le32(in->base + arr + 4 * i),
-			       v->clusters_per_page, &roots[i]);
+			       v->clusters_per_page, v->minor < 4, &roots[i]);
 		if (ret)
 			goto out;
 	}
@@ -823,6 +934,8 @@ int refs_wckpt_convert(const struct refs_vbr *v,
 		memcpy(out, in->base, size);
 		refs_put_le16(out + REFS_CKPT_MAJOR_OFF, tv->major);
 		refs_put_le16(out + REFS_CKPT_MINOR_OFF, tv->minor);
+		/* 0 -> 0x2 from 3.1 (spec 048 FR-009); else unchanged */
+		refs_put_le32(out + REFS_CKPT_FLAGS_OFF, in->flags);
 		refs_put_le64(out + REFS_HDR_CLOCK_OFF, in->clock);
 		refs_put_le64(out + REFS_CKPT_CLOCK_OFF, in->clock);
 		refs_put_le64(out + REFS_WCKPT_ALLOC_CLOCK_OFF, in->alloc_clock);
@@ -852,7 +965,8 @@ int refs_wckpt_convert(const struct refs_vbr *v,
 	if (ret)
 		goto out;
 	/* the layout rules of every checkpoint the writer makes, then a reread */
-	ret = check_layout(out, size, in->flags, rs, tver, REFS_WCKPT_PL_CLEAN);
+	ret = check_layout(out, size, in->flags, rs, tver, REFS_WCKPT_PL_CLEAN,
+			   false);
 	if (!ret)
 		ret = refs_ckpt_parse(out, tv, in->target_lcn, ck);
 	if (!ret && (ck->clock != in->clock || ck->ref_size != rs ||

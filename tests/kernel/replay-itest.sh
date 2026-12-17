@@ -15,13 +15,19 @@
 #       unverified=replay (the read-write replay at the mount, spec 042's
 #       flow), walked by the kernel and unmounted cleanly; the kernel's
 #       listing as above; after the VM the copy must be clean
-#       (refs-info), pass refs-info --check and equal Windows' result by
-#       the tools' listing and the data of every file
+#       (refs-info), pass refs-info --check --strict without an error and
+#       equal Windows' result by the tools' listing and the data of every
+#       file
 # A volume whose replay the tools refuse (refs-ls --replay --unverified
 # replay) must be refused by the kernel too, with the tools' reason: R1
 # "log replay refused: REASON", read-write "read-write refused: volume not
 # shut down cleanly; log replay refused: REASON; mount with -o ro to
 # read", and a refused copy must stay byte-identical to its image.
+# The read-write refusals replay-cases.sh documents (refuse_rw, rule
+# cont0: 3.1 to 3.3, the replay's pages do not fit in the format-time
+# metadata container) replay in R1 but must be refused read-write with
+# that rule's reason, the copy unchanged (as tests/lab/itest-replay.sh
+# --rw counts them: documented).
 #
 # Usage: tests/kernel/replay-itest.sh BZIMAGE [r1|rw|both]
 # Run it once per kernel variant: REFS_MODULE (the module variant) and
@@ -102,13 +108,15 @@ klisting() {
 }
 
 # the copy $1 against oracle $3 of kind $2 with the tools (as
-# tests/lab/itest-replay.sh --rw)
+# tests/lab/itest-replay.sh --rw); $4 the case's name, for what its oracle
+# cannot check (replay-cases.sh nocheck); refs-info --check --strict
+# must find no error on every copy
 tcheck() {
-	local copy=$1 kind=$2 oracle=$3
+	local copy=$1 kind=$2 oracle=$3 fact=${nocheck[$4]:-} lc=() lr=0
 	grep -q 'Shut down cleanly: *yes' <("$B/refs-info" "$copy" 2>/dev/null) ||
 		{ echo "not shut down cleanly"; return 1; }
-	"$B/refs-info" --check "$copy" >"$work/check" 2>&1 ||
-		{ echo "refs-info --check: $(tail -1 "$work/check")"; return 1; }
+	"$B/refs-info" --check --strict "$copy" >"$work/check" 2>&1 ||
+		{ echo "refs-info --check --strict: $(grep 'Result' "$work/check" | paste -sd ' ')"; return 1; }
 	"$B/refs-ls" -R --json "$copy" >"$work/ls.json" 2>/dev/null ||
 		{ echo "refs-ls failed"; return 1; }
 	rm -rf "$work/ours" "$work/theirs"
@@ -119,19 +127,36 @@ tcheck() {
 			python3 -I "$repo/tests/lab/extract-check.py" "$oracle" \
 				"$work/ours" >>"$work/mc" 2>&1
 	else
+		[[ -n $fact ]] && lc=(--trimmed-alloc "$fact")
 		"$B/refs-ls" -R --json "$oracle" >"$work/theirs.json" 2>/dev/null &&
-			python3 -I "$repo/tests/lab/listing-compare.py" \
-				"$work/ls.json" "$work/theirs.json" >"$work/mc" 2>&1 &&
+			{
+				python3 -I "$repo/tests/lab/listing-compare.py" \
+					"${lc[@]}" "$work/ls.json" \
+					"$work/theirs.json" >"$work/mc" 2>&1
+				lr=$?
+				((lr == 0 || (lr == 3 && ${#lc[@]})))
+			} &&
 			"$B/refs-extract" "$oracle" / "$work/theirs" >/dev/null 2>&1 &&
 			diff -rq "$work/ours" "$work/theirs" >>"$work/mc" 2>&1
 	fi
 	local rc=$?
 	rm -rf "$work/ours" "$work/theirs"
 	((rc == 0)) || { echo "differs from Windows' result: $(head -2 "$work/mc" | paste -sd ' ')"; return 1; }
+	if ((lr == 3)); then
+		echo "not checkable ($fact): $(grep -c '^not checkable' "$work/mc") allocated size(s)"
+	fi
 	return 0
 }
 
 letters=abcdefghijklmnopqrstuvwxyz
+# the start of the kernel's line for a documented cont0 refusal (rw)
+cont0_want="read-write refused: volume not shut down cleanly; log replay refused: 3.1 to 3.3: the replay needs metadata pages outside the format-time metadata container"
+
+# documented i: the case of index i is a documented read-write refusal
+# (replay-cases.sh refuse_rw) in this mode
+documented() {
+	[[ $mode == rw && ${refuse_rw[${names[$1]}]:-} == cont0 ]]
+}
 
 # one VM for the images $@ (indexes into the arrays) in mode $mode
 vm_batch() {
@@ -152,7 +177,7 @@ vm_batch() {
 			copy=$work/${names[i]}.raw
 			cp --sparse=always "${imgs[i]}" "$copy" && chmod u+w "$copy" ||
 				{ echo "replay-itest: cannot copy ${names[i]}"; return 2; }
-			if [[ ${verdict[i]} == ok ]]; then
+			if [[ ${verdict[i]} == ok ]] && ! documented "$i"; then
 				args+=("$copy::rw=replay")
 			else
 				args+=("$copy::rw=replayref")
@@ -169,11 +194,12 @@ vm_batch() {
 	for i in "$@"; do
 		d=vd${letters:k:1}
 		ok=1
-		if [[ ${verdict[i]} != ok ]]; then
+		if [[ ${verdict[i]} != ok ]] || documented "$i"; then
 			if [[ $mode == r1 ]]; then
 				want="log replay refused: ${verdict[i]}"
 			else
 				want="read-write refused: volume not shut down cleanly; log replay refused: ${verdict[i]}"
+				documented "$i" && want=$cont0_want
 				cmp -s "${files[k]}" "${imgs[i]}" ||
 					{ echo "replay-itest: FAIL ${names[i]} ($mode): the refused copy changed"; ok=0; }
 			fi
@@ -183,8 +209,13 @@ vm_batch() {
 				grep -a -m2 "refs: ${d}[0-9]*: " "$log" | sed 's/^/    /'
 				ok=0
 			fi
-			((ok)) && echo "replay-itest: ${names[i]} ($mode): refused as the tools: ${verdict[i]}"
-			((ok)) && tally[$mode refused]=$((${tally[$mode refused]:-0} + 1))
+			if ((ok)) && documented "$i"; then
+				echo "replay-itest: ${names[i]} ($mode): documented refusal (replay-cases.sh refuse_rw): ${refuse_rw[${names[i]}]}"
+				tally[$mode documented]=$((${tally[$mode documented]:-0} + 1))
+			elif ((ok)); then
+				echo "replay-itest: ${names[i]} ($mode): refused as the tools: ${verdict[i]}"
+				tally[$mode refused]=$((${tally[$mode refused]:-0} + 1))
+			fi
 		else
 			j=img${k}replay
 			rwflag=
@@ -194,7 +225,7 @@ vm_batch() {
 				sed 's/^/    /' "$work/kc" | head -6
 				ok=0
 			fi
-			if [[ $mode == rw ]] && ! r=$(tcheck "${files[k]}" "${kinds[i]}" "${oracles[i]}"); then
+			if [[ $mode == rw ]] && ! r=$(tcheck "${files[k]}" "${kinds[i]}" "${oracles[i]}" "${names[i]}"); then
 				echo "replay-itest: FAIL ${names[i]} (rw): the copy: $r"
 				ok=0
 			fi
@@ -219,6 +250,6 @@ for mode in $modes; do
 		fi
 	done
 	((${#idx[@]})) && { vm_batch "${idx[@]}" || exit 2; }
-	echo "replay-itest: $mode: ${tally[$mode equal]:-0} equal to Windows, ${tally[$mode refused]:-0} refused as the tools, ${tally[$mode failed]:-0} failed, of ${#names[@]} images"
+	echo "replay-itest: $mode: ${tally[$mode equal]:-0} equal to Windows, ${tally[$mode refused]:-0} refused as the tools, ${tally[$mode documented]:-0} documented read-write refusals, ${tally[$mode failed]:-0} failed, of ${#names[@]} images"
 done
 exit $fail

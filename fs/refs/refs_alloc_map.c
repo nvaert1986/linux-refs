@@ -36,8 +36,12 @@
  *    size is not split (-EOPNOTSUPP, REFS_AQ_LONG_ROW).
  */
 #include "refs_alloc.h"
+#include "refs_cont.h"
+#include "refs_crc.h"
+#include "refs_le.h"
 #include "refs_shim.h"
 #include "refs_util.h"
+#include "refs_wver.h"
 
 static inline bool bit_test(const u8 *bm, u64 b)
 {
@@ -335,17 +339,18 @@ int refs_arow_find_run(const struct refs_arow *r, u32 n, u64 from, u64 *at)
 /**
  * refs_alloc_init() - start an allocator for a volume
  * @al: the allocator, overwritten
- * @minor: minor version: 4, 7 or 14
+ * @minor: minor version: 1, 2, 3, 4, 7 or 14
  * @clusters: the volume's clusters
  * @cont_clusters: clusters per container (F-CONT-011)
  *
- * Return: 0, -EOPNOTSUPP for a version other than 3.4, 3.7 and 3.14.
+ * Return: 0, -EOPNOTSUPP for a version without allocator rules
+ * (refs_ver_rules()).
  */
 int refs_alloc_init(struct refs_alloc *al, unsigned int minor, u64 clusters,
 		    u64 cont_clusters)
 {
 	memset(al, 0, sizeof(*al));
-	if (minor != 4 && minor != 7 && minor != 14)
+	if (!refs_ver_rules(minor))
 		return -EOPNOTSUPP;
 	al->minor = minor;
 	al->clusters = clusters;
@@ -705,6 +710,80 @@ u64 refs_alloc_free_in(const struct refs_alloc *al, u64 start, u64 len)
 	return free;
 }
 
+/* Is cluster @lcn of row @r allocated (bitmap bit, or a used row) */
+static bool row_used(const struct refs_arow *r, u64 lcn)
+{
+	if (r->bm)
+		return bit_test(r->bm, lcn - r->start);
+	return refs_arow_is_used(r);
+}
+
+/* Clusters read at a time by refs_alloc_cslot() */
+#define CSLOT_RUN	16
+
+/**
+ * refs_alloc_cslot() - the checksum slots of a container from its clusters
+ * @al: the allocator, with the rows as the commit writes them
+ * @dev: the volume
+ * @v: its geometry
+ * @k: index of the container in @al->cont
+ * @p: the REFS_CSLOT_WORDS parity words, set here
+ *
+ * F-CONT-010, 3.1 at 4 KiB (V on three Server 2016 captures): every cluster
+ * of the container that table 0x21 marks allocated (a bitmap bit, or a
+ * used row without bitmap) adds its CRC32C at its index in the container
+ * (refs_cslot_add()). The bytes are read from @dev, so the commit calls
+ * this after the pages it writes are on the device.
+ *
+ * Return: 0, -EINVAL for a bad @k, -ENOMEM, read errors.
+ */
+int refs_alloc_cslot(const struct refs_alloc *al, struct refs_dev *dev,
+		     const struct refs_vbr *v, u32 k, u32 *p)
+{
+	const struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	const struct refs_acont *c;
+	u32 cs = v->cluster_size, i;
+	u64 end;
+	u8 *buf;
+	int ret = 0;
+
+	if (k >= al->ncont)
+		return -EINVAL;
+	c = &al->cont[k];
+	end = c->start + c->len;
+	memset(p, 0, REFS_CSLOT_BYTES);
+	buf = refs_alloc((size_t)CSLOT_RUN * cs);
+	if (!buf)
+		return -ENOMEM;
+	for (i = refs_atable_lower(t, c->start);
+	     !ret && i < t->n && t->rows[i].start < end; i++) {
+		const struct refs_arow *r = &t->rows[i];
+		u64 lo = r->start > c->start ? r->start : c->start;
+		u64 hi = r->start + r->len < end ? r->start + r->len : end;
+
+		while (!ret && lo < hi) {
+			u32 n = 0, j;
+
+			if (!row_used(r, lo)) {
+				lo++;
+				continue;
+			}
+			while (n < CSLOT_RUN && lo + n < hi &&
+			       row_used(r, lo + n))
+				n++;
+			ret = refs_dev_read(dev, lo * cs, buf, (size_t)n * cs);
+			for (j = 0; !ret && j < n; j++)
+				refs_cslot_add(p, refs_crc32c(buf + (size_t)j * cs,
+							      cs),
+					       (u32)(lo + j - c->start));
+			lo += n;
+			refs_cond_resched();
+		}
+	}
+	refs_free(buf);
+	return ret;
+}
+
 /**
  * refs_acont_lower() - first container that ends above a cluster
  * @al: the allocator; its containers are sorted by start and disjoint
@@ -735,15 +814,17 @@ u32 refs_acont_lower(const struct refs_alloc *al, u64 lcn)
  * @lcn: first cluster of the changed run
  * @n: clusters of the run
  *
- * 3.4 only (F-WR-019, F-WR-078): +0x20 of a container follows
- * refs_alloc_cont_alloc(). Only the containers that overlap the run are
- * looked at. +0x28 (H) is not derived from the bits (cont_meta()).
+ * 3.1 to 3.4 (F-WR-019, F-WR-078; F-WR-130 for 3.1 to 3.3): +0x20 of a
+ * container follows refs_alloc_cont_alloc(). Only the containers that
+ * overlap the run are looked at. +0x28 (H) is not derived from the bits
+ * (cont_meta()).
  */
 void refs_alloc_cont_refresh(struct refs_alloc *al, u64 lcn, u64 n)
 {
+	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
 	u32 i;
 
-	if (al->minor != 4)
+	if (!vr || vr->cmode != REFS_CM_LIVE)
 		return;
 	for (i = refs_acont_lower(al, lcn);
 	     i < al->ncont && al->cont[i].start < lcn + n; i++) {
@@ -757,15 +838,17 @@ void refs_alloc_cont_refresh(struct refs_alloc *al, u64 lcn, u64 n)
 /*
  * 3.4: +0x28 of a container grows with the metadata clusters taken in it and
  * shrinks with the ones freed (H, F-WR-019: "grows with metadata pages
- * only"). Checked for every container first, applied after, so that a
- * refusal changes nothing.
+ * only"); 3.2 and 3.3 the same (F-WR-130: the container's metadata page
+ * clusters, data adds nothing), 3.1 keeps it as found. Checked for every
+ * container first, applied after, so that a refusal changes nothing.
  */
 static int cont_meta(struct refs_alloc *al, u64 lcn, u64 n, bool set)
 {
+	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
 	u32 i;
 	int pass;
 
-	if (al->minor != 4)
+	if (!vr || !vr->meta_live)
 		return 0;
 	for (pass = 0; pass < 2; pass++) {
 		for (i = refs_acont_lower(al, lcn);
@@ -906,9 +989,10 @@ static int split_long_row(struct refs_alloc *al, enum refs_atab tbl, int i,
 static bool data_row(const struct refs_alloc *al, enum refs_atab tbl,
 		     const struct refs_arow *r)
 {
+	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
 	u32 k;
 
-	if (al->minor == 4 || tbl != REFS_AT_MEDIUM || r->pinned)
+	if (!vr || !vr->data_states || tbl != REFS_AT_MEDIUM || r->pinned)
 		return false;
 	k = refs_acont_lower(al, r->start);
 	return k < al->ncont && al->cont[k].start == r->start &&
@@ -970,7 +1054,14 @@ static int used_row_expand(struct refs_alloc *al, enum refs_atab tbl,
  * 0x18, +0x15 1, +0x16 the low bits of the clock of the checkpoint the
  * commit writes (H, F-WR-016). The container comes from the container
  * table; without one the range of @al->cont_clusters around @lcn. A range
- * another row overlaps refuses (-EOPNOTSUPP).
+ * another row overlaps refuses (-EOPNOTSUPP). 3.1 to 3.3 take the same
+ * row: F-WR-131 W-10 (V on 3.1, 3.2 and 3.3): an ordinary bitmap row
+ * for the whole container (flags 0x1, +0x14 0x18, +0x15 1, a full 2,048
+ * or 128-byte bitmap without padding bits), +0x16 the clock of the commit
+ * that writes it: @al->clock + @al->seq + 1 here, and the transaction's
+ * own clock at the settle (@stamp, refs_alloc_settle()), so that a clock
+ * that moved apart from the allocator's count (a session reopened on a
+ * later checkpoint) still gives the commit's value.
  */
 static int rowless_row(struct refs_alloc *al, enum refs_atab tbl, u64 lcn)
 {
@@ -997,6 +1088,7 @@ static int rowless_row(struct refs_alloc *al, enum refs_atab tbl, u64 lcn)
 	nr.flags = REFS_AF_BITMAP;
 	nr.bmoff = REFS_AROW_BMOFF_BITMAP;
 	nr.nc = (u16)(al->clock + al->seq + 1);
+	nr.stamp = true;
 	ret = refs_arow_make_bitmap(&nr);
 	if (ret)
 		return ret;
@@ -1007,6 +1099,28 @@ static int rowless_row(struct refs_alloc *al, enum refs_atab tbl, u64 lcn)
 	if (ret)
 		refs_free(nr.bm);
 	return ret;
+}
+
+/**
+ * refs_alloc_stamp() - the commit's clock in the rows a free made
+ * @al: the allocator
+ * @clock: the clock of the checkpoint the commit writes
+ *
+ * F-WR-131 W-10 (3.1 to 3.3, V) and Q-115 G-25 (3.4): +0x16 of a table 0x21
+ * row that a free of the open transaction made in a range without a row
+ * is the clock of the commit that writes it (Windows' rows lie 7 to 28
+ * below the capture's checkpoint clock and never above it). Called by
+ * refs_alloc_settle() before the rows are written; the end of the
+ * allocator's transaction fixes the value.
+ */
+void refs_alloc_stamp(struct refs_alloc *al, u64 clock)
+{
+	struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	u32 i;
+
+	for (i = 0; i < t->n; i++)
+		if (t->rows[i].stamp)
+			t->rows[i].nc = (u16)clock;
 }
 
 /*
@@ -1073,8 +1187,12 @@ static int table_bits(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 		u32 piece;
 
 		if (i < 0) {
-			/* 3.4: no 0x21 row = allocated (F-WR-100, F-WR-034) */
-			bool rowless = al->minor == 4 && tbl == REFS_AT_MEDIUM;
+			/*
+			 * 3.1 to 3.4: no 0x21 row = allocated (F-WR-100,
+			 * F-WR-034, F-WR-130)
+			 */
+			bool rowless = !refs_ver_rules(al->minor)->whole_rows &&
+				       tbl == REFS_AT_MEDIUM;
 
 			if (rowless && set) {
 				ret = -EINVAL;
@@ -1255,15 +1373,16 @@ static int upg_cut(struct refs_alloc *al, u32 i, u64 cc)
  * spec 043: container @c has no row in table 0x21 (3.4 counts it as used:
  * the log area, the ranges of tables 0x20 and 0x22): it gets an all-used
  * row without bitmap, free 0, flags 0x2, +0x15 2, +0x16 0xFFFF (F-WR-016:
- * the value of a row of format 2 without bitmap that is all used)
+ * the value of a row of format 2 without bitmap that is all used); spec
+ * 048: 0 from a 3.1 source (F-WR-126, al->upg.fill_nc)
  */
 static int upg_fill(struct refs_alloc *al, const struct refs_acont *c)
 {
 	struct refs_arow r = {
 		.start = c->start, .len = c->len,
 		.free = refs_arow_free_of(c->len, c->len, false, true),
-		.flags = REFS_AF_WHOLE, .fmt = 2, .nc = REFS_AROW_NC_USED,
-		.table = REFS_AT_MEDIUM,
+		.flags = REFS_AF_WHOLE, .fmt = 2, .nc = al->upg.fill_nc,
+		.table = REFS_AT_MEDIUM, .minor = al->minor,
 	};
 
 	return refs_atable_insert(al, REFS_AT_MEDIUM, &r);
@@ -1293,11 +1412,35 @@ static bool upg_tiles(const struct refs_alloc *al, const struct refs_acont *c,
 	return cur == end;
 }
 
+/*
+ * spec 048: a reserved row of a 3.1 to 3.3 table 0x21 (flags 0x6, all free,
+ * no bitmap, F-WR-130) becomes what F-WR-126 "Table 0x21" shows for these
+ * sources on Server 2022 and 2025: the same range with an all-free bitmap
+ * and flags 0x5 (the reserve bit kept), format 2, +0x16 0
+ */
+static int upg_reserve_row(struct refs_alloc *al, struct refs_arow *nr)
+{
+	int ret;
+
+	if (nr->bm || nr->len > al->cont_clusters ||
+	    nr->free != refs_arow_free_of(nr->len, 0, false, false))
+		return -EOPNOTSUPP;
+	nr->pinned = false;
+	ret = refs_arow_make_bitmap(nr);
+	if (ret)
+		return ret;
+	nr->flags = REFS_AF_BITMAP | REFS_AF_RESERVE4;
+	nr->bmoff = REFS_AROW_BMOFF_BITMAP;
+	nr->free = refs_arow_free_of(nr->len, 0, true, false);
+	nr->nc = 0;
+	return 0;
+}
+
 /**
- * refs_alloc_upg_rows() - table 0x21 of a 3.4 volume as Windows' upgrade
- *	leaves it (spec 043 G-2, G-3)
- * @al: the allocator of a 3.4 volume with a transaction open, its rows as
- *	the step's other changes left them
+ * refs_alloc_upg_rows() - table 0x21 of a 3.1 to 3.4 volume as Windows'
+ *	upgrade leaves it (spec 043 G-2, G-3; spec 048 U-2, U-3)
+ * @al: the allocator of a 3.1 to 3.4 volume with a transaction open, its
+ *	rows as the step's other changes left them
  *
  * F-WR-126 "Table 0x21" (Server 2022 and Server 2025 from 3.4, V; the same
  * at 64 KiB): the 6 rows of 3.4 become one per container: the bitmap rows
@@ -1310,7 +1453,11 @@ static bool upg_tiles(const struct refs_alloc *al, const struct refs_acont *c,
  * for rows of format 2 without set bits and all used; +0x16 of the kept
  * rows as found ("kept"), but at most the row's set bits, which F-WR-016
  * verifies for every row of format 2 (3.4's values, which nothing reads
- * there, can be above: 1 on an empty reserve row). Call it after the last
+ * there, can be above: 1 on an empty reserve row). From the 3.1 to 3.3
+ * layout (F-WR-126 "From 3.1, 3.2 and 3.3 sources", V on the 2 GiB 4 KiB
+ * seeds): the same, the reserved rows of flags 0x6 become bitmap rows 0x5
+ * (upg_reserve_row()) and the added rows get +0x16 = al->upg.fill_nc (0
+ * from 3.1). Call it after the last
  * bit change of table 0x21 in the transaction (the settle does,
  * refs_aupg): +0x16 of a kept row counts metadata clusters from then on.
  *
@@ -1322,18 +1469,21 @@ static bool upg_tiles(const struct refs_alloc *al, const struct refs_acont *c,
  */
 int refs_alloc_upg_rows(struct refs_alloc *al)
 {
+	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
 	struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
 	u64 cc = al->cont_clusters, covered = 0, rows = 0;
 	u32 i, k;
 	bool none;
 	int ret;
 
-	if (!al->txn.active || al->minor != 4 || !cc || !al->ncont)
+	if (!al->txn.active || !cc || !al->ncont || !vr ||
+	    (al->minor != 4 && !vr->old))
 		return -EINVAL;
 	for (i = 0; i < t->n;) {
 		struct refs_arow *r = &t->rows[i];
 
-		if (r->bm || r->len <= cc) {
+		if (r->bm || r->len <= cc ||
+		    (r->flags & REFS_AF_RESERVE4)) {
 			i++;
 			continue;
 		}
@@ -1363,6 +1513,16 @@ int refs_alloc_upg_rows(struct refs_alloc *al)
 		if (nr.fmt == 2)
 			continue;
 		nr.fmt = 2;
+		if (!nr.bm && (nr.flags & REFS_AF_RESERVE4)) {
+			ret = upg_reserve_row(al, &nr);
+			if (!ret)
+				ret = row_replace(al, REFS_AT_MEDIUM, &t->rows[i], &nr);
+			if (ret) {
+				refs_free(nr.bm);
+				return ret;
+			}
+			continue;
+		}
 		set = nr.bm ? nr.len - nr.free : nr.free ? 0 : nr.len;
 		if (!nr.bm && !nr.free)
 			nr.nc = REFS_AROW_NC_USED;
@@ -1387,5 +1547,94 @@ int refs_alloc_upg_rows(struct refs_alloc *al)
 	if (refs_alloc_check(al, NULL))
 		return -REFS_EFSCORRUPTED;
 #endif
+	return 0;
+}
+
+/* Table 0x21's summary of 3.1 to 3.3 (F-WR-103, F-WR-126 U-9) */
+#define UPG_SUM_WORD_OLD	0	/* 3.1, 3.2: range pairs from +0x38 */
+#define UPG_SUM_WORD_33		1	/* 3.3: the zone list already there */
+#define UPG_SUM_WORD_NEW	2
+#define UPG_SUM_PAIRS		8	/* "up to 8 range pairs" */
+#define UPG_SUM_PAIR		16	/* u64 start, u64 length in clusters */
+#define UPG_ZONE_META		0x011	/* class 1, range type 2, kind 0 */
+#define UPG_ZONE_DATA		0x012	/* class 2 */
+
+/**
+ * refs_alloc_upg_zones() - table 0x21's summary of a 3.1 to 3.3 volume as
+ *	the upgrade leaves it (spec 048 U-9)
+ * @al: the allocator of a 3.1 to 3.3 volume, its areas as loaded
+ *
+ * F-WR-126 "Container table and table 0x21's summary from 3.1 to 3.3",
+ * "Table 0x21's summary (U-9)" (V on every pair, D for the rule; every
+ * target): with word +0x00 = 0 (3.1, 3.2) the range pairs from +0x38 (u64
+ * start, u64 length, up to 8) become a zone list in F-WR-096's 18-byte
+ * form: per pair whose length is a non-zero multiple of the container size
+ * the zone [start, start + length) of class 1 (packed 0x011), then a zone
+ * of class 2 (0x012) from its end to the next pair's start (to the
+ * volume's end after the last); word +0x00 becomes 2. With word 1 (3.3)
+ * the list is kept and the word becomes 2. Every other byte stays (the
+ * mount's own allocations change +0x10 and +0x20, which the settle writes
+ * from the summary).
+ *
+ * Choices, not facts: the pairs end at the first all-zero pair; a pair the
+ * rule does not name (a length that is no multiple of the container size,
+ * a class 2 zone of length 0 or pairs out of order) refuses.
+ *
+ * Return: 0; -EINVAL without the area or on another version;
+ * -EOPNOTSUPP for a summary the fact does not describe.
+ */
+int refs_alloc_upg_zones(struct refs_alloc *al)
+{
+	struct refs_aarea *ar = &al->area[REFS_AT_MEDIUM];
+	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	u64 cc = al->cont_clusters, st[UPG_SUM_PAIRS], ln[UPG_SUM_PAIRS];
+	u32 n, i;
+	u64 word;
+
+	if (!vr || !vr->old || !cc || !ar->len)
+		return -EINVAL;
+	if (ar->len < REFS_AAREA_ZONES + UPG_SUM_PAIRS * UPG_SUM_PAIR)
+		return -EOPNOTSUPP;
+	word = refs_le64(ar->b);
+	if (word == UPG_SUM_WORD_33 && al->minor == 3) {
+		refs_put_le64(ar->b, UPG_SUM_WORD_NEW);
+		return 0;
+	}
+	if (word != UPG_SUM_WORD_OLD || al->minor == 3)
+		return -EOPNOTSUPP;
+	for (n = 0; n < UPG_SUM_PAIRS; n++) {
+		const u8 *p = ar->b + REFS_AAREA_ZONES + n * UPG_SUM_PAIR;
+
+		st[n] = refs_le64(p);
+		ln[n] = refs_le64(p + 8);
+		if (!st[n] && !ln[n])
+			break;
+	}
+	if (!n)
+		return -EOPNOTSUPP;
+	for (i = 0; i < n; i++) {
+		u64 end = st[i] + ln[i];
+		u64 next = i + 1 < n ? st[i + 1] : al->clusters;
+
+		if (!ln[i] || ln[i] % cc || end < st[i] || next <= end)
+			return -EOPNOTSUPP;
+	}
+	if (REFS_AAREA_ZONES + 2 * n * REFS_AZONE_SIZE > ar->len)
+		return -EOPNOTSUPP;
+	/* the list replaces the pairs (both read into st[] and ln[] above) */
+	memset(ar->b + REFS_AAREA_ZONES, 0, n * UPG_SUM_PAIR);
+	for (i = 0; i < n; i++) {
+		u64 end = st[i] + ln[i];
+		u64 next = i + 1 < n ? st[i + 1] : al->clusters;
+		u8 *e = ar->b + REFS_AAREA_ZONES + 2 * i * REFS_AZONE_SIZE;
+
+		refs_put_le64(e, st[i]);
+		refs_put_le64(e + 8, ln[i]);
+		refs_put_le16(e + 16, UPG_ZONE_META);
+		refs_put_le64(e + REFS_AZONE_SIZE, end);
+		refs_put_le64(e + REFS_AZONE_SIZE + 8, next - end);
+		refs_put_le16(e + REFS_AZONE_SIZE + 16, UPG_ZONE_DATA);
+	}
+	refs_put_le64(ar->b, UPG_SUM_WORD_NEW);
 	return 0;
 }

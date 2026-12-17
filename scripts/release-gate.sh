@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # release-gate.sh: the 1.0 release gate (spec 010 T010), in parts the
-# owner starts one by one ("continue"), each about 1 to 2 hours:
+# owner starts one by one ("continue"), each about 1 to 2 hours; from 2.3
+# write runs first (new product code is tested mostly there, so a write
+# failure costs least), then checks, spaces, upgrade and the segments:
 #
+#   write        see below (listed after the segments for its length)
 #   checks       make quality, test, itest (from 1.5 with the older
 #                checkpoint and refs-recover on cache/forensics),
 #                itest-containers (1.5), itest-large;
@@ -25,7 +28,11 @@
 #                then the writer fuzzer on the core executor (spec 044:
 #                random operation sequences against the model, checked
 #                after every commit and at crash cuts; segment 1 runs its
-#                corpus first; never at the same time as a harness)
+#                corpus first; never at the same time as a harness). A
+#                finding does not stop the others: every harness and the
+#                writer fuzzer run, the report lists each as ok or FAIL,
+#                and the part fails at the end naming every finding (a
+#                rerun then needs only those)
 #   spaces       ReFS on Storage Spaces (specs 019, 020; from 1.4): the
 #                linux-storage-spaces tools (SSPACES_DIR), make
 #                itest-spaces, the kernel driver on the exported spaces
@@ -47,8 +54,11 @@
 #                and the kernel first, refs-fuse random sequences of step
 #                format v2 with per-commit and K cuts, kernel sequences
 #                on KASAN after the kernel crash runs, the fuzz images of
-#                the Windows sample; after checks (it uses the kernels
-#                checks builds). The Windows round trips (029 B to D, the Windows
+#                the Windows sample. It builds the kernels it uses
+#                (6.18.64 module, kasan, lockdep, nowrite) first, so it
+#                runs before checks; the write-speed baseline is stored
+#                only when every other step of the part passed. The
+#                Windows round trips (029 B to D, the Windows
 #                sample of the cut images) are a manual step in the RE lab:
 #                the report names them, the part cannot pass them itself.
 #   upgrade      refs-upgrade (spec 043, 2.2): the plan's parts upg-unit,
@@ -57,7 +67,7 @@
 #                with UPG_WINDOWS=1 (else a manual RE-lab step); in "all"
 #                and "status" since every step runs (F-WR-126; its oracle
 #                parts need the lab's inputs, specs/043-refs-upgrade)
-#   all          checks, spaces, write, upgrade, then segments 1 to 4, up to the
+#   all          write, checks, spaces, upgrade, then segments 1 to 4, up to the
 #                first failure (parts that passed before on this commit, or
 #                segments carried over with --fuzz-from, are skipped)
 #   status       which parts passed on which commit
@@ -78,6 +88,15 @@
 #                writer fuzzer) left out did not pass on REV. Reruns of
 #                different segments may run at the same time with
 #                different --ucpus.
+#   trial PART [N] | trial NAME...
+#                a trial run before the real gate (owner rule: every new
+#                or changed harness, judge or gate step runs once at its
+#                full gate length first): PART (write, checks, spaces,
+#                upgrade, segment N) as the gate runs it, or the NAMEs
+#                given, each a userspace harness (fuzz_*, --utime or
+#                --wtime) or wfuzz[:N] (the writer fuzzer of segment N,
+#                default 1, --qtime). Results in the gate folder's trial/;
+#                never marks anything passed, never stores a baseline
 #   carry PART --from REV --reason TEXT [--note FILE]
 #                PART (checks, spaces, write, upgrade) passed on REV and
 #                counts for this commit: needs REV's PART.passed (for write
@@ -85,7 +104,7 @@
 #                it is copied into the report); the report gives the reason
 #                and the same change listing as rerun
 #
-# The gate passes when "checks", "spaces", "write", "upgrade" and segments 1 to 4 passed on the
+# The gate passes when "write", "checks", "spaces", "upgrade" and segments 1 to 4 passed on the
 # same commit (the HEAD of the repository; a change means running them
 # again). --fuzz-from REV (owner 2026-11-25, release 1.4): segments that
 # passed on the gate commit REV count for this commit too, but only when
@@ -125,12 +144,18 @@
 # --qtime SEC (the core sequence fuzzer per segment, default 1980),
 # --qcuts K (crash cuts per core run, default 8), --kfuzz N (kernel
 # sequences per version in the write part, default 4, of 1,000 operations
-# with 40 cuts each). --quick: 60 s, 2 cuts, 1 sequence.
+# with 40 cuts each). --quick: 60 s, 2 cuts, 1 sequence. --qrset DIR (the
+# core fuzzer's seed images, default /mnt/vm/linux-refs-w21/wfuzz-23: the
+# round-trip set's folders and the 3.1, 3.2 and 3.3 seeds of spec 046,
+# hard links), --qversions LIST (the versions it writes, default
+# 3.1,3.2,3.3,3.4,3.7,3.14; wfuzz.py's own default leaves 3.1 to 3.3 out).
 # --dry-run (spec 039 T001: the stub step list): every step prints its
 # command and counts as ok, nothing runs; reports go to the gate
 # folder's dry-run/ and no part is marked passed. --quick runs and a
 # tree with uncommitted changes never mark a part passed either (rerun
-# and carry included).
+# and carry included). The write-speed baseline the write part stores
+# (tests/perf/baseline/*-write.*, committed with the release) does not
+# count as an uncommitted change: no part reads it.
 # Exit status: 0 the part passed, 1 it failed, 2 usage.
 set -uo pipefail
 opts=("$@")	# for "all": the options again, without the part
@@ -140,12 +165,15 @@ quick=0 utime=1980 wtime='' count=40000 vms=3 workers=8 ucpus=12-19 labvms=3 bjo
 fuzz_from=
 rsteps=1 cuts=200 wsample=10 rset=/mnt/vm/linux-refs-w21/roundtrip-2 dry=0
 qtime=1980 qcuts=8 kfuzz=4
+qrset=/mnt/vm/linux-refs-w21/wfuzz-23 qversions=3.1,3.2,3.3,3.4,3.7,3.14
 kseq=/mnt/vm/linux-refs-w21/kseq-1208n
 while [[ ${1:-} == --* ]]; do
 	case $1 in
 	--quick) quick=1 utime=60 wtime=60 count=96 rsteps=1 cuts=5 qtime=60 qcuts=2 kfuzz=1 ;;
 	--qtime) qtime=$2; shift ;;
 	--qcuts) qcuts=$2; shift ;;
+	--qrset) qrset=$2; shift ;;
+	--qversions) qversions=$2; shift ;;
 	--kfuzz) kfuzz=$2; shift ;;
 	--rsteps) rsteps=$2; shift ;;
 	--cuts) cuts=$2; shift ;;
@@ -168,7 +196,7 @@ while [[ ${1:-} == --* ]]; do
 		echo "Defaults: --utime $utime --wtime ${wtime:-$utime} --count $count --vms $vms" \
 			"--labvms $labvms --bjobs $bjobs --workers $workers --ucpus $ucpus" \
 			"--rsteps $rsteps --cuts $cuts --wsample $wsample --rset $rset --kseq $kseq" \
-			"--qtime $qtime --qcuts $qcuts --kfuzz $kfuzz"
+			"--qtime $qtime --qcuts $qcuts --kfuzz $kfuzz --qrset $qrset --qversions $qversions"
 		exit 0 ;;
 	*) echo "release-gate: unknown option $1"; exit 2 ;;
 	esac
@@ -177,12 +205,17 @@ done
 opts=("${opts[@]:0:${#opts[@]}-$#}")
 part=${1:-}
 commit=$(git rev-parse --short=12 HEAD)
-dirty=$(git status --porcelain --untracked-files=no | wc -l)
+# the write baseline the write part stores is its output, read by no part
+dirty=$(git status --porcelain --untracked-files=no -- . \
+	':!tests/perf/baseline/*-write.*' | wc -l)
+trial=0
+[[ $part == trial ]] && trial=1
 # shellcheck source=tests/kernel/workvol.sh
 . tests/kernel/workvol.sh
 refs_workvol_check release-gate
 G=/mnt/vm/linux-refs-gate/$commit
 ((dry)) && G=$G/dry-run
+((trial)) && G=$G/trial
 # the kernels (build-kernel.sh honours the same variable)
 K=${REFS_KERNEL_DIR:-/mnt/vm/linux-refs-kernels}/build
 C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
@@ -233,6 +266,7 @@ begin() {	# begin PART: a fresh report
 		echo "Cores: test VMs on ${REFS_VM_CPUS:-0-7}, userspace harnesses on $ucpus ($workers workers)"
 		((quick)) && echo "QUICK run (small sizes): not valid for a release"
 		((dry)) && echo "DRY RUN (nothing ran): not valid for a release"
+		((trial)) && echo "TRIAL run: not valid for a release"
 		echo
 	} >"$report"
 }
@@ -242,7 +276,7 @@ finish() {	# finish PART
 		echo
 		echo "Ended $(date '+%F %T'): $( ((fail)) && echo FAILED || echo PASSED)"
 	} >>"$report"
-	((fail || quick || dirty || dry)) || touch "$G/$1.passed"
+	((fail || quick || dirty || dry || trial)) || touch "$G/$1.passed"
 	echo "release-gate: $1 $( ((fail)) && echo FAILED || echo passed) (report $report)"
 	exit $fail
 }
@@ -325,6 +359,10 @@ checks() {
 		# the Windows-made images of cache/vhdx)
 		step "make itest-containers" make -s itest-containers
 		((quick)) || step "make itest-large" make -s itest-large
+		# log replay against Windows' own replays (spec 041/046), read-only
+		# and read-write, with the strict check on every replayed state
+		step "itest-replay (R1)" tests/lab/itest-replay.sh
+		step "itest-replay (read-write)" tests/lab/itest-replay.sh --rw
 	) &
 	upid=$!
 	(
@@ -376,13 +414,15 @@ checks() {
 	finish checks
 }
 
-# Every kernel built: the versions side by side, each version's builds
-# one after the other (they share its source tree)
+# Every kernel built (or the "VERSION VARIANT..." lists given): the
+# versions side by side, each version's builds one after the other (they
+# share its source tree)
 kernels() {
 	local v
 	# nowrite: the module without CONFIG_REFS_FS_WRITE (spec 038 T028)
-	for v in "6.18 builtin" "6.18.64 builtin module kasan fuzz perf lockdep nowrite" \
-		 "7.0.14 builtin module" "7.3.5 builtin module nowrite"; do
+	(($#)) || set -- "6.18 builtin" "6.18.64 builtin module kasan fuzz perf lockdep nowrite" \
+		"7.0.14 builtin module" "7.3.5 builtin module nowrite"
+	for v; do
 		(
 			# shellcheck disable=SC2086 # v is words
 			set -- $v
@@ -450,13 +490,14 @@ wfuzz_core() {	# wfuzz_core N
 	local n=$1 d=$G/wfuzz/segment-$1 corpus=()
 	((n == 1)) && corpus=(--corpus "$repo/tests/lab/wfuzz/corpus")
 	if ((dry)); then
-		echo "wfuzz: would run $qtime s, $workers workers on CPUs $ucpus, seeds $((n * 10000000)).., $qcuts cuts per run ${corpus[*]}"
+		echo "wfuzz: would run $qtime s, $workers workers on CPUs $ucpus, seeds $((n * 10000000)).., $qcuts cuts per run, versions $qversions of $qrset ${corpus[*]}"
 		return 0
 	fi
 	mkdir -p "$d"
 	WFUZZ_CPUS=$ucpus "$repo/tests/lab/wfuzz/wfuzz.sh" run --out "$d" \
-		--rset "$rset" --seconds "$qtime" --workers "$workers" \
-		--first-seed $((n * 10000000)) --cuts "$qcuts" "${corpus[@]}" \
+		--rset "$qrset" --versions "$qversions" --seconds "$qtime" \
+		--workers "$workers" --first-seed $((n * 10000000)) --cuts "$qcuts" \
+		"${corpus[@]}" \
 		>"$d/run.log" 2>&1
 	local rc=$?
 	sed -n '/^wfuzz: /,$p' "$d/run.log"
@@ -464,7 +505,7 @@ wfuzz_core() {	# wfuzz_core N
 }
 
 segment() {
-	local n=$1 total upid h rng
+	local n=$1 total upid h rng ustat
 	((n >= 1 && n <= SEGMENTS)) || { echo "release-gate: segment 1 to $SEGMENTS"; exit 2; }
 	begin "segment-$n"
 	step "build harnesses and tools" make -s -C userspace fuzz-build tools
@@ -477,11 +518,28 @@ segment() {
 	total=$(($(find "$G/corpus-fuzz_open" -type f | wc -l) + count))
 	rng=$(chunks_of "$n" "$total")
 	echo "- kernel campaign chunks $rng of each kernel's $(((total + 23) / 24))" >>"$report"
+	# every harness and the writer fuzzer run, whatever an earlier one
+	# found (the beta3 gate lost ~4.5 h to reruns of harnesses a first
+	# finding had kept from running); one line per step in .status
+	ustat=$G/segment-$n-userspace.status
+	: >"$ustat"
 	(
+		bad=()
 		for h in ${HARNESSES[n - 1]}; do
-			uharness "$h" || exit 1
+			t0=$(date +%s)
+			if uharness "$h"; then
+				echo "ok $h $(($(date +%s) - t0))" >>"$ustat"
+			else
+				echo "finding $h $(($(date +%s) - t0))" >>"$ustat"
+				bad+=("$h")
+			fi
 		done
-		wfuzz_core "$n" || exit 1
+		t0=$(date +%s)
+		wfuzz_core "$n"
+		rc=$?
+		echo "$( ((rc)) && echo finding || echo ok) wfuzz $(($(date +%s) - t0)) $rc" >>"$ustat"
+		((rc)) && bad+=("writer fuzzer")
+		((${#bad[@]} == 0)) || { echo "findings: ${bad[*]}"; exit 1; }
 	) >"$G/segment-$n-userspace.log" 2>&1 &
 	upid=$!
 	step "kernel campaign (KASAN kernel)" tests/kernel/campaign.sh \
@@ -494,14 +552,37 @@ segment() {
 		--count "$count" --seed 1000001 --chunks "$rng" --vms "$vms" \
 		"$K/6.18.64-fuzz/arch/x86/boot/bzImage" "$G/campaign-fuzz"
 	wait "$kpid" || fail=1
-	if wait "$upid"; then
-		echo "- ok   userspace ${HARNESSES[n - 1]}, writer fuzzer" >>"$report"
-	else
-		echo "- FAIL userspace ${HARNESSES[n - 1]}, writer fuzzer ($G/segment-$n-userspace.log)" >>"$report"
-		fail=1
-	fi
+	wait "$upid"
+	ustatus "$n" "$ustat" >>"$report" || fail=1
 	sed 's/^/  /' "$G/segment-$n-userspace.log" >>"$report"
 	finish "segment-$n"
+}
+
+# ustatus N FILE: the report lines of a segment's userspace steps from
+# FILE (one "ok|finding NAME SECONDS [EXIT]" line per step); a step without
+# a line did not run (the subshell died) and fails too. Ends with the list
+# of findings and the rerun that covers them; exit 1 for any of them.
+ustatus() {
+	local n=$1 f=$2 h r t x bad=()
+	for h in ${HARNESSES[n - 1]} wfuzz; do
+		read -r r _ t x < <(awk -v h="$h" '$2 == h' "$f" | tail -1)
+		local name=$h dir=$G/userspace/$h
+		[[ $h == wfuzz ]] && name="writer fuzzer" dir=$G/wfuzz/segment-$n
+		case $r in
+		ok) echo "- ok   userspace $name (${t} s)" ;;
+		finding) echo "- FAIL userspace $name (a finding${x:+, exit $x}, $dir, ${t} s)"
+			bad+=("$h") ;;
+		*) echo "- FAIL userspace $name (did not run, $G/segment-$n-userspace.log)"
+			bad+=("$h") ;;
+		esac
+	done
+	((${#bad[@]})) || return 0
+	local hs=() wf=''
+	for h in "${bad[@]}"; do
+		if [[ $h == wfuzz ]]; then wf=' --wfuzz'; else hs+=("$h"); fi
+	done
+	echo "- findings in segment $n: ${hs[*]}${wf:+${hs[*]:+, }writer fuzzer}; after the fix: release-gate.sh rerun segment $n --from $commit$wf${hs[*]:+ ${hs[*]}}"
+	return 1
 }
 
 # carried REV N: segment N passed on gate commit REV and what it tests is
@@ -558,9 +639,7 @@ wperf() {
 		--kernel "$K/6.18.64-module/arch/x86/boot/bzImage" \
 		"$rset/3.4-4k/seed.raw:3.4" "$rset/3.7-4k/seed.raw:3.7" \
 		"$rset/3.14-4k/seed.raw:3.14" || return 1
-	# stored on a clean, full run only; committed with the release (T018)
-	((quick || dirty)) && return 0
-	tests/perf/save-baseline.sh --write --replace 2.1 "$out"
+	# stored by write() once every step passed (never by a failed part)
 }
 
 write() {
@@ -593,6 +672,9 @@ write() {
 	# the NBD logged device of kernel-crash.sh (the 039 trial on a fresh
 	# work tree failed every kernel crash step without it)
 	step "build logdev" make -s -C tests/crash
+	# the kernels this part uses (write runs before checks from 2.3; a
+	# kernel already built is only brought up to date)
+	kernels "6.18.64 module kasan lockdep nowrite"
 	grep -q '^- FAIL' "$report" && { fail=1; finish write; }
 	# spec 044 FR-020, FR-027: the writer fuzzer's corpus first, on the
 	# core executor, refs-fuse and (below, after the crash runs) the kernel
@@ -767,6 +849,13 @@ write() {
 	# alone at the end, on the P-cores (spec 039 FR-006)
 	step "write speed (baseline 2.1)" wperf
 	grep -q '^- FAIL' "$report" && fail=1
+	# the baseline (committed with the release, T018) only when the whole
+	# part passed on a clean, full run: a failed part leaves the tree as it
+	# was
+	if ((!fail && !quick && !dirty && !dry && !trial)) && [[ -s $G/wperf/summary.json ]]; then
+		step "store the write baseline 2.1" \
+			tests/perf/save-baseline.sh --write --replace 2.1 "$G/wperf"
+	fi
 	finish write
 }
 
@@ -814,6 +903,15 @@ upgrade() {
 		awk 'NF == 3 { printf "%s:%s ", $2, $3 }')
 	# shellcheck disable=SC2086 # the pairs are words
 	step "upg-oracle checkpoint fields" $t/ckpt-oracle.sh ${UPG_CKPT_PAIRS:-}
+	# spec 048 and G-10: U4 to U13 run in the shipped build since U-8 to
+	# U-11 are facts (F-WR-126); every difference must be on the allowed list
+	step "upg-oracle 048" $t/pairs.sh "${UPG_PAIRS_048:-$PWD/tests/upgrade/pairs-lab-048.txt}"
+	step "upg-oracle G-10" $t/pairs.sh "${UPG_PAIRS_G10:-$PWD/tests/upgrade/pairs-lab-g10.txt}"
+	# shellcheck disable=SC2046 # the pairs are words
+	step "upg-oracle 048 and G-10 checkpoint fields" $t/ckpt-oracle.sh \
+		$(grep -hv '^#' "${UPG_PAIRS_048:-$PWD/tests/upgrade/pairs-lab-048.txt}" \
+			"${UPG_PAIRS_G10:-$PWD/tests/upgrade/pairs-lab-g10.txt}" |
+			awk 'NF == 3 { printf "%s:%s ", $2, $3 }')
 	if [[ ${UPG_WINDOWS:-0} == 1 ]]; then
 		# shellcheck disable=SC2086 # the arguments are words
 		step "upg-roundtrip" $t/roundtrip.sh ${UPG_ROUNDTRIP_ARGS:-}
@@ -893,7 +991,7 @@ gate_of() {	# gate_of REV: the gate folder of commit REV
 # rerun segment N --from REV [--wfuzz] [HARNESS ...]: the failed steps of
 # segment N again on this commit; the steps that passed on REV are carried
 rerun() {
-	local n rev='' wf=0 names=() run=() h rc prev PG ulog slog
+	local n rev='' wf=0 names=() run=() h prev PG ulog slog
 	[[ ${1:-} == segment ]] || refuse "rerun segment N --from REV [--wfuzz] [HARNESS ...]"
 	n=${2:-}
 	[[ $n =~ ^[1-9][0-9]*$ ]] || refuse "rerun: segment 1 to $SEGMENTS"
@@ -929,9 +1027,10 @@ rerun() {
 			refuse "rerun: $h did not pass in $PG/segment-$n-userspace.log; name it to run it again"
 		fi
 	done
-	# the writer fuzzer runs after every harness: its step passed exactly
-	# when the segment's userspace step did
-	((wf)) || grep -q '^- ok   userspace ' "$PG/segment-$n.md" ||
+	# the writer fuzzer: its own line (from 2.3), or before 2.3 the one
+	# userspace line of all harnesses and the writer fuzzer
+	((wf)) || grep -qE '^- ok   (userspace writer fuzzer \(|userspace .*, writer fuzzer$|writer fuzzer \(carried)' \
+		"$PG/segment-$n.md" ||
 		refuse "rerun: the writer fuzzer of segment $n did not pass on $prev; give --wfuzz"
 	((${#run[@]} || wf)) || refuse "rerun: nothing to run (name the harnesses or give --wfuzz)"
 
@@ -965,13 +1064,12 @@ rerun() {
 		((dry)) || [[ ! -e $G/userspace/$h ]] ||
 			mv "$G/userspace/$h" "$G/userspace/$h.old-$(date +%Y%m%d-%H%M%S)"
 		step "segment-$n rerun $h" uharness "$h"
-		rc=$?
 		slog=$G/$(echo "segment-$n rerun $h" | tr ' /' '__').log
 		cat "$slog" >>"$ulog"
 		sed 's/^/  /' "$slog" >>"$report"
-		((rc)) && break
 	done
-	if ((wf && !fail)); then
+	# a finding above does not stop the others (as in the segment)
+	if ((wf)); then
 		((dry)) || [[ ! -e $G/wfuzz/segment-$n ]] ||
 			mv "$G/wfuzz/segment-$n" "$G/wfuzz/segment-$n.old-$(date +%Y%m%d-%H%M%S)"
 		step "segment-$n rerun writer fuzzer" wfuzz_core "$n"
@@ -1028,10 +1126,51 @@ carry() {
 	finish "$p"
 }
 
+# trial PART [N] | trial NAME...: a part, or harnesses and writer fuzzer
+# runs, at their gate length in $G/trial (G set above); never passed
+trial() {
+	local a h n
+	[[ -n ${1:-} ]] || refuse "trial write|checks|spaces|upgrade|segment N, or trial HARNESS|wfuzz[:N]..."
+	case $1 in
+	write | checks | spaces | upgrade) "$1"; return ;;
+	segment) segment "${2:?trial segment N}" ;;	# it exits
+	esac
+	for a; do	# every name checked before anything runs
+		case $a in
+		wfuzz | wfuzz:[1-4]) ;;	# SEGMENTS
+		fuzz_*) [[ -f fuzz/$a.c || -d fuzz/corpus/$a ]] ||
+			refuse "trial: no harness $a (fuzz/$a.c)" ;;
+		*) refuse "trial: $a is not a part, a harness (fuzz_*) or wfuzz[:N]" ;;
+		esac
+	done
+	begin trial
+	echo "Trial of: $*" >>"$report"
+	step "build harnesses and tools" \
+		flock "$G/.build.lock" make -s -C userspace fuzz-build tools
+	((fail)) && finish trial
+	for a; do
+		if [[ $a == wfuzz* ]]; then
+			n=1
+			[[ $a == wfuzz:* ]] && n=${a#wfuzz:}
+			((dry)) || [[ ! -e $G/wfuzz/segment-$n ]] ||
+				mv "$G/wfuzz/segment-$n" "$G/wfuzz/segment-$n.old-$(date +%Y%m%d-%H%M%S)"
+			h="trial writer fuzzer $n"
+			step "$h" wfuzz_core "$n"
+		else
+			((dry)) || [[ ! -e $G/userspace/$a ]] ||
+				mv "$G/userspace/$a" "$G/userspace/$a.old-$(date +%Y%m%d-%H%M%S)"
+			h="trial $a"
+			step "$h" uharness "$a"
+		fi
+		sed 's/^/  /' "$G/$(echo "$h" | tr ' /' '__').log" >>"$report"
+	done
+	finish trial
+}
+
 status() {
 	local p ok=1 why from
 	echo "release gate for commit $commit$( ((dirty)) && echo " (uncommitted changes)")"
-	for p in checks spaces write upgrade segment-1 segment-2 segment-3 segment-4; do
+	for p in write checks spaces upgrade segment-1 segment-2 segment-3 segment-4; do
 		if [[ -f $G/$p.passed ]]; then
 			from=$(sed -n 's/^Carried from gate commit \([0-9a-f]*\):.*/\1/p' "$G/$p.md" 2>/dev/null | head -1)
 			echo "  $p: passed${from:+ (carried from $from)}"
@@ -1058,8 +1197,10 @@ segment) segment "${2:?segment N}" ;;
 status) status ;;
 rerun) rerun "${@:2}" ;;
 carry) carry "${@:2}" ;;
-all)	# checks, then the segments, back to back, up to the first failure
-	for p in checks spaces write upgrade "segment 1" "segment 2" "segment 3" "segment 4"; do
+trial) trial "${@:2}" ;;
+all)	# write, checks, the others, then the segments, back to back, up to
+	# the first failure
+	for p in write checks spaces upgrade "segment 1" "segment 2" "segment 3" "segment 4"; do
 		if [[ -f $G/${p/ /-}.passed ]]; then
 			echo "release-gate: $p passed before on this commit"
 			continue
@@ -1072,8 +1213,10 @@ all)	# checks, then the segments, back to back, up to the first failure
 		"$repo/scripts/release-gate.sh" "${opts[@]}" $p || exit 1
 	done
 	status ;;
-*) echo "usage: release-gate.sh [options] checks|spaces|write|upgrade|segment N|all|status"
+*) echo "usage: release-gate.sh [options] write|checks|spaces|upgrade|segment N|all|status"
    echo "       release-gate.sh [options] rerun segment N --from REV [--wfuzz] [HARNESS ...]"
+   echo "       release-gate.sh [options] trial write|checks|spaces|upgrade|segment N"
+   echo "       release-gate.sh [options] trial HARNESS|wfuzz[:N] ..."
    echo "       release-gate.sh [options] carry checks|spaces|write|upgrade --from REV --reason TEXT [--note FILE]"
    exit 2 ;;
 esac

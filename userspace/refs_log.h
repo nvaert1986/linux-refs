@@ -9,6 +9,17 @@
 
 #include "refs_volume.h"
 
+/*
+ * The record header forms of F-LOG-004: payload offset 0x38 with +0x34 = 0
+ * (Server 2016 to 2022, Windows 11 24H2 also on 3.14), 0x40 with +0x34 = 1
+ * or 3 (Server 2025), and any other pair
+ */
+enum refs_log_form {
+	REFS_LOG_FORM_38,
+	REFS_LOG_FORM_40,
+	REFS_LOG_FORM_OTHER,
+};
+
 /**
  * struct refs_log_info - where the log is (F-LOG-001) and where the
  *	checkpoint stands in it (F-LOG-007)
@@ -28,6 +39,11 @@
  * @sig_bad: entries refs_log_walk() listed with another value at +0x04,
  *	each counted once (not refused: the reader's rules stay those of
  *	F-LOG-010)
+ * @generation: the control area's generation (F-LOG-009 +0x38), with
+ *	@have_ctl
+ * @gen_form: entries of that generation by their record header form
+ *	(enum refs_log_form, F-LOG-004): those refs_log_walk() listed, or
+ *	with refs_log_gen_scan() every one in the log area
  */
 struct refs_log_info {
 	u64 start;
@@ -42,6 +58,8 @@ struct refs_log_info {
 	u64 ctl_lsn[2];
 	u32 volsig;
 	u64 sig_bad;
+	u32 generation;
+	u64 gen_form[3];
 };
 
 /**
@@ -74,6 +92,7 @@ struct refs_log_rec {
 typedef int (*refs_log_fn)(void *ctx, const struct refs_log_rec *r);
 
 int refs_log_find(struct refs_volume *vol, struct refs_log_info *li);
+int refs_log_gen_scan(struct refs_volume *vol, struct refs_log_info *li);
 int refs_log_walk(struct refs_volume *vol, struct refs_log_info *li,
 		  bool before_too, refs_log_fn fn, void *ctx);
 int refs_log_path(const struct refs_log_rec *r, u32 i, u32 *holder,

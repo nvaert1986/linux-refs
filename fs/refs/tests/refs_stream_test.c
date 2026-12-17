@@ -644,6 +644,19 @@ static void stream_refusals(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, s2.size,
 					       s2.alloc - 1, form34),
 				-REFS_EFSCORRUPTED);
+		/*
+		 * both record sizes 0: Windows sets them when the file is
+		 * opened, the stream's are the file's (F-LOG-019 "EXP-824");
+		 * only one of them 0 still disagrees
+		 */
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, 0, 0,
+					       form34), 0);
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, 0,
+					       s2.alloc, form34),
+				-REFS_EFSCORRUPTED);
+		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, s2.size,
+					       0, form34),
+				-REFS_EFSCORRUPTED);
 		s2.vdl = cs;
 		KUNIT_EXPECT_EQ(test, try_open(test, d, ok1, 1, &s2, s2.size,
 					       s2.alloc, form34), -EOPNOTSUPP);

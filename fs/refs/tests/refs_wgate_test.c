@@ -15,6 +15,7 @@
 #include "../refs_le.h"
 #include "../refs_obj.h"
 #include "../refs_util.h"
+#include "../refs_wckpt.h"
 #include "../refs_wgate.h"
 #include "../refs_wns.h"
 #include "refs_wfix.h"
@@ -23,7 +24,7 @@
 static void wgate_ns_policy(struct kunit *test)
 {
 	const struct refs_wns_policy *p;
-	static const u8 bad[] = { 0, 1, 2, 3, 5, 6, 8, 10, 13, 15, 255 };
+	static const u8 bad[] = { 0, 5, 6, 8, 10, 13, 15, 255 };
 	u32 i;
 
 	KUNIT_ASSERT_EQ(test, refs_wns_policy_get(4, &p), 0);
@@ -40,6 +41,22 @@ static void wgate_ns_policy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->first_file, 1);
 	KUNIT_EXPECT_TRUE(test, p->rec_counter);
 	KUNIT_EXPECT_FALSE(test, p->case_sensitive);
+
+	/* 3.1 and 3.2 (spec 046): 3.4's rows in 400-byte records (F-WR-087) */
+	for (i = 1; i <= 2; i++) {
+		KUNIT_ASSERT_EQ(test, refs_wns_policy_get(i, &p), 0);
+		KUNIT_EXPECT_EQ(test, p->file_schema, 0x110);
+		KUNIT_EXPECT_EQ(test, p->dir_schema, 0x170);
+		KUNIT_EXPECT_EQ(test, p->stream_schema, 0x120);
+		KUNIT_EXPECT_EQ(test, p->file_rec_len, 400);
+		KUNIT_EXPECT_EQ(test, p->dir_rec_len, 400);
+		KUNIT_EXPECT_EQ(test, p->ref_row_len, 72);
+		KUNIT_EXPECT_EQ(test, p->i30_len, 148);
+		KUNIT_EXPECT_EQ(test, p->name_attr, 0x38);
+		KUNIT_EXPECT_FALSE(test, p->hard_links);
+		KUNIT_EXPECT_EQ(test, p->move_form, REFS_WNS_MOVE_RECORD);
+		KUNIT_EXPECT_EQ(test, p->first_file, 1);
+	}
 
 	KUNIT_ASSERT_EQ(test, refs_wns_policy_get(7, &p), 0);
 	KUNIT_EXPECT_EQ(test, p->file_schema, 0x1C0);
@@ -66,6 +83,18 @@ static void wgate_ns_policy(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(bad); i++)
 		KUNIT_EXPECT_EQ(test, refs_wns_policy_get(bad[i], &p),
 				-EOPNOTSUPP);
+	/* 3.3 is 3.4's entry (spec 046 FR-021) */
+	{
+		const struct refs_wns_policy *p4;
+		struct refs_wns_policy x;
+
+		KUNIT_ASSERT_EQ(test, refs_wns_policy_get(3, &p), 0);
+		KUNIT_ASSERT_EQ(test, refs_wns_policy_get(4, &p4), 0);
+		x = *p;
+		KUNIT_EXPECT_EQ(test, x.minor, 3);
+		x.minor = 4;
+		KUNIT_EXPECT_EQ(test, memcmp(&x, p4, sizeof(x)), 0);
+	}
 }
 
 /*
@@ -94,6 +123,54 @@ static void wgate_old_forms(struct kunit *test)
 				    "case %u", i);
 		KUNIT_EXPECT_EQ_MSG(test, refs_wns_old_forms(&v), c[i].old,
 				    "case %u", i);
+	}
+}
+
+/*
+ * Spec 045 FR-001 and G-10: which older records a volume holds for writing
+ * (refs_wgate_old_record()): 3.4 records on 3.7/3.14 of 3.4 origin, any
+ * older record of object 0x520, 3.7 records on the fifth path (3.14 with
+ * flags 0x06: Server 2022's conversions, converted by the 3.7 to 3.14
+ * rule, Q-120), 3.7 records on a 3.7 volume upgraded to 3.14 (0x26);
+ * never a 0x40 row of a 3.4-origin volume, never on a native volume
+ */
+static void wgate_old_records(struct kunit *test)
+{
+	static const struct {
+		u8 minor;
+		u32 flags;
+		u64 holder;
+		u16 type;
+		u32 schema;
+		bool ok;
+	} c[] = {
+		{ 7, 0x06, 0x701, 0x30, 0x180, true },
+		{ 7, 0x06, 0x701, 0x10, 0x190, true },
+		{ 7, 0x06, 0x701, 0x40, 0x180, false },
+		{ 7, 0x06, 0x701, 0x30, 0x110, false },
+		{ 14, 0x06, 0x701, 0x30, 0x180, true },
+		{ 14, 0x06, 0x701, 0x30, 0x1C0, true },
+		{ 14, 0x06, 0x600, 0x10, 0x1D0, true },
+		{ 14, 0x06, 0x701, 0x40, 0x1C0, false },
+		{ 14, 0x06, 0x520, 0x30, 0x1C0, true },
+		{ 14, 0x06, 0x520, 0x30, 0x180, true },
+		{ 14, 0x26, 0x701, 0x40, 0x1C0, true },
+		{ 14, 0x26, 0x701, 0x30, 0x180, false },
+		{ 14, 0x66, 0x701, 0x30, 0x1C0, false },
+		{ 7, 0x26, 0x701, 0x30, 0x180, false },
+		{ 4, 0x06, 0x701, 0x30, 0x180, false },
+	};
+	struct refs_vbr v = {};
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		v.minor = c[i].minor;
+		v.flags = c[i].flags;
+		KUNIT_EXPECT_EQ_MSG(test,
+				    refs_wgate_old_record(&v, c[i].holder,
+							  c[i].type,
+							  c[i].schema),
+				    c[i].ok, "case %u", i);
 	}
 }
 
@@ -141,6 +218,39 @@ static void wgate_allow_items(struct kunit *test)
 	/* bit 0x8 clear: the migration is pending, refused (owner rule) */
 	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_root(14, 0x7));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_root(7, 0x7));
+	/* 3.1 to 3.3 (spec 046 FR-002, FR-003, FR-007; F-WR-130) */
+	KUNIT_EXPECT_TRUE(test, refs_wallow_vbr_flags(1, 0x0A));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_vbr_flags(2, 0x0A));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_vbr_flags(3, 0x06));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_vbr_flags(3, 0x0A));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_vbr_flags(1, 0x06));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(1, 0x0));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(1, 0x2));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(2, 0x2));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(3, 0x2));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(3, 0x0));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_flags(3, 0x0201));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_flags(3, 0x0040));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(2, 0x0040));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_flags(1, 0x0201));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(3, 0x2000));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(3, 0x4001));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(4, 0x0201));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_root(3, 0x7));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_root(3, 0x0));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_root(1, 0x0));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_root(2, 0x0));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_root(2, 0x7));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_schema(3, 0x1A0));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_schema(1, 0x110));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_schema(1, 0x180));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_schema(2, 0x190));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_schema(2, 0x1A0));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_object(3, 0x520));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_object(3, 0x30));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_object(3, 0x40));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_sysfile(3, n_vdi, sizeof(n_vdi) / 2));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_sysfile(1, n_cj, sizeof(n_cj) / 2));
 	/* schemas (F-WR-109) */
 	KUNIT_EXPECT_TRUE(test, refs_wallow_schema(4, 0xE0F0));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_schema(4, 0x1C0));
@@ -215,6 +325,118 @@ static void make_unclean(struct wfx *w)
 		rb_put32(ck + REFS_CKPT_PAYLOAD_OFF, 0);
 		rb_put32(ck + REFS_CKPT_PAYLOAD_LEN, 0);
 		rb_ckpt_fix_csum(ck, cs);
+	}
+}
+
+/*
+ * Both checkpoints of a 3.14 image in Windows 11's layout (F-CKPT-052
+ * "Windows 11's layout", F-CKPT-006, F-CKPT-016, F-CKPT-017): root offset
+ * array at +0xA8, self reference at 0xE0, the 13 roots after it, the
+ * payload after the roots, the extra area at +0xA4's 0x3A8 (the builder's
+ * flags 0x2682); @a4 other than 0x3A8 makes a variant the facts do not
+ * describe
+ */
+#define W11_MSG_OTHER \
+	"not supported yet: a 3.14 checkpoint layout the facts do not describe (self offset 0xe0)"
+
+static void make_w11(struct wfx *w, u32 a4)
+{
+	u32 cs = w->bp.cluster_size, c, i;
+	u8 *t = kunit_kzalloc(w->test, cs, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(w->test, t);
+	for (c = 0; c < 2; c++) {
+		u8 *ck = w->img + (c ? RB_CKPT_LCN1 : RB_CKPT_LCN0) * (u64)cs;
+		u32 rs = refs_le32(ck + REFS_CKPT_REF_SIZE_OFF);
+		u32 arr = refs_le32(ck + REFS_CKPT_ROOT_LIST_OFF);
+		u32 self = refs_le32(ck + REFS_CKPT_SELF_REF_OFF);
+		u32 pl = refs_le32(ck + REFS_CKPT_PAYLOAD_OFF);
+		u32 pl_len = refs_le32(ck + REFS_CKPT_PAYLOAD_LEN);
+		u32 to = REFS_WCKPT_W11_SELF + 14 * rs;
+
+		memcpy(t, ck, cs);
+		memset(ck + REFS_CKPT_ROOT_LIST_OFF, 0,
+		       cs - REFS_CKPT_ROOT_LIST_OFF);
+		rb_put32(ck + REFS_CKPT_ROOT_LIST_OFF, REFS_WCKPT_W11_ARR);
+		rb_put32(ck + REFS_CKPT_ROOT_ARRAY_LEN_OFF,
+			 REFS_WCKPT_W11_ARR_LEN);
+		for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
+			u32 off = REFS_WCKPT_W11_SELF + (i + 1) * rs;
+
+			rb_put32(ck + REFS_WCKPT_W11_ARR + 4 * i, off);
+			memcpy(ck + off, t + refs_le32(t + arr + 4 * i), rs);
+		}
+		memcpy(ck + REFS_WCKPT_W11_SELF, t + self, rs);
+		rb_put32(ck + REFS_CKPT_SELF_REF_OFF, REFS_WCKPT_W11_SELF);
+		if (pl_len) {
+			memcpy(ck + to, t + pl, pl_len);
+			rb_put32(ck + REFS_CKPT_PAYLOAD_OFF, to);
+		}
+		rb_put32(ck + REFS_WCKPT_EXTRA_OFF_OFF, a4);
+		ck[REFS_WCKPT_W11_EXTRA] = REFS_WCKPT_EXTRA_LEN;
+		rb_ckpt_fix_csum(ck, cs);
+	}
+}
+
+/*
+ * Q-119 (b), owner decision 2026-12-14: a 3.14 checkpoint in Windows 11's
+ * layout passes the gate (the writer keeps it, F-WR-125 "Q-119 (b)"), as
+ * does the version's own; a layout the facts do not describe is refused
+ * before any replay or write, the request and the device still first
+ */
+static void wgate_w11_ckpt(struct kunit *test)
+{
+	char *msg = kunit_kzalloc(test, REFS_WGATE_MSG_LEN, GFP_KERNEL);
+	int l;
+
+	KUNIT_ASSERT_NOT_NULL(test, msg);
+	for (l = 0; l < 6; l++) {
+		struct wfx *w = wfx_make(test, l);
+
+		if (w->bp.minor != 14) {
+			wfx_free(w);
+			continue;
+		}
+		make_w11(w, REFS_WCKPT_W11_EXTRA);
+		wfx_mem(w);
+		wfx_open(w);
+		/* the reader takes it, the gate too */
+		KUNIT_EXPECT_EQ(test, w->vol->vbr.minor, 14);
+		KUNIT_EXPECT_FALSE(test, w->vol->ck.unclean);
+		KUNIT_EXPECT_EQ(test, refs_wgate_early(w->vol, REFS_WGATE_RW, msg,
+						       REFS_WGATE_MSG_LEN), 0);
+		/* (the builder volumes' container flags stop refs_wgate_mount()) */
+		wfx_free(w);
+
+		/* +0xA4 not 0x3A8 with flag 0x2000: not a layout of the facts */
+		w = wfx_make(test, l);
+		make_w11(w, REFS_WCKPT_W11_EXTRA + 8);
+		wfx_mem(w);
+		wfx_open(w);
+		KUNIT_EXPECT_FALSE(test, w->vol->ck.unclean);
+		KUNIT_EXPECT_EQ(test, refs_wgate_early(w->vol, REFS_WGATE_RW, msg,
+						       REFS_WGATE_MSG_LEN), -EROFS);
+		KUNIT_EXPECT_EQ(test, strcmp(msg, W11_MSG_OTHER), 0);
+		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_RW, msg,
+						       REFS_WGATE_MSG_LEN), -EROFS);
+		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "do not describe"));
+		/* the request and the device still come first */
+		KUNIT_EXPECT_EQ(test, refs_wgate_early(w->vol, 0, msg,
+						       REFS_WGATE_MSG_LEN), -EROFS);
+		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "-o rw"));
+		KUNIT_EXPECT_EQ(test, refs_wgate_early(w->vol, REFS_WGATE_RW |
+						       REFS_WGATE_RODEV, msg,
+						       REFS_WGATE_MSG_LEN), -EROFS);
+		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "Storage Spaces"));
+		wfx_free(w);
+
+		/* the version's own layout (0xE8) passes this gate */
+		w = wfx_make(test, l);
+		wfx_mem(w);
+		wfx_open(w);
+		KUNIT_EXPECT_EQ(test, refs_wgate_early(w->vol, REFS_WGATE_RW, msg,
+						       REFS_WGATE_MSG_LEN), 0);
+		wfx_free(w);
 	}
 }
 
@@ -314,11 +536,12 @@ static void wgate_mount_order(struct kunit *test)
 	{
 		struct refs_volume vol = {};
 
+		/* 3.1 and 3.2 are written since spec 046 (2026-12-15) */
 		vol.vbr.major = 3;
-		vol.vbr.minor = 1;
+		vol.vbr.minor = 5;
 		KUNIT_EXPECT_EQ(test, refs_wgate_mount(&vol, REFS_WGATE_RW, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
-		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "ReFS 3.1"));
+		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "ReFS 3.5"));
 		vol.vbr.minor = 9;
 		KUNIT_EXPECT_EQ(test, refs_wgate_mount(&vol, REFS_WGATE_RW, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
@@ -428,7 +651,16 @@ static void wgate_upgrade_paths(struct kunit *test)
 		const char *says;
 	} c[] = {
 		/* native volumes, the log not looked at */
+		{ 1, 0x0A, 0x0, 0, 0, NULL },
+		{ 2, 0x0A, 0x2, 0, 0, NULL },
+		{ 3, 0x06, 0x2, 0, 0, NULL },
 		{ 4, 0x06, 0x2, 0, 0, NULL },
+		/* 3.1 to 3.3 in any other form (spec 046 FR-006) */
+		{ 1, 0x0A, 0x2, 0, -EROFS, "writing 3.1 with boot sector flags 0xa" },
+		{ 2, 0x0A, 0x0, 0, -EROFS, "writing 3.2 with" },
+		{ 3, 0x0A, 0x2, 0, -EROFS, "writing 3.3 with boot sector flags 0xa" },
+		{ 3, 0x06, 0x0, 0, -EROFS, "writing 3.3 with" },
+		{ 2, 0x06, 0x2, 0, -EROFS, "writing 3.2 with" },
 		{ 7, 0x26, 0x2, 0, 0, NULL },
 		{ 14, 0x66, 0x2682, 0, 0, NULL },
 		{ 14, 0x66, 0x26C2, 0x40, 0, NULL },
@@ -476,9 +708,11 @@ static void wgate_upgrade_paths(struct kunit *test)
 static struct kunit_case refs_wgate_test_cases[] = {
 	KUNIT_CASE(wgate_ns_policy),
 	KUNIT_CASE(wgate_old_forms),
+	KUNIT_CASE(wgate_old_records),
 	KUNIT_CASE(wgate_allow_items),
 	KUNIT_CASE(wgate_upgrade_paths),
 	KUNIT_CASE(wgate_mount_order),
+	KUNIT_CASE(wgate_w11_ckpt),
 	KUNIT_CASE(wgate_asked),
 	KUNIT_CASE(wgate_poison),
 	{}

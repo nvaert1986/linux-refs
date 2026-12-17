@@ -7,8 +7,8 @@
  *
  * The table is data, one row per step Windows itself takes (owner decision
  * 1 of 2026-12-10); a request runs exactly one row, there is no chaining.
- * Rows for 3.1, 3.2 and 3.3 sources are added in release 2.3 (F-WR-086)
- * without a change to the engine. Each value names its fact; a value no
+ * The rows for 3.1, 3.2 and 3.3 sources (spec 048, release 2.3: U4 to U12)
+ * need a few row fields and no other engine. Each value names its fact; a value no
  * fact gives yet is a gap, and a step with an open gap is refused before
  * the device is opened for writing.
  */
@@ -25,8 +25,24 @@
  * The rows the target has that the source lacks, with F-WR-109's native
  * values of the target (F-WR-125 Q-110 (1), F-WR-126 "Schema table": the
  * upgrade adds them and keeps the rows there byte for byte, 0xE090
- * included)
+ * included). 3.3 holds 3.4's 27 rows (F-WR-127), so its steps add 3.4's
+ * lists; 3.1 and 3.2 hold 24 (F-WR-126 "From 3.1, 3.2 and 3.3 sources":
+ * Server 2019 adds 0x180 to 0x1A0, Server 2022 0x180 to 0x1D0, Server 2025
+ * twelve, every added row equal to the one the 3.4 upgrade adds).
  */
+static const u32 add_31_34[] = {
+	0x180, 0x190, 0x1A0,
+};
+
+static const u32 add_31_37[] = {
+	0x180, 0x190, 0x1A0, 0x1B0, 0x1C0, 0x1D0,
+};
+
+static const u32 add_31_314[] = {
+	0x180, 0x190, 0x1A0, 0x1B0, 0x1C0, 0x1D0, 0x1E0, 0x1F0, 0x200,
+	0xE120, 0xE130, 0xE140,
+};
+
 static const u32 add_34_37[] = {
 	0x1B0, 0x1C0, 0x1D0,
 };
@@ -39,10 +55,18 @@ static const u32 add_37_314[] = {
 	0x1E0, 0x1F0, 0x200, 0xE120, 0xE130, 0xE140,
 };
 
+/* The change list's words for U-8 and U-10 (refs_upg_changes()) */
+#define RESERVE_TEXT \
+	", +0x10 + the reserved rows' clusters, state 0x0040 on the reserved containers"
+
 /*
- * F-WR-126 (2026-12-10) answered every gap the steps had (G-1 to G-8,
- * G-10); a step that waits for a fact again lists it in .gaps and is
- * refused by refs_upg_ready() until its code is there.
+ * F-WR-126 (2026-12-10) answered every gap the 3.4 and 3.7 steps had (G-1
+ * to G-8, G-10); a step that waits for a fact lists it in .gaps and is
+ * refused by refs_upg_ready() until its code is there. The 3.1 to 3.3
+ * rows (spec 048 U4 to U12) take F-WR-126 "From 3.1, 3.2 and 3.3 sources"
+ * (U-1 to U-3, V on the seeds EXP-405, EXP-422, EXP-439 at 4 KiB) and
+ * "Container table and table 0x21's summary from 3.1 to 3.3" (the gaps
+ * U-8 to U-11 of the oracle pairs); no row waits for a question now.
  */
 static const struct refs_upg_step steps[] = {
 	/*
@@ -52,10 +76,11 @@ static const struct refs_upg_step steps[] = {
 	 */
 	{ .id = "U1", .from = 4, .to = 7, .windows = "Server 2022",
 	  .src_windows = "Server 2019", .src_vbr_flags = 0x06,
-	  .src_cont_flags = 0x7, .vbr_both = true,
+	  .src_ck_flags = 0x2, .src_cont_flags = 0x7, .vbr_both = true,
 	  .ck_form = REFS_WCKPT_FORM_KEEP, .ck_flags = 0x2,
 	  .schema_add = add_34_37, .nschema = ARRAY_SIZE(add_34_37),
-	  .obj40 = false, .cont_migrate = true, .cont_words314 = false,
+	  .obj40 = false, .cont_migrate = true, .cont_flags_to = 0xF,
+	  .fill_nc = 0xFFFF, .cont_words314 = false,
 	  .objroot = true, .vi_b0 = false,
 	  .log = REFS_UPG_LOG_KEEP, .journal = REFS_UPG_JNL_KEEP },
 	/*
@@ -66,10 +91,11 @@ static const struct refs_upg_step steps[] = {
 	 */
 	{ .id = "U2", .from = 4, .to = 14, .windows = "Server 2025",
 	  .src_windows = "Server 2019", .src_vbr_flags = 0x06,
-	  .src_cont_flags = 0x7, .vbr_both = false,
+	  .src_ck_flags = 0x2, .src_cont_flags = 0x7, .vbr_both = false,
 	  .ck_form = REFS_WCKPT_FORM_314, .ck_flags = 0x2602,
 	  .schema_add = add_34_314, .nschema = ARRAY_SIZE(add_34_314),
-	  .obj40 = false, .cont_migrate = true, .cont_words314 = true,
+	  .obj40 = false, .cont_migrate = true, .cont_flags_to = 0xF,
+	  .fill_nc = 0xFFFF, .cont_words314 = true,
 	  .objroot = true, .vi_b0 = true,
 	  .log = REFS_UPG_LOG_NEW, .log_gen_one = false,
 	  .journal = REFS_UPG_JNL_RESTART },
@@ -80,7 +106,119 @@ static const struct refs_upg_step steps[] = {
 	 */
 	{ .id = "U3", .from = 7, .to = 14, .windows = "Server 2025",
 	  .src_windows = "Server 2022", .src_vbr_flags = 0x26,
-	  .src_cont_flags = 0xF, .vbr_both = false,
+	  .src_ck_flags = 0x2, .src_cont_flags = 0xF, .vbr_both = false,
+	  .ck_form = REFS_WCKPT_FORM_314, .ck_flags = 0x2602,
+	  .schema_add = add_37_314, .nschema = ARRAY_SIZE(add_37_314),
+	  .obj40 = false, .cont_migrate = false, .cont_words314 = false,
+	  .objroot = false, .vi_b0 = true,
+	  .log = REFS_UPG_LOG_NEW, .log_gen_one = true,
+	  .journal = REFS_UPG_JNL_KEEP },
+	/*
+	 * Spec 048 FR-009: Server 2019 from 3.1 and 3.2 (F-WR-126 "Server
+	 * 2019 to 3.4", U-1): the VBR with +0x40 in both copies, checkpoint
+	 * flags 0x2, three schema rows, row 0x520's version pair and time;
+	 * the reserved containers marked and the flags word 0 to 0x5 (U-8,
+	 * U-10), 0x0100 next to 0x0200 (U-8), table 0x21's summary (U-9);
+	 * table 0x21's rows, the log, the object table and every record kept
+	 */
+	{ .id = "U4", .from = 1, .to = 4, .windows = "Server 2019",
+	  .src_windows = "Server 2016", .src_vbr_flags = 0x0A,
+	  .src_ck_flags = 0x0, .src_cont_flags = 0x0, .vbr_cont_size = true,
+	  .vbr_both = true, .ck_form = REFS_WCKPT_FORM_KEEP, .ck_flags = 0x2,
+	  .schema_add = add_31_34, .nschema = ARRAY_SIZE(add_31_34), .vi_time = true,
+	  .cont_flags_to = 0x5, .cont_reserve = true, .cont_stationary = true,
+	  .log = REFS_UPG_LOG_KEEP, .journal = REFS_UPG_JNL_REFUSE },
+	{ .id = "U5", .from = 2, .to = 4, .windows = "Server 2019",
+	  .src_windows = "Windows 10 1703", .src_vbr_flags = 0x0A,
+	  .src_ck_flags = 0x2, .src_cont_flags = 0x0, .vbr_cont_size = true,
+	  .vbr_both = true, .ck_form = REFS_WCKPT_FORM_KEEP, .ck_flags = 0x2,
+	  .schema_add = add_31_34, .nschema = ARRAY_SIZE(add_31_34), .vi_time = true,
+	  .cont_flags_to = 0x5, .cont_reserve = true, .cont_stationary = true,
+	  .log = REFS_UPG_LOG_KEEP, .journal = REFS_UPG_JNL_REFUSE },
+	/* FR-010: Server 2019 from 3.3 (U-1: no schema row, both VBR copies) */
+	{ .id = "U6", .from = 3, .to = 4, .windows = "Server 2019",
+	  .src_windows = "Windows 10 1709", .src_vbr_flags = 0x06,
+	  .src_ck_flags = 0x2, .src_cont_flags = 0x7, .vbr_both = true,
+	  .ck_form = REFS_WCKPT_FORM_KEEP, .ck_flags = 0x2, .vi_time = true,
+	  .log = REFS_UPG_LOG_KEEP, .journal = REFS_UPG_JNL_REFUSE },
+	/*
+	 * FR-011: Server 2022 from 3.1, 3.2 and 3.3 (U-2): as U1, with the
+	 * flags 0x6 rows of table 0x21 made bitmap rows 0x5, the container
+	 * flags word 0 to 0xD and +0x10 0x8000 to 0x10000 from 3.1 and 3.2
+	 */
+	{ .id = "U7", .from = 1, .to = 7, .windows = "Server 2022",
+	  .src_windows = "Server 2016", .src_vbr_flags = 0x0A,
+	  .src_ck_flags = 0x0, .src_cont_flags = 0x0, .vbr_cont_size = true,
+	  .vbr_both = true, .ck_form = REFS_WCKPT_FORM_KEEP, .ck_flags = 0x2,
+	  .schema_add = add_31_37, .nschema = ARRAY_SIZE(add_31_37),
+	  .cont_migrate = true, .cont_flags_to = 0xD,
+	  .cont_reserve = true, .fill_nc = 0, .objroot = true, .vi_time = true,
+	  .log = REFS_UPG_LOG_KEEP, .journal = REFS_UPG_JNL_REFUSE },
+	{ .id = "U8", .from = 2, .to = 7, .windows = "Server 2022",
+	  .src_windows = "Windows 10 1703", .src_vbr_flags = 0x0A,
+	  .src_ck_flags = 0x2, .src_cont_flags = 0x0, .vbr_cont_size = true,
+	  .vbr_both = true, .ck_form = REFS_WCKPT_FORM_KEEP, .ck_flags = 0x2,
+	  .schema_add = add_31_37, .nschema = ARRAY_SIZE(add_31_37),
+	  .cont_migrate = true, .cont_flags_to = 0xD,
+	  .cont_reserve = true, .fill_nc = 0xFFFF, .objroot = true, .vi_time = true,
+	  .log = REFS_UPG_LOG_KEEP, .journal = REFS_UPG_JNL_REFUSE },
+	{ .id = "U9", .from = 3, .to = 7, .windows = "Server 2022",
+	  .src_windows = "Windows 10 1709", .src_vbr_flags = 0x06,
+	  .src_ck_flags = 0x2, .src_cont_flags = 0x7, .vbr_both = true,
+	  .ck_form = REFS_WCKPT_FORM_KEEP, .ck_flags = 0x2,
+	  .schema_add = add_34_37, .nschema = ARRAY_SIZE(add_34_37),
+	  .cont_migrate = true, .cont_flags_to = 0xF,
+	  .fill_nc = 0xFFFF, .objroot = true, .vi_time = true,
+	  .log = REFS_UPG_LOG_KEEP, .journal = REFS_UPG_JNL_REFUSE },
+	/*
+	 * FR-012, FR-013: Server 2025 from 3.1, 3.2 and 3.3 (U-3): as U2,
+	 * with the backup VBR written from 3.1 and 3.2 only (F-VBR-030), a
+	 * new log of generation 1 from every old source, the old sources'
+	 * container table words of U7 to U9
+	 */
+	{ .id = "U10", .from = 1, .to = 14, .windows = "Server 2025",
+	  .src_windows = "Server 2016", .src_vbr_flags = 0x0A,
+	  .src_ck_flags = 0x0, .src_cont_flags = 0x0, .vbr_cont_size = true,
+	  .vbr_both = true, .ck_form = REFS_WCKPT_FORM_314, .ck_flags = 0x2602,
+	  .schema_add = add_31_314, .nschema = ARRAY_SIZE(add_31_314),
+	  .cont_migrate = true, .cont_flags_to = 0xD,
+	  .cont_reserve = true, .fill_nc = 0, .cont_words314 = true,
+	  .objroot = true, .vi_b0 = true, .vi_time = true,
+	  .log = REFS_UPG_LOG_NEW, .log_gen_one = true,
+	  .journal = REFS_UPG_JNL_REFUSE },
+	{ .id = "U11", .from = 2, .to = 14, .windows = "Server 2025",
+	  .src_windows = "Windows 10 1703", .src_vbr_flags = 0x0A,
+	  .src_ck_flags = 0x2, .src_cont_flags = 0x0, .vbr_cont_size = true,
+	  .vbr_both = true, .ck_form = REFS_WCKPT_FORM_314, .ck_flags = 0x2602,
+	  .schema_add = add_31_314, .nschema = ARRAY_SIZE(add_31_314),
+	  .cont_migrate = true, .cont_flags_to = 0xD,
+	  .cont_reserve = true, .fill_nc = 0xFFFF, .cont_words314 = true,
+	  .objroot = true, .vi_b0 = true, .vi_time = true,
+	  .log = REFS_UPG_LOG_NEW, .log_gen_one = true,
+	  .journal = REFS_UPG_JNL_REFUSE },
+	{ .id = "U12", .from = 3, .to = 14, .windows = "Server 2025",
+	  .src_windows = "Windows 10 1709", .src_vbr_flags = 0x06,
+	  .src_ck_flags = 0x2, .src_cont_flags = 0x7, .vbr_both = false,
+	  .ck_form = REFS_WCKPT_FORM_314, .ck_flags = 0x2602,
+	  .schema_add = add_34_314, .nschema = ARRAY_SIZE(add_34_314),
+	  .cont_migrate = true, .cont_flags_to = 0xF,
+	  .fill_nc = 0xFFFF, .cont_words314 = true,
+	  .objroot = true, .vi_b0 = true, .vi_time = true,
+	  .log = REFS_UPG_LOG_NEW, .log_gen_one = true,
+	  .journal = REFS_UPG_JNL_REFUSE },
+	/*
+	 * G-10: Server 2025 on a 3.4 volume that Server 2022 upgraded to 3.7
+	 * (VBR flags 0x06; Windows' own or U1's result). F-WR-126 "Server 2025
+	 * on a 3.4 volume that Server 2022 upgraded": the 3.7 schedule (a new
+	 * log of generation 1, checkpoint flags 0x2602, the backup VBR left at
+	 * 3.7, the six 3.14 schema rows added to the 30 kept byte for byte),
+	 * the 3.4-origin marks kept (VBR flags 0x06, the container table as
+	 * Server 2022 migrated it, its counters as found); the journal kept as
+	 * on the 3.7 schedule; refs_upg_step_src() picks it by the flags
+	 */
+	{ .id = "U13", .from = 7, .to = 14, .windows = "Server 2025",
+	  .src_windows = "Server 2022", .src_vbr_flags = 0x06,
+	  .src_ck_flags = 0x2, .src_cont_flags = 0xF, .vbr_both = false,
 	  .ck_form = REFS_WCKPT_FORM_314, .ck_flags = 0x2602,
 	  .schema_add = add_37_314, .nschema = ARRAY_SIZE(add_37_314),
 	  .obj40 = false, .cont_migrate = false, .cont_words314 = false,
@@ -119,10 +257,34 @@ const struct refs_upg_step *refs_upg_step_find(u8 from, u8 to)
 }
 
 /**
+ * refs_upg_step_src() - the step from a source of a given form
+ * @from: source minor version
+ * @to: target minor version
+ * @vbr_flags: the source's VBR flags (+0x2C)
+ *
+ * Two rows share 3.7 to 3.14: U3 from a native 3.7 volume (flags 0x26) and
+ * U13 from a 3.4 volume Server 2022 upgraded (0x06, F-WR-125). The row
+ * whose source flags match is taken, else the first row of the pair (its
+ * source check then names the flags).
+ *
+ * Return: the row, or NULL when Windows takes no such step.
+ */
+const struct refs_upg_step *refs_upg_step_src(u8 from, u8 to, u32 vbr_flags)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(steps); i++)
+		if (steps[i].from == from && steps[i].to == to &&
+		    steps[i].src_vbr_flags == vbr_flags)
+			return &steps[i];
+	return refs_upg_step_find(from, to);
+}
+
+/**
  * refs_upg_target_known() - is a version the target of some step
  * @to: minor version
  *
- * Return: true for 3.7 and 3.14.
+ * Return: true for 3.4, 3.7 and 3.14.
  */
 bool refs_upg_target_known(u8 to)
 {
@@ -147,8 +309,10 @@ void refs_upg_steps_text(char *out, size_t len)
 		return;
 	out[0] = 0;
 	for (i = 0; i < ARRAY_SIZE(steps) && at < len; i++)
-		at += snprintf(out + at, len - at, "%s%s 3.%u to 3.%u (%s)",
+		at += snprintf(out + at, len - at, "%s%s 3.%u%s to 3.%u (%s)",
 			       i ? ", " : "", steps[i].id, steps[i].from,
+			       refs_upg_step_find(steps[i].from, steps[i].to) !=
+			       &steps[i] ? " (3.4 upgraded by Server 2022)" : "",
 			       steps[i].to, steps[i].windows);
 }
 
@@ -167,7 +331,9 @@ void refs_upg_steps_from(u8 from, char *out, size_t len)
 		return;
 	out[0] = 0;
 	for (i = 0; i < ARRAY_SIZE(steps) && at < len; i++) {
-		if (steps[i].from != from)
+		/* one entry per target: U3 and U13 share 3.7 to 3.14 */
+		if (steps[i].from != from ||
+		    refs_upg_step_find(from, steps[i].to) != &steps[i])
 			continue;
 		at += snprintf(out + at, len - at, "%s3.%u (%s)",
 			       any ? ", " : "", steps[i].to, steps[i].windows);
@@ -200,7 +366,9 @@ bool refs_upg_test_volume(struct refs_volume *vol)
 
 	if (!refs_upg_testvals || !refs_upg_testvals->marker || !vol)
 		return false;
-	if (refs_volume_label(vol, label, &units))
+	if (refs_upg_testvals->any_volume)
+		return true;
+	if (refs_volume_label_old(vol, label, &units))
 		return false;
 	m = refs_upg_testvals->marker;
 	if (units != strlen(m))
@@ -297,6 +465,9 @@ int refs_upg_changes(const struct refs_upg_step *s,
 	put(&l,
 	    "  VBR at sector 0: version +0x29 %u -> %u, checksum +0x16 recomputed; flags +0x2C stay 0x%02x\n",
 	    s->from, s->to, c->vbr_flags);
+	if (s->vbr_cont_size)
+		put(&l, "%s",
+		    "    container size +0x40 0 -> 0x4000000 (64 MiB, the value 0 meant by default)\n");
 	if (s->vbr_both)
 		put(&l, "  backup VBR in the last sector: the same bytes as sector 0\n");
 	else
@@ -314,6 +485,9 @@ int refs_upg_changes(const struct refs_upg_step *s,
 		put(&l, "    flags 0x%x -> 0x%x; log position: %s\n",
 		    c->newest >= 0 ? c->ck[c->newest].flags : 0, s->ck_flags,
 		    s->log == REFS_UPG_LOG_NEW ? "the new log's" : "kept");
+	} else if (s->src_ck_flags != s->ck_flags) {
+		put(&l, "    layout and payload kept; flags 0x%x -> 0x%x; log position kept\n",
+		    s->src_ck_flags, s->ck_flags);
 	} else {
 		put(&l, "    layout, payload and flags 0x%x kept; log position kept\n",
 		    s->ck_flags);
@@ -331,8 +505,10 @@ int refs_upg_changes(const struct refs_upg_step *s,
 	else
 		put(&l, "  objects: none added\n");
 	put(&l,
-	    "  objects 0x500 and 0x501, row 0x520: version +0x80 03 %02x 03 %02x -> 03 %02x 03 %02x%s\n",
-	    s->from, s->from, s->to, s->to, s->vi_b0 ? "; +0xB0 0 -> 2" : "");
+	    "  objects 0x500 and 0x501, row 0x520: version +0x80 03 %02x 03 %02x -> 03 %02x 03 %02x%s%s\n",
+	    s->from, s->from, s->to, s->to,
+	    s->vi_time ? "; +0xA0 the time of the upgrade" : "",
+	    s->vi_b0 ? "; +0xB0 0 -> 2" : "");
 	if (s->objroot)
 		put(&l, "%s",
 		    "  object table roots (both copies): +0x78 0 -> 1, +0x88 0 -> the highest object ID\n");
@@ -344,16 +520,34 @@ int refs_upg_changes(const struct refs_upg_step *s,
 		put(&l, "  log: kept as it is (0x38 form, the same GUID)\n");
 	if (s->cont_migrate) {
 		put(&l,
-		    "  container table: allocation-status migration, flags word 0x%x -> 0xF in both copies%s; status bits 0x2000 and 0x4000 from table 0x21; counters kept live\n",
+		    "  container table: allocation-status migration, flags word 0x%x -> 0x%X in both copies%s%s; status bits 0x2000 and 0x4000 from table 0x21; counters kept live\n",
 		    c->have_cont ? c->cont_flags : s->src_cont_flags,
+		    s->cont_flags_to,
+		    s->cont_reserve ? RESERVE_TEXT : "",
 		    s->cont_words314 ? ", the 3.14 words +0x58, +0x78, +0x80" : "");
-		put(&l, "%s",
-		    "  table 0x21: one row per container (the free tail row cut, an all-used row where none was), +0x15 1 -> 2\n");
+		put(&l,
+		    "  table 0x21: one row per container (the free tail row cut, an all-used row where none was, +0x16 0x%X%s), +0x15 1 -> 2\n",
+		    s->fill_nc, s->from < 4 ? "; reserve rows 0x6 -> bitmap rows 0x5" : "");
+	} else if (s->cont_flags_to) {
+		put(&l,
+		    "  container table: flags word 0x%x -> 0x%X in both copies%s%s; counters kept live\n",
+		    c->have_cont ? c->cont_flags : s->src_cont_flags,
+		    s->cont_flags_to,
+		    s->cont_reserve ? RESERVE_TEXT : "",
+		    s->cont_stationary ? ", 0x0100 on the containers with 0x0200" : "");
+		put(&l, "%s", "  table 0x21: rows kept\n");
 	} else {
 		put(&l, "  container table: unchanged (flags word 0x%x)\n",
 		    c->have_cont ? c->cont_flags : s->src_cont_flags);
 	}
-	if (s->journal == REFS_UPG_JNL_RESTART)
+	if (s->from < 4)
+		put(&l, "  table 0x21's summary: word +0x00 %s -> 2%s\n",
+		    s->from == 3 ? "1" : "0",
+		    s->from == 3 ? ", the zone list kept" :
+		    ", the range pairs from +0x38 become zones of class 1 and 2");
+	if (s->journal == REFS_UPG_JNL_REFUSE)
+		put(&l, "%s", "  change journal: none (an active one is refused)\n");
+	else if (s->journal == REFS_UPG_JNL_RESTART)
 		put(&l, "%s",
 		    "  change journal, if on: a new journal ID (the time of the upgrade), First, Next, W and E 0; the stream kept\n");
 	else

@@ -91,6 +91,11 @@ struct refs_walloc_place {
  *	it must fail until the volume is opened again
  * @status: optional; 0, or -EIO once @poison was called: refs_wtx_begin()
  *	refuses an allocator that is not usable
+ * @sealed: optional; called by the commit once every page outside the two
+ *	container tables is sealed and written and before the container
+ *	table pages are sealed: the allocator may change rows of dirty
+ *	container table leaves in place (no new place) from the bytes now on
+ *	the device (the 3.1 checksum slots, F-CONT-010)
  *
  * Every call but @can_reuse, @durable, @checkpointed and @poison may fail
  * without having changed anything. @ctx is the allocator's own context
@@ -107,6 +112,7 @@ struct refs_walloc_ops {
 	void (*checkpointed)(void *ctx);
 	void (*poison)(void *ctx);
 	int (*status)(void *ctx);
+	int (*sealed)(void *ctx, struct refs_wtx *tx);
 };
 
 /**

@@ -16,6 +16,19 @@
 #endif
 
 /*
+ * From 7.4 every struct mnt_idmap pointer handed to a file system is const
+ * (->getattr() and the other inode operations, see the kernel's
+ * Documentation/filesystems/porting.rst). Kbuild defines
+ * REFS_HAVE_CONST_IDMAP when <linux/mnt_idmapping.h> declares nop_mnt_idmap
+ * const.
+ */
+#ifdef REFS_HAVE_CONST_IDMAP
+#define REFS_IDMAP_CONST const
+#else
+#define REFS_IDMAP_CONST
+#endif
+
+/*
  * The inode state: a plain field up to 6.18.63, read through
  * inode_state_read_once() from 6.18.64 and 7.0 (Kbuild defines
  * REFS_HAVE_INODE_STATE_READ when <linux/fs.h> has it)

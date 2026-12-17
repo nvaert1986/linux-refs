@@ -13,19 +13,23 @@
 #
 #   MANIFEST   text file, one pair per line, blank lines and # comments allowed:
 #                  STEP  SOURCE-IMAGE  WINDOWS-CAPTURE
-#              STEP is U1, U2 or U3. Relative paths are taken from the
+#              STEP is U1 to U13 (spec 043, 048; U13 G-10). Relative paths are taken from the
 #              manifest's directory. The Windows capture is the after.raw of
 #              a "wincheck.sh --mount-only" run on a copy of the source.
 #   --pair     the same as one manifest line, STEP:SOURCE:WINDOWS
 #   --tool     the refs-upgrade to run (default: the shipped build; a step
 #              with an open format gap is refused, which exits 77)
+#   --test-build  run refs-upgrade.test with REFS_UPG_ORACLE=1, which runs a
+#              step with an open gap on the copy too (spec 048); its result
+#              is compared and deleted, never given to Windows
 #   --out      keep U(S) and the reports here (default: a temporary directory)
 #   --no-hash  do not compare file data hashes
 #
 # One line per pair; a summary at the end. Exit status: 0 every pair has no
 # difference outside the allowed list (FR-029), 1 a difference or a failed
-# upgrade, 77 only blocked pairs (the shipped tool refuses on the gaps) and
-# no failure, or a missing binary.
+# upgrade, 77 only blocked pairs (the shipped tool refuses on the gaps, or
+# with --test-build every difference waits for an open question of
+# compare.py's OPEN_GAPS) and no failure, or a missing binary.
 
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
@@ -33,6 +37,7 @@ set -euo pipefail
 
 B="$UPG_REPO/userspace/build"
 TOOL=""
+ORACLE=0
 OUT=""
 HASH=()
 manifest=""
@@ -41,16 +46,20 @@ while (($#)); do
 	case "$1" in
 	--build) B="${2:?--build needs a directory}"; shift 2 ;;
 	--tool) TOOL="${2:?--tool needs a path}"; shift 2 ;;
+	--test-build) ORACLE=1; shift ;;
 	--out) OUT="${2:?--out needs a directory}"; shift 2 ;;
 	--no-hash) HASH=(--no-hash); shift ;;
 	--pair) PAIRS+=("${2:?--pair needs STEP:SOURCE:WINDOWS}"); shift 2 ;;
-	-h | --help) sed -n '3,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h | --help) sed -n '3,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	-*) echo "pairs: unknown option $1" >&2; exit 2 ;;
 	*) manifest="$1"; shift ;;
 	esac
 done
-[[ -n "$TOOL" ]] || TOOL="$B/refs-upgrade"
-upg_need_bins "$TOOL" "$B/refs-info" "$B/refs-ls" "$B/refs-cat"
+if [[ -z "$TOOL" ]]; then
+	TOOL="$B/refs-upgrade"
+	((ORACLE)) && TOOL="$B/refs-upgrade.test"
+fi
+upg_need_bins "$TOOL" "$B/refs-info" "$B/refs-ls" "$B/refs-cat" "$B/rb-tdump"
 command -v python3 >/dev/null || upg_skip "python3 is missing"
 if [[ -n "$manifest" ]]; then
 	[[ -f "$manifest" ]] || { echo "pairs: no such manifest $manifest" >&2; exit 2; }
@@ -73,21 +82,26 @@ else
 	mkdir -p -- "$OUT"
 fi
 
-pass=0 failed=0 blocked=0
+pass=0 failed=0 blocked=0 gapped=0
 n=0
 for pair in "${PAIRS[@]}"; do
 	n=$((n + 1))
 	IFS=: read -r step src win <<<"$pair"
 	label="$step $(basename -- "$src")"
-	case "$step" in U1 | U2 | U3) ;; *) echo "FAIL: $pair: unknown step"; failed=$((failed + 1)); continue ;; esac
+	# the step table of spec 043 and 048: source and target per row
+	case "$step" in
+	U1) from=3.4 to=3.7 ;; U2) from=3.4 to=3.14 ;; U3) from=3.7 to=3.14 ;;
+	U4) from=3.1 to=3.4 ;; U5) from=3.2 to=3.4 ;; U6) from=3.3 to=3.4 ;;
+	U7) from=3.1 to=3.7 ;; U8) from=3.2 to=3.7 ;; U9) from=3.3 to=3.7 ;;
+	U10) from=3.1 to=3.14 ;; U11) from=3.2 to=3.14 ;; U12) from=3.3 to=3.14 ;;
+	U13) from=3.7 to=3.14 ;;
+	*) echo "FAIL: $pair: unknown step"; failed=$((failed + 1)); continue ;;
+	esac
 	if [[ ! -f "$src" || ! -f "$win" ]]; then
 		echo "FAIL: $label: missing image ($src, $win)"
 		failed=$((failed + 1))
 		continue
 	fi
-	case "$step" in U1) to=3.7 ;; *) to=3.14 ;; esac
-	from=3.4
-	[[ $step == U3 ]] && from=3.7
 	have=$(upg_version "$src" "$B")
 	if [[ "$have" != "$from" ]]; then
 		echo "FAIL: $label: the source is $have, step $step needs $from"
@@ -97,9 +111,9 @@ for pair in "${PAIRS[@]}"; do
 	u="$OUT/$n-$step-$(basename -- "$src")"
 	upg_copy "$src" "$u"
 	rc=0
-	"$TOOL" -y -q --to "$to" "$u" >"$OUT/$n.upgrade.log" 2>&1 </dev/null || rc=$?
+	REFS_UPG_ORACLE=$ORACLE "$TOOL" -y -q --to "$to" "$u" >"$OUT/$n.upgrade.log" 2>&1 </dev/null || rc=$?
 	if ((rc == 1)) && grep -q "not supported yet: the step" "$OUT/$n.upgrade.log"; then
-		echo "blocked: $label: $(grep -o 'G-[0-9]*' "$OUT/$n.upgrade.log" | sort -u | tr '\n' ' ')"
+		echo "blocked: $label: $(grep -oE '[GU]-[0-9]+' "$OUT/$n.upgrade.log" | sort -u | tr '\n' ' ')"
 		blocked=$((blocked + 1))
 		rm -f -- "$u"
 		continue
@@ -115,6 +129,9 @@ for pair in "${PAIRS[@]}"; do
 	if ((crc == 0)); then
 		echo "ok: $label: no difference outside FR-029 ($(grep -c '^  allowed' "$OUT/$n.compare.txt") allowed)"
 		pass=$((pass + 1))
+	elif ((crc == 3)); then
+		echo "gap: $label: only differences that wait for $(grep -oE 'open U-[0-9]+' "$OUT/$n.compare.txt" | sort -u | sed 's/open //' | tr '\n' ' ')($(grep -c '^  FAIL' "$OUT/$n.compare.txt") keys)"
+		gapped=$((gapped + 1))
 	else
 		echo "FAIL: $label: compare exit $crc (see $OUT/$n.compare.txt)"
 		head -c 1500 "$OUT/$n.compare.txt" 2>/dev/null | grep -E '^  FAIL|^compare' | head -12 || true
@@ -122,7 +139,7 @@ for pair in "${PAIRS[@]}"; do
 		failed=$((failed + 1))
 	fi
 done
-printf 'pairs: %d ok, %d failed, %d blocked\n' "$pass" "$failed" "$blocked"
+printf 'pairs: %d ok, %d failed, %d blocked, %d open gaps\n' "$pass" "$failed" "$blocked" "$gapped"
 ((failed == 0)) || exit 1
-((blocked == 0)) || exit 77
+((blocked + gapped == 0)) || exit 77
 exit 0

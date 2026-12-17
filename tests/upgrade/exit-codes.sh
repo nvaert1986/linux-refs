@@ -71,7 +71,7 @@ fresh() { # a fresh copy of the 3.4 (or $1) source
 }
 
 # --- usage: exit 2 -------------------------------------------------------
-STEPS="U1 3.4 to 3.7 (Server 2022), U2 3.4 to 3.14 (Server 2025), U3 3.7 to 3.14 (Server 2025)"
+STEPS="U1 3.4 to 3.7 (Server 2022), U2 3.4 to 3.14 (Server 2025), U3 3.7 to 3.14 (Server 2025), U4 3.1 to 3.4 (Server 2019)"
 expect "no arguments" 2 "" "$TOOL"
 expect "missing --to lists the steps" 2 "$STEPS" "$TOOL" "$SRC34"
 for bad in 3.5 3.13 3.15 3.14.0 14; do
@@ -133,6 +133,19 @@ pass "the image reads as 3.7"
 upg_copy "$SRC37" "$work"
 expect "U3 3.7 to 3.14" 0 "the volume is 3.14" "$TOOL" -y --to 3.14 "$work"
 
+# G-10: U1's result (3.7, VBR flags 0x06) to 3.14 is U13; the shipped build
+# runs it since U-11 is a fact (F-WR-126: the container root words are not
+# required)
+fresh
+expect "U1 for U13's source" 0 "the volume is 3.7" "$TOOL" -y --to 3.7 "$work"
+cp --sparse=always -- "$work" "$TMP/u1.img"
+expect "U13 --check" 0 "would run" "$SHIPPED" --check --to 3.14 "$work"
+upg_same "$TMP/u1.img" "$work" || fail "U13 --check changed the image"
+pass "U13 --check left the image byte-identical"
+expect "U13 3.7 (from 3.4) to 3.14, the shipped build" 0 "the volume is 3.14" "$SHIPPED" -y --to 3.14 "$work"
+expect "U13's result again" 0 "already 3.14: upgraded (U13" "$TOOL" -y --to 3.14 "$work"
+rm -f -- "$TMP/u1.img"
+
 # --stop-after, then a plain run finishes it
 for n in 1 3 4 5; do
 	fresh
@@ -169,6 +182,41 @@ upg_mkimg "$B" 3.14 "$TMP/n314.img"
 expect "3.14 to 3.14" 1 "no step from 3.14 to 3.14" "$TOOL" -y --to 3.14 "$TMP/n314.img"
 expect "3.14 to 3.7" 1 "no step from 3.14 to 3.7" "$TOOL" -y --to 3.7 "$TMP/n314.img"
 expect "3.7 to 3.7" 1 "no step from 3.7 to 3.7" "$TOOL" -y --to 3.7 "$SRC37"
+
+# --- spec 048 T003: the --to values from 3.1 to 3.3 sources ---------------
+for t in 3.2 3.3; do
+	expect "--to $t is no target (FR-002)" 2 "3.2 and 3.3 are not targets" "$TOOL" --to "$t" "$SRC34"
+done
+for v in 3.1 3.2 3.3; do
+	rm -f -- "$TMP/old.img"
+	upg_mkimg "$B" "$v" "$TMP/old.img"
+	for t in 3.4 3.7 3.14; do
+		upg_copy "$TMP/old.img" "$work"
+		expect "$v to $t: --check of the shipped build" 0 "nothing was written" "$SHIPPED" --check --to "$t" "$work"
+		upg_same "$TMP/old.img" "$work" || fail "$v to $t: --check changed the image"
+		expect "$v to $t: the shipped build (U-8 to U-10 answered)" 0 "" "$SHIPPED" -y -q --to "$t" "$work"
+		expect "$v to $t: already done" 0 "already 3.${t#3.}" "$TOOL" -y --to "$t" "$work"
+	done
+	for t in 3.5 3.8 3.13; do
+		expect "$v to $t lists the steps" 2 "U4 3.1 to 3.4 (Server 2019)" "$TOOL" --to "$t" "$TMP/old.img"
+	done
+done
+
+# U-1 (7) (F-WR-126 "Server 2019 to 3.4"): Server 2019 writes the backup VBR
+# last and does not rewrite it when it finishes a cut upgrade; a volume at
+# 3.4 in everything but that copy is finished by writing it
+rm -f -- "$TMP/old.img"
+upg_mkimg "$B" 3.1 "$TMP/old.img"
+upg_copy "$TMP/old.img" "$work"
+expect "U4 for the backup VBR case" 0 "the volume is 3.4" "$SHIPPED" -y --to 3.4 "$work"
+cp --sparse=always -- "$work" "$TMP/u4.img"
+last=$(($(stat -c %s "$TMP/old.img") / 512 - 1))
+dd if="$TMP/old.img" of="$work" bs=512 skip="$last" seek="$last" count=1 conv=notrunc status=none
+expect "a 3.4 volume with the 3.1 backup VBR, --check" 0 "the backup VBR at the volume's last sector" "$SHIPPED" --check --to 3.4 "$work"
+expect "the backup VBR written (U-1 (7))" 0 "the volume is 3.4" "$SHIPPED" -y --to 3.4 "$work"
+upg_same "$TMP/u4.img" "$work" || fail "the finished volume differs from U4's own result"
+pass "the finished volume equals U4's own result"
+rm -f -- "$TMP/u4.img" "$TMP/old.img"
 
 # fixed content (random bytes now and then look like a partition table)
 python3 -I -c 'import sys; sys.stdout.buffer.write((b"not a refs volume\n" * 61681)[:1048576])' >"$TMP/junk.img"

@@ -13,6 +13,7 @@
 #include <linux/rbtree.h>
 #include <linux/uidgid.h>
 
+#include "refs_compat.h"
 #include "refs_map.h"
 #include "refs_ns.h"
 #include "refs_stream.h"
@@ -249,7 +250,8 @@ u64 refs_virt_ino(u8 kind, const struct refs_entry *owner, const u8 *sname,
 		  u16 slen);
 void refs_ft_ts(u64 ft, struct timespec64 *ts);
 void refs_report_err(struct inode *inode, int ret);
-int refs_getattr(struct mnt_idmap *idmap, const struct path *path,
+int refs_getattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		 const struct path *path,
 		 struct kstat *stat, u32 request_mask, unsigned int flags);
 
 /* refs_file.c */
@@ -266,13 +268,15 @@ void refs_kns_mark(struct inode *inode);
 void refs_kns_set_entry(struct inode *inode, const struct refs_entry *e);
 void refs_ino_rekey(struct inode *inode, const struct refs_entry *e);
 void refs_kns_refresh(struct inode *inode);
-int refs_kns_create(struct mnt_idmap *idmap, struct inode *dir,
+int refs_kns_create(REFS_IDMAP_CONST struct mnt_idmap *idmap, struct inode *dir,
 		    struct dentry *dentry, umode_t mode, bool excl);
-struct dentry *refs_kns_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+struct dentry *refs_kns_mkdir(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+			      struct inode *dir,
 			      struct dentry *dentry, umode_t mode);
-int refs_kns_symlink(struct mnt_idmap *idmap, struct inode *dir,
+int refs_kns_symlink(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		     struct inode *dir,
 		     struct dentry *dentry, const char *target);
-int refs_kns_mknod(struct mnt_idmap *idmap, struct inode *dir,
+int refs_kns_mknod(REFS_IDMAP_CONST struct mnt_idmap *idmap, struct inode *dir,
 		   struct dentry *dentry, umode_t mode, dev_t rdev);
 int refs_kns_unlink(struct inode *dir, struct dentry *dentry);
 void refs_kns_evict(struct inode *inode);
@@ -291,16 +295,19 @@ int refs_kns_attrib_set(struct inode *inode, int a, const void *value,
 bool refs_kns_hidden(struct refs_sb_info *sbi, u64 dir_id, const u8 *name,
 		     u16 units);
 int refs_kns_rmdir(struct inode *dir, struct dentry *dentry);
-int refs_kns_rename(struct mnt_idmap *idmap, struct inode *odir,
+int refs_kns_rename(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		    struct inode *odir,
 		    struct dentry *odentry, struct inode *ndir,
 		    struct dentry *ndentry, unsigned int flags);
 int refs_kns_link(struct dentry *old, struct inode *dir, struct dentry *dentry);
 int refs_kns_space(struct super_block *sb, u64 bytes);
 int refs_kns_write(struct inode *inode, loff_t pos, const void *data, u32 len);
-int refs_kns_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+int refs_kns_setattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		     struct dentry *dentry,
 		     struct iattr *attr);
 bool refs_kns_ro(struct inode *inode);
-int refs_kns_permission(struct mnt_idmap *idmap, struct inode *inode,
+int refs_kns_permission(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+			struct inode *inode,
 			int mask);
 #endif
 

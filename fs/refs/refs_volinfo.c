@@ -90,25 +90,12 @@ static int label_row(void *ctx, const struct refs_row *row)
 	return REFS_ITER_STOP;
 }
 
-/**
- * refs_volume_label() - the volume label
- * @vol: the volume
- * @utf16: REFS_LABEL_MAX_UNITS code units of room, filled with the label
- * @units: set to its length in code units (0: no label)
- *
- * The second copy (0x501) is read when the first cannot be.
- *
- * Return: 0, -EOPNOTSUPP on a version without verified facts, -ENOENT
- * without a label row, or a negative errno.
- */
-int refs_volume_label(struct refs_volume *vol, u8 *utf16, u32 *units)
+/* The label row of objects 0x500 and 0x501, whatever the version */
+static int label_read(struct refs_volume *vol, u8 *utf16, u32 *units)
 {
 	struct label_ctx l = { .utf16 = utf16 };
 	int ret, c;
 
-	*units = 0;
-	if (!refs_volinfo_known(vol))
-		return -EOPNOTSUPP;
 	for (c = 0; c < 2; c++) {
 		l.found = false;
 		l.err = 0;
@@ -123,6 +110,48 @@ int refs_volume_label(struct refs_volume *vol, u8 *utf16, u32 *units)
 			ret = -ENOENT;
 	}
 	return ret;
+}
+
+/**
+ * refs_volume_label() - the volume label
+ * @vol: the volume
+ * @utf16: REFS_LABEL_MAX_UNITS code units of room, filled with the label
+ * @units: set to its length in code units (0: no label)
+ *
+ * The second copy (0x501) is read when the first cannot be.
+ *
+ * Return: 0, -EOPNOTSUPP on a version without verified facts, -ENOENT
+ * without a label row, or a negative errno.
+ */
+int refs_volume_label(struct refs_volume *vol, u8 *utf16, u32 *units)
+{
+	*units = 0;
+	if (!refs_volinfo_known(vol))
+		return -EOPNOTSUPP;
+	return label_read(vol, utf16, units);
+}
+
+/**
+ * refs_volume_label_old() - the volume label, also on 3.1 to 3.3
+ * @vol: the volume
+ * @utf16: REFS_LABEL_MAX_UNITS code units of room, filled with the label
+ * @units: set to its length in code units (0: no label)
+ *
+ * As refs_volume_label(); on 3.1, 3.2 and 3.3 row 0x510 holds the label as
+ * on 3.4 (F-WR-127, V). For refs-upgrade's test marker (spec 048); the
+ * readers keep refs_volume_label().
+ *
+ * Return: as refs_volume_label().
+ */
+int refs_volume_label_old(struct refs_volume *vol, u8 *utf16, u32 *units)
+{
+	const struct refs_vbr *v = &vol->vbr;
+
+	*units = 0;
+	if (!refs_volinfo_known(vol) &&
+	    (v->v1x || v->major != 3 || v->minor < 1 || v->minor > 3))
+		return -EOPNOTSUPP;
+	return label_read(vol, utf16, units);
 }
 
 struct sd_ctx {

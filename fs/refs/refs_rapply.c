@@ -61,11 +61,15 @@
 #include "refs_wns.h"
 #include "refs_wobj.h"
 #include "refs_wrec.h"
+#include "refs_wsd.h"
 #include "refs_wtree.h"
 #include "refs_wtx.h"
 #include "refs_wusn.h"
+#include "refs_wver.h"
 
 #define RA_OBJ_VAL_MAX	256
+/* Object 0x530's table: the security descriptors (F-OBJ-020) */
+#define RA_SCHEMA_SD	0x140
 #define RA_MAX_PATH	REFS_MAX_DEPTH
 #define RA_EMB_MAX	4096
 /* The 8-byte prefix of a record table's row keys (F-LOG-005) */
@@ -205,9 +209,11 @@ static void path_free(struct ra_path *pa)
 static bool rec_schema(u32 schema)
 {
 	switch (schema) {
+	case REFS_SCHEMA_FILE_31:	/* 3.1, 3.2: F-LOG-019 seventh pass */
 	case REFS_SCHEMA_FILE_34:
 	case REFS_SCHEMA_FILE_37:
 	case REFS_SCHEMA_FILE_314:
+	case REFS_SCHEMA_DIRREC_31:
 	case REFS_SCHEMA_DIRREC_34:
 	case REFS_SCHEMA_DIRREC_37:
 	case REFS_SCHEMA_DIRREC_314:
@@ -218,7 +224,8 @@ static bool rec_schema(u32 schema)
 
 static bool stream_schema(u32 schema)
 {
-	return schema == REFS_SCHEMA_STREAM_1A0 ||
+	return schema == REFS_SCHEMA_STREAM_120 ||
+	       schema == REFS_SCHEMA_STREAM_1A0 ||
 	       schema == REFS_SCHEMA_STREAM_200;
 }
 
@@ -238,6 +245,16 @@ static bool tbl_order(u32 schema, const u16 *upcase, refs_key_cmp *cmp,
 	}
 	if (rec_schema(schema)) {
 		*cmp = refs_wns_rec_key_cmp;
+		return true;
+	}
+	/*
+	 * the security descriptor table: its rows in F-BTREE-071's order;
+	 * its 0x01 and 0x02 records follow F-LOG-012 as any row's (the 3.1
+	 * to 3.3 windows insert new descriptors there, F-LOG-019 seventh
+	 * pass)
+	 */
+	if (schema == RA_SCHEMA_SD) {
+		*cmp = refs_wsd_key_cmp;
 		return true;
 	}
 	if (stream_schema(schema)) {
@@ -492,6 +509,7 @@ struct ra_walk {
 	void *ctx;
 	u64 pages;
 	u64 rows;
+	bool drop;		/* each page below goes back (drop_emb()) */
 };
 
 static int tx_rows(struct ra_walk *w, struct refs_page *pg, u32 depth)
@@ -525,6 +543,10 @@ static int tx_rows(struct ra_walk *w, struct refs_page *pg, u32 depth)
 		}
 		if (ch)
 			refs_page_put(ch);
+		if (!ret && w->drop) {
+			refs_wtx_unslot_page(w->c->tx, w->t->table_id, &ref);
+			ret = refs_wtx_drop(w->c->tx, w->t->table_id, &ref);
+		}
 	}
 	return ret;
 }
@@ -541,6 +563,65 @@ static int tx_walk(struct ra_walk *w)
 	if (!ret)
 		ret = tx_rows(w, &rp, 0);
 	return ret < 0 ? ret : 0;
+}
+
+/*
+ * The pages a deleted row takes along: every page below the embedded
+ * table in its value, at any depth, and the pages below the tables in
+ * that table's leaf rows (a record's stream table with pages below), go
+ * back to the allocator; the root goes with the row. F-WR-087 (V): on
+ * 3.1 and 3.2 every file record has a leaf page of its own and deleting
+ * the file frees it; F-WR-119 (V): removing a table frees every page of
+ * it. The log names none of these pages (F-LOG-012: 0x02 deletes the row),
+ * so the replay frees them as the writer does (refs_wns.c drop_below()).
+ * A page an earlier record of the replay wrote is seen through the
+ * transaction and goes back at once.
+ */
+struct ra_drop {
+	struct ra_ctx *c;
+	u64 holder;
+	u32 depth;
+	int err;
+};
+
+static int drop_emb(struct ra_ctx *c, u64 holder, const u8 *val, u32 vlen,
+		    u32 depth);
+
+static int drop_row_cb(void *ctx, const struct refs_row *row)
+{
+	struct ra_drop *d = ctx;
+
+	d->err = drop_emb(d->c, d->holder, row->val, row->val_len,
+			  d->depth + 1);
+	return d->err ? REFS_ITER_STOP : 0;
+}
+
+static int drop_emb(struct ra_ctx *c, u64 holder, const u8 *val, u32 vlen,
+		    u32 depth)
+{
+	struct ra_drop d = { .c = c, .holder = holder, .depth = depth };
+	struct ra_walk w = { .c = c, .drop = true };
+	struct refs_page rp = {};
+	struct refs_tree t;
+	int ret;
+
+	if (depth > REFS_MAX_DEPTH)
+		return -EIO;
+	/* a value that holds no table (emb_level()'s test) */
+	if (vlen < RA_AREA || refs_le16(val + 4) != 0x28 ||
+	    refs_node_embedded(&rp, val, vlen, holder, REFS_PAGE_COMPACT))
+		return 0;
+	/* a stream table's leaf rows are extents, which hold no table */
+	if (!stream_schema(rp.schema)) {
+		w.fn = drop_row_cb;
+		w.ctx = &d;
+	} else if (!rp.level) {
+		return 0;
+	}
+	emb_tree(&t, c->tx, holder, rp.schema, c->upcase, val, vlen);
+	w.t = &t;
+	ret = tx_walk(&w);
+	return ret ? ret : d.err;
 }
 
 struct ra_find {
@@ -885,7 +966,7 @@ static int emb_new(struct ra_ctx *c, u64 holder, const struct ra_elt *e,
 	out->klen = e->klen + pre;
 	out->val = val;
 	out->vlen = len;
-	out->flags = v->minor == 4 ? 0 : REFS_ROW_FLAG_EMBEDDED;
+	out->flags = refs_wver_rf34(v->minor) ? 0 : REFS_ROW_FLAG_EMBEDDED;
 	out->found = true;
 	return 0;
 }
@@ -944,20 +1025,105 @@ static int rec_slot(struct ra_ctx *c, struct ra_obj *o, const u8 *key,
 }
 
 /*
+ * The slots of a stream table with pages below held in @val, which sits at
+ * @base inside the value of the row @key: every reference in its root to a
+ * page of this transaction. @page names the record page (dirty) that holds
+ * the row; without it the row is the record's in the object's tree
+ * (rec_slot()). Another value gets none.
+ */
+static int stream_slots(struct ra_ctx *c, struct ra_obj *o,
+			const struct refs_pageref *page, const u8 *key,
+			u16 klen, u32 base, const u8 *val, u32 vlen,
+			struct refs_tree_step **steps, u32 *depth)
+{
+	u32 cpp = c->tx->pc->v->clusters_per_page, j;
+	struct refs_page sp = {};
+	struct refs_row inner;
+	int ret = 0;
+
+	if (vlen < RA_AREA || refs_le16(val + 4) != 0x28 || !refs_le32(val))
+		return 0;
+	if (refs_node_embedded(&sp, val, vlen, o->id, REFS_PAGE_COMPACT) ||
+	    !sp.level || !stream_schema(sp.schema))
+		return 0;
+	for (j = 0; !ret && j < sp.nrows; j++) {
+		struct refs_pageref ref;
+		u32 voff;
+
+		refs_page_row(&sp, j, &inner);
+		if (inner.val_len < REFS_REF_ROW_SIZE ||
+		    refs_pageref_parse(inner.val, REFS_REF_ROW_SIZE,
+				       REFS_REF_ROW_SIZE, cpp, &ref) ||
+		    !refs_wtx_peek(c->tx, o->id, &ref))
+			continue;
+		voff = base + (u32)(inner.val - val);
+		if (page)
+			ret = refs_wtx_slot(c->tx, o->id, page, key, klen, voff,
+					    &ref, false);
+		else
+			ret = rec_slot(c, o, key, klen, voff, &ref, steps,
+				       depth);
+	}
+	return ret;
+}
+
+/*
+ * The pages of a record with pages below that this transaction changed,
+ * from @ref down: a leaf row that holds a stream table forgets its slots
+ * (an edit moves the references inside the value), and one with pages
+ * below gets them again (stream_slots()). The ordinary writer's
+ * table_slots_ml() (refs_wns.c) registers the same slots. A page the
+ * transaction did not change names no page of it.
+ */
+static int rec_page_slots(struct ra_ctx *c, struct ra_obj *o,
+			  const struct refs_pageref *ref, u32 depth)
+{
+	const struct refs_wnode *n = refs_wtx_peek(c->tx, o->id, ref);
+	u32 cpp = c->tx->pc->v->clusters_per_page, i;
+	int ret = 0;
+
+	if (!n)
+		return 0;
+	if (depth > REFS_MAX_DEPTH)
+		return -EIO;
+	for (i = 0; !ret && i < n->nrows; i++) {
+		const struct refs_wrow *r = &n->rows[i];
+		struct refs_pageref child;
+
+		if (n->level) {
+			if (r->val_len < REFS_REF_ROW_SIZE ||
+			    refs_pageref_parse(r->val, r->val_len,
+					       REFS_REF_ROW_SIZE, cpp, &child))
+				continue;
+			ret = rec_page_slots(c, o, &child, depth + 1);
+			continue;
+		}
+		if (r->val_len < RA_AREA || refs_le16(r->val + 4) != 0x28)
+			continue;
+		refs_wtx_unslot(c->tx, o->id, r->key, r->key_len);
+		ret = stream_slots(c, o, ref, r->key, r->key_len, 0, r->val,
+				   r->val_len, NULL, NULL);
+	}
+	return ret;
+}
+
+/*
  * The slots of a record row of the object's tree (spec 034's rule for
  * multi-level stream tables in a record): every reference to a page of
  * this transaction inside the record value, in the inner rows of an
  * embedded stream table, is patched with the page's digest at the commit
  * (refs_wtx_slot()). The record's earlier slots go first: an edit moves
- * the references inside the value.
+ * the references inside the value. A record with pages below gets slots
+ * for the references in its root, and its changed pages theirs
+ * (rec_page_slots()).
  */
 static int rec_slots(struct ra_ctx *c, struct ra_obj *o, u32 schema,
 		     const u8 *key, u16 klen, const u8 *rec, u32 rlen)
 {
-	u32 cpp = c->tx->pc->v->clusters_per_page, i, j;
+	u32 cpp = c->tx->pc->v->clusters_per_page, i;
 	struct refs_tree_step *steps = NULL;
-	struct refs_page rp = {}, sp = {};
-	struct refs_row row, inner;
+	struct refs_page rp = {};
+	struct refs_row row;
 	u32 depth = 0;
 	int ret;
 
@@ -969,7 +1135,7 @@ static int rec_slots(struct ra_ctx *c, struct ra_obj *o, u32 schema,
 		return ret;
 	if (rp.level && !c->ml_rec)
 		return -EOPNOTSUPP;
-	/* a record with pages below (the journal's): its inner rows */
+	/* a record with pages below: the references in its root */
 	for (i = 0; !ret && rp.level && i < rp.nrows; i++) {
 		struct refs_pageref ref;
 
@@ -981,33 +1147,14 @@ static int rec_slots(struct ra_ctx *c, struct ra_obj *o, u32 schema,
 			continue;
 		ret = rec_slot(c, o, key, klen, (u32)(row.val - rec), &ref,
 			       &steps, &depth);
+		if (!ret)
+			ret = rec_page_slots(c, o, &ref, 1);
 	}
+	/* a leaf record: its stream tables with pages below */
 	for (i = 0; !ret && !rp.level && i < rp.nrows; i++) {
-		u32 tbase;
-
 		refs_page_row(&rp, i, &row);
-		if (row.val_len < RA_AREA || refs_le16(row.val + 4) != 0x28 ||
-		    !refs_le32(row.val))
-			continue;
-		memset(&sp, 0, sizeof(sp));
-		if (refs_node_embedded(&sp, row.val, row.val_len, o->id,
-				       REFS_PAGE_COMPACT) || !sp.level ||
-		    !stream_schema(sp.schema))
-			continue;
-		tbase = row.val - rec;
-		for (j = 0; !ret && j < sp.nrows; j++) {
-			struct refs_pageref ref;
-
-			refs_page_row(&sp, j, &inner);
-			if (inner.val_len < REFS_REF_ROW_SIZE ||
-			    refs_pageref_parse(inner.val, REFS_REF_ROW_SIZE,
-					       REFS_REF_ROW_SIZE, cpp, &ref) ||
-			    !refs_wtx_peek(c->tx, o->id, &ref))
-				continue;
-			ret = rec_slot(c, o, key, klen,
-				       tbase + (u32)(inner.val - row.val), &ref,
-				       &steps, &depth);
-		}
+		ret = stream_slots(c, o, NULL, key, klen, (u32)(row.val - rec),
+				   row.val, row.val_len, &steps, &depth);
 	}
 	refs_free(steps);
 	return ret;
@@ -1043,10 +1190,11 @@ static int store_up(struct ra_ctx *c, struct ra_tgt *tg, u32 lvl,
 
 	/*
 	 * a table with pages below inside a record with pages below: the
-	 * references in the record's own pages get no slots (rec_slots()
-	 * covers the record's root), refused
+	 * references of a stream table in one of the record's pages get
+	 * their slots (rec_slots()); one deeper down (a table inside such a
+	 * stream table) would need slots in the stream table's pages, refused
 	 */
-	if (lvl >= 2 && emb_level(tg->lv[1].val, tg->lv[1].vlen) &&
+	if (lvl > 2 && emb_level(tg->lv[1].val, tg->lv[1].vlen) &&
 	    emb_level(cur->val, cur->vlen))
 		return -EOPNOTSUPP;
 	for (i = lvl; !ret && i > 1; i--) {
@@ -1234,9 +1382,11 @@ struct ra_rowop {
  * and the row flags of value 3 (2 bytes, or 4 zero bytes, G-20) AND 0x3:
  * its bit 0x4 is the driver's in-memory descriptor bit, never stored (a
  * logged 0x4 gives 0, 0x5 gives 0x1; F-LOG-019 fifth pass, G-28). On a 3.7
- * or 3.14 create the 40-byte table-set row (key type 0x0E) gets byte +0 = 1
- * and u32 +8 = 1 where the logged value has 0 (F-LOG-019: Windows' replayed
- * images and its ordinary write path hold them)
+ * or 3.14 create the 40-byte table-set row (key type 0x0E,
+ * refs_attr_set_header(): the unnamed stream's and, on 3.14, each named
+ * stream's 0x200 set) gets byte +0 = 1 and u32 +8 = 1 where the logged
+ * value has 0 (F-LOG-019: Windows' replayed images and its ordinary write
+ * path hold them)
  */
 static int insert_fn(struct ra_ctx *c, struct refs_wtree *wt, void *arg)
 {
@@ -1329,6 +1479,47 @@ static int update_fn(struct ra_ctx *c, struct refs_wtree *wt, void *arg)
 	return ret;
 }
 
+/* The stored row @key of the embedded table @wt edits */
+static int wt_lookup(struct ra_ctx *c, struct refs_wtree *wt, const u8 *key,
+		     u16 klen, struct ra_row *old)
+{
+	struct refs_tree t;
+
+	if (wt->emb) {
+		t = *wt->t;
+		t.emb = wt->emb;
+		t.emb_len = wt->emb_len;
+		return emb_lookup(c, &t, key, klen, old);
+	}
+	if (wt->t->emb)
+		return emb_lookup(c, wt->t, key, klen, old);
+	return -EINVAL;
+}
+
+/*
+ * 0x02 in an embedded table: a row that holds a table with pages below
+ * may sit in a record page with slots (rec_page_slots()); they go with it,
+ * under its stored key, or the commit would look for the row
+ */
+static int delete_emb_fn(struct ra_ctx *c, struct refs_wtree *wt, void *arg)
+{
+	const struct ra_rowop *op = arg;
+	struct ra_row old = {};
+	const u8 *key;
+	u32 klen;
+	int ret;
+
+	if (refs_mlog_value(op->r, 0, &key, &klen) || !klen || klen > U16_MAX)
+		return -EINVAL;
+	ret = wt_lookup(c, wt, key, klen, &old);
+	if (!ret && emb_level(old.val, old.vlen))
+		refs_wtx_unslot(c->tx, wt->t->table_id, old.key, old.klen);
+	row_free(&old);
+	if (ret && ret != -ENOENT)
+		return ret;
+	return delete_fn(c, wt, arg);
+}
+
 static int rowrec_fn(struct ra_ctx *c, struct refs_wtree *wt, void *arg)
 {
 	struct ra_rowop *op = arg;
@@ -1341,20 +1532,10 @@ static int rowrec_fn(struct ra_ctx *c, struct refs_wtree *wt, void *arg)
 	if (r->op == 0x01)
 		return insert_fn(c, wt, op);
 	if (r->op == 0x02)
-		return delete_fn(c, wt, op);
+		return delete_emb_fn(c, wt, op);
 	if (refs_mlog_value(r, 0, &key, &klen) || !klen || klen > U16_MAX)
 		return -EINVAL;
-	if (wt->emb) {
-		struct refs_tree t = *wt->t;
-
-		t.emb = wt->emb;
-		t.emb_len = wt->emb_len;
-		ret = emb_lookup(c, &t, key, klen, &old);
-	} else if (wt->t->emb) {
-		ret = emb_lookup(c, wt->t, key, klen, &old);
-	} else {
-		ret = -EINVAL;
-	}
+	ret = wt_lookup(c, wt, key, klen, &old);
 	if (!ret) {
 		op->old = &old;
 		ret = update_fn(c, wt, op);
@@ -1377,12 +1558,8 @@ static int rec_rows(struct ra_ctx *c, struct ra_tgt *tg)
 		  (last->schema == REFS_SCHEMA_FILE_37 ||
 		   last->schema == REFS_SCHEMA_FILE_314) &&
 		  !refs_mlog_value(r, 0, &key, &klen) &&
-		  klen == RA_PREFIX + 32 &&
-		  refs_le16(key + RA_PREFIX) == 2 &&
-		  refs_le16(key + RA_PREFIX + 6) == 0x0E &&
-		  refs_le64(key + RA_PREFIX + 8) == 8 &&
-		  refs_le64(key + RA_PREFIX + 16) == 8 &&
-		  refs_le64(key + RA_PREFIX + 24) == 1;
+		  klen > RA_PREFIX && klen <= U16_MAX &&
+		  refs_attr_set_header(key + RA_PREFIX, klen - RA_PREFIX);
 	if (tg->d > 1) {
 		ret = emb_edit(c, tg->o.id, last->schema, &tg->lv[tg->d - 1],
 			       rowrec_fn, &op, &cur);
@@ -1416,6 +1593,9 @@ static int rec_rows(struct ra_ctx *c, struct ra_tgt *tg)
 				 &old);
 		if (!ret && old.found)
 			refs_wtx_unslot(c->tx, tg->o.id, old.key, old.klen);
+		/* and the pages below the table in its value */
+		if (!ret && old.found)
+			ret = drop_emb(c, tg->o.id, old.val, old.vlen, 0);
 		row_free(&old);
 		if (!ret)
 			ret = delete_fn(c, &tg->o.wt, &op);
@@ -1752,6 +1932,8 @@ static int mark_used(struct ra_ctx *c, u64 lcn, u64 n)
 	ret = refs_atable_set(c->al, REFS_AT_MEDIUM, lcn, (u32)n, false);
 	if (ret)
 		fail(c, REFS_RWHY_ALLOC, lcn);
+	else
+		c->al->held_used += refs_hold_count(&c->al->hold, lcn, n);
 	return ret;
 }
 
@@ -1786,6 +1968,8 @@ static int mark_free(struct ra_ctx *c, u64 lcn, u64 n)
 			}
 			ret = refs_atable_clear(c->al, REFS_AT_MEDIUM, lcn + i,
 						(u32)(j - i), false);
+			if (!ret)
+				c->al->held_used -= j - i;
 		} else {
 			ret = refs_alloc_free_at(c->al, REFS_WA_DATA, lcn + i,
 						 (u32)(j - i));
@@ -2658,6 +2842,18 @@ static int record(struct ra_ctx *c, const struct refs_mlog_rec *r)
 		return fail(c, REFS_RWHY_NOMEM, 0);
 	if (ret == -EFBIG)
 		return fail(c, REFS_RWHY_SIZE, r->lsn);
+	/*
+	 * 3.1 to 3.3: the pages do not fit container 0
+	 * (refs_alloc_open(): F-WR-130 follow-up, container table +0x50 area
+	 * open)
+	 */
+	if (ret == -ENOSPC && c->al && c->al->why == REFS_AQ_META_CONT0)
+		return fail(c, REFS_RWHY_META_CONT0, r->lsn);
+	/* a page of the full runs of tables 0x20/0x22 on 3.1 to 3.3 (W-7) */
+	if (ret == -EOPNOTSUPP && c->al &&
+	    (c->al->why == REFS_AQ_NEXT_META ||
+	     c->al->why == REFS_AQ_RUNS_FULL))
+		return fail(c, REFS_RWHY_ALLOC, r->lsn);
 	if (ret == -EOPNOTSUPP || ret == -EMEDIUMTYPE)
 		return fail(c, REFS_RWHY_TABLE, r->lsn);
 	return fail(c, REFS_RWHY_APPLY, r->lsn);
@@ -2700,6 +2896,23 @@ static int rec_cb(void *ctx, const struct refs_mlog_rec *r)
 	return record(c, r);
 }
 
+/*
+ * A run the replay holds: its allocated clusters are not free space, so
+ * the allocator's budget must not take them off the free count
+ * (refs_alloc @held_used; a 0x07 of the window frees most of them, a
+ * delete of large files holds more than the volume has free)
+ */
+static int hold_run(struct refs_alloc *al, u64 lcn, u64 n)
+{
+	int ret = refs_hold_insert(&al->hold, lcn, n, 0);
+	u64 i;
+
+	for (i = 0; !ret && i < n; i++)
+		if (!refs_alloc_is_free(al, lcn + i))
+			al->held_used++;
+	return ret;
+}
+
 /* The FR-024 holds: never a page on a run 0x06 or 0x07 names */
 static int push_holds(struct refs_alloc *al, const struct refs_rplan *p)
 {
@@ -2718,8 +2931,7 @@ static int push_holds(struct refs_alloc *al, const struct refs_rplan *p)
 			if (h->start >= end)
 				break;
 			if (h->start > at) {
-				ret = refs_hold_insert(&al->hold, at,
-						       h->start - at, 0);
+				ret = hold_run(al, at, h->start - at);
 				if (ret)
 					return ret;
 				j++;
@@ -2727,7 +2939,7 @@ static int push_holds(struct refs_alloc *al, const struct refs_rplan *p)
 			at = h->start + h->len;
 		}
 		if (at < end) {
-			ret = refs_hold_insert(&al->hold, at, end - at, 0);
+			ret = hold_run(al, at, end - at);
 			if (ret)
 				return ret;
 		}
@@ -2880,6 +3092,16 @@ int refs_rapply_run(struct refs_volume *vol, struct refs_rplan *p,
 		refs_free(al);
 		al = NULL;
 		goto out;
+	}
+	/*
+	 * R1 writes nothing to the volume: the 3.1 to 3.3 rule that keeps
+	 * pages in container 0 (refs_alloc_open(), F-WR-130 follow-up)
+	 * guards written volumes only, so the view in memory places pages as
+	 * F-WR-130's W-7 does
+	 */
+	if (p->memory && al->meta_cont0) {
+		al->next_meta = true;
+		al->meta_cont0 = false;
 	}
 	c->al = al;
 	ret = push_holds(al, p);

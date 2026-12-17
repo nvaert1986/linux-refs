@@ -27,6 +27,10 @@ WSTEP = os.path.join(BUILD, "refs-wstep")
 MKFS = os.path.join(BUILD, "mkfs.refs")
 RSET = os.environ.get("REFS_RSET", "/mnt/vm/linux-refs-w21/roundtrip-2")
 SIZE = 1207959552
+# a 3.1 volume whose container 0 is nearly full (spec 046, the gate's
+# writer fuzzer seeds, release-gate.sh --qrset)
+CONT0 = os.environ.get("REFS_CONT0",
+                       "/mnt/vm/linux-refs-w21/wfuzz-23/3.1-cont0/seed.raw")
 
 
 def args_for(out, **kw):
@@ -165,6 +169,41 @@ class ExecutorTests(unittest.TestCase):
             json.dump(ops, f)
         v = wfuzz.judge(step, "3.14", "mixed", d)
         self.assertEqual(v.signature, "dirty:exists")
+
+    @unittest.skipUnless(os.path.exists(CONT0), "no 3.1 container 0 seed")
+    def test_cont0_inside_an_operation(self):
+        """3.1, container 0 nearly full (wfuzz seeds 10000048, 10000135,
+        10000123): ENOSPC for container 0 before a bad name's EINVAL, a
+        create whose commits inside it show the new empty file before its
+        remove, an overwrite refused after its truncate; the create in a
+        fullvol run too (10000398)"""
+        cases = (
+            ("bad", "mkdir   /wf1\nmkdir   /wf1/d2\n"
+             "create  /wf1/a|b35 size=0 pattern=lab seed=1 expect=EINVAL\n",
+             "nospace-cont0:create"),
+            ("create", "mkdir   /wf2\n"
+             "create  /wf2/f1 size=1 pattern=lab seed=2\n"
+             "create  /wf2/f2 size=1 pattern=lab seed=3\n",
+             "nospace-cont0:create"),
+            ("overwrite", "mkdir   /wf3\n"
+             "sparse  /wf3/f3 size=30637 zero=6218,9574;1447,15306 seed=4\n"
+             "mkdir   /wf3/d9\n"
+             "overwrite /wf3/f3 size=1 seed=5\n", "nospace-cont0:"))
+        # the create again in a fullvol run (wfuzz seed 10000398)
+        cases += (("create-fullvol",) + cases[1][1:],)
+        for name, text, counter in cases:
+            step = steplib.parse_text("step v2 seed=1 gen=2\n" + text)
+            out = os.path.join(self.tmp, "cont0-" + name)
+            shutil.rmtree(out, ignore_errors=True)
+            os.makedirs(out)
+            res = wfuzz.run_step(args_for(out, cuts=2), step, CONT0, "3.1",
+                                 "fullvol" if "fullvol" in name else "mixed",
+                                 out)
+            self.assertTrue(res["ok"], "%s: %s %s" % (
+                name, res["signature"], res["text"]))
+            self.assertTrue(any(k.startswith(counter)
+                                for k in res.get("cover", {})),
+                            "%s: %s" % (name, sorted(res.get("cover", {}))))
 
     def test_write_error(self):
         """T011, FR-014: the session stops writing, the image is a cut"""

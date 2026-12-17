@@ -114,7 +114,11 @@ struct refs_wtx_tbl {
  *	own, needing no replay: F-WR-002, F-WR-010). Any other unclean
  *	volume stays refused.
  * @log_pos: with REFS_WTX_REPLAY, the log position of the checkpoint (the
- *	discard position, FR-034): above the base's; 0 otherwise
+ *	discard position, FR-034): above the base's. Without it, 0 (the
+ *	position is kept, F-WR-003), or for the test tools only the position
+ *	of a new log whose control blocks @ctl writes (struct refs_wsess
+ *	@test_ctl, Q-119): above the base's, written by the handle's first
+ *	checkpoint and kept from then on
  */
 struct refs_wtx_opts {
 	unsigned int flags;
@@ -180,6 +184,9 @@ struct refs_wfix;
  * @flushes: flushes the handle issued (counts rule 5 of F-WR-040)
  * @ctl_calls: times @opts.ctl ran (recorded for the tests)
  * @page_writes: pages written by the last commit
+ * @cont_late: the commit seals the container table pages last, after the
+ *	allocator's sealed() call (&struct refs_walloc_ops): until then a
+ *	seal of one fails with -EIO
  */
 struct refs_wtx {
 	struct refs_pctx *pc;
@@ -213,6 +220,7 @@ struct refs_wtx {
 	u32 flushes;
 	u32 ctl_calls;
 	u32 page_writes;
+	bool cont_late;
 };
 
 int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
@@ -256,6 +264,8 @@ bool refs_wtx_slotted(const struct refs_wtx *tx, u64 table_id, const u8 *key,
 		      u16 klen);
 void refs_wtx_unslot(struct refs_wtx *tx, u64 table_id, const u8 *key,
 		     u16 klen);
+void refs_wtx_unslot_page(struct refs_wtx *tx, u64 table_id,
+			  const struct refs_pageref *page);
 int refs_wtx_slot(struct refs_wtx *tx, u64 table_id,
 		  const struct refs_pageref *page, const u8 *key, u16 klen, u32 voff,
 		  const struct refs_pageref *target, bool target_real);

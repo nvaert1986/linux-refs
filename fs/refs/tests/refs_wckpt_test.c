@@ -81,6 +81,10 @@ static void wckpt_table(struct kunit *test)
 		u32 always;
 		u32 optional;
 	} want[] = {
+		/* 3.1 to 3.3 (spec 046 FR-009, FR-010): 3.4's, flags 0 on 3.1 */
+		{ 1, 0x68, 0x0, 0xD0, 0x680, 0x1 | 0x2 | 0x4 | 0x20 | 0x80 | 0x100 | 0x1000, 0x10 },
+		{ 2, 0x68, 0x2, 0xD0, 0x680, 0x1 | 0x2 | 0x4 | 0x20 | 0x80 | 0x100 | 0x1000, 0x10 },
+		{ 3, 0x68, 0x2, 0xD0, 0x680, 0x1 | 0x2 | 0x4 | 0x20 | 0x80 | 0x100 | 0x1000, 0x10 },
 		{ 4, 0x68, 0x2, 0xD0, 0x680, 0x1 | 0x2 | 0x4 | 0x20 | 0x80 | 0x100 | 0x1000, 0x10 },
 		/* 7, 8, 12 optional on 3.7 and 3.14: data container states */
 		{ 7, 0x68, 0x2, 0xD0, 0x680, 0x1 | 0x2 | 0x4 | 0x20,
@@ -118,7 +122,7 @@ static void wckpt_table(struct kunit *test)
 						   refs_wckpt_root_allowed(want[i].minor, r));
 	}
 	for (minor = 0; minor < 20; minor++)
-		if (minor != 4 && minor != 7 && minor != 14) {
+		if (minor > 4 && minor != 7 && minor != 14) {
 			KUNIT_EXPECT_NULL(test, refs_wckpt_ver_get(minor));
 			KUNIT_EXPECT_FALSE(test, refs_wckpt_root_allowed(minor, 0));
 			KUNIT_EXPECT_EQ(test, refs_wckpt_required(minor), 0);
@@ -606,6 +610,211 @@ static void wckpt_format_flags(struct kunit *test)
 	}
 }
 
+/*
+ * The builder's 3.14 base in Windows 11's layout (F-CKPT-052 "Windows 11's
+ * layout", F-CKPT-006, F-CKPT-016, F-CKPT-017): root offset array at +0xA8
+ * (0x38 bytes), self reference at 0xE0, the roots from 0x110 in steps of
+ * the reference size, the clean payload at 0x380. @flags 0x2682 (a Server
+ * 2025 volume): +0xA4 = 0x3A8 with the byte 0x48 there; 0x602 (Windows
+ * 11's own upgrade): no extra area, +0xA4 = 0x2E8. @junk fills the 8
+ * bytes after the payload and the extra area after its first byte with
+ * bytes Windows 11 never leaves there.
+ */
+#define W11_A4_602	0x2E8
+
+static void w11_base(struct kunit *test, struct ck *c, u8 *b, u32 flags,
+		     bool junk)
+{
+	u32 cs = c->v.cluster_size, rs = c->bck->ref_size;
+	u32 arr = refs_le32(c->base + 0x94), self, i;
+
+	memset(b, 0, cs);
+	memcpy(b, c->base, 0x94);
+	refs_put_le32(b + REFS_CKPT_FLAGS_OFF, flags);
+	refs_put_le32(b + 0x94, REFS_WCKPT_W11_ARR);
+	refs_put_le32(b + 0x98, REFS_WCKPT_W11_ARR_LEN);
+	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
+		u32 from = refs_le32(c->base + arr + 4 * i);
+
+		refs_put_le32(b + REFS_WCKPT_W11_ARR + 4 * i,
+			      REFS_WCKPT_W11_ROOT0 + i * rs);
+		memcpy(b + REFS_WCKPT_W11_ROOT0 + i * rs, c->base + from, rs);
+	}
+	self = refs_le32(c->base + REFS_CKPT_SELF_REF_OFF);
+	memcpy(b + REFS_WCKPT_W11_SELF, c->base + self, rs);
+	refs_put_le32(b + REFS_CKPT_SELF_REF_OFF, REFS_WCKPT_W11_SELF);
+	refs_put_le32(b + REFS_CKPT_PAYLOAD_OFF, REFS_WCKPT_W11_PAYLOAD);
+	refs_put_le32(b + REFS_CKPT_PAYLOAD_LEN, REFS_WCKPT_PAYLOAD_LEN);
+	if (flags & REFS_WCKPT_FLAG_EXTRA) {
+		refs_put_le32(b + REFS_WCKPT_EXTRA_OFF_OFF, REFS_WCKPT_W11_EXTRA);
+		b[REFS_WCKPT_W11_EXTRA] = REFS_WCKPT_EXTRA_LEN;
+		if (junk) {
+			memset(b + REFS_WCKPT_W11_PAYLOAD + REFS_WCKPT_PAYLOAD_LEN,
+			       0xA5, REFS_WCKPT_W11_EXTRA - REFS_WCKPT_W11_PAYLOAD -
+			       REFS_WCKPT_PAYLOAD_LEN);
+			memset(b + REFS_WCKPT_W11_EXTRA + 1, 0x5A,
+			       REFS_WCKPT_EXTRA_LEN - 1);
+		}
+	} else {
+		refs_put_le32(b + REFS_WCKPT_EXTRA_OFF_OFF, W11_A4_602);
+	}
+	KUNIT_ASSERT_EQ(test, refs_self_csum_seal(b, cs, REFS_WCKPT_W11_SELF, rs,
+						  RB_CKPT_LCN1,
+						  (u8)refs_wr_self_csum_type(cs)), 0);
+}
+
+/* @b with the clocks of @clock and @alloc and sealed for @lcn */
+static void w11_expect(struct kunit *test, struct ck *c, u8 *exp, const u8 *b,
+		       u64 clock, u64 alloc, u64 lcn)
+{
+	u32 cs = c->v.cluster_size;
+
+	memcpy(exp, b, cs);
+	refs_put_le64(exp + REFS_HDR_CLOCK_OFF, clock);
+	refs_put_le64(exp + REFS_CKPT_CLOCK_OFF, clock);
+	refs_put_le64(exp + REFS_WCKPT_ALLOC_CLOCK_OFF, alloc);
+	refs_put_le64(exp + REFS_HDR_SELF_LCN_OFF, lcn);
+	KUNIT_ASSERT_EQ(test, refs_self_csum_seal(exp, cs, REFS_WCKPT_W11_SELF,
+						  c->bck->ref_size, lcn,
+						  (u8)refs_wr_self_csum_type(cs)), 0);
+}
+
+/*
+ * Q-119 (b), owner decision 2026-12-14: a commit and the clean dismount
+ * keep Windows 11's layout (F-CKPT-052, F-WR-125 "Q-119 (b)"), byte for
+ * byte as Windows 11 writes it, with flags 0x2682 and 0x602; a layout the
+ * facts do not describe gets no clean payload; the version's own layout
+ * is built as before
+ */
+static void wckpt_w11_layout(struct kunit *test)
+{
+	static const u32 fl[] = { 0x2682, 0x602 };
+	unsigned int f;
+	int l;
+
+	for (l = 0; l < NLAYOUT; l++) {
+		struct ck *c = ck_make(test, l);
+		u32 cs = c->v.cluster_size;
+		u8 *b = kunit_kzalloc(test, cs, GFP_KERNEL);
+		u8 *bj = kunit_kzalloc(test, cs, GFP_KERNEL);
+		u8 *mid = kunit_kzalloc(test, cs, GFP_KERNEL);
+		u8 *exp = kunit_kzalloc(test, cs, GFP_KERNEL);
+		struct refs_ckpt *ck = kunit_kzalloc(test, sizeof(*ck), GFP_KERNEL);
+		u32 rs = c->bck->ref_size;
+		u64 alloc;
+
+		KUNIT_ASSERT_NOT_NULL(test, b);
+		KUNIT_ASSERT_NOT_NULL(test, bj);
+		KUNIT_ASSERT_NOT_NULL(test, mid);
+		KUNIT_ASSERT_NOT_NULL(test, exp);
+		KUNIT_ASSERT_NOT_NULL(test, ck);
+		if (c->v.minor != 14) {
+			wfx_free(c->w);
+			continue;
+		}
+		/* the version's own layout is not Windows 11's */
+		KUNIT_EXPECT_FALSE(test, refs_wckpt_w11_layout(c->base, cs));
+		for (f = 0; f < ARRAY_SIZE(fl); f++) {
+			bool x = fl[f] & REFS_WCKPT_FLAG_EXTRA;
+
+			w11_base(test, c, b, fl[f], false);
+			w11_base(test, c, bj, fl[f], true);
+			KUNIT_EXPECT_TRUE(test, refs_wckpt_w11_layout(b, cs));
+			KUNIT_EXPECT_TRUE(test, refs_wckpt_w11_layout(bj, cs));
+			KUNIT_ASSERT_EQ(test, refs_ckpt_parse(bj, &c->v, RB_CKPT_LCN1,
+							      ck), 0);
+			/* a commit: no payload, the rest of the layout as found */
+			c->in.base = bj;
+			c->in.base_lcn = RB_CKPT_LCN1;
+			c->in.target_lcn = RB_CKPT_LCN0;
+			c->in.clock = RB_CKPT_CLOCK1 + 1;
+			c->in.flags = 0;
+			c->in.payload = REFS_WCKPT_PL_NONE;
+			c->in.changed = refs_wckpt_required(c->v.minor);
+			KUNIT_ASSERT_EQ(test, refs_wckpt_build(&c->v, &c->in, mid), 0);
+			KUNIT_EXPECT_EQ(test, refs_le32(mid + REFS_CKPT_SELF_REF_OFF),
+					REFS_WCKPT_W11_SELF);
+			KUNIT_EXPECT_EQ(test, refs_le32(mid + REFS_CKPT_PAYLOAD_OFF), 0);
+			KUNIT_EXPECT_EQ(test, refs_le32(mid + REFS_CKPT_PAYLOAD_LEN), 0);
+			KUNIT_EXPECT_EQ(test, refs_le32(mid + REFS_WCKPT_EXTRA_OFF_OFF),
+					x ? REFS_WCKPT_W11_EXTRA : W11_A4_602);
+			KUNIT_EXPECT_EQ(test, refs_le32(mid + REFS_WCKPT_EXTRA_LEN_OFF),
+					REFS_WCKPT_W11_ROOT0);
+			KUNIT_EXPECT_MEMEQ(test, mid + REFS_WCKPT_W11_ROOT0,
+					   bj + REFS_WCKPT_W11_ROOT0,
+					   REFS_CKPT_ROOT_COUNT * rs);
+			KUNIT_EXPECT_MEMEQ(test, mid + REFS_WCKPT_W11_PAYLOAD +
+					   REFS_WCKPT_PAYLOAD_LEN,
+					   bj + REFS_WCKPT_W11_PAYLOAD +
+					   REFS_WCKPT_PAYLOAD_LEN,
+					   REFS_WCKPT_W11_END - REFS_WCKPT_W11_PAYLOAD -
+					   REFS_WCKPT_PAYLOAD_LEN);
+			KUNIT_EXPECT_TRUE(test, refs_wckpt_w11_layout(mid, cs));
+			KUNIT_ASSERT_EQ(test, refs_ckpt_parse(mid, &c->v, RB_CKPT_LCN0,
+							      ck), 0);
+			KUNIT_EXPECT_TRUE(test, ck->unclean);
+
+			/* the clean dismount: Windows 11's checkpoint, every byte */
+			alloc = c->in.alloc_clock;
+			c->in.base = mid;
+			c->in.base_lcn = RB_CKPT_LCN0;
+			c->in.target_lcn = RB_CKPT_LCN1;
+			c->in.clock = RB_CKPT_CLOCK1 + 2;
+			c->in.flags = REFS_WCKPT_F_DISMOUNT;
+			c->in.payload = REFS_WCKPT_PL_CLEAN;
+			c->in.changed = 0;
+			KUNIT_ASSERT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out),
+					0);
+			parse_out(test, c, ck);
+			KUNIT_EXPECT_FALSE(test, ck->unclean);
+			KUNIT_EXPECT_EQ(test, ck->pl_off, REFS_WCKPT_W11_PAYLOAD);
+			w11_expect(test, c, exp, b, RB_CKPT_CLOCK1 + 2, alloc,
+				   RB_CKPT_LCN1);
+			KUNIT_EXPECT_MEMEQ(test, c->out, exp, cs);
+
+			/* a clean payload straight on the clean base: the same */
+			c->in.base = bj;
+			c->in.base_lcn = RB_CKPT_LCN1;
+			c->in.target_lcn = RB_CKPT_LCN0;
+			c->in.clock = RB_CKPT_CLOCK1 + 1;
+			KUNIT_ASSERT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out),
+					0);
+			w11_expect(test, c, exp, b, RB_CKPT_CLOCK1 + 1, alloc,
+				   RB_CKPT_LCN0);
+			KUNIT_EXPECT_MEMEQ(test, c->out, exp, cs);
+		}
+
+		/* variants the facts do not describe: no clean payload */
+		w11_base(test, c, b, 0x2682, false);
+		refs_put_le32(b + REFS_WCKPT_EXTRA_OFF_OFF, REFS_WCKPT_W11_EXTRA + 8);
+		KUNIT_EXPECT_FALSE(test, refs_wckpt_w11_layout(b, cs));
+		KUNIT_ASSERT_EQ(test, refs_self_csum_seal(b, cs, REFS_WCKPT_W11_SELF,
+							  rs, RB_CKPT_LCN1,
+							  (u8)refs_wr_self_csum_type(cs)), 0);
+		c->in.base = b;
+		KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out),
+				-EINVAL);
+		w11_base(test, c, b, 0x2682, false);
+		refs_put_le32(b + REFS_WCKPT_W11_ARR + 4, REFS_WCKPT_W11_ROOT0 +
+			      13 * rs);
+		memcpy(b + REFS_WCKPT_W11_ROOT0 + 13 * rs,
+		       b + REFS_WCKPT_W11_ROOT0 + rs, rs);
+		KUNIT_EXPECT_FALSE(test, refs_wckpt_w11_layout(b, cs));
+		/* the whole layout must be at hand */
+		w11_base(test, c, b, 0x2682, false);
+		KUNIT_EXPECT_TRUE(test, refs_wckpt_w11_layout(b, REFS_WCKPT_W11_END));
+		KUNIT_EXPECT_FALSE(test, refs_wckpt_w11_layout(b,
+							       REFS_WCKPT_W11_END - 1));
+
+		/* the version's own layout: the dismount pair as before */
+		c->in.base = c->base;
+		KUNIT_EXPECT_EQ(test, refs_wckpt_build(&c->v, &c->in, c->out), 0);
+		parse_out(test, c, ck);
+		KUNIT_EXPECT_EQ(test, ck->pl_off, c->bck->pl_off);
+		wfx_free(c->w);
+	}
+}
+
 static struct kunit_case refs_wckpt_test_cases[] = {
 	KUNIT_CASE(wckpt_table),
 	KUNIT_CASE(wckpt_clocks),
@@ -616,6 +825,7 @@ static struct kunit_case refs_wckpt_test_cases[] = {
 	KUNIT_CASE(wckpt_self_csum),
 	KUNIT_CASE(wckpt_format_flags),
 	KUNIT_CASE(wckpt_layout),
+	KUNIT_CASE(wckpt_w11_layout),
 	{}
 };
 

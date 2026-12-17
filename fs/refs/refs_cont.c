@@ -367,3 +367,75 @@ int refs_vlcn_to_lcn(const struct refs_cmap *m, u64 vlcn, u64 *lcn)
 	}
 	return ret;
 }
+
+/* GF(2^32) reduction polynomial x^32 + x^7 + x^3 + x^2 + 1 (F-CONT-010) */
+#define REFS_GF32_POLY	0x8DU
+
+/**
+ * refs_gf32_mul() - product in GF(2^32)
+ * @a: a field element
+ * @b: a field element
+ *
+ * Carry-less multiplication reduced by x^32 + x^7 + x^3 + x^2 + 1, the
+ * field of the 3.1 checksum slots (F-CONT-010).
+ *
+ * Return: @a times @b.
+ */
+u32 refs_gf32_mul(u32 a, u32 b)
+{
+	u32 r = 0;
+
+	while (b) {
+		if (b & 1)
+			r ^= a;
+		b >>= 1;
+		a = (a << 1) ^ ((a & 0x80000000U) ? REFS_GF32_POLY : 0);
+	}
+	return r;
+}
+
+/**
+ * refs_cslot_add() - add (or remove) one cluster's term to the parity
+ * @p: the REFS_CSLOT_WORDS parity words
+ * @crc: the CRC32C of the cluster's bytes (F-CSUM-009)
+ * @idx: the cluster's index in its container, from 0
+ *
+ * F-CONT-010, 3.1 at 4 KiB (V): with x = @idx + 1, word k gets @crc times
+ * x to the power k in GF(2^32). The sum is an XOR, so adding the same
+ * term again removes it (a freed cluster).
+ */
+void refs_cslot_add(u32 *p, u32 crc, u32 idx)
+{
+	u32 x = idx + 1, k;
+
+	for (k = 0; k < REFS_CSLOT_WORDS; k++) {
+		p[k] ^= crc;
+		crc = refs_gf32_mul(crc, x);
+	}
+}
+
+/**
+ * refs_cslot_put() - the parity words as the row stores them
+ * @area: REFS_CSLOT_BYTES bytes at row +0x50
+ * @p: the REFS_CSLOT_WORDS words
+ */
+void refs_cslot_put(u8 *area, const u32 *p)
+{
+	u32 k;
+
+	for (k = 0; k < REFS_CSLOT_WORDS; k++)
+		refs_put_le32(area + 4 * k, p[k]);
+}
+
+/**
+ * refs_cslot_get() - the parity words a row stores
+ * @area: REFS_CSLOT_BYTES bytes at row +0x50
+ * @p: room for REFS_CSLOT_WORDS words
+ */
+void refs_cslot_get(const u8 *area, u32 *p)
+{
+	u32 k;
+
+	for (k = 0; k < REFS_CSLOT_WORDS; k++)
+		p[k] = refs_le32(area + 4 * k);
+}

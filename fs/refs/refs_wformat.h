@@ -93,6 +93,8 @@ int refs_wformat_vbr_write(struct refs_dev *dev,
 			   const struct refs_wformat_geom *g,
 			   const struct refs_wformat_ids *ids);
 int refs_wformat_vbr_minor(u8 *sector, u32 sector_size, u8 minor);
+int refs_wformat_vbr_upgrade(u8 *sector, u32 sector_size, u8 minor,
+			     u64 cont_size);
 int refs_wformat_supb_build(const struct refs_wformat_geom *g,
 			    const struct refs_wformat_ids *ids, u64 lcn,
 			    u8 *clus);

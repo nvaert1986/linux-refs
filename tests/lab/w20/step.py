@@ -5,7 +5,7 @@
 Subcommands:
 
     step.py parse STEPFILE
-    step.py gen --seed N --ops M --version {3.4,3.7,3.14} [--max-size BYTES]
+    step.py gen --seed N --ops M --version {3.1,...,3.14} [--max-size BYTES]
                 [--format v1|v2] [--profile P] [--refuse SHARE]
     step.py model MANIFEST_BEFORE|- STEPFILE [--version V]
 
@@ -36,6 +36,10 @@ sys.path.insert(0, os.path.join(_HERE, "..", "verify"))
 import labcontent  # noqa: E402
 
 VERSIONS = ("3.4", "3.7", "3.14")
+# versions the generator and the model know beyond those (spec 046: 3.1,
+# 3.2 and 3.3 take 3.4's rules); not in the default sets, which mkfs.refs
+# makes
+EXTRA_VERSIONS = ("3.1", "3.2", "3.3")
 CHUNK = 1 << 20
 
 
@@ -414,6 +418,9 @@ class Rules:
 
     version = "posix"
     hard_links = True
+    # the writer refuses mkdir and rmdir on the version: the v2 generator
+    # does not make them (3.1 and 3.2 until F-WR-131 W-2b, W-4b; none now)
+    no_mkdir = False
 
     def before(self, model, op):
         """Called before an op is applied; raise ModelError to refuse it."""
@@ -490,7 +497,12 @@ class WindowsRules(Rules):
                 return
             touch(self._src_parent, DIR_TIMES)
             touch(self.parent(model, op["dst"]), DIR_TIMES)
-            touch(model.lookup(op["dst"]), ["change"])
+            # a folder's own change time: 3.14 sets it on a rename, 3.4
+            # and 3.7 keep it (Q-103 part 6, F-WR-113), a move keeps it
+            # (F-WR-114): "any" (seen once a commit falls between a folder
+            # rename and a later change of it, as on 3.1/3.2, spec 046)
+            dst = model.lookup(op["dst"])
+            touch(dst, ["change"], "any" if dst.kind == "dir" else "set")
         elif k in ("write", "append", "trunc", "extend"):
             touch(model.last_node, data)
         elif k == "falloc":
@@ -567,6 +579,28 @@ class Rules34(WindowsRules):
     hard_links = False
 
 
+class Rules33(Rules34):
+    """3.3 (Windows 10 1709): 3.4's rows, rules and refusals (F-WR-087,
+    F-WR-127; spec 046 FR-021)."""
+    version = "3.3"
+
+
+class Rules32(Rules34):
+    """3.2 (Windows 10 1703): 3.4's rows, rules and refusals (F-WR-087
+    "Equal to 3.4 on all three"; F-WR-131 for mkdir, rmdir, record leaf
+    splits, a move back and a replace across folders).  The writer refuses
+    the shapes the facts do not cover yet with EOPNOTSUPP (a moved file moving on into a third
+    folder W-4c, an index page split of a record), which the harness counts as not
+    supported yet."""
+    version = "3.2"
+
+
+class Rules31(Rules32):
+    """3.1 (Server 2016): as 3.2; the pinned bits 0x80000/0x100000 are
+    refused (F-WR-087 "3.1 only"), which attrib's bits never reach."""
+    version = "3.1"
+
+
 class Rules37(WindowsRules):
     version = "3.7"
 
@@ -587,8 +621,9 @@ class Rules314u(Rules314):
     hard_links = False
 
 
-RULES = {"3.4": Rules34, "3.7": Rules37, "3.14": Rules314,
-         "3.7u": Rules37u, "3.14u": Rules314u}
+RULES = {"3.1": Rules31, "3.2": Rules32, "3.3": Rules33, "3.4": Rules34,
+         "3.7": Rules37, "3.14": Rules314, "3.7u": Rules37u,
+         "3.14u": Rules314u}
 # the rule sets of upgraded volumes and the version they report
 UPGRADED = {"3.7u": "3.7", "3.14u": "3.14"}
 
@@ -1163,10 +1198,12 @@ def compare_manifests(want, got, ignore_streams=False, unchecked=()):
                 "link_count": e.get("link_count", 1),
                 "links": sorted(members[g]) if g is not None else None,
             }
+            # named streams have no order: a reader lists them in key
+            # order, a manifest in its own (the 3.3 lab image's)
             if not ignore_streams:
-                table[e["path"]]["streams"] = [
+                table[e["path"]]["streams"] = sorted(
                     (s["name"], s["size"], s["sha256"])
-                    for s in e.get("streams", [])]
+                    for s in e.get("streams", []))
         return table
 
     a, b = view(want), view(got)
@@ -1830,7 +1867,9 @@ class GeneratorV2(Generator):
     def run(self, count):
         weights = PROFILES[self.profile]
         kinds = [k for k in KINDS_V2 for _ in range(weights.get(k, 0))
-                 if (k != "link" or self.model.rules.hard_links)]
+                 if (k != "link" or self.model.rules.hard_links) and
+                 (k not in ("mkdir", "rmdir") or
+                  not self.model.rules.no_mkdir)]
         rules = [r for r in REFUSE_KINDS
                  if r != "link34" or not self.model.rules.hard_links]
         ops = []
@@ -1871,7 +1910,8 @@ class GeneratorV2(Generator):
 
 
 def gen_step(seed, count, version, max_size=1 << 20, prefix=None,
-             overwrite=True, fmt="v1", profile="mixed", refuse=0.10):
+             overwrite=True, fmt="v1", profile="mixed", refuse=0.10,
+             dirs=()):
     """A random valid step. With @prefix (a folder name) every path lies
     below "/<prefix>", which the step creates first: steps of a sequence
     then never meet each other's names, and the model of a volume whose
@@ -1880,8 +1920,12 @@ def gen_step(seed, count, version, max_size=1 << 20, prefix=None,
     operation was added (the fuzz corpus replays those). Format v2 (@fmt):
     GeneratorV2 with @profile and the @refuse share of refusals."""
     if fmt == "v2":
-        step = GeneratorV2(seed, version, max_size, profile,
-                           refuse).run(count)
+        gen = GeneratorV2(seed, version, max_size, profile, refuse)
+        # folders the seed image already has (v2, @dirs): used as parents
+        for d in dirs:
+            parent, name = gen.model.new_entry(d)
+            parent.children[name] = Node("dir")
+        step = gen.run(count)
     else:
         step = Generator(seed, version, max_size, overwrite).run(count)
     if not prefix:
@@ -1916,7 +1960,8 @@ def main(argv=None):
     g = sub.add_parser("gen", help="generate a random valid step")
     g.add_argument("--seed", type=int, required=True)
     g.add_argument("--ops", type=int, required=True)
-    g.add_argument("--version", choices=VERSIONS, required=True)
+    g.add_argument("--version", choices=VERSIONS + EXTRA_VERSIONS,
+                   required=True)
     g.add_argument("--max-size", type=int, default=1 << 20)
     g.add_argument("--prefix", help="every path below this new top folder")
     g.add_argument("--no-overwrite", action="store_true",
@@ -1929,10 +1974,14 @@ def main(argv=None):
                        sorted(PROFILES)))
     g.add_argument("--refuse", type=float, default=0.10,
                    help="v2: the share of operations built to be refused")
+    g.add_argument("--dirs", default="",
+                   help="v2: comma-separated folders the seed image has "
+                        "(3.1 and 3.2, where the writer makes none)")
     m = sub.add_parser("model", help="expected manifest after a step")
     m.add_argument("manifest_before")
     m.add_argument("stepfile")
-    m.add_argument("--version", choices=VERSIONS, default="3.14")
+    m.add_argument("--version", choices=VERSIONS + EXTRA_VERSIONS,
+                   default="3.14")
     m.add_argument("--usn", metavar="OUT",
                    help="write the expected change journal records per op "
                         "(null where the facts have not seen the op)")
@@ -1945,7 +1994,8 @@ def main(argv=None):
             sys.stdout.write(format_step(
                 gen_step(args.seed, args.ops, args.version, args.max_size,
                          args.prefix, not args.no_overwrite, args.format,
-                         args.profile, args.refuse)))
+                         args.profile, args.refuse,
+                         [d for d in args.dirs.split(",") if d])))
         else:
             step = read_step(args.stepfile)
             model = load_manifest(args.manifest_before, RULES[args.version]())

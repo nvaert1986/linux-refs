@@ -35,7 +35,8 @@
  * "rwpend" waits to be killed with a pending delete (pend_checks());
  * "rwusn" runs the F-USN-010 sequences on a journal image (usn_checks());
  * "rwgate" and "rwgatero" must be refused read-write, "rwgatereplay"
- * refused at the remount and replayed by the mount (gate_checks());
+ * refused at the remount and replayed by the mount, "rwgatepass" written
+ * through the remount and mounted read-write again (gate_checks());
  * "rwsoak" disks run the soak commands, all at once (soak_disk());
  * "rwreplay" is mounted read-write with the log replay of spec 041 and
  * walked (replay_rw()). A read-only disk whose serial holds "replay" is
@@ -4026,7 +4027,50 @@ static void rw_walk(const char *mnt, const char *serial)
  * fresh read-write mount), then the read-write mount (rw, no
  * unverified=replay) must replay and succeed: walked into the listing
  * and unmounted cleanly (the host checks the image against Windows').
+ * rwgatepass<N> (Q-119 (b)): a volume the gates must now pass, a 3.14
+ * volume Windows 11 mounted read-write last (its checkpoint in Windows
+ * 11's layout, F-CKPT-052): the remount to read-write writes (the folder
+ * /q119k, the file /q119k/f of 100000 bytes of pattern 5, renamed to
+ * /q119k/g), the unmount shuts it down; then a read-write mount reads it
+ * back and unmounts (the host checks the image: clean, strict clean, the
+ * checkpoint still in Windows 11's layout, the file).
  */
+static void gate_pass(const char *cand, const char *mnt, const char *serial)
+{
+	char name[160];
+	struct stat st;
+	int r;
+
+	r = mount(cand, mnt, "refs", MS_REMOUNT, NULL);
+	snprintf(name, sizeof(name), "%s: remount read-write", serial);
+	check(name, r == 0, strerror(errno));
+	if (!r) {
+		snprintf(name, sizeof(name), "%s: mkdir /q119k", serial);
+		check(name, mkdir("/gmnt/q119k", 0755) == 0, strerror(errno));
+		snprintf(name, sizeof(name), "%s: write /q119k/f", serial);
+		check(name, wpattern("/gmnt/q119k/f", O_CREAT, 0, 100000, 5),
+		      strerror(errno));
+		snprintf(name, sizeof(name), "%s: rename /q119k/f /q119k/g",
+			 serial);
+		check(name, rename("/gmnt/q119k/f", "/gmnt/q119k/g") == 0,
+		      strerror(errno));
+	}
+	snprintf(name, sizeof(name), "%s: umount", serial);
+	check(name, umount(mnt) == 0, strerror(errno));
+	r = mount(cand, mnt, "refs", 0, "rw");
+	printf("REFS-INFO: %s: %s read-write: %s\n", serial, cand,
+	       r ? strerror(errno) : "mounted");
+	snprintf(name, sizeof(name), "%s: read-write mount", serial);
+	check(name, r == 0, strerror(errno));
+	if (r)
+		return;
+	snprintf(name, sizeof(name), "%s: read back /q119k/g", serial);
+	check(name, stat("/gmnt/q119k/g", &st) == 0 && st.st_size == 100000 &&
+	      wcheck("/gmnt/q119k/g", 0, 100000, 5), strerror(errno));
+	snprintf(name, sizeof(name), "%s: umount after reading", serial);
+	check(name, umount(mnt) == 0, strerror(errno));
+}
+
 static void gate_checks(const char *dev, const char *serial)
 {
 	const char *mnt = "/gmnt";
@@ -4046,6 +4090,10 @@ static void gate_checks(const char *dev, const char *serial)
 	check(name, r == 0, cand);
 	if (r)
 		return;
+	if (!strncmp(serial, "rwgatepass", 10)) {
+		gate_pass(cand, mnt, serial);
+		return;
+	}
 	/* the remount to read-write (reconfigure) is refused the same way */
 	r = mount(cand, mnt, "refs", MS_REMOUNT, "experimental_write");
 	e = errno;

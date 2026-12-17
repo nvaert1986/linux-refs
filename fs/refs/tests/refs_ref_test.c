@@ -423,9 +423,12 @@ static void wr_policy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_wr_ckpt_ref_size(4, 4), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, refs_wr_ckpt_ref_size(7, 32), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, refs_wr_ckpt_ref_size(14, 0), -EOPNOTSUPP);
-	/* any other minor version, each of the 256 values but the three */
+	/* 3.1 to 3.3: 0x68 (F-V31-002, F-V32-004; spec 046 FR-009) */
+	for (minor = 1; minor <= 3; minor++)
+		KUNIT_EXPECT_EQ(test, refs_wr_ckpt_ref_size(minor, 8), 0x68);
+	/* any other minor version, each of the 256 values but those */
 	for (minor = 0; minor < 256; minor++) {
-		if (minor == 4 || minor == 7 || minor == 14)
+		if ((minor >= 1 && minor <= 4) || minor == 7 || minor == 14)
 			continue;
 		KUNIT_EXPECT_EQ(test, refs_wr_ckpt_ref_size(minor, 8), -EOPNOTSUPP);
 	}

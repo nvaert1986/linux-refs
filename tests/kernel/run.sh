@@ -31,7 +31,9 @@
 # delete, kernel-crash.sh --pending), rw=gate and rw=gatero (the gates
 # must refuse read-write; gatero attached read-only), rw=gatereplay
 # (serial rwgatereplay<N>: the remount to read-write refused, the
-# read-write mount replays the log, walked, unmounted cleanly), rw=soak (serial
+# read-write mount replays the log, walked, unmounted cleanly), rw=gatepass
+# (serial rwgatepass<N>: written through the remount to read-write, then
+# mounted read-write again; the caller checks the image), rw=soak (serial
 # rwsoak<N>: the soak commands of REFS_SOAK_ROOT run on it, all soak disks
 # at once; tests/soak/kernel-soak.sh), rw=p16 (serial rwp16<N>: the 1.6
 # features on a writable mount, 2.2; write-itest.sh checks the image),
@@ -114,6 +116,7 @@ for arg in "$@"; do
 		[[ $arg == *::rw=gate* ]] && serial=rwgate$i
 		[[ $arg == *::rw=gatero* ]] && { serial=rwgatero$i; ro=on; }
 		[[ $arg == *::rw=gatereplay* ]] && serial=rwgatereplay$i
+		[[ $arg == *::rw=gatepass* ]] && serial=rwgatepass$i
 	fi
 	serials[i]=$serial
 	if [[ $img == ZERO ]]; then

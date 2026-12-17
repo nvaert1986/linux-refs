@@ -232,12 +232,24 @@ static int seal_deps(struct refs_wtx *tx, struct refs_wdirty *e)
 	return 0;
 }
 
+/* Is @e a page of one of the two container tables */
+static bool cont_page(const struct refs_wdirty *e)
+{
+	u64 id = e->node.table_id;
+
+	return id == refs_global_roots[REFS_ROOT_CONTAINER].table_id ||
+	       id == refs_global_roots[REFS_ROOT_CONTAINER2].table_id;
+}
+
 static int seal_entry(struct refs_wtx *tx, struct refs_wdirty *e)
 {
 	int ret;
 
 	if (e->sealed)
 		return 0;
+	/* sealed() may still change its rows */
+	if (tx->cont_late && cont_page(e))
+		return -EIO;
 	if (e->visiting)
 		return -EIO;
 	e->visiting = true;
@@ -248,6 +260,24 @@ static int seal_entry(struct refs_wtx *tx, struct refs_wdirty *e)
 	if (!ret)
 		e->sealed = true;
 	return ret;
+}
+
+/* Seal every dirty page, but the container tables' while @cont_late */
+static int seal_all(struct refs_wtx *tx)
+{
+	u32 i;
+	int ret;
+
+	for (i = 0; i < tx->ndirty; i++) {
+		if (tx->cont_late && cont_page(tx->dirty[i]))
+			continue;
+		ret = seal_entry(tx, tx->dirty[i]);
+		if (ret)
+			return ret;
+		/* a page built, checksummed and written: one yield each */
+		refs_cond_resched();
+	}
+	return 0;
 }
 
 /*
@@ -505,6 +535,9 @@ static int build_ckpt(struct refs_wtx *tx, u8 *out, const u64 *usn,
 			flags |= REFS_WCKPT_F_NO_REQUIRED;
 	} else {
 		in.alloc_clock++;
+		/* a new log's position, once (struct refs_wtx_opts @log_pos) */
+		if (tx->opts.log_pos > tx->base.log_lsn)
+			in.log_pos = tx->opts.log_pos;
 	}
 	in.changed = tx->changed;
 	in.extra = tx->opts.roots_extra;
@@ -579,7 +612,6 @@ static int advance(struct refs_wtx *tx, const u8 *out)
 int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 {
 	u8 *out;
-	u32 i;
 	int ret;
 
 	if (!tx)
@@ -631,13 +663,19 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 	ret = fix_follow(tx);
 	if (ret)
 		return commit_fail(tx, ret);
-	for (i = 0; i < tx->ndirty; i++) {
-		ret = seal_entry(tx, tx->dirty[i]);
-		if (ret)
-			return commit_fail(tx, ret);
-		/* a page built, checksummed and written: one yield each */
-		refs_cond_resched();
-	}
+	/*
+	 * with the allocator's sealed() call the container table pages come
+	 * last: the rows it fills depend on the bytes of the other pages
+	 */
+	tx->cont_late = !!tx->al->sealed;
+	ret = seal_all(tx);
+	tx->cont_late = false;
+	if (!ret && tx->al->sealed)
+		ret = tx->al->sealed(tx->al_ctx, tx);
+	if (!ret)
+		ret = seal_all(tx);
+	if (ret)
+		return commit_fail(tx, ret);
 	ret = seal_roots(tx);
 	if (ret)
 		return commit_fail(tx, ret);

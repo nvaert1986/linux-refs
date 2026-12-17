@@ -1,11 +1,11 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH MKFS.REFS 8 2026-12-09 "linux-refs 2.0.0-beta2" "System Administration"
+.TH MKFS.REFS 8 2026-12-09 "linux-refs 2.0.0-beta4" "System Administration"
 .nh
 .SH NAME
-mkfs.refs \- make an empty ReFS 3.4, 3.7 or 3.14 volume
+mkfs.refs \- make an empty ReFS 3.1, 3.2, 3.3, 3.4, 3.7 or 3.14 volume
 .SH SYNOPSIS
 .B mkfs.refs
-.BR \-V " 3.4|3.7|3.14"
+.BR \-V " 3.1|3.2|3.3|3.4|3.7|3.14"
 .RB [ \-L
 .IR LABEL ]
 .RB [ \-c
@@ -37,8 +37,9 @@ series stays the recommended version.
 finds it.
 .PP
 The volume is the target rounded down to whole 64 MiB containers.
-The smallest volume is 18 containers (1,152 MiB) on every version, so
-that every volume made is one each version's Windows would also make.
+The smallest volume is 18 containers (1,152 MiB) on 3.4, 3.7 and 3.14,
+10 containers (640 MiB) on 3.1 and 3.2 and 14 (896 MiB) on 3.3, so that
+every volume made is one each version's Windows would also make.
 The largest one the layout rules are verified for is 61,439 containers
 (3,932,096 MiB, just under 3.75 TiB); a larger target is refused.
 Everything Windows leaves free (the volume GUID, the serial number, the
@@ -61,6 +62,24 @@ the tool refuses it before it writes anything, with
 .SS Versions
 There is no default version.
 .TP
+.BR 3.1 ", " 3.2 ", " 3.3
+Windows Server 2016 (3.1), Windows 10 1703 (3.2) and Windows 10 1709
+(3.3) and newer; a newer Windows upgrades the volume when it mounts it.
+New in 2.0.0-beta4. The tool puts format's pages first fit, which is not
+where Windows' format puts them; Windows Server 2016, Windows 10 1703 and
+Windows 10 1709 accepted all 37 test volumes made that way. Where Windows
+reserves containers is known only at the sizes its own formats were
+captured at, so these sizes only are made (the target rounded down to
+64 MiB): 3.1
+and 3.2 with 4 KiB clusters 640, 704, 960, 1216, 1472, 1984, 5056, 10176,
+30528, 40768 and 102208 MiB (3.1 also 20288 MiB), with 64 KiB clusters
+960, 1984, 5056, 10176, 40768 and 102208 MiB; 3.3 with 4 KiB clusters
+896, 960, 1216, 1472, 1984, 10176, 20288, 30528, 40768 and 102208 MiB,
+with 64 KiB clusters 960, 1984, 10176, 20288, 40768 and 102208 MiB.
+Another size is refused with
+.B "M-6"
+and the list of these sizes.
+.TP
 .B 3.4
 Windows Server 2019 and newer; a newer Windows may upgrade the volume
 when it mounts it.
@@ -73,7 +92,7 @@ Windows Server 2025 or Windows 11 24H2.
 .SH OPTIONS
 .TP
 .BI \-V " VERSION" "\fR, \fB\-\-fs\-version\fI " VERSION
-3.4, 3.7 or 3.14. Required. Use the long form with \fBmkfs \-t refs\fR:
+3.1, 3.2, 3.3, 3.4, 3.7 or 3.14. Required. Use the long form with \fBmkfs \-t refs\fR:
 the \fBmkfs\fR wrapper takes \fB\-V\fR for itself.
 .TP
 .BI \-L " LABEL"

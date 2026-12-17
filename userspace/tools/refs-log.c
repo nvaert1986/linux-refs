@@ -284,15 +284,20 @@ int main(int argc, char **argv)
 		return REFS_EXIT_START;
 	ret = refs_volume_open(dev, &(struct refs_open_opts){
 			       .older_ckpt = tool.older_ckpt }, &vol);
-	if (!ret && (vol->vbr.minor < 4 || (vol->vbr.minor > 4 &&
-					    vol->vbr.minor != 7 &&
-					    vol->vbr.minor != 14)))
-		ret = -EOPNOTSUPP;	/* F-LOG-005 to F-LOG-007: 3.4, 3.7, 3.14 */
+	/*
+	 * F-LOG-005 to F-LOG-007: 3.4, 3.7, 3.14; the replay plan also on
+	 * 3.1 to 3.3 (F-LOG-019 seventh pass), whose plan decides on them
+	 */
+	if (!ret && (vol->vbr.minor < (plan ? 1 : 4) ||
+		     (vol->vbr.minor > 4 && vol->vbr.minor != 7 &&
+		      vol->vbr.minor != 14)))
+		ret = -EOPNOTSUPP;
 	if (!ret)
 		ret = refs_log_find(vol, &li);
 	if (ret) {
 		fprintf(stderr, "refs-log: %s: %s (%d)\n", argv[optind],
 			ret == -EOPNOTSUPP ?
+			plan ? "no replay plan for this ReFS version" :
 			"the redo log can be read on ReFS 3.4, 3.7 and 3.14 only" :
 			ret == -ENOENT ? "no redo log information table found" :
 			refs_tool_errtext(ret), ret);

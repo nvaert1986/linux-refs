@@ -223,6 +223,8 @@ const char *refs_mkfs_why_text(enum refs_mkfs_why why)
 		return "not supported yet: the volume has no room for its special containers";
 	case REFS_MKFS_WHY_INTERNAL:
 		return "internal error: the allocator refuses the layout";
+	case REFS_MKFS_WHY_MAX_OLD:
+		return "not supported yet: 3.1 to 3.3 above 1,597 containers (102,208 MiB, M-6)";
 	}
 	return "unknown";
 }
@@ -299,6 +301,18 @@ int refs_mkfs_layout_compute(const struct refs_mkfs_in *in,
 	int r22;
 
 	memset(out, 0, sizeof(*out));
+	/* 3.1, 3.2, 3.3: the rules of F-WR-103 (spec 047, refs_mkfs_old.c) */
+	if (refs_mkfs_is_old(in->minor)) {
+		int ret = refs_mkfs_layout_old(in, out);
+
+		if (!ret && out->old.h & REFS_MKFS_H_SIZE) {
+			refs_mkfs_layout_free(out);
+			memset(out, 0, sizeof(*out));
+			out->why = REFS_MKFS_WHY_MAX_OLD;
+			return -ENOTSUP;
+		}
+		return ret;
+	}
 	if (in->minor != 4 && in->minor != 7 && in->minor != 14) {
 		why = REFS_MKFS_WHY_VERSION;
 		goto refuse_notsup;
@@ -512,6 +526,8 @@ int refs_mkfs_layout_text(const struct refs_mkfs_layout *l, char *out,
 	struct tw t = { .out = out, .len = len };
 	u32 i, j;
 
+	if (l->is_old)
+		return refs_mkfs_layout_old_text(l, out, len);
 	if (!len)
 		return -ENOSPC;
 	out[0] = 0;

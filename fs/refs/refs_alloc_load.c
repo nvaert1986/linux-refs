@@ -62,6 +62,26 @@ struct cwalk {
 	bool live;
 };
 
+/*
+ * The row's area between the fixed part and the range array holds
+ * checksum slots when it is not all zero (F-CONT-010, Q-116 (e)); a row
+ * whose range array does not fit counts as one with slots
+ */
+static bool cont_slots(const struct refs_row *row)
+{
+	u32 count = refs_le32(row->val + REFS_CONT_RANGE_COUNT_OFF);
+	u32 i, end;
+
+	if (count > REFS_CONT_MAX_RANGES ||
+	    row->val_len < REFS_CONT_FIXED_SIZE + count * REFS_CONT_RANGE_SIZE)
+		return true;
+	end = row->val_len - count * REFS_CONT_RANGE_SIZE;
+	for (i = REFS_CONT_FIXED_SIZE; i < end; i++)
+		if (row->val[i])
+			return true;
+	return false;
+}
+
 static int cont_row(void *ctx, const struct refs_row *row)
 {
 	struct cwalk *w = ctx;
@@ -80,6 +100,7 @@ static int cont_row(void *ctx, const struct refs_row *row)
 	c->len = e->len;
 	c->flags = e->flags;
 	c->live = w->live;
+	c->slots = cont_slots(row);
 	if (w->live) {
 		c->alloc = refs_le64(row->val + CONT_ALLOC_OFF);
 		c->meta = refs_le64(row->val + CONT_META_OFF);
@@ -89,7 +110,9 @@ static int cont_row(void *ctx, const struct refs_row *row)
 
 static int load_conts(struct refs_volume *vol, struct refs_alloc *al)
 {
-	struct cwalk w = { .vol = vol, .live = al->minor == 4 };
+	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	struct cwalk w = { .vol = vol,
+			   .live = vr && vr->cmode == REFS_CM_LIVE };
 	struct refs_tree t;
 	int root = vol->cont_copy ? REFS_ROOT_CONTAINER2 : REFS_ROOT_CONTAINER;
 	int ret;
@@ -442,6 +465,46 @@ static int seed_hold(struct refs_volume *vol, struct refs_alloc *al)
 	return 0;
 }
 
+/*
+ * 3.1 to 3.3 (spec 046 FR-016, FR-017; F-WR-103, F-WR-130 "Allocator
+ * summaries"): where file data starts. 3.1 and 3.2: word +0x00 is 0 and
+ * the u64 at +0x40 is the start of the data area P; 3.3: word +0x00 is 1
+ * and the zone list of F-WR-096's form holds [0, M) class 1 kind 0 (packed
+ * 0x011) and [M, T) class 2 kind 0 (0x012), data going to the second. Any
+ * other summary refuses (-EOPNOTSUPP).
+ */
+#define OLD_DATA_P		0x40
+#define OLD_ZONE_LEN		18
+#define OLD_ZONE_META		0x011
+#define OLD_ZONE_DATA		0x012
+
+static int old_data_start(struct refs_alloc *al)
+{
+	const struct refs_aarea *ar = &al->area[REFS_AT_MEDIUM];
+	const u8 *z = ar->b + REFS_AAREA_ZONES;
+	u64 cc = al->cont_clusters, p, m;
+
+	if (ar->len < REFS_AAREA_ZONES + 2 * OLD_ZONE_LEN || !cc)
+		return -EOPNOTSUPP;
+	if (al->minor != 3) {
+		p = refs_le64(ar->b + OLD_DATA_P);
+		if (refs_le64(ar->b) != 0 || !p || p >= al->clusters || p % cc)
+			return -EOPNOTSUPP;
+		al->data_start = p;
+		return 0;
+	}
+	m = refs_le64(z + 8);
+	if (refs_le64(ar->b) != 1 || refs_le64(z) != 0 ||
+	    refs_le16(z + 16) != OLD_ZONE_META || !m || m % cc ||
+	    refs_le64(z + OLD_ZONE_LEN) != m ||
+	    refs_le64(z + OLD_ZONE_LEN + 8) != al->clusters - m ||
+	    refs_le16(z + OLD_ZONE_LEN + 16) != OLD_ZONE_DATA ||
+	    m >= al->clusters)
+		return -EOPNOTSUPP;
+	al->data_start = m;
+	return 0;
+}
+
 /**
  * refs_alloc_open() - load the allocator of a volume
  * @vol: the open volume (newest checkpoint)
@@ -454,8 +517,9 @@ static int seed_hold(struct refs_volume *vol, struct refs_alloc *al)
  * the fixed set (F-WR-033) and seeds the hold (F-WR-021). Without a log
  * table (REFS_AOPEN_NO_LOG) take and free refuse with -EROFS.
  *
- * Return: 0; -EOPNOTSUPP for a version other than 3.4, 3.7 and 3.14 and for
- * compacted or compressed containers; -EFBIG for more rows in a table than
+ * Return: 0; -EOPNOTSUPP for a version without allocator rules, for
+ * compacted or compressed containers and for a 3.1 to 3.3 summary
+ * old_data_start() does not take; -EFBIG for more rows in a table than
  * the volume's containers plus REFS_AOPEN_MAX_ROWS; -REFS_EFSCORRUPTED for damaged rows;
  * -ENOENT without a log table (unless the options allow); -ENOMEM; read errors.
  */
@@ -496,6 +560,8 @@ int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
 		if (!ret)
 			ret = load_area(vol, tabs[i].root, tabs[i].tbl, al);
 	}
+	if (!ret && refs_ver_rules(al->minor)->old)
+		ret = old_data_start(al);
 	if (ret)
 		goto fail;
 	in.clusters = vol->vbr.clusters;
@@ -512,8 +578,23 @@ int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
 	if (!ret)
 		ret = refs_fixed_build(&al->fixed, &in);
 	al->no_log = !in.have_log;
-	/* the next metadata container is known (F-WR-117) */
-	al->next_meta = true;
+	/*
+	 * the next metadata container is known (F-WR-117). 3.1 to 3.3: also
+	 * (F-WR-130 "Metadata space", W-7), but Server 2016 fails (event 134
+	 * "file size exceeds the limit", volume offline) once our pages are in
+	 * a container other than the format-time one: metadata outside the
+	 * format-time container (Server 2016 fails, cause open, RE
+	 * 2026-12-16); at 4 KiB it fails even with the container's checksum
+	 * parity (F-CONT-010) written right (16 of 16 words; 72 clusters pass,
+	 * 368 and more fail). So on 3.1 to 3.3, at every cluster size, pages
+	 * stay in container 0 and the take fails with ENOSPC instead.
+	 * al->cslot (3.1 at 4 KiB) only keeps the parity of a run-time
+	 * container that already holds slots (Windows-made) when a commit
+	 * frees or rewrites clusters there; it never places new metadata
+	 */
+	al->cslot = al->minor == 1 && vol->vbr.cluster_size == 4096;
+	al->next_meta = !refs_ver_rules(al->minor)->old;
+	al->meta_cont0 = !al->next_meta;
 	al->clock = vol->ck.clock;
 	if (!ret)
 		ret = seed_hold(vol, al);

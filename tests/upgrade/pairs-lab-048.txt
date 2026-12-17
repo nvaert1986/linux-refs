@@ -1,0 +1,11 @@
+# beta4 (spec 048): Windows' upgrades of the 3.1, 3.2, 3.3 seeds EXP-405, EXP-422, EXP-439 (F-WR-126 U-1 to U-3);
+# Server 2019 and 2022 one mount (m1), Server 2025 the state after its upgrading mount (m2)
+U4 /mnt/vm/linux-refs/suff22/tr/s31.raw /mnt/vm/linux-refs/suff22/tr/tr31-34.m1.raw
+U5 /mnt/vm/linux-refs/suff22/tr/s32.raw /mnt/vm/linux-refs/suff22/tr/tr32-34.m1.raw
+U6 /mnt/vm/linux-refs/suff22/tr/s33.raw /mnt/vm/linux-refs/suff22/tr/tr33-34.m1.raw
+U7 /mnt/vm/linux-refs/suff22/tr/s31.raw /mnt/vm/linux-refs/suff22/tr/tr31-37.m1.raw
+U8 /mnt/vm/linux-refs/suff22/tr/s32.raw /mnt/vm/linux-refs/suff22/tr/tr32-37.m1.raw
+U9 /mnt/vm/linux-refs/suff22/tr/s33.raw /mnt/vm/linux-refs/suff22/tr/tr33-37.m1.raw
+U10 /mnt/vm/linux-refs/suff22/tr/s31.raw /mnt/vm/linux-refs/suff22/tr/tr31-314.m2.raw
+U11 /mnt/vm/linux-refs/suff22/tr/s32.raw /mnt/vm/linux-refs/suff22/tr/tr32-314.m2.raw
+U12 /mnt/vm/linux-refs/suff22/tr/s33.raw /mnt/vm/linux-refs/suff22/tr/tr33-314.m2.raw

@@ -28,7 +28,7 @@
  *  - S13, last ID below a directory ID and file numbers above a counter:
  *    the builders write no parent-child table (the directory list) and
  *    no directory counters beyond the baseline's.
- *  - S9: not built in refs_strict.c yet (see its header comment).
+ *  - S9 on 3.1 to 3.3: refs_strict_old_test.c.
  *  - S14: needs a log control area; the builders write no log.
  */
 #include <stdlib.h>
@@ -249,35 +249,50 @@ static void ckpt_put(struct sv *s, u32 off, u64 v, bool wide)
 	}
 }
 
-/* refs_strict_supported() on every layout the builders make */
+/*
+ * refs_strict_supported() on every layout the builders make (3.1 too since
+ * spec 049 FR-001)
+ */
 static void strict_supported(struct kunit *test)
 {
 	struct sv s;
 	int l;
 
 	for (l = 0; l < RB_NLAYOUTS; l++) {
-		bool want = rb_layouts[l].minor != 1;
-
 		build(test, &s, l, 0);
 		sv_open(test, &s);
-		KUNIT_EXPECT_EQ(test, refs_strict_supported(s.vol), want);
+		KUNIT_EXPECT_TRUE(test, refs_strict_supported(s.vol));
 		sv_close(&s);
 		sv_free(&s);
 	}
 }
 
-/* A version the checker does not know: refused, nothing reported */
+/*
+ * A version the checker does not know (3.5, 3.0, 1.2): refused, nothing
+ * reported (spec 049 FR-001: outside 1 to 4, 7, 14 as before)
+ */
 static void strict_unsupported_run(struct kunit *test)
 {
+	static const u8 minors[][2] = { { 3, 5 }, { 3, 0 }, { 3, 6 },
+					{ 3, 15 } };
 	struct refs_strict_report r = {};
-	struct sv s;
+	struct refs_volume *v;
+	u32 i;
 
-	build(test, &s, 6, 0);
-	sv_open(test, &s);
-	KUNIT_EXPECT_EQ(test, refs_strict_run(s.vol, &r), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, r.n, 0);
-	sv_close(&s);
-	sv_free(&s);
+	v = calloc(1, sizeof(*v));
+	KUNIT_ASSERT_NOT_NULL(test, v);
+	for (i = 0; i < ARRAY_SIZE(minors); i++) {
+		v->vbr.major = minors[i][0];
+		v->vbr.minor = minors[i][1];
+		KUNIT_EXPECT_FALSE(test, refs_strict_supported(v));
+		KUNIT_EXPECT_EQ(test, refs_strict_run(v, &r), -EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, r.n, 0);
+	}
+	v->vbr.major = 3;
+	v->vbr.minor = 2;
+	v->vbr.v1x = true;	/* 1.2 */
+	KUNIT_EXPECT_FALSE(test, refs_strict_supported(v));
+	free(v);
 }
 
 /*

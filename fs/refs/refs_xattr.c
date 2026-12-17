@@ -251,7 +251,8 @@ static int refs_xattr_system_get(const struct xattr_handler *handler,
 #ifdef REFS_FS_WRITE
 /* user.<stream>: the whole content, or the stream deleted (spec 038 T009) */
 static int refs_xattr_user_set(const struct xattr_handler *handler,
-			       struct mnt_idmap *idmap, struct dentry *unused,
+			       REFS_IDMAP_CONST struct mnt_idmap *idmap,
+			       struct dentry *unused,
 			       struct inode *inode, const char *name,
 			       const void *value, size_t size, int flags)
 {
@@ -260,7 +261,8 @@ static int refs_xattr_user_set(const struct xattr_handler *handler,
 
 /* the attribute xattrs; the others of system. are read-only */
 static int refs_xattr_system_set(const struct xattr_handler *handler,
-				 struct mnt_idmap *idmap, struct dentry *unused,
+				 REFS_IDMAP_CONST struct mnt_idmap *idmap,
+				 struct dentry *unused,
 				 struct inode *inode, const char *name,
 				 const void *value, size_t size, int flags)
 {

@@ -30,7 +30,11 @@
  *    converts it before it changes it (F-WR-129, refs_wconv.c), and so is
  *    any older record of object 0x520, which the writer never changes
  *    (F-WR-126: leaving a record unconverted is a state Windows leaves);
- *    on a 3.7 volume upgraded to 3.14 a 0x1C0 or 0x1D0 record.
+ *    on a 3.7 volume upgraded to 3.14 a 0x1C0 or 0x1D0 record; on the
+ *    fifth path (3.4 by Server 2022, then Server 2025, F-WR-126 G-10) a
+ *    0x1C0 or 0x1D0 record Server 2022 converted, which the writer
+ *    converts by the 3.7 to 3.14 rule (F-WR-129 Q-120):
+ *    refs_wgate_old_record().
  */
 #include "refs_btree.h"
 #include "refs_le.h"
@@ -41,6 +45,7 @@
 #include "refs_wgate.h"
 #include "refs_wns.h"
 #include "refs_wtx.h"
+#include "refs_wver.h"
 
 /* Directory row key types (F-NS-002 to F-NS-005, V) */
 #define WG_KEY_OWN		0x10
@@ -63,7 +68,6 @@ struct wg_rec {
 	const struct refs_wns_policy *pol;
 	u64 cur;		/* the directory walked */
 	bool upgraded34;	/* 3.7 or 3.14 with boot sector flag 0x20 clear */
-	bool upgraded37;	/* 3.14 with 3.7's flags word 0x26 */
 	bool old;
 	bool noname;
 	int ret;
@@ -152,35 +156,53 @@ static bool sys520_kept(const struct wg_rec *c, const struct refs_row *row,
 	return false;
 }
 
-/*
- * Spec 045 FR-001: the older records a volume may hold for writing. On a
- * 3.4 volume upgraded to 3.7 or 3.14 (flag 0x20 clear, F-WR-125): a 3.4
- * file or directory record (0x180, 0x190) in a 0x30 or 0x10 row, which
+/**
+ * refs_wgate_old_record() - may a volume hold an older record for writing
+ *	(spec 045 FR-001)
+ * @v: the volume's boot sector
+ * @holder: the directory whose table holds the record
+ * @type: the holding row's key type (0x10, 0x30 sub-type 1 or 0x40)
+ * @schema: the record's schema (index root +0x0C)
+ *
+ * On a 3.4 volume upgraded to 3.7 or 3.14 (flag 0x20 clear, F-WR-125): a
+ * 3.4 file or directory record (0x180, 0x190) in a 0x30 or 0x10 row, which
  * the writer converts when it changes it (F-WR-129; a record the
- * conversion does not cover is refused then, per operation); and any 3.4
- * or 3.7 record of object 0x520, which the writer never changes. On a 3.7
- * volume upgraded to 3.14 (flags word 0x26, F-WR-126): a 3.7 record
- * (0x1C0, 0x1D0) in a 0x30, 0x40 or 0x10 row, any folder's included
- * (F-WR-129 "From 3.7 to 3.14", the pair nos37-314, whose 0x40 record
- * Windows converted the same way). Not: a 3.1 record (only a 3.1
- * source holds one, F-WR-125 path table, refused by refs_wgate_path()), a
- * 3.7 record of a user folder on a 3.4 volume upgraded to 3.14 (the fifth
- * path, F-WR-126 G-10: F-WR-129's 3.7 to 3.14 pair is a 3.7 source's, and
- * no conversion of a record Server 2022 made from 3.4 was seen), any
- * older 0x40 row of a 3.4-origin volume (3.4 has none).
+ * conversion does not cover is refused then, per operation); any 3.4 or
+ * 3.7 record of object 0x520, which the writer never changes; and on 3.14
+ * (the fifth path, 3.4 upgraded by Server 2022 and then Server 2025,
+ * F-WR-126 G-10) a 3.7 record (0x1C0, 0x1D0) that Server 2022 converted,
+ * which refs_wconv_record() converts by the 3.7 to 3.14 rule (F-WR-129
+ * Q-120; a record with rows the rule does not cover, such as the Change
+ * Journal's, is refused per operation). On a 3.7 volume upgraded to 3.14
+ * (flags word 0x26, F-WR-126): a 3.7 record in a 0x30, 0x40 or 0x10 row,
+ * any folder's included (F-WR-129 "From 3.7 to 3.14", the pair
+ * nos37-314, whose 0x40 record Windows converted the same way). Not: a
+ * 3.1 record (only a 3.1 source holds one, F-WR-125 path table, refused
+ * by refs_wgate_path()), any older 0x40 row of a 3.4-origin volume (3.4
+ * has none).
+ *
+ * Return: true when the record does not refuse the volume.
  */
-static bool old_ok(const struct wg_rec *c, u16 type, u32 schema)
+bool refs_wgate_old_record(const struct refs_vbr *v, u64 holder, u16 type,
+			   u32 schema)
 {
 	enum refs_wconv_from f;
 
-	f = refs_wconv_kind(c->vol->vbr.minor, schema, type == WG_KEY_OWN);
-	if (c->upgraded37)
+	f = refs_wconv_kind(v->minor, schema, type == WG_KEY_OWN);
+	if (refs_wns_up37(v))
 		return f == REFS_WCONV_FROM37;
-	if (!c->upgraded34 || type == WG_KEY_REC40)
+	if (v->minor <= 4 || (v->flags & REFS_VBR_FLAG_LINKS) ||
+	    type == WG_KEY_REC40)
 		return false;
-	if (c->cur == WG_OBJ_SYS520)
+	if (holder == WG_OBJ_SYS520 || (v->minor == 14 &&
+					f == REFS_WCONV_FROM37))
 		return f == REFS_WCONV_FROM34 || f == REFS_WCONV_FROM37;
 	return f == REFS_WCONV_FROM34 && (schema == 0x180 || schema == 0x190);
+}
+
+static bool old_ok(const struct wg_rec *c, u16 type, u32 schema)
+{
+	return refs_wgate_old_record(&c->vol->vbr, c->cur, type, schema);
 }
 
 static int rec_row(void *ctx, const struct refs_row *row)
@@ -268,12 +290,16 @@ int refs_wgate_volume(struct refs_volume *vol, char *msg, size_t len)
 
 	if (!vol || vol->vbr.v1x || vol->vbr.major != 3)
 		return -EOPNOTSUPP;
+	/*
+	 * spec 046 FR-022 to FR-028: the 3.1/3.2 record form is written since
+	 * W-1 and W-4 are answered (F-WR-087); what the facts do not cover is
+	 * refused per operation (a record tree past level 3, W-3a; W-7b)
+	 */
 	ret = refs_wns_policy_get(vol->vbr.minor, &c.pol);
 	if (ret)
 		return ret;
 	c.upgraded34 = vol->vbr.minor > 4 &&
 		       !(vol->vbr.flags & REFS_VBR_FLAG_LINKS);
-	c.upgraded37 = refs_wns_up37(&vol->vbr);
 	ret = refs_obj_iter(vol, rec_dir, &c);
 	if (c.ret)
 		return c.ret;
@@ -307,6 +333,9 @@ static const struct {
 	u32 ck;
 	u32 log;
 } wg_paths[] = {
+	{ 1, 0x0A, 0x0, WG_LOG_ANY },		/* F-V31-003, F-V31-009 */
+	{ 2, 0x0A, 0x2, WG_LOG_ANY },		/* F-V32-003, F-V32-004 */
+	{ 3, 0x06, 0x2, WG_LOG_ANY },		/* F-V32-003, F-V32-004 */
 	{ 4, 0x06, 0x2, WG_LOG_ANY },		/* F-WR-010, F-WR-022 */
 	{ 7, 0x26, 0x2, WG_LOG_ANY },		/* F-WR-010, F-WR-022 */
 	{ 14, 0x66, 0x2682, WG_LOG_ANY },	/* F-WR-010, F-WR-022 */
@@ -350,11 +379,19 @@ int refs_wgate_path(u8 minor, u32 vbr, u32 ck, u32 log, char *msg,
 			return 0;
 	if (msg && len)
 		msg[0] = 0;
-	if (vbr == WG_VBR_FROM31) {
+	if (vbr == WG_VBR_FROM31 && minor >= 4) {
 		if (msg && len)
 			snprintf(msg, len,
 				 "not supported yet: writing a 3.1 or 3.2 volume upgraded to 3.%u (boot sector flags 0x%x)",
 				 minor, vbr);
+		return -EROFS;
+	}
+	/* spec 046 FR-006: 3.1 to 3.3 only in their native form */
+	if (refs_wver_old_layout(minor)) {
+		if (msg && len)
+			snprintf(msg, len,
+				 "not supported yet: writing 3.%u with boot sector flags 0x%x, checkpoint flags 0x%x",
+				 minor, vbr, ck);
 		return -EROFS;
 	}
 	if (minor == 14 && !(vbr & REFS_VBR_FLAG_LINKS) &&
@@ -472,7 +509,70 @@ int refs_wgate_unclean(struct refs_volume *vol, u64 clock, char *msg,
 		return 0;
 	if (clock && vol->ck.clock == clock)
 		return 0;
+	/*
+	 * spec 046 FR-005: 3.1 to 3.3 replay as 3.4 does since F-LOG-019's
+	 * seventh pass (W-9); a volume the replay did not take stays here
+	 */
 	return say(msg, len, "volume not shut down cleanly");
+}
+
+/* refs_wgate_path() on an open volume */
+static int wg_path(struct refs_volume *vol, char *msg, size_t len)
+{
+	const struct refs_vbr *v = &vol->vbr;
+
+	return refs_wgate_path(v->minor, v->flags, vol->ck.flags,
+			       v->minor == 14 &&
+			       (!(v->flags & REFS_VBR_FLAG_LINKS) ||
+				refs_wns_up37(v)) ?
+			       refs_wgate_log_poff(vol) : WG_LOG_ANY, msg, len);
+}
+
+/*
+ * The 3.14 checkpoint layouts the writer keeps (F-CKPT-052; owner decision
+ * 2026-12-14 on F-WR-125 "Q-119 (b)"): Server 2025's (self offset 0xE8)
+ * and Windows 11's exactly as the facts give it (refs_wckpt_w11_layout():
+ * self offset 0xE0, the root offset array at +0xA8, the extra area at
+ * +0xA4's 0x3A8 with flag 0x2000). A commit and the clean dismount write
+ * the layout of the newest checkpoint (refs_wckpt_build()); Windows 11
+ * writes nothing else, Server 2025 rewrites it to its own at its first
+ * read-write mount, and both accept it from another writer. Any other
+ * layout is refused, decided before a replay, which would write a
+ * checkpoint too. A volume whose upgrade path the writer does not take (a
+ * Windows 11 upgrade, a 3.1 or 3.2 source) keeps its own reason, as after
+ * a replay (refs_wgate_path()).
+ */
+#define WG_CK_SELF_314		0xE8
+
+static int wg_ckpt_layout(struct refs_volume *vol, char *msg, size_t len)
+{
+	bool known;
+	u32 self;
+	u8 *b;
+	int ret;
+
+	if (vol->vbr.minor != 14)
+		return 0;
+	b = refs_zalloc(REFS_WCKPT_W11_END);
+	if (!b)
+		return -ENOMEM;
+	ret = refs_dev_read(vol->dev, vol->sb.ckpt_lcn[vol->ck.copy] *
+			    vol->vbr.cluster_size, b, REFS_WCKPT_W11_END);
+	self = refs_le32(b + REFS_CKPT_SELF_REF_OFF);
+	known = self == WG_CK_SELF_314 ||
+		refs_wckpt_w11_layout(b, REFS_WCKPT_W11_END);
+	refs_free(b);
+	if (ret || known)
+		return ret;
+	/* an upgrade path the writer does not take keeps its own reason */
+	ret = wg_path(vol, msg, len);
+	if (ret)
+		return ret;
+	if (msg && len)
+		snprintf(msg, len,
+			 "not supported yet: a 3.14 checkpoint layout the facts do not describe (self offset 0x%x)",
+			 self);
+	return -EROFS;
 }
 
 /**
@@ -484,17 +584,22 @@ int refs_wgate_unclean(struct refs_volume *vol, u64 clock, char *msg,
  *
  * Spec 042 FR-006: decided before spec 041's replay, so a volume the
  * writer refuses is never replayed: the request (without it -EROFS); a
- * version other than 3.4, 3.7, 3.14; a half-done refs-upgrade (the newest
- * checkpoint's version is not the boot sector's, spec 043 FR-022); a
+ * version other than 3.1 to 3.4, 3.7, 3.14, or one whose readiness switch
+ * is off (spec 046 FR-042, refs_wver_ready()); a half-done refs-upgrade
+ * (the newest checkpoint's version is not the boot sector's, spec 043
+ * FR-022); a
  * Storage Spaces space or a read-only device; a metadata checksum other
- * than CRC-64 (F-VBR-012).
+ * than CRC-64 (F-VBR-012); a 3.14 checkpoint in a layout other than
+ * Server 2025's and Windows 11's (wg_ckpt_layout(), F-CKPT-052).
  *
- * Return: 0, -EROFS with @msg set, or -EINVAL without a volume.
+ * Return: 0, -EROFS with @msg set, -EINVAL without a volume, or a read
+ * error.
  */
 int refs_wgate_early(struct refs_volume *vol, unsigned int flags, char *msg,
 		     size_t len)
 {
 	const struct refs_vbr *v;
+	const char *gaps;
 
 	if (msg && len)
 		msg[0] = 0;
@@ -512,6 +617,14 @@ int refs_wgate_early(struct refs_volume *vol, unsigned int flags, char *msg,
 				 v->major, v->minor);
 		return -EROFS;
 	}
+	/* spec 046 FR-001, FR-042: the version's readiness switch */
+	if (!(flags & REFS_WGATE_UPGRADE) && !refs_wver_ready(v->minor, &gaps)) {
+		if (msg && len)
+			snprintf(msg, len,
+				 "not supported yet: writing ReFS 3.%u (%s)",
+				 v->minor, gaps ? gaps : "not ready");
+		return -EROFS;
+	}
 	/* the newest checkpoint of a half-done refs-upgrade (spec 043 FR-022) */
 	if (vol->ck.major != v->major || vol->ck.minor != v->minor)
 		return say(msg, len,
@@ -521,7 +634,40 @@ int refs_wgate_early(struct refs_volume *vol, unsigned int flags, char *msg,
 			   "Storage Spaces space or read-only device");
 	if (refs_wr_vbr_csum_check(v))
 		return say(msg, len, "metadata checksum other than CRC-64");
-	return 0;
+	return wg_ckpt_layout(vol, msg, len);
+}
+
+/*
+ * Spec 046 FR-002, FR-006: a 3.1 to 3.3 checkpoint has its references from
+ * self offset 0xD0 (F-V31-002, F-V32-004); 0xE8 on 3.3 is a newer driver's
+ * under an upgrade cap (F-V32-010, F-WR-087), any other value unknown.
+ */
+#define WG_CK_SELF_OLD		0xD0
+#define WG_CK_SELF_CAPPED	0xE8
+
+static int wg_old_ckpt(struct refs_volume *vol, char *msg, size_t len)
+{
+	u8 b[REFS_CKPT_SELF_REF_OFF + 4];
+	u32 self;
+	int ret;
+
+	if (!refs_wver_old_layout(vol->vbr.minor))
+		return 0;
+	ret = refs_dev_read(vol->dev, vol->sb.ckpt_lcn[vol->ck.copy] *
+			    vol->vbr.cluster_size, b, sizeof(b));
+	if (ret)
+		return ret;
+	self = refs_le32(b + REFS_CKPT_SELF_REF_OFF);
+	if (self == WG_CK_SELF_OLD)
+		return 0;
+	if (self == WG_CK_SELF_CAPPED && vol->vbr.minor == 3)
+		return say(msg, len,
+			   "a 3.3 volume a newer Windows wrote under an upgrade cap");
+	if (msg && len)
+		snprintf(msg, len,
+			 "not supported yet: unknown checkpoint self offset 0x%x",
+			 self);
+	return -EROFS;
 }
 
 /**
@@ -560,15 +706,19 @@ int refs_wgate_mount_replayed(struct refs_volume *vol, unsigned int flags,
 	/* 64 KiB clusters on 3.4 and 3.7 are written as at 4 KiB (F-WR-115) */
 	if (refs_wckpt_log_ok(vol->ck.log_lsn, 0))
 		return say(msg, len, "log position");
-	ret = refs_wgate_path(v->minor, v->flags, vol->ck.flags,
-			      v->minor == 14 && (!(v->flags & REFS_VBR_FLAG_LINKS) ||
-						 refs_wns_up37(v)) ?
-			      refs_wgate_log_poff(vol) : WG_LOG_ANY, msg, len);
+	ret = wg_path(vol, msg, len);
 	if (ret)
 		return ret;
-	ret = refs_wgate_volume(vol, msg, len);
+	ret = wg_old_ckpt(vol, msg, len);
 	if (ret)
 		return ret;
+	/* refs-upgrade converts no record: the 3.1 form is no reason there */
+	if (!(flags & REFS_WGATE_UPGRADE) ||
+	    refs_wver_recform(v->minor) != REFS_RF_31) {
+		ret = refs_wgate_volume(vol, msg, len);
+		if (ret)
+			return ret;
+	}
 	return refs_wallow_volume(vol, msg, len);
 }
 
@@ -577,7 +727,8 @@ int refs_wgate_mount_replayed(struct refs_volume *vol, unsigned int flags,
  * @vol: the volume, opened by the reader
  * @flags: REFS_WGATE_RW when writing was asked for (refs_wgate_asked());
  *	REFS_WGATE_SPACES for a Storage Spaces space; REFS_WGATE_RODEV for a
- *	device that cannot be written
+ *	device that cannot be written; REFS_WGATE_UPGRADE for refs-upgrade's
+ *	check of a source (no readiness switch, no 3.1 record-form refusal)
  * @msg: gets the reason of a refusal, for the caller to print
  * @len: room in @msg (REFS_WGATE_MSG_LEN)
  *
@@ -651,6 +802,8 @@ int refs_wgate_check(const struct refs_wgate *g)
 #define WG_SI_REPARSE		0x54
 #define WG_SNAP_FLAGS		0x1C000000	/* with 0x80000000 on sparse */
 #define WG_PREFIX		8
+#define WG_SCHEMA_FILE31	0x110
+#define WG_SCHEMA_DIR31		0x170
 
 struct wg_entry {
 	unsigned int found;
@@ -767,16 +920,24 @@ int refs_wgate_entry(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 	const struct refs_wns_policy *pol;
 	struct refs_tree t = {};
 	struct wg_entry g = {};
-	u32 attr, bit;
+	u32 attr, bit, fs, ds;
 	int ret;
 
 	*feature = NULL;
 	ret = refs_wns_policy_get(pc->v->minor, &pol);
-	if (ret)
+	if (!ret) {
+		fs = pol->file_schema;
+		ds = pol->dir_schema;
+	} else if (refs_wver_recform(pc->v->minor) == REFS_RF_31) {
+		/* no writer table: the 3.1 form (F-V31-006, F-V31-007) */
+		fs = WG_SCHEMA_FILE31;
+		ds = WG_SCHEMA_DIR31;
+	} else {
 		return ret;
+	}
 	if (len < 0xA8 || refs_le32(rec) != 0xA8)
 		return -REFS_EFSCORRUPTED;
-	if (refs_le32(rec + 0x0C) != (dir ? pol->dir_schema : pol->file_schema))
+	if (refs_le32(rec + 0x0C) != (dir ? ds : fs))
 		g.found |= REFS_WGATE_F_SCHEMA;
 	attr = refs_le32(rec + WG_SI0 + WG_SI_ATTR);
 	if ((attr & WG_ATTR_REPARSE) || refs_le32(rec + WG_SI0 + WG_SI_REPARSE))

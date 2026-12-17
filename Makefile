@@ -69,6 +69,8 @@ test:
 	tests/tools/refs-upgrade-man-test.sh userspace/build
 	tests/upgrade/exit-codes.sh userspace/build
 	tests/mkfs/exit-codes.sh $(TESTB)
+	tests/mkfs/testvals-gate.sh userspace/build
+	cd tests/lab/w20 && python3 -I -m unittest discover -s . -p test_wincheck.py
 	tests/crash/test-crash.sh
 	tests/lab/wfuzz/test-wfuzz.sh
 	tests/soak/soak-args-test.sh

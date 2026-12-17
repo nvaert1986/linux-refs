@@ -451,7 +451,10 @@ static void chk_init(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, refs_alloc_init(alp, 5, 0x1000, 0x400), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, refs_alloc_init(alp, 8, 0x1000, 0x400), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, refs_alloc_init(alp, 1, 0x1000, 0x400), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, refs_alloc_init(alp, 6, 0x1000, 0x400), -EOPNOTSUPP);
+	/* 3.1 to 3.3 have rules (spec 046) */
+	KUNIT_EXPECT_EQ(test, refs_alloc_init(alp, 1, 0x1000, 0x400), 0);
+	KUNIT_EXPECT_EQ(test, refs_alloc_init(alp, 3, 0x1000, 0x400), 0);
 	KUNIT_EXPECT_EQ(test, refs_alloc_init(alp, 14, 0x1000, 0x400), 0);
 	KUNIT_EXPECT_EQ(test, alp->minor, 14);
 	KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);

@@ -552,6 +552,13 @@ range:
  */
 static int check_sizes(struct refs_stream *s, const struct refs_record *r)
 {
+	/*
+	 * Both record sizes 0 with data in the stream: Windows sets them
+	 * when the file is opened (F-LOG-019 "EXP-824", V); the stream's
+	 * sizes are the file's (refs_ns.c stream_sizes())
+	 */
+	if (!s->v1x && !r->size && !r->alloc_size)
+		goto vdl;
 	if (s->size != r->size)
 		return st_bad(s, "size differs from the standard information");
 	/*
@@ -569,6 +576,7 @@ static int check_sizes(struct refs_stream *s, const struct refs_record *r)
 	 */
 	if (s->v1x && s->vdl <= s->size)
 		return 0;
+vdl:
 	if (s->vdl != s->size)
 		return st_unsup(s, "valid data length below the size");
 	return 0;

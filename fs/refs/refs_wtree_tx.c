@@ -118,6 +118,76 @@ const struct refs_wtree_ops refs_wtree_tx_ops = {
 	.free = tx_free,
 };
 
+/*
+ * A trial edit (spec 046, 3.1 and 3.2): pages are read as the transaction
+ * sees them, but nothing reaches it; a page the edit writes is kept in the
+ * trial's own list under a stand-in place, where the next edit of the
+ * same trial reads it again, so a refusal the tree writer makes on the way
+ * (a record tree past level 3, W-3a; a 0x120 index page that would
+ * split, W-3b) is known before the operation changes
+ * anything. The stand-in places lie past every LCN a volume has.
+ */
+#define DRY_LCN0	0x1000000000000ULL	/* 2^48 */
+
+static int dry_load(void *ctx, const struct refs_tree *t,
+		    const struct refs_pageref *ref, unsigned int flags,
+		    struct refs_page **pg)
+{
+	struct refs_wtree_dry *d = ctx;
+	u32 i;
+
+	for (i = 0; i < d->n; i++)
+		if (d->ref[i].lcn[0] == ref->lcn[0])
+			return dirty_page(d->base.tx, &d->node[i], ref,
+					  t->table_id, flags, pg);
+	return tx_load(&d->base, t, ref, flags, pg);
+}
+
+static int dry_put(void *ctx, const struct refs_wnode *n,
+		   const struct refs_pageref *old, struct refs_pageref *out)
+{
+	struct refs_wtree_dry *d = ctx;
+	u32 i, k = d->n;
+	int ret;
+
+	/* a page of this trial written again keeps its stand-in place */
+	for (i = 0; old && i < d->n; i++)
+		if (d->ref[i].lcn[0] == old->lcn[0])
+			k = i;
+	if (k == REFS_WTREE_DRY_MAX)
+		return -EOPNOTSUPP;
+	if (k < d->n)
+		refs_wnode_release(&d->node[k]);
+	ret = refs_wnode_clone(&d->node[k], n);
+	if (ret) {
+		if (k < d->n)
+			d->ref[k].lcn[0] = 0;
+		return ret;
+	}
+	if (k == d->n) {
+		memset(&d->ref[k], 0, sizeof(d->ref[k]));
+		for (i = 0; i < n->v->clusters_per_page && i < REFS_REF_LCNS; i++)
+			d->ref[k].lcn[i] = DRY_LCN0 +
+					   (u64)k * n->v->clusters_per_page + i;
+		d->ref[k].csum_type = refs_wr_page_csum_type();
+		d->ref[k].digest_len = 8;
+		d->n++;
+	}
+	*out = d->ref[k];
+	return 0;
+}
+
+static int dry_free(void *ctx, const struct refs_pageref *old)
+{
+	return 0;
+}
+
+const struct refs_wtree_ops refs_wtree_dry_ops = {
+	.load = dry_load,
+	.put = dry_put,
+	.free = dry_free,
+};
+
 /**
  * refs_wtree_attach() - let the edits of a tree run in a transaction
  * @wt: the tree, from refs_wtree_open()
@@ -183,4 +253,43 @@ int refs_wtree_store_root(struct refs_wtree *wt, unsigned int idx)
 	if (!wt->root_changed)
 		return 0;
 	return refs_wtx_set_root(wt->tx, idx, &wt->root);
+}
+
+/**
+ * refs_wtree_attach_dry() - refs_wtree_attach() for a trial edit
+ * @wt: the tree, from refs_wtree_open()
+ * @ctx: the trial's pages, owned by the caller, zeroed before the first
+ *	attach; release with refs_wtree_dry_release()
+ * @tx: the transaction whose pages the trial reads
+ *
+ * The edits read through @tx but put and free nothing there
+ * (refs_wtree_dry_ops): @wt->emb gets the value the edit would make, with
+ * stand-in references; the edits of one trial see each other's pages.
+ *
+ * Return: 0, or -EINVAL.
+ */
+int refs_wtree_attach_dry(struct refs_wtree *wt, struct refs_wtree_dry *ctx,
+			  struct refs_wtx *tx)
+{
+	int ret = refs_wtree_attach(wt, &ctx->base, tx);
+
+	if (!ret) {
+		wt->tx = NULL;
+		wt->ops = &refs_wtree_dry_ops;
+		wt->ops_ctx = ctx;
+	}
+	return ret;
+}
+
+/**
+ * refs_wtree_dry_release() - free the pages a trial kept
+ * @ctx: the trial
+ */
+void refs_wtree_dry_release(struct refs_wtree_dry *ctx)
+{
+	u32 i;
+
+	for (i = 0; i < ctx->n; i++)
+		refs_wnode_release(&ctx->node[i]);
+	ctx->n = 0;
 }

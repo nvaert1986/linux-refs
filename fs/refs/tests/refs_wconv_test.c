@@ -347,6 +347,7 @@ static void wconv_from37(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, old && out);
 	vbr(&v7, 7);
 	vbr(&v14, 14);
+	v14.flags = 0x26;	/* a 3.7 volume upgraded to 3.14 */
 	KUNIT_ASSERT_EQ(test, refs_wrec_new_file(&v7, &in, old, 4096, &olen),
 			0);
 	KUNIT_ASSERT_EQ(test, refs_wconv_record(&v14, NULL, NULL, old, olen,
@@ -440,7 +441,9 @@ static void wconv_refused37(struct kunit *test)
 						&why), -EOPNOTSUPP);
 	/*
 	 * the record as it is converts, also at 64 KiB clusters (F-WR-129,
-	 * 2026-12-11); not on 4Kn
+	 * 2026-12-11), on 4Kn at 4 KiB clusters (F-WR-129 "4Kn", 2026-12-13)
+	 * and on 4Kn at 64 KiB clusters (F-WR-129 "4Kn at 64 KiB clusters",
+	 * 2026-12-14)
 	 */
 	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v14, NULL, NULL, old, olen,
 						false, T_HOLDER, out,
@@ -453,13 +456,89 @@ static void wconv_refused37(struct kunit *test)
 						false, T_HOLDER, out,
 						REFS_WCONV_MAX, &len, &flags,
 						&why), 0);
+	v14.sector_size = 4096;
+	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v14, NULL, NULL, old, olen,
+						false, T_HOLDER, out,
+						REFS_WCONV_MAX, &len, &flags,
+						&why), 0);
+	/* other cluster sizes stay refused */
+	v14.cluster_size = 16384;
+	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v14, NULL, NULL, old, olen,
+						false, T_HOLDER, out,
+						REFS_WCONV_MAX, &len, &flags,
+						&why), -EOPNOTSUPP);
 	vbr(&v14, 14);
 	v14.flags = 0x26;
 	v14.sector_size = 4096;
 	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v14, NULL, NULL, old, olen,
 						false, T_HOLDER, out,
 						REFS_WCONV_MAX, &len, &flags,
+						&why), 0);
+	/* other sector sizes stay refused */
+	v14.sector_size = 1024;
+	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v14, NULL, NULL, old, olen,
+						false, T_HOLDER, out,
+						REFS_WCONV_MAX, &len, &flags,
 						&why), -EOPNOTSUPP);
+	/*
+	 * the fifth path (F-WR-126 G-10): the same 3.7 record on a 3.14 volume
+	 * of 3.4 origin (flags 0x06) is one Server 2022 converted; Q-120
+	 * states every such file and folder record converted by the 3.7 to
+	 * 3.14 rule, so the verdict and the bytes are those of a 3.7 source
+	 * (flags 0x26), for a file, a user folder and the root folder
+	 */
+	{
+		static const u8 nm[8] = { 'r', 0, 'o', 0, 'o', 0, 't', 0 };
+		struct refs_wrec_new din = { .holder = REFS_PAGE_ROOT_DIR_ID,
+					     .parent = REFS_PAGE_ROOT_DIR_ID,
+					     .time = T_TIME, .sd_hash = 1,
+					     .name = nm, .name_units = 4 };
+		static const u64 holders[] = { T_HOLDER, REFS_PAGE_ROOT_DIR_ID };
+		u8 *o2 = kunit_kzalloc(test, REFS_WCONV_MAX, GFP_KERNEL);
+		u8 *d37 = kunit_kzalloc(test, 4096, GFP_KERNEL);
+		struct refs_vbr v14x;
+		u32 dlen, dout;
+
+		KUNIT_ASSERT_NOT_NULL(test, o2);
+		KUNIT_ASSERT_NOT_NULL(test, d37);
+		vbr(&v14, 14);
+		vbr(&v14x, 14);
+		v14x.flags = 0x26;
+		KUNIT_ASSERT_EQ(test, refs_wrec_new_dir(&v7, &din, d37, 4096,
+							&dlen), 0);
+		KUNIT_ASSERT_EQ(test, refs_le32(d37 + 0x0C), 0x1D0u);
+		for (i = 0; i < 2 * ARRAY_SIZE(holders); i++) {
+			bool dir = i >= ARRAY_SIZE(holders);
+			const u8 *src = dir ? d37 : old;
+			u32 slen = dir ? dlen : olen;
+			u64 h = holders[i % ARRAY_SIZE(holders)];
+			const char *why2 = NULL;
+			u16 f2 = flags;
+			int r1, r2;
+
+			why = NULL;
+			r1 = refs_wconv_record(&v14, NULL, NULL, src, slen, dir,
+					       h, out, REFS_WCONV_MAX, &len,
+					       &flags, &why);
+			r2 = refs_wconv_record(&v14x, NULL, NULL, src, slen,
+					       dir, h, o2, REFS_WCONV_MAX,
+					       &dout, &f2, &why2);
+			KUNIT_EXPECT_EQ(test, r1, r2);
+			KUNIT_EXPECT_TRUE(test, !why || !strstr(why, "G-10"));
+			KUNIT_EXPECT_TRUE(test, (!why && !why2) ||
+					  (why && why2 && !strcmp(why, why2)));
+			if (!r1 && !r2) {
+				KUNIT_EXPECT_EQ(test, dout, len);
+				KUNIT_EXPECT_MEMEQ(test, o2, out, len);
+			}
+		}
+		/* the file record converts there (it did on 0x26 above) */
+		why = NULL;
+		KUNIT_EXPECT_EQ(test, refs_wconv_record(&v14, NULL, NULL, old,
+							olen, false, T_HOLDER,
+							out, REFS_WCONV_MAX,
+							&len, &flags, &why), 0);
+	}
 }
 
 /* F-WR-129 "Not covered": refused before anything is built */
@@ -507,8 +586,9 @@ static void wconv_refused(struct kunit *test)
 						REFS_WCONV_MAX, &len, &flags,
 						&why), -EOPNOTSUPP);
 	/*
-	 * 64 KiB clusters: 3.4 to 3.14 converts, 3.4 to 3.7 and 4Kn are not
-	 * covered (F-WR-129)
+	 * 64 KiB clusters: 3.4 to 3.14 and to 3.7 convert (F-WR-129, the
+	 * 3.4 to 3.7 pair c3437 of 2026-12-13), 64 KiB on 4Kn is not covered;
+	 * 4 KiB clusters on 4Kn convert to 3.7 and 3.14 (F-WR-129 "4Kn")
 	 */
 	olen = file34(test, &v34, 0x20, 0x1, false, old);
 	v14.cluster_size = 65536;
@@ -522,7 +602,25 @@ static void wconv_refused(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v14, NULL, NULL, old, olen,
 						false, T_HOLDER, out,
 						REFS_WCONV_MAX, &len, &flags,
+						&why), 0);
+	/* other cluster sizes stay refused */
+	v14.cluster_size = 16384;
+	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v14, NULL, NULL, old, olen,
+						false, T_HOLDER, out,
+						REFS_WCONV_MAX, &len, &flags,
 						&why), -EOPNOTSUPP);
+	vbr(&v14, 14);
+	v14.sector_size = 4096;
+	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v14, NULL, NULL, old, olen,
+						false, T_HOLDER, out,
+						REFS_WCONV_MAX, &len, &flags,
+						&why), 0);
+	vbr(&v7, 7);
+	v7.sector_size = 4096;
+	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v7, NULL, NULL, old, olen,
+						false, T_HOLDER, out,
+						REFS_WCONV_MAX, &len, &flags,
+						&why), 0);
 	vbr(&v14, 14);
 	vbr(&v7, 7);
 	v7.cluster_size = 65536;
@@ -531,7 +629,16 @@ static void wconv_refused(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v7, NULL, NULL, old, olen,
 						false, T_HOLDER, out,
 						REFS_WCONV_MAX, &len, &flags,
-						&why), -EOPNOTSUPP);
+						&why), 0);
+	KUNIT_EXPECT_EQ(test, len, 800u);
+	KUNIT_EXPECT_EQ(test, flags, 0x1);
+	/* 4Kn at 64 KiB clusters (F-WR-129, 2026-12-14: 3.4 to 3.7 too) */
+	v7.sector_size = 4096;
+	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v7, NULL, NULL, old, olen,
+						false, T_HOLDER, out,
+						REFS_WCONV_MAX, &len, &flags,
+						&why), 0);
+	KUNIT_EXPECT_EQ(test, len, 800u);
 	/* the volume's own form needs nothing; another version's is refused */
 	KUNIT_EXPECT_EQ(test, refs_wconv_record(&v34, NULL, NULL, old, olen,
 						false, T_HOLDER, out,

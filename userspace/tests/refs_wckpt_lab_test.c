@@ -12,14 +12,25 @@
  * equal the newer checkpoint, except the log position (+0x70, kept as found
  * in the base, so it may differ) and the payload bytes when the newer one
  * carries USN values (the builder writes zeros).
+ *
+ * Q-119 (b): Windows 11's checkpoint layout (F-CKPT-052 "Windows 11's
+ * layout") on the Windows 11 after-images of round-trip set 5 (3.14,
+ * formatted by Server 2025, last mounted read-write by Windows 11; the
+ * list in REFS_Q119_IMAGES, colon-separated, or the lab's four by
+ * default; missing ones are skipped): the clean dismount pair Windows 11
+ * wrote is rebuilt byte for byte from its older copy, and a commit of
+ * ours followed by our clean dismount gives Windows 11's newer checkpoint
+ * again, but for the clocks and the self checksum.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <kunit/test.h>
 
 #include "refs_le.h"
+#include "refs_ref.h"
 #include "refs_user.h"
 #include "refs_util.h"
 #include "refs_volume.h"
@@ -222,6 +233,129 @@ next:
 	KUNIT_EXPECT_EQ(test, same, pairs);
 }
 
+#define Q119_DIR	"/mnt/vm/linux-refs-w21/roundtrip-5/"
+#define Q119_IMG	"/step-run/win11/after.raw"
+
+static const char *const q119_default[] = {
+	Q119_DIR "kernel/3.14-4k" Q119_IMG,
+	Q119_DIR "kernel/3.14-64k" Q119_IMG,
+	Q119_DIR "fuse/3.14-4k" Q119_IMG,
+	Q119_DIR "fuse/3.14-64k" Q119_IMG,
+};
+
+/* One Windows 11 after-image: returns 1 when it was compared, 0 when skipped */
+static int w11_image(struct kunit *test, const char *path)
+{
+	struct refs_dev *dev = NULL;
+	struct refs_volume *vol = NULL;
+	struct refs_wckpt_in in = {};
+	struct lcn_ck c[2] = {};
+	u8 *out, *mid, *exp;
+	u32 cs, j, newer, older;
+	int type;
+
+	if (access(path, R_OK))
+		return 0;
+	KUNIT_ASSERT_EQ(test, refs_filedev_open(path, &dev), 0);
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+	KUNIT_ASSERT_EQ(test, vol->vbr.minor, 14);
+	cs = vol->vbr.cluster_size;
+	type = refs_wr_self_csum_type(cs);
+	KUNIT_ASSERT_TRUE(test, type >= 0);
+	out = malloc(cs);
+	mid = malloc(cs);
+	exp = malloc(cs);
+	KUNIT_ASSERT_TRUE(test, out && mid && exp);
+	for (j = 0; j < 2; j++) {
+		c[j].buf = malloc(cs);
+		KUNIT_ASSERT_NOT_NULL(test, c[j].buf);
+		KUNIT_ASSERT_EQ(test, refs_read_cluster(dev, &vol->vbr,
+							vol->sb.ckpt_lcn[j],
+							c[j].buf), 0);
+		KUNIT_ASSERT_EQ(test, refs_ckpt_parse(c[j].buf, &vol->vbr,
+						      vol->sb.ckpt_lcn[j],
+						      &c[j].ck), 0);
+		/* both copies are Windows 11's, clean (F-WR-010) */
+		KUNIT_EXPECT_TRUE(test, refs_wckpt_w11_layout(c[j].buf, cs));
+		KUNIT_EXPECT_FALSE(test, c[j].ck.unclean);
+	}
+	newer = c[0].ck.clock > c[1].ck.clock ? 0 : 1;
+	older = 1 - newer;
+	KUNIT_ASSERT_TRUE(test, c[newer].ck.clock > c[older].ck.clock);
+	/* the dismount pair: no root changes, the clean payload */
+	in.base = c[older].buf;
+	in.base_lcn = vol->sb.ckpt_lcn[older];
+	in.slots[0] = vol->sb.ckpt_lcn[0];
+	in.slots[1] = vol->sb.ckpt_lcn[1];
+	in.target_lcn = vol->sb.ckpt_lcn[newer];
+	in.clock = c[newer].ck.clock;
+	in.alloc_clock = refs_le64(c[newer].buf + REFS_WCKPT_ALLOC_CLOCK_OFF);
+	in.flags = REFS_WCKPT_F_DISMOUNT;
+	in.payload = REFS_WCKPT_PL_CLEAN;
+	if (c[newer].ck.log_lsn != c[older].ck.log_lsn)
+		in.log_pos = c[newer].ck.log_lsn;
+	KUNIT_ASSERT_EQ(test, refs_wckpt_build(&vol->vbr, &in, out), 0);
+	KUNIT_EXPECT_MEMEQ(test, out, c[newer].buf, cs);
+
+	/* a commit of ours on the newer one, then our clean dismount */
+	in.base = c[newer].buf;
+	in.base_lcn = vol->sb.ckpt_lcn[newer];
+	in.target_lcn = vol->sb.ckpt_lcn[older];
+	in.clock = c[newer].ck.clock + 1;
+	in.alloc_clock++;
+	in.flags = REFS_WCKPT_F_NO_REQUIRED;
+	in.payload = REFS_WCKPT_PL_NONE;
+	in.log_pos = 0;
+	KUNIT_ASSERT_EQ(test, refs_wckpt_build(&vol->vbr, &in, mid), 0);
+	KUNIT_EXPECT_TRUE(test, refs_wckpt_w11_layout(mid, cs));
+	in.base = mid;
+	in.base_lcn = vol->sb.ckpt_lcn[older];
+	in.target_lcn = vol->sb.ckpt_lcn[newer];
+	in.clock++;
+	in.flags = REFS_WCKPT_F_DISMOUNT;
+	in.payload = REFS_WCKPT_PL_CLEAN;
+	KUNIT_ASSERT_EQ(test, refs_wckpt_build(&vol->vbr, &in, out), 0);
+	memcpy(exp, c[newer].buf, cs);
+	refs_put_le64(exp + REFS_HDR_CLOCK_OFF, in.clock);
+	refs_put_le64(exp + REFS_CKPT_CLOCK_OFF, in.clock);
+	refs_put_le64(exp + REFS_WCKPT_ALLOC_CLOCK_OFF, in.alloc_clock);
+	KUNIT_ASSERT_EQ(test, refs_self_csum_seal(exp, cs, REFS_WCKPT_W11_SELF,
+						  c[newer].ck.ref_size,
+						  in.target_lcn, (u8)type), 0);
+	KUNIT_EXPECT_MEMEQ(test, out, exp, cs);
+	printf("        # %s: Windows 11's layout, flags 0x%x, rebuilt byte for byte\n",
+	       path, c[newer].ck.flags);
+	free(out);
+	free(mid);
+	free(exp);
+	free(c[0].buf);
+	free(c[1].buf);
+	refs_volume_close(vol);
+	refs_dev_put(dev);
+	return 1;
+}
+
+static void lab_ckpt_w11(struct kunit *test)
+{
+	const char *env = getenv("REFS_Q119_IMAGES");
+	unsigned int done = 0, i;
+
+	if (env) {
+		char *list = strdup(env), *save = NULL, *p;
+
+		KUNIT_ASSERT_NOT_NULL(test, list);
+		for (p = strtok_r(list, ":", &save); p;
+		     p = strtok_r(NULL, ":", &save))
+			done += w11_image(test, p);
+		free(list);
+	} else {
+		for (i = 0; i < ARRAY_SIZE(q119_default); i++)
+			done += w11_image(test, q119_default[i]);
+	}
+	if (!done)
+		kunit_skip(test, "no Windows 11 after-image (REFS_Q119_IMAGES)");
+}
+
 /* A read-only lab device that lets the transaction look, never write */
 static void lab_begin(struct kunit *test)
 {
@@ -277,6 +411,7 @@ static void lab_begin(struct kunit *test)
 
 static struct kunit_case refs_wckpt_lab_test_cases[] = {
 	KUNIT_CASE(lab_ckpt_rebuild),
+	KUNIT_CASE(lab_ckpt_w11),
 	KUNIT_CASE(lab_begin),
 	{}
 };

@@ -30,16 +30,23 @@
  *    length 800 (files) and 640 (folders) on 3.7, fit to size on 3.14
  *    (F-WR-095); the holding row's flags become 0x1;
  *  - from 3.7 to 3.14: the two schema words only (0x1C0 to 0x1E0, 0x1D0
- *    to 0x1F0); a folder's rows laid out again in key order, the length
- *    and the row flags kept; the data stream table keeps schema 0x1A0
- *    (F-REC-083). A record in a 0x40 row (a hard-linked or moved file)
- *    converts the same way (the 0x40 record of the pair nos37-314).
+ *    to 0x1F0); the rows of a file or folder record laid out again in key
+ *    order (corrected by Q-120: files too), the length and the row flags
+ *    kept; the data stream table keeps schema 0x1A0 (F-REC-083). A record
+ *    in a 0x40 row (a hard-linked or moved file) converts the same way
+ *    (the 0x40 record of the pair nos37-314). Also on a volume of 3.4
+ *    origin (the fifth path of F-WR-125, F-WR-126 G-10), whose 0x1C0 and
+ *    0x1D0 records Server 2022 converted: Q-120 states every such record
+ *    converted by this rule, a folder's 0x38 name row (composite key
+ *    0x80000001/0x38) kept byte for byte, key and value.
  *
  * Not covered, refused with -EOPNOTSUPP and a reason (F-WR-129 "Not
  * covered", and our own limits):
- *  - every conversion on a volume of 4 KiB sectors (4Kn), and 3.4 to 3.7
- *    on 64 KiB clusters (F-WR-129: 4 KiB pairs, and 64 KiB pairs for 3.4
- *    and 3.7 to 3.14 only; Q-114 G-9);
+ *  - a 3.7 record with rows the 3.7 to 3.14 pairs do not hold, such as
+ *    the 0xF0 row of the Change Journal record in object 0x520 (G-10 (a);
+ *    the writer never changes object 0x520);
+ *  - 64 KiB clusters on 4 KiB sectors (4Kn) (F-WR-129: 4 KiB pairs on
+ *    512-byte and 4Kn volumes, 64 KiB pairs on 512-byte sectors only);
  *  - reparse points, EFS, extended attributes, integrity streams (the
  *    attribute bits and rows of F-WR-126 "Sources with features",
  *    checksummed extent rows F-REC-076) and multi-level stream tables,
@@ -118,12 +125,13 @@
 #define WC_EXT_CSUM	0x180
 #define WC_EXT_FLAGS_OFF 0x08
 /*
- * The geometry of F-WR-129's pairs: 512-byte sectors, 4 KiB clusters, and
- * 64 KiB clusters for 3.4 and 3.7 to 3.14
+ * The geometry of F-WR-129's pairs: 4 KiB clusters on 512-byte sectors
+ * and on 4096-byte sectors ("4Kn"), 64 KiB clusters on 512-byte sectors
  */
 #define WC_CLUSTER	4096
 #define WC_CLUSTER64	65536
 #define WC_SECTOR	512
+#define WC_SECTOR_4KN	4096
 /* Most rows of a record we convert, and their bytes (our bounds) */
 #define WC_MAX_ROWS	64
 #define WC_ARENA	0x10000
@@ -657,6 +665,17 @@ static int rows37_cb(void *ctx, const struct refs_row *r)
 		if (sub == WC_SUB_N39 && !r->flags)
 			return 0;
 		break;
+	case WC_T_N38:
+		/*
+		 * a folder's 0x38 row in the 3.7 key form (01 00 00 80 38 00
+		 * 00 00): every folder record that holds one converts by the
+		 * 3.7 to 3.14 rule with the row kept byte for byte, key and
+		 * value (F-WR-129 Q-120, V: the root, System Volume
+		 * Information and every user folder of lab q107)
+		 */
+		if (c->dir && !sub && !r->flags)
+			return 0;
+		break;
 	case WC_T_I30:
 		if (c->dir && sub == WC_SUB_NAME && !r->flags)
 			return 0;
@@ -687,7 +706,8 @@ static int rows37_cb(void *ctx, const struct refs_row *r)
 /*
  * F-WR-129 "Not covered", for a 3.7 record: what its 3.7 to 3.14 pair
  * (nos37-314: names 0x39, $I30 0x90, named streams 0xB0, the data element
- * and its one-level 0x1A0 table) does not hold is refused; the rows of a
+ * and its one-level 0x1A0 table) and the folders of Q-120 (their 0x38 row)
+ * do not hold is refused; the rows of a
  * record whose rows lie in a page below are read through @pc
  */
 static int rows37(const struct refs_pctx *pc, const struct refs_cmap *cmap,
@@ -754,8 +774,9 @@ static int from37(const struct refs_vbr *v, const struct refs_pctx *pc,
 	}
 	/*
 	 * one level: the rows laid out again in key order, the length kept
-	 * (F-WR-129 says so of folders; for files the same, see the head of
-	 * this file)
+	 * (F-WR-129 "From 3.7 to 3.14", corrected by Q-120: the rows of a
+	 * file record too, the element row before the table row where
+	 * Server 2022 wrote them the other way round)
 	 */
 	w = refs_zalloc(sizeof(*w));
 	if (!w)
@@ -784,6 +805,20 @@ static int from37(const struct refs_vbr *v, const struct refs_pctx *pc,
 out:
 	refs_free(w);
 	return ret;
+}
+
+/*
+ * F-WR-129: the rule holds at 4 KiB clusters on 512-byte and on 4096-byte
+ * sectors (its "4Kn" pairs k34-37, k34-314, k37-314, 2026-12-13), and at
+ * 64 KiB clusters on 512-byte sectors: 3.4 and 3.7 to 3.14 (Q-114 G-9),
+ * 3.4 to 3.7 (the pair c3437, 2026-12-13), and on 4096-byte sectors ("4Kn
+ * at 64 KiB clusters", V, 2026-12-14: 3.4 to 3.7 and to 3.14, EXP-839).
+ */
+static bool geometry_covered(const struct refs_vbr *v)
+{
+	if (v->cluster_size != WC_CLUSTER && v->cluster_size != WC_CLUSTER64)
+		return false;
+	return v->sector_size == WC_SECTOR || v->sector_size == WC_SECTOR_4KN;
 }
 
 /**
@@ -828,14 +863,8 @@ int refs_wconv_record(const struct refs_vbr *v, const struct refs_pctx *pc,
 		return -REFS_EFSCORRUPTED;
 	kind = refs_wconv_kind(v->minor, refs_le32(rec + REFS_IROOT_SCHEMA_OFF),
 			       dir);
-	/*
-	 * F-WR-129 "Not covered": 4Kn volumes, and 3.4 to 3.7 at 64 KiB
-	 * clusters (64 KiB holds for 3.4 and 3.7 to 3.14; Q-114 G-9)
-	 */
 	if ((kind == REFS_WCONV_FROM34 || kind == REFS_WCONV_FROM37) &&
-	    (v->sector_size != WC_SECTOR ||
-	     (v->cluster_size != WC_CLUSTER &&
-	      (v->cluster_size != WC_CLUSTER64 || v->minor != 14))))
+	    !geometry_covered(v))
 		return no(why, "a cluster or sector size the conversion rule does not cover");
 	switch (kind) {
 	case REFS_WCONV_FROM34:
@@ -845,6 +874,13 @@ int refs_wconv_record(const struct refs_vbr *v, const struct refs_pctx *pc,
 			*row_flags = REFS_ROW_FLAG_EMBEDDED;
 		return ret;
 	case REFS_WCONV_FROM37:
+		/*
+		 * F-WR-129's 3.7 to 3.14 rule, on a 3.7 source (flags 0x26)
+		 * and on a volume of 3.4 origin alike: there a 3.7 record is
+		 * one Server 2022 converted, and Server 2025 converts every
+		 * such folder and file record by the same rule (Q-120, V:
+		 * all 8 folder and 15 file records of lab q107)
+		 */
 		return from37(v, pc, cmap, rec, len, dir, table_id, out, max,
 			      out_len, why);
 	case REFS_WCONV_OTHER:

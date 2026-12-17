@@ -65,6 +65,8 @@
 #define REFS_WSEP_SCHEMA_DIR	0x130
 #define REFS_WSEP_SCHEMA_STREAM1	0x1A0
 #define REFS_WSEP_SCHEMA_STREAM2	0x200
+/* 3.1/3.2 data stream tables: 0x1A0's rows (F-V31-007, F-WR-131 W-3b) */
+#define REFS_WSEP_SCHEMA_STREAM31	0x120
 
 /**
  * refs_wsplit_point() - how many rows stay on the left page of a split
@@ -147,6 +149,99 @@ int refs_wsplit_point(const struct refs_wnode *n, u32 new_pos, u32 new_size,
 	if (left > lmax)
 		left = lmax;
 	*left_rows = left;
+	return 0;
+}
+
+/**
+ * refs_wsplit_half_old() - the cut of a 3.1/3.2 record leaf (F-WR-131 W-3a)
+ * @n: the full leaf, before the new row is added
+ * @new_pos: where the new row goes
+ * @new_size: its size (refs_wnode_new_size())
+ * @left_rows: set to the rows left of the cut, the new row counted
+ *
+ * The left page keeps the first of the existing rows up to about half
+ * their bytes, the rest and the new row go right (V on Windows' splits;
+ * "about half" is a fit, H, and the facts leave the cut free): the prefix
+ * of the existing rows whose bytes come nearest to half of theirs, the
+ * shorter one on a tie, at least one row on each side. The new row joins
+ * the side its key falls in.
+ *
+ * Return: 0; -EINVAL for fewer than two rows; -ENOSPC when either side
+ * would not fit a page (the caller cuts by its own rule then).
+ */
+int refs_wsplit_half_old(const struct refs_wnode *n, u32 new_pos,
+			 u32 new_size, u32 *left_rows)
+{
+	u64 total = 0, acc = 0, best = U64_MAX, lsum = 0,
+	    cap = refs_wnode_cap(n);
+	u32 i, k = 0, left;
+
+	if (!new_size || new_pos > n->nrows || n->nrows < 2 || n->level)
+		return -EINVAL;
+	for (i = 0; i < n->nrows; i++)
+		total += (u64)n->rows[i].size + REFS_WNODE_SLOT;
+	for (i = 0; i + 1 < n->nrows; i++) {
+		u64 d;
+
+		acc += (u64)n->rows[i].size + REFS_WNODE_SLOT;
+		d = 2 * acc > total ? 2 * acc - total : total - 2 * acc;
+		if (d < best) {
+			best = d;
+			k = i + 1;
+			lsum = acc;
+		}
+	}
+	left = k;
+	if (new_pos < k) {
+		left++;
+		lsum += (u64)new_size + REFS_WNODE_SLOT;
+	}
+	if (lsum > cap ||
+	    total + new_size + REFS_WNODE_SLOT - lsum > cap)
+		return -ENOSPC;
+	*left_rows = left;
+	return 0;
+}
+
+/**
+ * refs_wsplit_half_index() - the cut of a 3.1/3.2 record index page
+ * @n: the overfull index page, its new rows already in it
+ * @left_rows: set to the rows left of the cut
+ *
+ * F-WR-132 (b) states the form of a split record index page (V) but not
+ * where Windows cuts it (its pages hold dead copies, so their fill follows
+ * page area, H). The writer uses the fit of the leaves
+ * (refs_wsplit_half_old(), a free choice): the prefix of the rows whose
+ * bytes come nearest to half of all, the shorter one on a tie, at least
+ * one row on each side.
+ *
+ * Return: 0; -EINVAL for fewer than two rows or a leaf; -ENOSPC when
+ * either side would not fit a page (the caller cuts by its own rule then).
+ */
+int refs_wsplit_half_index(const struct refs_wnode *n, u32 *left_rows)
+{
+	u64 total = 0, acc = 0, best = U64_MAX, lsum = 0,
+	    cap = refs_wnode_cap(n);
+	u32 i, k = 0;
+
+	if (n->nrows < 2 || !n->level)
+		return -EINVAL;
+	for (i = 0; i < n->nrows; i++)
+		total += (u64)n->rows[i].size + REFS_WNODE_SLOT;
+	for (i = 0; i + 1 < n->nrows; i++) {
+		u64 d;
+
+		acc += (u64)n->rows[i].size + REFS_WNODE_SLOT;
+		d = 2 * acc > total ? 2 * acc - total : total - 2 * acc;
+		if (d < best) {
+			best = d;
+			k = i + 1;
+			lsum = acc;
+		}
+	}
+	if (lsum > cap || total - lsum > cap)
+		return -ENOSPC;
+	*left_rows = k;
 	return 0;
 }
 
@@ -245,7 +340,9 @@ int refs_wsep_name(const u16 *upcase, refs_key_cmp cmp, const void *cmp_ctx,
  * @schema: schema ID of the table (F-BTREE-020)
  *
  * Return: REFS_WSEP_DIR for directories (0x130), REFS_WSEP_VCN for stream
- * tables (0x1A0, 0x200), REFS_WSEP_LAST for every other table.
+ * tables (0x1A0, 0x200; 0x120 on 3.1 and 3.2: 0x1A0's rows, F-V31-007,
+ * and leaves after a split based on the VCN of the separator to their
+ * left, F-WR-131 W-3b), REFS_WSEP_LAST for every other table.
  */
 enum refs_wsep_table refs_wsep_table_of(u32 schema)
 {
@@ -254,6 +351,7 @@ enum refs_wsep_table refs_wsep_table_of(u32 schema)
 		return REFS_WSEP_DIR;
 	case REFS_WSEP_SCHEMA_STREAM1:
 	case REFS_WSEP_SCHEMA_STREAM2:
+	case REFS_WSEP_SCHEMA_STREAM31:
 		return REFS_WSEP_VCN;
 	}
 	return REFS_WSEP_LAST;

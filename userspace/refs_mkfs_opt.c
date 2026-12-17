@@ -24,6 +24,13 @@
 #include "refs_name.h"
 
 static const struct refs_mkfs_ver vers[] = {
+	/* older Windows (spec 047 FR-001, F-V31-003, F-V32-008) */
+	{ "3.1", 1, "Windows Server 2016 and newer (upgraded on mount)",
+	  "Server 2016" },
+	{ "3.2", 2, "Windows 10 1703 and newer (upgraded on mount)",
+	  "Windows 10 1703" },
+	{ "3.3", 3, "Windows 10 1709 and newer (upgraded on mount)",
+	  "Windows 10 1709" },
 	{ "3.4", 4, "Windows Server 2019 and newer (a newer Windows may upgrade it on mount)",
 	  "Server 2019" },
 	{ "3.7", 7, "Windows Server 2022 and newer", "Server 2022" },
@@ -45,7 +52,7 @@ const struct refs_mkfs_ver *refs_mkfs_ver_table(size_t *n)
 
 /**
  * refs_mkfs_ver_find() - a version by the spelling of -V
- * @name: "3.4", "3.7" or "3.14", nothing else
+ * @name: "3.1", "3.2", "3.3", "3.4", "3.7" or "3.14", nothing else
  *
  * Return: the entry or NULL.
  */
@@ -63,7 +70,7 @@ const struct refs_mkfs_ver *refs_mkfs_ver_find(const char *name)
 
 /**
  * refs_mkfs_ver_by_minor() - a version by its minor number
- * @minor: 4, 7 or 14
+ * @minor: 1, 2, 3, 4, 7 or 14
  *
  * Return: the entry or NULL.
  */
@@ -96,8 +103,8 @@ void refs_mkfs_ver_help(char *out, size_t len)
 
 const char *refs_mkfs_usage(void)
 {
-	return "mkfs.refs -V 3.4|3.7|3.14 [-L LABEL] [-c 4096|65536] [-I] [--dev-drive]\n"
-	       "          [--oracle 2025|win11] [-f] [-n] [-q] [--size BYTES]\n"
+	return "mkfs.refs -V 3.1|3.2|3.3|3.4|3.7|3.14 [-L LABEL] [-c 4096|65536] [-I]\n"
+	       "          [--dev-drive] [--oracle 2025|win11] [-f] [-n] [-q] [--size BYTES]\n"
 	       "          [--sector-size 512|4096] [--no-check] TARGET";
 }
 
@@ -105,7 +112,7 @@ const char *refs_mkfs_help(void)
 {
 	return "Make an empty ReFS volume on TARGET (a block device or an image file)\n"
 	       "as the Windows of the chosen version formats it.\n\n"
-	       "  -V, --fs-version VERSION\n                   3.4, 3.7 or 3.14 (required, no default; mkfs -t refs\n                   swallows -V, so use --fs-version there)\n"
+	       "  -V, --fs-version VERSION\n                   3.1, 3.2, 3.3, 3.4, 3.7 or 3.14 (required, no default; mkfs -t refs\n                   swallows -V, so use --fs-version there)\n"
 	       "  -L LABEL         volume label, at most 32 UTF-16 code units\n"
 	       "  -c BYTES         cluster size, 4096 (default) or 65536\n"
 	       "  -I               integrity streams on the root directory\n"
@@ -217,7 +224,7 @@ static int apply(struct refs_mkfs_opts *o, unsigned int *seen, enum opt id,
 	switch (id) {
 	case O_V: {
 		const struct refs_mkfs_ver *ver = refs_mkfs_ver_find(val);
-		char list[256];
+		char list[512];
 
 		if (!ver) {
 			refs_mkfs_ver_help(list, sizeof(list));
@@ -356,7 +363,7 @@ static const struct optdef *find_short(char c)
 static int check_combination(struct refs_mkfs_opts *o, char *err, size_t errlen)
 {
 	if (!o->minor) {
-		char list[256];
+		char list[512];
 
 		refs_mkfs_ver_help(list, sizeof(list));
 		if (err && errlen)

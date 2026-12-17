@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "refs_map.h"
+#include "refs_mlog.h"
 #include "refs_name.h"
 #include "refs_sha256.h"
 #include "refs_stream.h"
@@ -1199,6 +1200,10 @@ static int op_remove(struct ws *s, const char *path, bool dir)
 		return dir ? -ENOTDIR : -EISDIR;
 	if (refs_wns_ro_del(e.rec.attributes))
 		return -EPERM;		/* F-WR-120 */
+	/* the kernel's and refs-fuse's gate of every change */
+	ret = refs_wsess_check(&s->w);
+	if (ret)
+		return ret;
 	n = dir ? NULL : ws_file_of(s, e.dir_id, e.file_number);
 	if (n && !n->open)
 		n = NULL;
@@ -1510,6 +1515,68 @@ out:
 }
 
 /**
+ * ws_q119_mode() - the Q-119 test mode of REFS_TEST_Q119
+ * @env: the variable's value, or NULL when it is not set
+ * @mode: gets the mode
+ *
+ * Return: 0 ("newlog", or not set: off); -EINVAL for any other value.
+ */
+int ws_q119_mode(const char *env, enum ws_q119 *mode)
+{
+	*mode = WS_Q119_OFF;
+	if (!env)
+		return 0;
+	if (strcmp(env, "newlog"))
+		return -EINVAL;
+	*mode = WS_Q119_NEWLOG;
+	return 0;
+}
+
+/* WS_Q119_NEWLOG: the first commit's control block slot (F-WR-126 "Order") */
+static int q119_ctl(void *ctx, u64 lsn)
+{
+	struct ws *s = ctx;
+	int ret;
+
+	if (s->q119_done)
+		return 0;
+	ret = refs_upg_log_write(&s->rec->dev, &s->w.vol->vbr, &s->q119_lg);
+	if (!ret)
+		s->q119_done = true;
+	return ret;
+}
+
+/*
+ * The Q-119 mode starts only on what it was made for: 3.14 with both log
+ * control records in the 0x38 form (Windows 11's, F-LOG-004)
+ */
+static int q119_setup(struct ws *s, struct refs_volume *vol, char *msg,
+		      size_t len)
+{
+	struct refs_upg_step st = {
+		.to = 14,
+		.log = REFS_UPG_LOG_NEW,
+		.log_gen_one = true,
+	};
+	int ret;
+
+	if (vol->vbr.minor != 14 ||
+	    refs_wgate_log_poff(vol) != REFS_MLOG_POFF_34) {
+		snprintf(msg, len,
+			 "REFS_TEST_Q119: not a 3.14 volume with its log in the 0x38 form");
+		return -EROFS;
+	}
+	ret = refs_upg_log_plan(&s->rec->dev, vol, &st, NULL, &s->q119_lg, msg,
+				len);
+	if (ret)
+		return ret;
+	s->w.test_ctl = q119_ctl;
+	s->w.test_ctl_ctx = s;
+	s->w.test_log_pos = s->q119_lg.new_pos;
+	return 0;
+}
+
+/**
  * ws_start() - the writer session on an overlay of @base
  * @s: zeroed state; @s->on_commit and @s->ctx may be set
  * @base: the seed device (read-only; borrowed)
@@ -1541,6 +1608,8 @@ int ws_start(struct ws *s, struct refs_dev *base, u64 data_bound, char *msg,
 		ret = refs_ns_open(vol, &ns);
 	if (!ret)
 		ret = refs_wgate_mount(vol, REFS_WGATE_RW, msg, len);
+	if (!ret && s->q119)
+		ret = q119_setup(s, vol, msg, len);
 	if (ret) {
 		if (ns)
 			refs_ns_close(ns);

@@ -160,6 +160,7 @@ struct wt_op {
 	s64 rows;		/* change of the leaf rows */
 	bool touched;		/* a page was put or freed */
 	bool keep_empty;	/* the leaf stays when it is emptied */
+	bool fold;		/* 3.1/3.2 record delete: W-15 (a) */
 	u32 leaf;		/* index of the leaf's level */
 	struct wt_edit e;
 };
@@ -865,6 +866,49 @@ static int shrink_node(struct wt_op *op, struct refs_wnode *n)
 }
 
 /*
+ * 3.1/3.2 records, on delete (W-15 (a), EXP-865/866, V on Server 2016 and
+ * Windows 10 1703): a root above level 1 whose one page below holds one row
+ * takes that row: the page is freed and the root's level drops by one, down
+ * to level 1 over a single leaf (the rows never move back into the record's
+ * root). A page below the root with two or more rows stays: the two-row
+ * root is not rebuilt (two leaves keep root, index page, leaves).
+ */
+static int fold_top(struct wt_op *op, struct refs_wnode *n)
+{
+	struct refs_wtree *wt = op->wt;
+
+	while (n->level >= 2 && n->nrows == 1) {
+		struct wt_level cl = {};
+		struct refs_pageref ref;
+		int ret;
+
+		ret = row_ref(wt, n, 0, &ref);
+		if (ret)
+			return ret;
+		ret = load_node(wt, &ref, false, &cl.n);
+		if (ret)
+			return ret;
+		if (cl.n.level + 1 != n->level)
+			ret = -REFS_EFSCORRUPTED;
+		else
+			ret = check_bounds(wt, &cl);
+		if (ret || cl.n.nrows != 1) {
+			refs_wnode_release(&cl.n);
+			return ret;
+		}
+		ret = root_replace(n, cl.n.level, &cl.n);
+		refs_wnode_release(&cl.n);
+		if (ret)
+			return ret;
+		ret = op_free(op, &ref);
+		if (ret)
+			return ret;
+		op->pages--;
+	}
+	return 0;
+}
+
+/*
  * An embedded root that is the leaf: the row is added against the room of
  * a page, as the page it will move to has it (the root splits in
  * finish_root() when the value cannot hold it); returns the value's own
@@ -885,6 +929,70 @@ static u32 take_space(struct wt_op *op, struct refs_wnode *n)
 static void put_space(struct refs_wnode *n, u32 own)
 {
 	n->space = own;
+}
+
+static int rf31_refused(const char *what)
+{
+	refs_log_ratelimited(REFS_LOG_WARN, "refs: write refused: %s", what);
+	return -EOPNOTSUPP;
+}
+
+/*
+ * 3.1 and 3.2 (F-WR-087, F-WR-131, F-WR-132): what the facts do not state
+ * is refused before the first page of the edit is put (the leaf is the
+ * first level written, an inner page the second, each before its parent),
+ * so the transaction is untouched and the refusal is per operation. A
+ * record's level-1 index page splits and the tree grows to level 3
+ * (F-WR-132 (b), V); its level-2 index page splitting (a level 4 root) is
+ * H and refused, as is a 0x120 table's index page that would split (W-3b:
+ * one index page is all the facts show)
+ */
+static int rf31_leaf_ok(struct wt_op *op, const struct refs_wnode *n,
+			bool split)
+{
+	const struct refs_wtree *wt = op->wt;
+
+	if (!n->level || !split)
+		return 0;
+	if ((wt->flags & REFS_WTREE_EMB_LEAF) && n->level > 1)
+		return rf31_refused("a 3.1/3.2 record tree past level 3 (W-3a)");
+	if (wt->flags & REFS_WTREE_EMB_S31)
+		return rf31_refused("a 3.1/3.2 stream table index page split (W-3b)");
+	return 0;
+}
+
+/*
+ * 3.1 and 3.2: the most rows an embedded root of a record or of a 0x120
+ * stream table holds at @level (F-WR-131 W-3a, W-3b; a record root above
+ * level 1 holds one row, F-WR-132 (b)); U32_MAX elsewhere
+ */
+static u32 rf31_root_max(const struct refs_wtree *wt, u8 level)
+{
+	if (wt->flags & REFS_WTREE_EMB_LEAF)
+		return !level ? 0 : level == 1 ? 2 : 1;
+	if (wt->flags & REFS_WTREE_EMB_S31)
+		return !level ? REFS_WTREE_ROOT_MAX_S31 : 1;
+	return U32_MAX;
+}
+
+/*
+ * 3.1 and 3.2: a root over pages that moves its rows to one index page
+ * below a one-row root (F-WR-131): a record's at its third row (or at its
+ * second when two do not fit the value: Windows' own EXP-851 s6 k5\s04
+ * has an index page of two rows), a 0x120 table's at its second; an index
+ * page of one row is not a stated form
+ */
+static int rf31_index_ok(const struct wt_op *op, const struct refs_wnode *n)
+{
+	const struct refs_wtree *wt = op->wt;
+
+	if (!n->level)
+		return 0;
+	if ((wt->flags & REFS_WTREE_EMB_LEAF) && n->nrows < 2)
+		return rf31_refused("a 3.1/3.2 record index page of one row (W-3a)");
+	if ((wt->flags & REFS_WTREE_EMB_S31) && n->nrows < 2)
+		return rf31_refused("a 3.1/3.2 stream table index page of one row (W-3b)");
+	return 0;
 }
 
 /*
@@ -910,8 +1018,15 @@ static int emb_cuts(struct wt_op *op, struct refs_wnode *n,
 		return ret;
 	if (n->used <= space - REFS_WNODE_IHDR) {
 		cuts->n = 0;
-		return 0;
+		ret = rf31_index_ok(op, n);
+		return ret ? ret : rf31_leaf_ok(op, n, false);
 	}
+	/* a 3.1/3.2 record's rows that do not fit one leaf: not stated */
+	if (op->wt->flags & REFS_WTREE_EMB_LEAF)
+		return rf31_refused("a 3.1/3.2 record of two leaves at once (W-3a)");
+	ret = rf31_leaf_ok(op, n, true);
+	if (ret)
+		return ret;
 	/* a big row: cut as a page would be (the insert's hint, or the share) */
 	if (hint && hint->n) {
 		*cuts = *hint;
@@ -997,13 +1112,23 @@ static int finish_root(struct wt_op *op, const struct wt_cuts *hint)
 		if (ret)
 			return ret;
 	}
+	if (op->fold) {
+		ret = fold_top(op, n);
+		if (ret)
+			return ret;
+	}
 	/* an inner node with no rows is never written */
 	if (n->level && !n->nrows) {
 		ret = root_replace(n, 0, NULL);
 		if (ret)
 			return ret;
 	}
-	if (n->used <= refs_wnode_cap(n)) {
+	/*
+	 * 3.1/3.2 records: no row stays in the root (REFS_WTREE_EMB_LEAF);
+	 * records and 0x120 tables: the root's row limits (rf31_root_max())
+	 */
+	if (n->used <= refs_wnode_cap(n) &&
+	    !(wt->t->emb && n->nrows > rf31_root_max(wt, n->level))) {
 		ret = root_counters(op, n);
 		root_form(n);
 		if (!ret)
@@ -1045,10 +1170,20 @@ static int finish_node(struct wt_op *op, u32 d, const struct wt_cuts *hint)
 			op->pages--;
 		return ret;
 	}
+	ret = rf31_leaf_ok(op, n, n->used > refs_wnode_cap(n));
+	if (ret)
+		return ret;
 	memset(store, 0, sizeof(op->p->store));
 	if (n->used > refs_wnode_cap(n)) {
+		u32 left;
+
 		if (hint && hint->n) {
 			cuts = *hint;
+		} else if (n->level && (op->wt->flags & REFS_WTREE_EMB_LEAF) &&
+			   !refs_wsplit_half_index(n, &left)) {
+			/* a 3.1/3.2 record index page: the leaves' fit (H) */
+			cuts.n = 1;
+			cuts.at[0] = left;
 		} else {
 			ret = default_cuts(n, op->pct, &cuts);
 			if (ret)
@@ -1077,11 +1212,15 @@ static int finish_node(struct wt_op *op, u32 d, const struct wt_cuts *hint)
 	return 0;
 }
 
+static noinline_for_stack int try_merge(struct wt_op *op, u32 d,
+					bool *merged);
+
 /* Runs the edit up the path: write each level, hand the edit to its parent */
 static int run_up(struct wt_op *op, const struct wt_cuts *hint,
 		  bool edit_ready)
 {
 	u32 d = op->leaf;
+	bool gone;
 	int ret;
 
 	for (;;) {
@@ -1094,23 +1233,73 @@ static int run_up(struct wt_op *op, const struct wt_cuts *hint,
 		edit_ready = false;
 		hint = NULL;
 		d--;
+		gone = op->e.k < op->e.cnt;
 		ret = apply_edit(op, &op->p->lv[d].n, &op->e);
 		edit_clear(&op->e);
 		if (ret)
 			return ret;
+		/* 3.1/3.2 records: an index page that lost a child (W-15 (a)) */
+		if (gone && d && op->fold && op->p->lv[d].n.nrows) {
+			ret = try_merge(op, d, &edit_ready);
+			if (ret)
+				return ret;
+		}
 	}
 }
 
 /*
- * Merges the leaf with the neighbour under the same parent, the right one
- * first, when both fit one page (3.14, F-WR-050). On a merge the edit for
- * the parent is set and *@merged is true.
+ * The last row of inner node @n (flag 0x2) becomes an ordinary row with
+ * the separator above @n as its key, as the node is merged with the one to
+ * its right
  */
-static noinline_for_stack int try_merge(struct wt_op *op, bool *merged)
+static int unlast_row(struct refs_wnode *n, const u8 *key, u16 klen)
+{
+	u8 val[REFS_REF_ROW_SIZE];
+	const struct refs_wrow *r;
+
+	if (!n->nrows || !klen)
+		return -REFS_EFSCORRUPTED;
+	r = &n->rows[n->nrows - 1];
+	if (r->val_len != REFS_REF_ROW_SIZE ||
+	    !(r->flags & REFS_ROW_FLAG_LAST) ||
+	    (r->key_len && (r->key_len != klen || memcmp(r->key, key, klen))))
+		return -REFS_EFSCORRUPTED;
+	memcpy(val, r->val, sizeof(val));
+	refs_wnode_remove_at(n, n->nrows - 1);
+	return refs_wnode_add(n, key, klen, val, sizeof(val), 0);
+}
+
+/*
+ * The bytes two merged pages may take: a page's capacity; for a 3.1/3.2
+ * record three quarters of it (H, the fit of EXP-865/866: Windows merged
+ * leaves that came to 68 % of the page and kept apart two that would have
+ * filled 99.7 %, the data row and three streams of 5,000 bytes)
+ */
+static u32 merge_cap(const struct wt_op *op, const struct refs_wnode *n)
+{
+	u32 cap = refs_wnode_cap(n);
+
+	return op->fold ? cap / 4 * 3 : cap;
+}
+
+/*
+ * Merges node @d of the path with the neighbour under the same parent, the
+ * right one first, when both fit one page: a leaf on 3.14 (F-WR-050); on
+ * a delete in a 3.1/3.2 record (W-15 (a), EXP-865/866) its leaf, and an
+ * index page that lost a child, when both take at most three quarters
+ * of a page (merge_cap()). Windows' results (V) need both: deletes from
+ * the start leave the data row's leaf merged with the next one (5, then 3
+ * rows: the data row and one or two streams), deletes from the end leave
+ * the two level-1 pages of 42 and 33 rows as one page of 75; the 5 and 2
+ * rows of three streams stay apart. The moment Windows merges is H. On a
+ * merge the edit for the parent is set and *@merged is true.
+ */
+static noinline_for_stack int try_merge(struct wt_op *op, u32 d,
+					bool *merged)
 {
 	struct refs_wtree *wt = op->wt;
-	struct wt_level *par = &op->p->lv[op->leaf - 1];
-	struct wt_level *lv = &op->p->lv[op->leaf];
+	struct wt_level *par = &op->p->lv[d - 1];
+	struct wt_level *lv = &op->p->lv[d];
 	struct wt_edit *e = &op->e;
 	u32 pos = par->pos, side;
 
@@ -1131,15 +1320,27 @@ static noinline_for_stack int try_merge(struct wt_op *op, bool *merged)
 		ret = load_node(wt, &sref, false, &sl.n);
 		if (ret)
 			return ret;
-		if (sl.n.level)
+		if (sl.n.level != lv->n.level)
 			ret = -REFS_EFSCORRUPTED;
 		else
 			ret = check_bounds(wt, &sl);
-		if (ret || lv->n.used + sl.n.used > refs_wnode_cap(&lv->n)) {
+		if (ret || lv->n.used + sl.n.used > merge_cap(op, &lv->n)) {
 			refs_wnode_release(&sl.n);
 			if (ret)
 				return ret;
 			continue;
+		}
+		/* an index page's last row before the other's rows: the separator */
+		if (lv->n.level) {
+			const struct refs_wrow *sep = &par->n.rows[side ? pos - 1 :
+								   pos];
+
+			ret = unlast_row(side ? &sl.n : &lv->n, sep->key,
+					 sep->key_len);
+			if (ret) {
+				refs_wnode_release(&sl.n);
+				return ret;
+			}
 		}
 		/* the page on the left keeps its place, the other is freed */
 		if (side == 0) {
@@ -1244,8 +1445,14 @@ int refs_wtree_insert(struct refs_wtree *wt, const u8 *key, u16 klen,
 	own = take_space(&op, n);
 	ret = refs_wnode_new_size(n, key, klen, val, vlen, flags, &size);
 	if (!ret && n->used + size + REFS_WNODE_SLOT > refs_wnode_cap(n)) {
-		ret = refs_wsplit_point(n, op.p->lv[op.leaf].pos, size, op.pct,
-					&left);
+		ret = -EINVAL;
+		/* a 3.1/3.2 record leaf: F-WR-131 W-3a's share */
+		if (op.leaf && (wt->flags & REFS_WTREE_EMB_LEAF))
+			ret = refs_wsplit_half_old(n, op.p->lv[op.leaf].pos,
+						   size, &left);
+		if (ret)
+			ret = refs_wsplit_point(n, op.p->lv[op.leaf].pos, size,
+						op.pct, &left);
 		if (!ret) {
 			hint.n = 1;
 			hint.at[0] = left;
@@ -1426,6 +1633,7 @@ int refs_wtree_delete(struct refs_wtree *wt, const u8 *key, u16 klen)
 		ret = -ENOENT;
 	if (ret)
 		return op_end(&op, ret);
+	op.fold = !!(wt->flags & REFS_WTREE_EMB_LEAF);
 	lv = &op.p->lv[op.leaf];
 	n = &lv->n;
 	refs_wnode_remove_at(n, lv->pos);
@@ -1438,10 +1646,11 @@ int refs_wtree_delete(struct refs_wtree *wt, const u8 *key, u16 klen)
 			for (i = 0; i < op.leaf; i++)
 				if (op.p->lv[i].n.nrows != 1)
 					op.keep_empty = false;
-		} else if (wt->pol->merge &&
+		} else if (op.fold || (wt->pol->merge &&
 			   (u64)refs_wnode_room(n) * 100 >
-			   (u64)wt->pol->merge_free_pct * refs_wnode_cap(n)) {
-			ret = try_merge(&op, &merged);
+			   (u64)wt->pol->merge_free_pct * refs_wnode_cap(n))) {
+			/* 3.1/3.2 records: merge_cap() decides (W-15 (a)) */
+			ret = try_merge(&op, op.leaf, &merged);
 		}
 	}
 	if (!ret)

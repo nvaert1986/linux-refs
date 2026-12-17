@@ -20,14 +20,42 @@
  *    facts name a separate share for 3.14 only);
  *  - the grow share of 3.14 is stored here but only used when the caller
  *    asks for it; the shipped writer does not (spec 032 Open items);
- *  - versions other than 3.4, 3.7 and 3.14 are refused, as the page
- *    builder refuses them.
+ *  - versions other than 3.1 to 3.4, 3.7 and 3.14 are refused, as the
+ *    page builder refuses them (3.1 and 3.2 only for the system tables
+ *    refs-upgrade rewrites, spec 048).
  */
 #include "refs_util.h"
 #include "refs_wpage.h"
 #include "refs_wpolicy.h"
 
 static const struct refs_wpolicy policies[] = {
+	{
+		.minor = 1,		/* 3.4's pages, all tables: F-V31-002, F-WR-087 */
+		.insert_split_pct = 90,		/* D */
+		.grow_split_pct = 90,		/* ours: no rule of its own */
+		.merge = false,			/* V */
+		.merge_free_pct = 24,		/* D, unused while merge is off */
+		.prop2 = true,			/* D, V */
+		.empty = REFS_WPOL_EMPTY_KEEP_ROOT,	/* V, Q-095 */
+	},
+	{
+		.minor = 2,		/* 3.1's: F-V32-001, F-WR-087 */
+		.insert_split_pct = 90,		/* D */
+		.grow_split_pct = 90,		/* ours: no rule of its own */
+		.merge = false,			/* V */
+		.merge_free_pct = 24,		/* D, unused while merge is off */
+		.prop2 = true,			/* D, V */
+		.empty = REFS_WPOL_EMPTY_KEEP_ROOT,	/* V, Q-095 */
+	},
+	{
+		.minor = 3,		/* 3.4's shapes: F-WR-087, V */
+		.insert_split_pct = 90,		/* D */
+		.grow_split_pct = 90,		/* ours: no rule of its own */
+		.merge = false,			/* V */
+		.merge_free_pct = 24,		/* D, unused while merge is off */
+		.prop2 = true,			/* D, V */
+		.empty = REFS_WPOL_EMPTY_KEEP_ROOT,	/* V, Q-095 */
+	},
 	{
 		.minor = 4,
 		.insert_split_pct = 90,		/* D */
@@ -63,7 +91,7 @@ static const struct refs_wpolicy policies[] = {
  * @out: set to the policy entry, which lives as long as the module
  *
  * Return: 0, or -EOPNOTSUPP for a version the writer does not write (only
- * 3.4, 3.7 and 3.14 are known).
+ * 3.1 to 3.4, 3.7 and 3.14 are known).
  */
 int refs_wpolicy_get(u8 minor, const struct refs_wpolicy **out)
 {

@@ -125,9 +125,16 @@ struct refs_rmark {
  * @aclock: the newest checkpoint's allocator clock (+0x68)
  * @flags: the flags the plan was built with (REFS_REPLAY_UNVERIFIED)
  * @cluster_size: the volume's cluster size
+ * @upgraded: a 3.4 volume Server 2025 upgraded to 3.14 (FR-021): its
+ *	records may name only the forms F-LOG-019's third pass saw there
+ * @w11: a 3.14 volume Windows 11 formatted (checkpoint flags 0x682,
+ *	F-CKPT-028, F-VBR-034): replayed only with its own log in the 0x38
+ *	form at 4 KiB clusters (redolog.md "Replay of a 0x38 log on 3.14")
  * @complete: the newest checkpoint is the discard checkpoint of a replay
  *	cut before its last control write: the replay is part of it
  *	(F-WR-062 step 4 and "A cut right after the discard checkpoint")
+ * @memory: the replay is built for R1 only (REFS_REPLAY_MEMORY), never
+ *	written: set by refs_replay_prepare() before the apply pass
  * @fl: the collected 0x12 records of the window, by object (F-LOG-011)
  * @nfl: their number
  * @flcap: room in @fl
@@ -157,7 +164,10 @@ struct refs_rplan {
 	u64 aclock;
 	unsigned int flags;
 	u32 cluster_size;
+	bool upgraded;
+	bool w11;
 	bool complete;
+	bool memory;
 	struct refs_rmark *fl;
 	u32 nfl;
 	u32 flcap;
@@ -215,6 +225,7 @@ enum refs_rled {
 	REFS_RLED_ROWFLAGS,	/* F-LOG-019: 0x01 row flags AND 0x3 */
 	REFS_RLED_RCPAGE,	/* F-WR-017: root 6 and 11 pages in 0x20's range */
 	REFS_RLED_ATTRLEN,	/* F-REC-027: an attribute's prefix total */
+	REFS_RLED_UPGRADED,	/* F-LOG-019: 3.4 upgraded to 3.14, new forms */
 	REFS_RLED_COUNT,
 };
 

@@ -43,6 +43,7 @@
 #include "refs_wdata.h"
 #include "refs_wns.h"
 #include "refs_wrec.h"
+#include "refs_wver.h"
 
 /* The 8-byte prefix of an attribute row's key: u32 value length, u32 0 */
 #define WR_PREFIX	8
@@ -144,9 +145,9 @@ int refs_wrec_i30_row(u8 minor, struct refs_row *r, u8 *buf, u32 buflen)
 	u8 *k = buf, *val = buf + WR_I30_KEYROOM;
 	u32 kl;
 
-	if (minor != 4 && minor != 7 && minor != 14)
+	if (!refs_wver_rf_built(minor))
 		return -EINVAL;
-	if (minor == 4)
+	if (refs_wver_rf34(minor))
 		vlen += WR_I30_PAD_34;
 	if (buflen < WR_I30_KEYROOM + vlen)
 		return -ENOSPC;
@@ -155,7 +156,7 @@ int refs_wrec_i30_row(u8 minor, struct refs_row *r, u8 *buf, u32 buflen)
 	refs_put_le32(val + 8, WR_I30_HDR);
 	memcpy(val + WR_I30_HDR, wr_i30_start, sizeof(wr_i30_start));
 	refs_put_le32(k, vlen);
-	if (minor == 4) {
+	if (refs_wver_rf34(minor)) {
 		/* simple key: type 0x90, u16 0, the name (F-REC-028) */
 		refs_put_le16(k + WR_PREFIX, WR_ATTR_I30);
 		memcpy(k + WR_PREFIX + 4, i30, sizeof(i30));
@@ -203,7 +204,7 @@ u32 refs_wrec_n38_len(u16 units)
  */
 u32 refs_wrec_n38_word3(const struct refs_vbr *v)
 {
-	if (!v || v->minor == 4 || !refs_wns_rules34(v))
+	if (!v || refs_wver_rf34(v->minor) || !refs_wns_rules34(v))
 		return 0;
 	return v->minor == 7 ? 0x1000C : 0xC;
 }
@@ -239,9 +240,9 @@ int refs_wrec_name_row(u8 minor, u64 parent, const u8 *name, u16 units,
 	u32 kp, i;
 
 	if (!name || !units || units > 255 ||
-	    (minor != 4 && minor != 7 && minor != 14) || (minor == 4 && !n38))
+	    !refs_wver_rf_built(minor) || (refs_wver_rf34(minor) && !n38))
 		return -EINVAL;
-	if (minor != 4 && n38 && n38->word3) {
+	if (!refs_wver_rf34(minor) && n38 && n38->word3) {
 		u32 vl = n38->val_len;
 
 		if (vl < WR_N38_HDR + WR_N38_NAME + 2u * units)
@@ -265,7 +266,7 @@ int refs_wrec_name_row(u8 minor, u64 parent, const u8 *name, u16 units,
 					.val_len = vl };
 		return 0;
 	}
-	if (minor == 4) {
+	if (refs_wver_rf34(minor)) {
 		u32 vl = n38->val_len;
 
 		if (vl < WR_N38_HDR + WR_N38_NAME + 2u * units)
@@ -444,13 +445,18 @@ static int wr_policy(const struct refs_vbr *v, const struct refs_wns_policy **p)
  * @in: holder, time, the parent's attributes, security reference, number
  * @out: gets the record
  * @max: room in @out (REFS_WREC_MAX)
- * @len: set to its length: 640 (3.4), 800 (3.7), 312 (3.14)
+ * @len: set to its length: 400 (3.1, 3.2), 640 (3.4), 800 (3.7), 312
+ *	(3.14)
  *
  * Standard information: four equal times, attributes 0x20 and the
  * inherited bits, +0x24 0x8 on 3.14 (resident data), the security
  * reference, sizes 0, +0x58 the file number, link count 1, every other
  * byte 0 (F-WR-043). Rows: 035's empty data form, integrity when the file
- * inherits 0x8000 (F-WR-075). Index root +0x16 0 (F-WR-095).
+ * inherits 0x8000 (F-WR-075). Index root +0x16 0 (F-WR-095); on 3.1 and
+ * 3.2 the file's own checksum type (F-WR-132 W-14). On 3.1 and
+ * 3.2 the record comes without rows: they live in a leaf page below it
+ * (F-WR-087 byte map), which the caller makes by inserting
+ * refs_wdata_empty_rows() through the tree writer (refs_wns_create()).
  *
  * Return: 0, -EINVAL, -EOPNOTSUPP for another version, -ENOMEM, or the
  * builders' errors.
@@ -485,50 +491,37 @@ int refs_wrec_new_file(const struct refs_vbr *v, const struct refs_wrec_new *in,
 		return -ENOMEM;
 	ret = refs_wdata_empty_rows(v, s.attr & REFS_WREC_ATTR_INTEGRITY, rows,
 				    ARRAY_SIZE(rows), &n, buf, WR_DATA_BUF);
+	/* 3.1/3.2: the rows go to the record's leaf page (the caller's) */
+	if (refs_wver_rf31(v->minor))
+		n = 0;
+	/*
+	 * 3.1/3.2: the record root's +0x16 is the file's own integrity
+	 * checksum type (F-WR-132 W-14: 1 at 4 KiB, 2 at 64 KiB; 0 without
+	 * integrity), as its data stream table's
+	 */
 	if (!ret)
-		ret = refs_wrec_build(v, in->holder, pol->file_schema, 0, si,
-				      rows, n, out, max, len);
+		ret = refs_wrec_build(v, in->holder, pol->file_schema,
+				      refs_wver_rf31(v->minor) &&
+				      (s.attr & REFS_WREC_ATTR_INTEGRITY) ?
+				      (v->cluster_size == 4096 ?
+				       REFS_CSUM_CRC32C : REFS_CSUM_CRC64) : 0,
+				      si, rows, n, out, max, len);
 	refs_free(buf);
 	if (!ret && pol->file_rec_len && *len != pol->file_rec_len)
 		ret = -EINVAL;
 	return ret;
 }
 
-/**
- * refs_wrec_new_dir() - the own record of a new directory (FR-015, FR-016)
- * @v: geometry of the volume
- * @in: holder (the new object ID), parent, time, the parent's attributes
- *	and flags, security reference, the name
- * @out: gets the record
- * @max: room in @out (REFS_WREC_MAX)
- * @len: set to its length: 640 (3.7), fit to size (3.14)
- *
- * Standard information: four equal times, the inherited attributes
- * (0x2000, 0x8000) and on 3.4 and 3.7 0x10000000 (F-WR-043 corrected
- * 2026-12-06: written at mkdir, 3.14 never), on 3.14 +0x24 0x2 when the parent is case-sensitive,
- * the security reference, +0x58 1 on 3.4 and 3.7 (0 on 3.14, F-REC-022),
- * link count 1. Rows: the name row, then `$I30` (key order).
- *
- * Return: 0, -EINVAL, -EOPNOTSUPP for other versions, -ENOMEM, or the
- * builders' errors.
+/*
+ * The standard information of a new directory's own record and the
+ * attributes its name row repeats (refs_wrec_new_dir())
  */
-int refs_wrec_new_dir(const struct refs_vbr *v, const struct refs_wrec_new *in,
-		      u8 *out, u32 max, u32 *len)
+static int dir_si(const struct refs_vbr *v, const struct refs_wns_policy *pol,
+		  const struct refs_wrec_new *in, u8 *si, u32 *attr)
 {
-	const struct refs_wns_policy *pol;
 	struct refs_wrec_si s = {};
-	struct refs_wrec_n38 n38;
-	struct refs_row rows[2];
-	u8 si[REFS_WREC_SI_LEN];
-	u8 *buf;
 	u32 i;
-	int ret;
 
-	if (!in || !out || !len || !in->name)
-		return -EINVAL;
-	ret = wr_policy(v, &pol);
-	if (ret)
-		return ret;
 	for (i = 0; i < 4; i++)
 		s.times[i] = in->time;
 	s.attr = refs_wrec_inherit(in->parent_attr, true);
@@ -542,11 +535,45 @@ int refs_wrec_new_dir(const struct refs_vbr *v, const struct refs_wrec_new *in,
 	s.number = pol->rec_counter ? 1 : 0;
 	s.links = 1;
 	refs_wrec_si_put(si, &s);
-	buf = refs_alloc(2 * REFS_WREC_ROWBUF);
-	if (!buf)
-		return -ENOMEM;
+	*attr = s.attr;
+	return 0;
+}
+
+/**
+ * refs_wrec_dir_rows() - the rows of a new directory's own record
+ * @v: geometry of the volume
+ * @in: as for refs_wrec_new_dir()
+ * @rows: gets the name row, then `$I30` (key order); keys and values point
+ *	into @buf
+ * @buf: storage of 2 x REFS_WREC_ROWBUF bytes
+ *
+ * On 3.1 and 3.2 these rows live in a leaf page of the directory's own
+ * table below the record (F-WR-131 W-2b: the 100-byte 0x38 name row of
+ * F-WR-110 and 3.4's 148-byte `$I30` row); refs_wrec_new_dir() then gives
+ * the record without them and the caller inserts them through the tree
+ * writer (refs_wns_mkdir()).
+ *
+ * Return: 0, -EINVAL, -EOPNOTSUPP for another version, or the builders'
+ * errors.
+ */
+int refs_wrec_dir_rows(const struct refs_vbr *v, const struct refs_wrec_new *in,
+		       struct refs_row *rows, u8 *buf)
+{
+	const struct refs_wns_policy *pol;
+	struct refs_wrec_n38 n38 = {};
+	u8 si[REFS_WREC_SI_LEN];
+	u32 attr = 0;
+	int ret;
+
+	if (!in || !rows || !buf || !in->name)
+		return -EINVAL;
+	ret = wr_policy(v, &pol);
+	if (!ret)
+		ret = dir_si(v, pol, in, si, &attr);
+	if (ret)
+		return ret;
 	n38.time = in->time;
-	n38.attr = s.attr | REFS_WREC_ATTR_DIR_FORM;
+	n38.attr = attr | REFS_WREC_ATTR_DIR_FORM;
 	n38.val_len = refs_wrec_n38_len(in->name_units);
 	n38.word3 = refs_wrec_n38_word3(v);
 	ret = refs_wrec_name_row(v->minor, in->parent, in->name,
@@ -556,9 +583,58 @@ int refs_wrec_new_dir(const struct refs_vbr *v, const struct refs_wrec_new *in,
 		ret = refs_wrec_i30_row(v->minor, &rows[1],
 					buf + REFS_WREC_ROWBUF,
 					REFS_WREC_ROWBUF);
+	return ret;
+}
+
+/**
+ * refs_wrec_new_dir() - the own record of a new directory (FR-015, FR-016)
+ * @v: geometry of the volume
+ * @in: holder (the new object ID), parent, time, the parent's attributes
+ *	and flags, security reference, the name
+ * @out: gets the record
+ * @max: room in @out (REFS_WREC_MAX)
+ * @len: set to its length: 400 (3.1, 3.2), 640 (3.4, 3.7), fit to size
+ *	(3.14)
+ *
+ * Standard information: four equal times, the inherited attributes
+ * (0x2000, 0x8000) and on 3.1 to 3.7 0x10000000 (F-WR-043 corrected
+ * 2026-12-06: written at mkdir, 3.14 never; F-WR-131 W-2b on 3.1 and
+ * 3.2), on 3.14 +0x24 0x2 when the parent is case-sensitive, the
+ * security reference, +0x58 1 on 3.1 to 3.7 (0 on 3.14, F-REC-022; the
+ * folder's next file number, F-WR-131), link count 1. Rows: the name
+ * row, then `$I30` (key order, refs_wrec_dir_rows()); on 3.1 and 3.2 none
+ * (they go to the record's leaf page, F-WR-131 W-2b).
+ *
+ * Return: 0, -EINVAL, -EOPNOTSUPP for other versions, -ENOMEM, or the
+ * builders' errors.
+ */
+int refs_wrec_new_dir(const struct refs_vbr *v, const struct refs_wrec_new *in,
+		      u8 *out, u32 max, u32 *len)
+{
+	const struct refs_wns_policy *pol;
+	struct refs_row rows[2];
+	u8 si[REFS_WREC_SI_LEN];
+	u32 attr = 0, n = 2;
+	u8 *buf;
+	int ret;
+
+	if (!in || !out || !len || !in->name)
+		return -EINVAL;
+	ret = wr_policy(v, &pol);
+	if (!ret)
+		ret = dir_si(v, pol, in, si, &attr);
+	if (ret)
+		return ret;
+	buf = refs_alloc(2 * REFS_WREC_ROWBUF);
+	if (!buf)
+		return -ENOMEM;
+	if (refs_wver_rf31(v->minor))
+		n = 0;
+	else
+		ret = refs_wrec_dir_rows(v, in, rows, buf);
 	if (!ret)
 		ret = refs_wrec_build(v, in->holder, pol->dir_schema, 0, si,
-				      rows, 2, out, max, len);
+				      rows, n, out, max, len);
 	refs_free(buf);
 	if (!ret && pol->dir_rec_len && *len != pol->dir_rec_len)
 		ret = -EINVAL;

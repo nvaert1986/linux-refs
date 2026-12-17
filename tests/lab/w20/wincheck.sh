@@ -8,6 +8,7 @@
 # status here only says whether the Windows check itself passed.
 #
 # Usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [--keep]
+#                    [--accept-test]
 #
 #   IMAGE   a raw partition image (the ReFS volume alone), a raw GPT disk or a
 #           fixed VHD (a whole disk). The original is never attached: a copy is.
@@ -24,9 +25,17 @@
 #   --out   work and result directory
 #           (default /mnt/vm/linux-refs/w20run/<UTC timestamp>-<basename>)
 #   --keep  keep the VHD copy that was attached (default: only after.raw stays)
+#   --accept-test
+#           let a volume of the test build of mkfs.refs (marker MKFSTEST) through
+#           (spec 047 T027, acceptance runs for the open gaps). result.json then
+#           records test_build=true, accept_test=true and a note: such a run is
+#           evidence for a gap, never a release gate result. Without this option
+#           a marked volume is refused.
 #
-# Version to VM (F-WR-001): 3.4 srv2019, 3.7 srv2022, 3.14 srv2025; anything
-# else is refused. Takes the VM lock (VirtualBox and KVM never run together)
+# Version to VM (F-WR-001): 3.4 srv2019, 3.7 srv2022, 3.14 srv2025; the
+# older versions (sources of refs-upgrade, spec 048) on their own Windows:
+# 3.1 srv2016, 3.2 w1703 (Windows 10 1703), 3.3 w1709 (Windows 10 1709);
+# anything else is refused. Takes the VM lock (VirtualBox and KVM never run together)
 # and waits for it. Exit status: 0 only when result.json says complete AND no
 # stage has ok=false AND there are no errors (a volume Windows cannot read, a
 # ReFS error event 133/135 or a failed scan is a failure); 1 otherwise.
@@ -50,19 +59,24 @@ GUEST_STEP='C:\lab\step'
 GUEST_PS='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 # jq filter: true only for a complete run with no error and no failed stage
 PASS_FILTER='.complete == true and ((.errors // []) | length) == 0 and ([.stages[]? | select(.ok != true)] | length) == 0'
+# jq filter: what --accept-test adds to result.json of a marked volume
+ACCEPT_TEST_FILTER='. + {test_build: true, accept_test: true, evidence: "test-build volume: evidence for a gap, not a release gate result"}'
 READY_TIMEOUT=300
 RUN_TIMEOUT=3600
 
 usage() {
 	cat >&2 <<'USAGE'
-usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [--keep]
+usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [--keep] [--accept-test]
   IMAGE: raw partition image, raw GPT disk or fixed VHD (never attached itself)
   --step FILE  step file (format v1) executed in the guest
   --mount-only online read-write, idle 60 s, offline, capture; no scan, no step
   --vm NAME    use this lab VM (a key of lab.conf LAB_VMS) instead of the version's
   --out DIR    work/result directory (default /mnt/vm/linux-refs/w20run/<UTC>-<name>)
   --keep       keep the attached VHD copy
-Version to VM: 3.4 srv2019, 3.7 srv2022, 3.14 srv2025 (others refused).
+  --accept-test  let a test-build mkfs volume (marker MKFSTEST) through; result.json
+               records test_build=true (evidence for a gap, no release gate result)
+Version to VM: 3.1 srv2016, 3.2 w1703, 3.3 w1709, 3.4 srv2019, 3.7 srv2022,
+3.14 srv2025 (others refused).
 Exit 0 when result.json says complete with no failed stage and no error, else 1.
 USAGE
 }
@@ -73,6 +87,7 @@ out=""
 keep=0
 mount_only=0
 vm_override=""
+accept_test=0
 while (($#)); do
 	case "$1" in
 	-h | --help)
@@ -99,6 +114,10 @@ while (($#)); do
 		keep=1
 		shift
 		;;
+	--accept-test)
+		accept_test=1
+		shift
+		;;
 	-*)
 		usage
 		lab_die "unknown option $1"
@@ -117,17 +136,21 @@ if ((mount_only)) && [[ -n "$step" ]]; then
 	exit 2
 fi
 if [[ -n "$vm_override" ]] && [[ -z "${LAB_VM_NAME[$vm_override]:-}" ]]; then
-	echo "wincheck.sh: unknown VM '$vm_override' (known: ${LAB_VMS[*]})" >&2
+	echo "wincheck.sh: unknown VM '$vm_override' (known: ${!LAB_VM_NAME[*]})" >&2
 	exit 2
 fi
 [[ -f "$image" ]] || lab_die "no such image: $image"
 # Volumes from the test build of mkfs.refs (userspace/build/mkfs.refs.test)
 # carry the marker MKFSTEST in their metadata (test options, seeded random
 # values): never give them to Windows as evidence; use the shipped mkfs.refs.
+# Only --accept-test (spec 047 T027) lets one through, and result.json records it.
 # (grep without -q: with -q grep leaves early, head dies of SIGPIPE and pipefail
 # makes the test false, so the marker was never found)
+test_build=0
 if head -c $((128 << 20)) "$image" | grep -a MKFSTEST >/dev/null; then
-	lab_die "test-build mkfs image refused (marker MKFSTEST): $image"
+	((accept_test)) || lab_die "test-build mkfs image refused (marker MKFSTEST): $image (--accept-test for an acceptance run)"
+	test_build=1
+	lab_log "test-build volume accepted (--accept-test): the result is evidence for a gap only"
 fi
 [[ -z "$step" || -f "$step" ]] || lab_die "no such step file: $step"
 [[ -x "$REFS_INFO" ]] || lab_die "refs-info not built: $REFS_INFO"
@@ -137,12 +160,18 @@ command -v VBoxManage >/dev/null || lab_die "VBoxManage is needed"
 # --- the volume version picks the VM (F-WR-001) ---------------------------
 ver=$("$REFS_INFO" --json "$image" 2>/dev/null | jq -r '.version // empty') || ver=""
 case "$ver" in
+3.1) vm=srv2016 ;;
+3.2) vm=w1703 ;;
+3.3) vm=w1709 ;;
 3.4) vm=srv2019 ;;
 3.7) vm=srv2022 ;;
 3.14) vm=srv2025 ;;
 "") lab_die "cannot read the ReFS version of $image (refs-info failed)" ;;
-*) lab_die "ReFS version $ver has no Windows oracle (only 3.4, 3.7, 3.14; F-WR-001)" ;;
+*) lab_die "ReFS version $ver has no Windows oracle (only 3.1 to 3.4, 3.7, 3.14; F-WR-001)" ;;
 esac
+# a version's VM missing from the lab config: name the VM to add
+[[ -n "${LAB_VM_NAME[$vm]:-}" ]] ||
+	lab_die "ReFS $ver needs the lab VM $vm: add it to LAB_VM_NAME in lab.conf (or lab.conf.local)"
 
 if [[ -n "$vm_override" ]]; then
 	vm="$vm_override"
@@ -266,6 +295,10 @@ python3 -I "$WRAPDISK" unwrap "$disk" "$out/after.raw" >/dev/null ||
 if [[ ! -s "$out/result.json" ]]; then
 	lab_log "no result.json (see $out/guest.log)"
 	exit 1
+fi
+if ((test_build)); then
+	jq "$ACCEPT_TEST_FILTER" "$out/result.json" >"$out/result.json.new" &&
+		mv -- "$out/result.json.new" "$out/result.json"
 fi
 # complete = all stages ran; failed = stages with ok=false plus recorded errors.
 jq -r --arg vm "$vm" --arg ver "$ver" --arg out "$out" \

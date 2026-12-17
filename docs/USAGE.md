@@ -81,17 +81,34 @@ remount,rw` changes nothing, every change still fails with `EROFS`);
 unmount and start it again with `-o rw`.
 
 Writing works on raw images, partitions of raw disk images (`partition=`,
-`offset=`) and block devices of ReFS 3.4, 3.7 and 3.14 that were shut
-down cleanly; the image is opened exclusively. ReFS 3.4 volumes that
+`offset=`) and block devices of ReFS 3.4, 3.7 and 3.14, and of ReFS 3.1,
+3.2 and 3.3 made by Windows Server 2016, Windows 10 1703 and 1709 (from
+2.0.0-beta4), that were shut down cleanly; the image is opened
+exclusively. On ReFS 3.1 and 3.2 (beta; Windows accepted the first two
+rounds of written volumes, the third is being checked) the operations
+the format facts do not cover yet fail with "Operation not supported",
+logged with the open question: a file with so many named streams that
+its record would need a fourth level of pages (tens of thousands); a
+volume with a change journal whose stream Server 2016 or Windows 10 1703
+left unwritten in more than one run is not written at all. On ReFS 3.1,
+3.2 and 3.3 metadata stays in the first container Windows' format made
+for it, until it is full: further changes fail with `ENOSPC`
+("metadata outside the format-time container (Server 2016 fails, cause
+open, RE 2026-12-16)"), at 4 KiB and 64 KiB clusters alike: Windows
+Server 2016 fails on a volume whose metadata another writer put
+elsewhere, even with the container's checksum slots written right. On 3.1
+at 4 KiB the writer keeps the slots of a Windows-made run-time container
+up to date when a commit frees or rewrites clusters in it. On 3.4, 3.7
+and 3.14 pages go into Windows' run-time metadata container as Windows
+does (Server 2019, 2022 and 2025 accept it), also when its container
+table row holds checksum slots (+0x50). ReFS 3.4 volumes that
 Windows Server 2022 upgraded to 3.7 or Windows Server 2025 upgraded to
 3.14, and 3.7 volumes Windows Server 2025 (or `refs-upgrade`) upgraded to
 3.14, are writable too: a record still in the older form is converted
 when a change reaches it, as Windows converts it when it opens it (on
-4 KiB clusters, and on 64 KiB clusters for upgrades to 3.14; a change of
+4 KiB and 64 KiB clusters on 512- and 4096-byte sectors; a change of
 such a record that the conversion does not cover, such as one with a
-reparse point, any on a 3.4 volume upgraded to 3.7 with 64 KiB clusters
-or on 4096-byte sectors, fails with "Operation not supported"); the
-writer never changes a volume's version.
+reparse point, fails with "Operation not supported"); the writer never changes a volume's version.
 Refused at start (exit status 2, the image unchanged), with "refs-fuse:
 IMAGE: read-write refused: not supported yet: ITEM; use -o ro to read":
 qcow2, VHD and VHDX images ("rw on ... images"), `nocsum`,
@@ -102,8 +119,18 @@ it, and the mount goes on), other ReFS versions ("writing ReFS 3.N"), other upgr
 3.2 volume upgraded to a later 3.x, a Windows 11 upgrade to 3.14; the
 message names the path), a 3.4 volume upgraded to 3.7 and then to 3.14
 that holds records Server 2022 converted ("upgraded volume"),
-and every volume feature the writer does not know (the message names
-it). A read-only mount of the same image still works.
+a 3.14 checkpoint layout the format facts do not describe ("a 3.14
+checkpoint layout the facts do not describe (self offset 0x..)"), and
+every volume feature the writer does not know (the message names it).
+A 3.14 volume Windows 11 24H2 mounted read-write last is written in
+Windows 11's own checkpoint layout (from 2.0.0-beta4; Windows 11 writes it
+at every read-write mount): every commit and the unmount keep the layout
+they find and the log stays as Windows 11 left it (the writer writes no
+log entries), so the volume is shut down cleanly. 2.0.0-beta3 wrote such
+volumes but could not mark them clean at the unmount. Server 2025 and
+Windows 11 accept the result; Server 2025 logs event 138 once at its next
+read-write mount when it replaces Windows 11's log (it does the same on
+volumes only Windows 11 wrote) and then writes its own layout. A read-only mount of the same image still works.
 
 Changes are collected and committed every `commit=` seconds (1 to 60,
 default 5), when a batch grows large, at `fsync` and at the unmount; the
@@ -215,8 +242,8 @@ The module must be built with `CONFIG_REFS_FS_WRITE` (the default); a
 module built without it refuses every request for writing with "refs:
 DEV: read-write: built without write support (CONFIG_REFS_FS_WRITE)",
 and its plain mounts are read-only. Writing covers the same volumes,
-operations and refusals as refs-fuse (above): ReFS 3.4, 3.7 and 3.14 that
-were shut down cleanly; everything the writer does not support fails the
+operations and refusals as refs-fuse (above): ReFS 3.3, 3.4, 3.7 and 3.14
+that were shut down cleanly; everything the writer does not support fails the
 mount with `EROFS` and one kernel log line, "refs: DEV: read-write
 refused: not supported yet: ITEM; mount with -o ro to read" (`nocsum`,
 `force_version` and `checkpoint=older` with writing among them). A
@@ -606,9 +633,24 @@ the facts do not cover yet is refused with the reason and the volume
 stays as it is: `refs-log --replay-plan` lists every transaction of the
 window with "applied", "skipped" (and why) or the reason, and
 `refs-info` says whether a replay is possible. In this build the replay
-refuses every ReFS 3.14 window (the flags of its allocations are an
-open question, G-22), block clones, compression and EFS records, and a
-few frees the writer cannot make yet. A read-write mount (`-o rw`)
+takes 3.4 and 3.7 volumes at 4 KiB clusters, 3.14 volumes at 4 and
+64 KiB clusters, a 3.14 volume Windows 11 formatted (4 KiB clusters)
+whose log is in Windows 11's own form (from 2.0.0-beta4, as Windows 11
+replays it), a 3.4 volume Windows Server 2025 upgraded to 3.14
+(4 KiB clusters) whose log changes only records of the 3.14 forms (the
+older records stay as they are, as in Windows' replay), and from
+2.0.0-beta4 3.1, 3.2 and 3.3 volumes at 4 KiB clusters with the change
+journal off (on 3.1 and 3.2 read-write as well from the 3.1/3.2 writer
+of 2.0.0-beta4, where its per-operation refusals allow); a read-write replay
+of 3.3 that needs metadata pages past the first container is refused
+("a log replay allocator change the writer does not make"). It refuses the
+other upgraded volumes (3.4 upgraded to 3.7, 3.7 upgraded to 3.14, any
+upgrade at 64 KiB clusters), a log record that changes an older record
+on an upgraded volume, compression and EFS records, and a log in
+Windows 11's form on any other 3.14 volume (a volume another Windows
+formatted and Windows 11 mounted, or 64 KiB clusters: "a log in Windows
+11's 0x38 form on 3.14 (Q-119)"). A read-write
+mount (`-o rw`)
 replays the log by itself: the result is written in Windows' order (a
 power cut during it leaves a volume the next mount replays again), a
 change journal gets a new ID as Windows gives it, and the writer starts
@@ -617,7 +659,11 @@ a volume, or of an R1 mount, is refused: unmount and mount read-write.
 
 Notes: a 3.4 or 3.7 volume replayed this way shows what its own Windows
 (Server 2019, Server 2022) shows; Server 2025 ignores such a log and shows
-the older state. `refs-usn --replay` shows the change journal empty:
+the older state. The same holds for a Windows 11 volume: the replay shows
+what Windows 11 shows after its own replay, while Server 2025 ignores
+Windows 11's log and shows the last checkpoint. Such a volume is read
+with the replay only: its read-write mount is refused (Windows 11's
+checkpoint layout, above). `refs-usn --replay` shows the change journal empty:
 Windows recreates it at the next read-write mount.
 
 ## The older checkpoint
@@ -791,7 +837,7 @@ Windows mounts it and finds it healthy. It is the first linux-refs tool that
 writes. Root is only needed for a block device. See `mkfs.refs(8)`.
 
 ```
-mkfs.refs -V 3.4|3.7|3.14 [-L LABEL] [-c 4096|65536] [-I] [-f] [-n] [-q]
+mkfs.refs -V 3.1|3.2|3.3|3.4|3.7|3.14 [-L LABEL] [-c 4096|65536] [-I] [-f] [-n] [-q]
           [--size BYTES] [--sector-size 512|4096] [--no-check] TARGET
 ```
 
@@ -800,6 +846,9 @@ refuses (exit status 2) and lists the choices:
 
 | `-V` | Windows that needs it |
 |---|---|
+| 3.1 | Server 2016 and newer; a newer Windows upgrades the volume when it mounts it |
+| 3.2 | Windows 10 1703 and newer |
+| 3.3 | Windows 10 1709 and newer |
 | 3.4 | Server 2019 and newer; a newer Windows may upgrade the volume when it mounts it |
 | 3.7 | Server 2022 and newer |
 | 3.14 | Server 2025, Windows 11 24H2 |
@@ -847,6 +896,13 @@ mkfs.refs -V 3.7 -L DATA --size 10737418240 volume.img
 mkfs -t refs -- --fs-version 3.7 -L DATA /dev/sdX1
 ```
 
+**3.1, 3.2 and 3.3 (2.0.0-beta4).** These are made only at the sizes where
+Windows' own formats were captured (the target is rounded down to 64 MiB;
+`mkfs.refs(8)` lists them); another size is refused with
+`not supported yet: 3.N at ...` and the list, and nothing is written. The
+format pages are placed first fit; Windows Server 2016, Windows 10 1703 and
+1709 accepted all 37 test volumes made that way.
+
 **Current limitation.** Every format-time value of 3.4, 3.7 and 3.14 as
 Windows Server 2019, 2022 and 2025 write it is documented, so these volumes
 are made. Not yet documented is the 3.14 format of Windows 11 24H2
@@ -874,9 +930,13 @@ refs-info --check --strict --json volume.img
 ## refs-upgrade (2.2, beta)
 
 **Beta:** use `refs-upgrade` only on disks and images you have a copy of.
-It runs the three steps Windows takes (3.4 to 3.7, 3.4 to 3.14, 3.7 to
-3.14); Windows mounts its results cleanly. The sources it refuses are listed
-under "What is refused today".
+It runs the three steps Windows takes from 3.4 and 3.7 (3.4 to 3.7, 3.4 to
+3.14, 3.7 to 3.14); Windows mounts their results cleanly. From 2.0.0-beta4
+it also runs the steps from 3.1, 3.2 and 3.3 (U4 to U12) and the step from
+a 3.4 volume Server 2022 upgraded to 3.7 (U13); each compares clean, field
+by field, with Windows' own upgrade of the same volume (the Windows round
+trips of U4 to U12 are open). The sources it refuses are listed under
+"What is refused today".
 
 `refs-upgrade` brings an unmounted ReFS volume on an image file, a partition
 or a block device to a newer version, the way the Windows of that version
@@ -885,7 +945,7 @@ Windows. See `refs-upgrade(8)`.
 
 ```
 refs-upgrade [-n|--check] [-y] [-q] [--no-check] [--partition N]
-             --to 3.7|3.14 TARGET
+             --to 3.4|3.7|3.14 TARGET
 ```
 
 The steps are the ones a Windows takes itself, and a run does exactly one of
@@ -896,9 +956,21 @@ them (no chaining; the version has no default, `--to` is required):
 | U1 | 3.4 | 3.7 | Server 2022 |
 | U2 | 3.4 | 3.14 | Server 2025 |
 | U3 | 3.7 | 3.14 | Server 2025 |
+| U4, U5, U6 | 3.1, 3.2, 3.3 | 3.4 | Server 2019 |
+| U7, U8, U9 | 3.1, 3.2, 3.3 | 3.7 | Server 2022 |
+| U10, U11, U12 | 3.1, 3.2, 3.3 | 3.14 | Server 2025 |
+| U13 | 3.7 that was 3.4 (Server 2022's upgrade, or U1's result) | 3.14 | Server 2025 |
 
 Every other pair is refused with a message that names the steps from the
-volume's version.
+volume's version. 3.2 and 3.3 are no targets ("Windows 10 1703 and 1709
+volumes are upgraded to 3.4 or later, or left alone"). The 3.1, 3.2 and 3.3
+sources are volumes of Windows Server 2016, Windows 10 1703 and 1709.
+`--to 3.14` on a 3.7 volume picks U3 or U13 by the boot sector flags: 0x26
+on a volume made as 3.7, 0x06 on a 3.4 volume that Server 2022 (or U1)
+upgraded. U13 is what Server 2025 does with such a volume: its 3.7
+schedule (a new log of generation 1, checkpoint flags 0x2602, the six 3.14
+schema rows), the 3.4-origin marks kept (flags 0x06, the container table
+and its live counters as Server 2022 left them).
 
 ### Check first
 
@@ -945,7 +1017,8 @@ tool runs the strict checker on the result: "done: the volume is 3.14, the
 strict check passed".
 
 **The upgrade cannot be undone.** Afterwards the Windows of the source
-version (Server 2019 for 3.4, Server 2022 for 3.7) cannot mount the volume.
+version (Server 2016 for 3.1, Windows 10 1703 for 3.2, 1709 for 3.3, Server
+2019 for 3.4, Server 2022 for 3.7) cannot mount the volume.
 
 Exit status: 0 done (with `--check`: would run, or already the target),
 1 refused or not confirmed, 2 usage error, 3 I/O error or the result failed
@@ -982,13 +1055,19 @@ the first mount, such as the System Volume Information folder.
 ### Writing the result with linux-refs
 
 The linux-refs writer (`-o rw`, `refs-fuse -o rw`) writes the results of
-U1, U2 and U3 on 4 KiB clusters, and of U2 and U3 on 64 KiB clusters: it
-converts each record of the older schema when a change reaches it, as the
-target Windows does when it opens it. Changes of records the conversion does
-not cover (reparse points, extended attributes, EFS, integrity streams,
-multi-level stream tables, named streams split over rows, and every record
-of a U1 result on 64 KiB clusters) fail with "Operation not supported"; the
-rest of the volume stays writable.
+U1, U2, U3 and U13 on 4 KiB and 64 KiB clusters (512- and 4096-byte
+sectors): it converts each record of the older schema
+when a change reaches it, as the target Windows does when it opens it.
+Changes of records the conversion does not cover (reparse points, extended
+attributes, EFS, integrity streams, multi-level stream tables, named
+streams split over rows) fail with "Operation not supported"; the rest of
+the volume stays writable.
+
+On a 3.4 volume upgraded to 3.7 by Server 2022 and then to 3.14 (by Server
+2025 or U13), the records Server 2022 converted (schema 0x1C0 and 0x1D0:
+the root folder and every file or folder it opened) are converted as
+Server 2025 does it, by the 3.7 to 3.14 rule (from 2.0.0-beta4, question
+Q-120), with the same limits as above.
 Reading is never affected.
 
 ### What is refused, and why
@@ -999,18 +1078,29 @@ written".
 - **In use:** the target is mounted or held. Unmount it.
 - **Not shut down cleanly:** the log must be replayed first, and is never
   dropped. Mount the volume read-write with linux-refs 2.2, or on the Windows
-  of the source version, then run the tool again.
+  of the source version, then run the tool again (3.1 to 3.3: on their
+  Windows only; linux-refs does not replay their logs).
 - **Versions:** the volume's version and the target must be a step above;
-  3.5, 3.6 and 3.8 to 3.13 are neither sources nor targets; sources of 3.1 to
-  3.3 come in a later release (a 3.1 or 3.2 origin shows as VBR flags 0x0A).
+  3.5, 3.6 and 3.8 to 3.13 are neither sources nor targets; 3.2 and 3.3 are
+  no targets; a 3.4 or later volume with VBR flags 0x0A began as 3.1 or 3.2
+  and was upgraded by a Windows already.
 - **Marked or touched by Windows:** VBR flag 0x80 means Windows has marked the
   volume for its own upgrade ("mount it on Server 2025 to finish it"); a 3.4 or
   3.7 volume that the 3.14 driver already wrote to (checkpoint self offset
-  0xE8, or object 0x30 or 0x40 present) is not a source; a 3.7 volume that
-  was a 3.4 volume Server 2022 upgraded (flags 0x06) is not a source of U3.
-- **Cluster size:** only 4 KiB clusters; 64 KiB is "not supported yet".
-- **Change journal:** an upgrade to 3.14 of a volume with a change journal is
-  "not supported yet"; delete the journal first. U1 keeps it.
+  0xE8, or object 0x30 or 0x40 present) is not a source (a 3.7 volume of
+  3.4 origin that Server 2025 marked shows flags 0x86); a 3.3 volume a
+  newer Windows wrote under an upgrade cap is not a source.
+- **Cluster size:** 4 KiB clusters, and 64 KiB clusters on 512-byte sectors
+  from 3.4 and 3.7; 64 KiB on 4096-byte sectors, and 64 KiB sources of 3.1
+  to 3.3, are "not supported yet".
+- **Cut off by Windows:** a 3.1 to 3.4 upgrade Server 2019 cut in the middle
+  of its mount (its checkpoints without payload) is refused: mount it on
+  Server 2019 to finish it. A volume Server 2019 finished keeps the backup
+  boot sector at 3.1 (Server 2019 never rewrites it); the tool writes it
+  (`--to 3.4`, "the backup VBR at the volume's last sector").
+- **Change journal:** U1, U3 and U13 keep it, U2 restarts it as Server 2025 does;
+  a 3.1 to 3.3 source with an active journal is refused (what their upgrade
+  does with it is not known yet).
 - **Features the writer cannot write:** the tool uses the writer's per-file
   policy and refuses a volume with, for example, "12 files with reparse
   points" (also extended attributes, EFS, stream snapshots, compression,
@@ -1022,22 +1112,14 @@ written".
 
 ### What is refused today
 
-Each step still lacks parts this release does not write (their format facts
-arrived with F-WR-126 on 2026-12-10, the code has not yet), and the shipped
-tool refuses it before it opens the device for writing, naming them:
-
-```
-refs-upgrade: not supported yet: the step 3.4 to 3.14 (U2, as Server 2025) waits for: G-2 (the container table and table 0x21 (F-WR-126, not implemented yet)); G-4 (the new log Server 2025 starts (F-WR-126, not implemented yet)); nothing was written
-```
+Every step runs since 2.0.0-beta4: the gaps U-8 to U-11 that held U4 to
+U13 back are format facts now (F-WR-126). A step that waits for an open
+format question would be refused before the device is opened for writing
+("not supported yet: the step ... waits for: ..."). These sources stay
+refused by the checks:
 
 | Gap | What it is | Blocks |
 |---|---|---|
-| G-2 | the container table's allocation-status migration and table 0x21 one row per container | U1, U2 |
-| G-4 | the new log Server 2025 starts | U2, U3 |
-| G-5 | a change journal on the way to 3.14 | U2, U3 with a journal |
-| G-7 | 64 KiB clusters | every step on such volumes |
-| G-10 | a 3.7 volume that Server 2022 upgraded from 3.4 | U3 on such volumes |
-
-The checks of the source run first, so a volume that fails one of them is
-refused with that reason (unclean, a feature, a checksum error and so on);
-only a volume that passes every check gets the gap message.
+| U-4 | an active change journal on a 3.1 to 3.3 source | those sources |
+| U-6 | 64 KiB clusters on a 3.1 to 3.3 source | those sources |
+| G-7 | 64 KiB clusters on 4096-byte sectors | every step on such volumes |

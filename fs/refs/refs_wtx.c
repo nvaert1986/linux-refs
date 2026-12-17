@@ -343,25 +343,51 @@ static int ref_ok(const struct refs_wtx *tx, const struct refs_pageref *r)
 	return 0;
 }
 
-/* Real start of the page a reference names in a table (one run, F-CONT-011) */
-static int real_of(const struct refs_wtx *tx, bool real,
-		   const struct refs_pageref *ref, u64 *lcn)
+static int record_freed(struct refs_wtx *tx, enum refs_walloc_kind kind,
+			u64 lcn, u32 n);
+
+/*
+ * Hand the place of the page @ref names back (free_at, record_freed()),
+ * cluster by cluster as the reference lists them (F-CSUM-002: an LCN per
+ * cluster): Windows' 3.1/3.2 pages may lie across two containers (EXP-816:
+ * 0x13FFE, 0x13FFF, 0x50000, 0x50001), so each run of real clusters is
+ * freed on its own. A page in one run is one free, as before.
+ */
+static int free_page_at(struct refs_wtx *tx, enum refs_walloc_kind kind,
+			bool real, const struct refs_pageref *ref)
 {
-	u32 cpp = tx->pc->v->clusters_per_page;
-	u64 count;
+	u32 cpp = tx->pc->v->clusters_per_page, i, n = 0;
+	u64 start = 0, r, count;
 	u32 ci;
 	int ret;
 
-	if (real) {
-		*lcn = ref->lcn[0];
-		return 0;
+	for (i = 0; i < cpp; i++) {
+		if (real) {
+			r = ref->lcn[i];
+		} else {
+			ret = refs_vlcn_map(tx->cmap, ref->lcn[i], 1, &r, &count,
+					    &ci);
+			if (ret < 0)
+				return ret;
+			if (ret || count != 1)
+				return -REFS_EFSCORRUPTED;
+		}
+		if (n && r == start + n) {
+			n++;
+			continue;
+		}
+		if (n) {
+			ret = tx->al->free_at(tx->al_ctx, kind, start, n);
+			if (!ret)
+				ret = record_freed(tx, kind, start, n);
+			if (ret)
+				return ret;
+		}
+		start = r;
+		n = 1;
 	}
-	ret = refs_vlcn_map(tx->cmap, ref->lcn[0], cpp, lcn, &count, &ci);
-	if (ret < 0)
-		return ret;
-	if (ret || count != cpp)
-		return -REFS_EFSCORRUPTED;
-	return 0;
+	ret = tx->al->free_at(tx->al_ctx, kind, start, n);
+	return ret ? ret : record_freed(tx, kind, start, n);
 }
 
 static int record_freed(struct refs_wtx *tx, enum refs_walloc_kind kind,
@@ -476,8 +502,8 @@ int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
 	    (!(tx->opts.flags & REFS_WTX_SESSION) ||
 	     tx->base.clock != tx->opts.session_clock))
 		return -EUCLEAN;
-	/* a replay's discard position lies above the base's (FR-034) */
-	if ((tx->opts.flags & REFS_WTX_REPLAY) &&
+	/* a replay's discard position, a new log's, lies above the base's (FR-034) */
+	if (((tx->opts.flags & REFS_WTX_REPLAY) || tx->opts.log_pos) &&
 	    tx->opts.log_pos <= tx->base.log_lsn)
 		return -EINVAL;
 	if (refs_wckpt_log_ok(tx->base.log_lsn, tx->opts.log_floor))
@@ -575,15 +601,8 @@ static int entry_new(struct refs_wtx *tx, struct refs_wnode *node,
 	enum refs_walloc_kind kind = refs_wtx_kind(node->table_id);
 	u32 cpp = tx->pc->v->clusters_per_page;
 	struct refs_wdirty *e, **d;
-	u64 old_real = 0;
 	int ret;
 
-	if (old) {
-		ret = real_of(tx, refs_wpage_table_real(node->table_id), old,
-			      &old_real);
-		if (ret)
-			return ret;
-	}
 	e = refs_zalloc(sizeof(*e));
 	if (!e)
 		return -ENOMEM;
@@ -603,9 +622,7 @@ static int entry_new(struct refs_wtx *tx, struct refs_wnode *node,
 		goto fail;
 	}
 	if (old) {
-		ret = tx->al->free_at(tx->al_ctx, kind, old_real, cpp);
-		if (!ret)
-			ret = record_freed(tx, kind, old_real, cpp);
+		ret = free_page_at(tx, kind, e->real, old);
 		if (ret)
 			goto fail;
 		e->has_old = true;
@@ -721,7 +738,6 @@ int refs_wtx_drop(struct refs_wtx *tx, u64 table_id,
 	bool real = refs_wpage_table_real(table_id);
 	u32 cpp, i;
 	struct refs_wdirty *e;
-	u64 lcn;
 	int ret;
 
 	if (!tx || tx->state != REFS_WTX_OPEN)
@@ -745,11 +761,7 @@ int refs_wtx_drop(struct refs_wtx *tx, u64 table_id,
 		entry_free(e);
 		return 0;
 	}
-	ret = real_of(tx, real, old, &lcn);
-	if (!ret)
-		ret = tx->al->free_at(tx->al_ctx, kind, lcn, cpp);
-	if (!ret)
-		ret = record_freed(tx, kind, lcn, cpp);
+	ret = free_page_at(tx, kind, real, old);
 	return ret ? refs_wtx_fail(tx, ret) : 0;
 }
 
@@ -1207,6 +1219,53 @@ void refs_wtx_unslot(struct refs_wtx *tx, u64 table_id, const u8 *key,
 			continue;
 		}
 		link = &f->hnext;
+	}
+	if (tx->nfix_dead && (tx->nfix_dead == tx->nfix ||
+			      (tx->nfix_dead >= 64 &&
+			       tx->nfix_dead > tx->nfix / 2)))
+		fix_compact(tx);
+}
+
+/**
+ * refs_wtx_unslot_page() - forget the slots of the rows of a dirty page
+ * @tx: the transaction
+ * @table_id: the table of the page
+ * @page: its reference (old or provisional)
+ *
+ * For a caller that drops the page together with every row on it (the log
+ * replay's delete of a row whose table had pages below, spec 041): no
+ * other page takes the rows over, so fix_follow() would find no home for
+ * their slots. Matched by the page, not by the key: another page of the
+ * same table may hold a row with the same key (the rows of two records).
+ * A page that is not dirty holds no slots.
+ */
+void refs_wtx_unslot_page(struct refs_wtx *tx, u64 table_id,
+			  const struct refs_pageref *page)
+{
+	struct refs_wdirty *e;
+	u32 i;
+
+	if (!tx || !tx->fix_head || !page)
+		return;
+	e = find_ref(tx, refs_wpage_table_real(table_id), page);
+	if (!e)
+		return;
+	for (i = 0; i < tx->nfix; i++) {
+		struct refs_wfix *f = &tx->fix[i];
+		u32 *link;
+
+		if (f->e != e || !f->key)
+			continue;
+		link = &tx->fix_head[fix_hash(f->table_id, f->key, f->klen) &
+				     (tx->fix_buckets - 1)];
+		while (*link && *link != i + 1)
+			link = &tx->fix[*link - 1].hnext;
+		if (*link)
+			*link = f->hnext;
+		refs_free(f->key);
+		f->key = NULL;
+		f->hnext = 0;
+		tx->nfix_dead++;
 	}
 	if (tx->nfix_dead && (tx->nfix_dead == tx->nfix ||
 			      (tx->nfix_dead >= 64 &&

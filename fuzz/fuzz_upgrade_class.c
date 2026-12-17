@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * fuzz_upgrade_class.c - libFuzzer harness for refs-upgrade's
- * classification and check mode (spec 043 T051, SC-006). Two volumes of
- * mkfs.refs' test build (3.4 and 3.7) are made once in a temporary file;
- * every input picks one and a target, then mutates the structures the
+ * classification and check mode (spec 043 T051, SC-006). Six volumes of
+ * mkfs.refs' test build (3.4, 3.7, for spec 048 3.1, 3.2, 3.3, and for
+ * G-10 the 3.4 one upgraded to 3.7 by U1) are made once in temporary
+ * files; every input picks one and a target (the
+ * first byte: bit 0 3.4 or 3.7, bits 2 and 3 a 3.1, 3.2 or 3.3 source
+ * instead, bit 4 U13's source (G-10: a 3.4 volume U1 took to 3.7, VBR
+ * flags 0x06) instead, bit 1 the target 3.14 else 3.7, bit 5 the target
+ * 3.4), then
+ * mutates the structures the
  * classification reads (the VBR sector and its copy, the superblock, both
  * checkpoint slots, the first clusters after them) through a read-only
  * overlay; refs_upg_classify() and refs_upg_plan() in check mode must
@@ -25,8 +31,10 @@
 #define MUT_MAX		64
 #define REGIONS		6
 
-static char paths[2][256];
-static u64 region_off[2][REGIONS];
+#define NIMG		6
+
+static char paths[NIMG][256];
+static u64 region_off[NIMG][REGIONS];
 static bool ready;
 
 static int make_image(int i, const char *ver)
@@ -97,10 +105,39 @@ static int make_image(int i, const char *ver)
 	return 0;
 }
 
+/*
+ * G-10: U13's source, a 3.4 volume U1 took to 3.7 (VBR flags 0x06, the
+ * container table migrated, the log kept); the slots stay where they were
+ */
+static int make_up34(int i)
+{
+	struct refs_upg_opts o = { .to = 7, .yes = true, .target = "img",
+				   .have_time = true,
+				   .filetime = 133000000000000000ULL };
+	struct refs_upg_run r = { .opts = &o };
+	struct refs_upg_class c;
+	char err[REFS_UPG_ERR_LEN], *out;
+	int ret = -1;
+
+	if (make_image(i, "3.4") || refs_filedev_open_rw(paths[i], &r.dev))
+		return -1;
+	refs_upg_testvals_enable();
+	out = malloc(16384);
+	if (out && !refs_upg_plan(r.dev, &o, false, &c, out, 16384, err,
+				  sizeof(err)) &&
+	    !refs_upg_apply(&r, &c, err, sizeof(err)))
+		ret = 0;
+	free(out);
+	refs_dev_put(r.dev);
+	return ret;
+}
+
 static void cleanup(void)
 {
-	unlink(paths[0]);
-	unlink(paths[1]);
+	int i;
+
+	for (i = 0; i < NIMG; i++)
+		unlink(paths[i]);
 }
 
 int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
@@ -113,15 +150,19 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 	int img, ret;
 
 	if (!ready) {
-		if (make_image(0, "3.4") || make_image(1, "3.7"))
+		if (make_image(0, "3.4") || make_image(1, "3.7") ||
+		    make_image(2, "3.1") || make_image(3, "3.2") ||
+		    make_image(4, "3.3") || make_up34(5))
 			abort();
 		atexit(cleanup);
 		ready = true;
 	}
 	if (size < 1)
 		return 0;
-	img = data[0] & 1;
-	o.to = (data[0] & 2) ? 14 : 7;
+	img = (data[0] >> 2) & 3 ? 1 + ((data[0] >> 2) & 3) : data[0] & 1;
+	if (data[0] & 0x10)
+		img = 5;
+	o.to = (data[0] & 0x20) ? 4 : (data[0] & 2) ? 14 : 7;
 	refs_upg_testvals_enable();
 	if (refs_filedev_open(paths[img], &base))
 		return 0;

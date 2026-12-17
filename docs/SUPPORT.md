@@ -12,10 +12,26 @@ file only; the rest of the volume stays readable. linux-refs never returns
 data it is not sure of.
 
 **Writing (beta):** the 2.x series adds a writer (kernel driver and
-`refs-fuse`) for ReFS 3.4, 3.7 and 3.14, for 3.4 volumes upgraded by
+`refs-fuse`) for ReFS 3.4, 3.7 and 3.14, for ReFS 3.3 made by Windows 10
+1709 (from 2.0.0-beta4), for ReFS 3.1 and 3.2 made by Windows Server 2016
+and Windows 10 1703 (from 2.0.0-beta4; a file record that would need a
+fourth level of pages, tens of thousands of named streams, is refused per
+operation until the format facts cover it; a volume whose change
+journal stream has more than one unwritten run is not written; on 3.1
+to 3.3 metadata stays in the first container at every cluster size (Server
+2016 fails on metadata elsewhere, cause open), so changes past its room
+fail with `ENOSPC`), for 3.4
+volumes upgraded by
 Windows Server 2022 and 2025 and for 3.7 volumes upgraded by Windows Server
 2025 (from 2.0.0-beta3; records still in the older form are converted when
-a change reaches them, on 4 KiB clusters). Read-only stays the default: a mount writes
+a change reaches them, on 4 KiB clusters), and for 3.4 volumes upgraded by
+Server 2022 and then by Server 2025 (from 2.0.0-beta4; of the records
+Server 2022 converted, those the 3.7 to 3.14 rule covers, Q-120). From
+2.0.0-beta4 the writer
+keeps Windows 11's own checkpoint layout on a 3.14 volume Windows 11
+mounted read-write last, so such a volume is shut down cleanly at the
+unmount (2.0.0-beta3 wrote it but could not mark it clean; format question
+Q-119). Read-only stays the default: a mount writes
 only when it asks with `-o rw` (from 2.0.0-beta3; 2.0.0-beta2 needed
 `-o rw,experimental_write`, and `experimental_write` stays an alias of
 `rw`). What it writes, what it refuses and its known limits are in
@@ -49,6 +65,7 @@ Insider (preview) builds of Windows are not followed.
 | Other cluster sizes | No, volume refused |
 | 512-byte sectors | Yes, every supported version |
 | 4096-byte sectors | Yes on every version 3.1 to 3.14: formatted there on 3.1, 3.2, 3.3, 3.4, 3.7 and 3.14 with 4 KiB and 64 KiB clusters, and the intermediate versions 3.5, 3.6 and 3.8 to 3.13 reached by an upgrade there (3.2 to 3.13 and 64 KiB on 3.14 new in 1.5) |
+| Formatting with `mkfs.refs` (2.0.0-beta4, experimental) | 3.1, 3.2 and 3.3 at 4 KiB and 64 KiB clusters at the sizes Windows' own formats were captured at (listed in `mkfs.refs(8)`), 3.4, 3.7 and 3.14; Windows Server 2016, 10 1703 and 10 1709 accepted the 3.1, 3.2 and 3.3 test volumes |
 | Volume size | any; the largest tested is 10 GiB |
 | Containers with one range | Yes |
 | Containers with more than one range | No, refused per file |
@@ -60,6 +77,7 @@ Insider (preview) builds of Windows are not followed.
 |---|---|
 | Shut down cleanly | Yes |
 | Not shut down cleanly | Yes, read as of the last checkpoint: changes of about the last 30 seconds before the crash are not visible |
+| Not shut down cleanly, log replayed in memory (`--replay`, `-o ro,replay`; 2.0.0-beta3, beta) | 3.4 and 3.7 at 4 KiB clusters, 3.14 at 4 and 64 KiB clusters, a 3.4 volume Server 2025 upgraded to 3.14 (4 KiB), and from 2.0.0-beta4 a 3.14 volume Windows 11 formatted (4 KiB) with its log in Windows 11's form, replayed as Windows 11 replays it, and 3.1, 3.2 and 3.3 at 4 KiB clusters with the change journal off (read-write replay on 3.1 and 3.2 too from the 3.1/3.2 writer of 2.0.0-beta4: 6 of their 10 lab pairs reproduce Windows' replay, 3 are refused with the reason, one delete-large pair keeps a file's allocation past its end that Windows trimmed). Refused with the reason: Windows 11's log form on other 3.14 volumes or at 64 KiB clusters (Q-119), the other upgraded volumes, and what the format facts do not cover; see [USAGE.md](USAGE.md) |
 | The older checkpoint | **Yes** (new in 1.5), in the tools and `refs-fuse` with `--checkpoint older` (`-o checkpoint=older`), and from 2.0.0-beta3 (as 1.6) in the kernel driver (`-o checkpoint=older`; read-only mounts only, refused with writing): the state one checkpoint before the newest, on ReFS 3.1 to 3.4, 3.7 and 3.14; tested on the base volumes (same files) and on six volumes cut off while writing (every file one state the writer confirmed) |
 | Upgraded in place by Windows, also with an upgrade still pending | Yes |
 | Damaged metadata with a good second copy | Yes, the second copy is used |
@@ -155,19 +173,20 @@ runs from 2.0.0-beta3; Windows mounts the results cleanly.
 
 | Item | Supported |
 |---|---|
-| Steps | U1 3.4 to 3.7 (as Server 2022), U2 3.4 to 3.14 (as Server 2025), U3 3.7 to 3.14 (as Server 2025); one step per run, no chaining |
-| Sources refused | 3.1 to 3.3 (release 2.3), 3.5, 3.6, 3.8 to 3.13, a 3.1 or 3.2 origin (VBR flags 0x0A), a 3.4 volume Server 2022 upgraded to 3.7 (as the source of the step to 3.14), a volume Windows marked for its own upgrade (flag 0x80), a 3.4 or 3.7 volume the 3.14 driver wrote to, a volume not shut down cleanly (its log is never dropped), a volume with checksum or consistency errors |
-| Targets refused | the volume's own version or lower, 3.5, 3.6, 3.8 to 3.13, anything above 3.14 |
+| Steps | U1 3.4 to 3.7 (as Server 2022), U2 3.4 to 3.14 (as Server 2025), U3 3.7 to 3.14 (as Server 2025); one step per run, no chaining. From 2.0.0-beta4: U4 to U12 (3.1, 3.2, 3.3 to 3.4 as Server 2019, to 3.7 as Server 2022, to 3.14 as Server 2025) and U13 (a 3.4 volume Server 2022 or U1 upgraded to 3.7, to 3.14 as Server 2025) |
+| Sources refused | 3.1 to 3.3 with an active change journal (U-4) or with 64 KiB clusters (U-6), 3.5, 3.6, 3.8 to 3.13, a 3.1 or 3.2 volume a Windows upgraded already (VBR flags 0x0A on 3.4 or later), a volume Windows marked for its own upgrade (flag 0x80), a 3.4 or 3.7 volume the 3.14 driver wrote to, a 3.3 volume a newer Windows wrote under an upgrade cap, a volume not shut down cleanly (its log is never dropped), a volume with checksum or consistency errors |
+| Targets refused | the volume's own version or lower, 3.2 and 3.3, 3.5, 3.6, 3.8 to 3.13, anything above 3.14 |
 | Volumes refused | mounted or held, on Storage Spaces, read-only device, 64 KiB clusters on 4096-byte sectors, not enough free space |
 | Features refused | everything the linux-refs writer cannot write: reparse points, extended attributes, EFS, stream snapshots, compression, deduplication, records of another version; an active change journal on the way to 3.14 |
 | Records | not converted: Windows converts each when it first opens it; objects 0x30 and 0x40 are created by Windows at mount |
 | Undo | none: the source version's Windows cannot mount the volume afterwards |
-| Writing the result with linux-refs | **Yes** on 4 KiB clusters, and on 64 KiB clusters for 3.14 targets (from 2.0.0-beta3): the writer converts a record when a change reaches it; changes of records the conversion does not cover (reparse points, EAs, EFS, integrity streams, multi-level stream tables, split named streams, every record of a 3.7 target on 64 KiB clusters) fail with "not supported"; reading is unaffected |
-| Cut off in the middle | readable, reported as `S-UPG` by the strict checker, finished by running the tool again; not every state is tested on Windows yet |
+| Writing the result with linux-refs | **Yes** for U1, U2, U3 and U13 on 4 KiB clusters (on 512- and 4096-byte sectors from 2.0.0-beta4), and on 64 KiB clusters (3.14 targets from 2.0.0-beta3, 3.7 targets and 4096-byte sectors from 2.0.0-beta4): the writer converts a record when a change reaches it; changes of records the conversion does not cover (reparse points, EAs, EFS, integrity streams, multi-level stream tables, split named streams) fail with "not supported"; reading is unaffected. The results of U4 to U12 stay read-only for the writer |
+| Cut off in the middle | readable, reported as `S-UPG` by the strict checker, finished by running the tool again; not every state is tested on Windows yet. From 2.0.0-beta4 the tool also writes the backup boot sector that Windows Server 2019 leaves at 3.1 when it finishes a cut upgrade from 3.1 (F-WR-126 U-1 (7)) |
 
-Not done: the step to 3.14 from a 3.7 volume that Server 2022 upgraded from
-3.4 (the new log's generation on that path is not known), and 64 KiB
-clusters on 4096-byte sectors (not run on Windows).
+Not done: 64 KiB clusters on 4096-byte sectors (not run on Windows), and
+the Windows checks of the results of U4 to U12 (each compares clean, field
+by field, with Windows' own upgrade of the same volume; the round trips on
+the target Windows are open).
 
 ## Access
 

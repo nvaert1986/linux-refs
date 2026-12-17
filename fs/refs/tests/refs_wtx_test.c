@@ -187,9 +187,14 @@ static void wtx_begin_refusals(struct kunit *test)
 		wfx_free(w);
 	}
 
-	/* 3.1 is not a version the writer knows */
+	/* 3.1 has a checkpoint row (spec 046 FR-009); the gate refuses it */
 	w = mk(test, 6);
-	KUNIT_EXPECT_EQ(test, wfx_begin(w), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, wfx_begin(w), 0);
+	wfx_free(w);
+	/* a bad payload choice: the begin fails */
+	w = mk(test, 0);
+	w->opts.payload = 9;
+	KUNIT_EXPECT_EQ(test, wfx_begin(w), -EINVAL);
 	/*
 	 * a failed begin leaves a handle that is not open: every call refuses
 	 * (no allocator or context to reach through)
@@ -410,6 +415,75 @@ static void wtx_slot_index(struct kunit *test)
 	refs_wtx_abort(&w->tx);
 	KUNIT_EXPECT_EQ(test, w->tx.nfix, 0);
 	KUNIT_EXPECT_FALSE(test, refs_wtx_slotted(&w->tx, 0x500, key, 16));
+	wfx_free(w);
+}
+
+/* The slots not forgotten, in any order */
+static u32 fix_live(const struct refs_wtx *tx)
+{
+	u32 i, n = 0;
+
+	for (i = 0; i < tx->nfix; i++)
+		n += !!tx->fix[i].key;
+	return n;
+}
+
+/*
+ * refs_wtx_unslot_page(): the slots of the rows of one dirty page go, by
+ * the page and not by the key, so a row with the same key on another page
+ * of the same table keeps its slot (the log replay drops the record pages
+ * of a deleted file, spec 041); a page that is not dirty forgets nothing
+ */
+static void wtx_unslot_page(struct kunit *test)
+{
+	struct wfx *w = mk(test, 0);
+	struct refs_object o;
+	struct refs_wtx_tbl tbl;
+	struct refs_wnode n1, n2;
+	struct refs_pageref p1, p2, other;
+	u8 key[16], val[0x30] = {};
+	u32 i;
+
+	KUNIT_ASSERT_EQ(test, wfx_begin(w), 0);
+	KUNIT_ASSERT_EQ(test, refs_obj_lookup(w->vol, 0x500, &o), 0);
+	wfx_tbl_of_obj(0x500, &tbl);
+	KUNIT_ASSERT_EQ(test, refs_wtx_load(&w->tx, &tbl, &o.root, true, &n1), 0);
+	KUNIT_ASSERT_EQ(test, refs_wtx_load(&w->tx, &tbl, &o.root, true, &n2), 0);
+	for (i = 0; i < 4; i++) {
+		rb_obj_key(key, 0x2000 + i);
+		KUNIT_ASSERT_EQ(test, refs_wnode_add(&n1, key, 16, val,
+						     sizeof(val), 0), 0);
+		KUNIT_ASSERT_EQ(test, refs_wnode_add(&n2, key, 16, val,
+						     sizeof(val), 0), 0);
+	}
+	KUNIT_ASSERT_EQ(test, refs_wtx_put(&w->tx, &n1, &o.root, &p1), 0);
+	KUNIT_ASSERT_EQ(test, refs_wtx_put(&w->tx, &n2, NULL, &p2), 0);
+	for (i = 0; i < 4; i++) {
+		rb_obj_key(key, 0x2000 + i);
+		KUNIT_ASSERT_EQ(test, refs_wtx_slot(&w->tx, 0x500, &p1, key, 16,
+						    0, &p2, false), 0);
+		KUNIT_ASSERT_EQ(test, refs_wtx_slot(&w->tx, 0x500, &p2, key, 16,
+						    0, &p1, false), 0);
+	}
+	KUNIT_EXPECT_EQ(test, fix_live(&w->tx), 8);
+	/* a page that is not dirty */
+	other = p1;
+	other.lcn[0] += 0x1000;
+	refs_wtx_unslot_page(&w->tx, 0x500, &other);
+	KUNIT_EXPECT_EQ(test, fix_live(&w->tx), 8);
+	/* the first page: its four go, the second page's stay */
+	refs_wtx_unslot_page(&w->tx, 0x500, &p1);
+	KUNIT_EXPECT_EQ(test, fix_live(&w->tx), 4);
+	for (i = 0; i < 4; i++) {
+		rb_obj_key(key, 0x2000 + i);
+		KUNIT_EXPECT_TRUE(test, refs_wtx_slotted(&w->tx, 0x500, key, 16));
+	}
+	/* the second page: nothing left, nfix 0 */
+	refs_wtx_unslot_page(&w->tx, 0x500, &p2);
+	KUNIT_EXPECT_EQ(test, w->tx.nfix, 0);
+	rb_obj_key(key, 0x2000);
+	KUNIT_EXPECT_FALSE(test, refs_wtx_slotted(&w->tx, 0x500, key, 16));
+	refs_wtx_abort(&w->tx);
 	wfx_free(w);
 }
 
@@ -1164,6 +1238,74 @@ static void wtx_bump_allocator(struct kunit *test)
 	wfx_free(w);
 }
 
+/* The control block hook of wtx_new_log(): the checkpoint it runs before */
+struct nl_ctl {
+	struct wfx *w;
+	u32 calls;
+	u64 lsn;
+	u64 clock;
+};
+
+static int nl_ctl_cb(void *ctx, u64 lsn)
+{
+	struct nl_ctl *c = ctx;
+
+	c->calls++;
+	c->lsn = lsn;
+	c->clock = newest_clock(c->w);
+	return 0;
+}
+
+static u64 newest_log_pos(struct wfx *w)
+{
+	struct refs_ckpt *ck = kunit_kzalloc(w->test, sizeof(*ck), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(w->test, ck);
+	KUNIT_ASSERT_EQ(w->test, refs_ckpt_read(w->dev, &w->vol->vbr, &w->vol->sb,
+						ck), 0);
+	return ck->log_lsn;
+}
+
+/*
+ * A new log's position without a replay (the test tools' Q-119 images,
+ * struct refs_wsess @test_ctl): above the base's or refused at the begin;
+ * the hook runs after the pages and before the first checkpoint, which
+ * carries the position; later checkpoints and the dismount keep it
+ */
+static void wtx_new_log(struct kunit *test)
+{
+	const u64 pos = WFX_LOG_POS + (1ULL << 32);
+	int l;
+
+	for (l = 0; l < NLAYOUT; l++) {
+		struct wfx *w = mk(test, l);
+		struct nl_ctl c = { .w = w };
+
+		w->opts.log_pos = WFX_LOG_POS;
+		KUNIT_EXPECT_EQ(test, wfx_begin(w), -EINVAL);
+		w->opts.log_pos = pos;
+		w->opts.ctl = nl_ctl_cb;
+		w->opts.ctl_ctx = &c;
+		KUNIT_ASSERT_EQ(test, wfx_begin(w), 0);
+		wfx_touch_required(w);
+		KUNIT_ASSERT_EQ(test, refs_wtx_commit(&w->tx, true), 0);
+		KUNIT_EXPECT_EQ(test, c.calls, 1);
+		KUNIT_EXPECT_EQ(test, c.lsn, WFX_LOG_POS);
+		KUNIT_EXPECT_EQ(test, c.clock, RB_CKPT_CLOCK1);
+		KUNIT_EXPECT_EQ(test, newest_clock(w), RB_CKPT_CLOCK1 + 1);
+		KUNIT_EXPECT_EQ(test, newest_log_pos(w), pos);
+		/* the next commit and the dismount keep it */
+		KUNIT_ASSERT_EQ(test, wfx_next(w), 0);
+		wfx_touch_required(w);
+		KUNIT_ASSERT_EQ(test, refs_wtx_commit(&w->tx, true), 0);
+		KUNIT_EXPECT_EQ(test, newest_log_pos(w), pos);
+		KUNIT_EXPECT_EQ(test, refs_wtx_dismount(&w->tx, NULL), 0);
+		KUNIT_EXPECT_EQ(test, newest_clock(w), RB_CKPT_CLOCK1 + 4);
+		KUNIT_EXPECT_EQ(test, newest_log_pos(w), pos);
+		wfx_free(w);
+	}
+}
+
 static struct kunit_case refs_wtx_test_cases[] = {
 	KUNIT_CASE(wtx_commit_layouts),
 	KUNIT_CASE(wtx_begin_refusals),
@@ -1182,6 +1324,8 @@ static struct kunit_case refs_wtx_test_cases[] = {
 	KUNIT_CASE(wtx_pair_status),
 	KUNIT_CASE(wtx_bump_allocator),
 	KUNIT_CASE(wtx_slot_index),
+	KUNIT_CASE(wtx_unslot_page),
+	KUNIT_CASE(wtx_new_log),
 	{}
 };
 

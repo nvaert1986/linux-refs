@@ -27,9 +27,18 @@
 /* T001: one entry per version with the values of the plan's table */
 static void wdata_policy(struct kunit *test)
 {
-	static const u8 bad[] = { 0, 1, 2, 3, 5, 6, 9, 13, 15 };
+	static const u8 bad[] = { 0, 5, 6, 9, 13, 15 };
 	const struct refs_wdata_policy *p;
 	u32 i;
+
+	/* 3.1 and 3.2 (spec 046): the 0x120 table, 3.1 refuses the pin bits */
+	for (i = 1; i <= 2; i++) {
+		KUNIT_ASSERT_EQ(test, refs_wdata_policy_get(i, &p), 0);
+		KUNIT_EXPECT_EQ(test, p->table_schema, 0x120);
+		KUNIT_EXPECT_EQ(test, p->summary_form, REFS_WDATA_FORM_34);
+		KUNIT_EXPECT_EQ(test, p->stream_max, 131072);
+		KUNIT_EXPECT_EQ(test, p->attr_refused, i == 1 ? 0x180000U : 0U);
+	}
 
 	KUNIT_ASSERT_EQ(test, refs_wdata_policy_get(4, &p), 0);
 	KUNIT_EXPECT_FALSE(test, p->resident_ok);
@@ -58,6 +67,18 @@ static void wdata_policy(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(bad); i++)
 		KUNIT_EXPECT_EQ(test, refs_wdata_policy_get(bad[i], &p),
 				-EOPNOTSUPP);
+	/* 3.3 is 3.4's entry (spec 046 FR-031) */
+	{
+		const struct refs_wdata_policy *p4;
+		struct refs_wdata_policy x;
+
+		KUNIT_ASSERT_EQ(test, refs_wdata_policy_get(3, &p), 0);
+		KUNIT_ASSERT_EQ(test, refs_wdata_policy_get(4, &p4), 0);
+		x = *p;
+		KUNIT_EXPECT_EQ(test, x.minor, 3);
+		x.minor = 4;
+		KUNIT_EXPECT_EQ(test, memcmp(&x, p4, sizeof(x)), 0);
+	}
 }
 
 static void geom_of(struct kunit *test, u8 minor, u32 cs,
@@ -97,7 +118,11 @@ static void wdata_geom(struct kunit *test)
 	v.csum_type = 4;		/* SHA-256: refused */
 	KUNIT_EXPECT_EQ(test, refs_wext_geom_get(&v, &g), -EOPNOTSUPP);
 	v.csum_type = REFS_CSUM_TYPE_DEFAULT;
+	/* 3.1 (spec 046): flags 0xD0 at 4 KiB (F-V31-012) */
 	v.minor = 1;
+	KUNIT_ASSERT_EQ(test, refs_wext_geom_get(&v, &g), 0);
+	KUNIT_EXPECT_EQ(test, g.csum_flag, 0xD0);
+	v.minor = 5;
 	KUNIT_EXPECT_EQ(test, refs_wext_geom_get(&v, &g), -EOPNOTSUPP);
 	/*
 	 * F-CKPT-054: checkpoint flag 0x80 picks the checksummed run flag on
@@ -120,6 +145,9 @@ static void wdata_geom(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, refs_wext_geom_ck(&v, 0x2, &g), 0);
 	KUNIT_EXPECT_EQ(test, g.csum_flag, 0x150);
 	v.minor = 1;
+	KUNIT_ASSERT_EQ(test, refs_wext_geom_ck(&v, 0, &g), 0);
+	KUNIT_EXPECT_EQ(test, g.csum_flag, 0x150);
+	v.minor = 5;
 	KUNIT_EXPECT_EQ(test, refs_wext_geom_ck(&v, 0x2602, &g), -EOPNOTSUPP);
 }
 

@@ -2,7 +2,8 @@
 # refs-upgrade tests (spec 043, block I)
 
 Test tooling for `refs-upgrade` (3.4 to 3.7 "U1", 3.4 to 3.14 "U2", 3.7 to 3.14
-"U3"). Bash and Python 3 standard library only (`python3 -I`). Format facts
+"U3"; spec 048: U4 to U12 from 3.1, 3.2 and 3.3; G-10: U13, 3.7 of 3.4 origin
+to 3.14). Bash and Python 3 standard library only (`python3 -I`). Format facts
 only from `docs/format/`. Nothing here starts a VM unless it says so below;
 the scripts that need the lab VMs are run by the owner.
 
@@ -22,7 +23,7 @@ refuses on the gaps); a gate runner must count it as "not passed yet".
 | `refusals.sh [--source NAME=IMG]... [--corpus IMG]...` | every refusal of FR-006, FR-008 to FR-016 on copies, image byte-identical, `--check` equal to the run (T050) | upg-refuse, upg-check | the mkfs part yes; lab sources and corpus need images | lab sources: the Windows-made refusal sources (`--source`) |
 | `journal.sh [--build DIR] [SOURCE]` | an active change journal: U1 keeps it, U2 restarts it (new ID, no record, Next USN 0), the files and the strict check (T013) | upg-journal | yes with the lab cache (EXP-232 step 3), else 77 | nothing |
 | `compare.py`, `test_compare.py` | oracle compare U(S) against W(S) with FR-029's allowed table (T044) | upg-oracle | unit test yes | no tool exposes schema rows, object list, record schemas, container flags (listed in `compare.py` as GAPS) |
-| `pairs.sh MANIFEST` | per pair: `refs-upgrade` on a copy, then `compare.py` (T044) | upg-oracle | script yes; needs Windows captures | W(S) from the owner |
+| `pairs.sh MANIFEST` | per pair: `refs-upgrade` on a copy, then `compare.py` (T044); `--test-build` runs a row with an open gap on the copy too (spec 048), a result whose only differences are compare.py's OPEN_GAPS is "gap" (exit 77) | upg-oracle | yes: `pairs-lab.txt` (U1 to U3), `pairs-lab-048.txt` (U4 to U12, RE suff22/tr), `pairs-lab-g10.txt` (U13, G-10: tr34-37.m2 against Server 2025's tr3437-314.m2) | nothing |
 | `ckpt-oracle.sh SRC:WIN...` | checkpoint form fields of both checkpoints against Windows' capture (T029) | upg-oracle | script yes | captures of `upgrade/nos34-37`, `nos34-314`, `nos37-314` and their rebuilt sources (T041) |
 | `roundtrip.sh U-IMAGE STEPFILE` | target Windows on the upgraded volume with a step file, events, refsutil, our reader, manifests (T045) | upg-roundtrip | `--dry-run` only | VMs |
 | `states.sh --source IMG...` | FR-022 states 1, 3, 4 (5) mounted by the target and the source Windows (T047) | upg-states | `--dry-run` only | VMs |

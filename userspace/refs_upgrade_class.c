@@ -9,7 +9,7 @@
  *
  * Choices, not spec text:
  *  - a half-done state is recognised only together with the step's other
- *    marks: the backup VBR of U2 and U3 is always the source's (never
+ *    marks: the backup VBR of U2, U3 and U13 is always the source's (never
  *    written); on U1 it is written in line 3 before sector 0, so after
  *    line 3 it is the target's, and before that line's flush either (a
  *    lost write); the flags word +0x2C is the source's in every state;
@@ -18,7 +18,7 @@
  *  - the result of a step is TARGET when the VBR and both checkpoints are
  *    the target's, the log control records are of the new log's form
  *    (payload offset 0x40) on a step that starts one, and the container
- *    table's flags word is 0xF on a step that migrates it (F-WR-126); the
+ *    table's flags word is the step's (0xF, 0xD, 0x5) where it sets it (F-WR-126); the
  *    half-done states are recognised whatever the log and the container
  *    table hold (the log is written in line 3, the tables in line 1, never
  *    named before line 4). Objects 0x30 and 0x40 are never the tool's
@@ -41,11 +41,10 @@
 #define VBR_FLAGS_FROM31	0x0A	/* F-WR-125 */
 #define CK_SRC_SELF		0xD0	/* F-CKPT-052 row 1 */
 #define CK_314_SELF		0xE8	/* F-CKPT-052, F-CKPT-006 */
-#define CK_SRC_FLAGS		0x2	/* F-WR-010, F-WR-022 */
 #define CK_SRC_PAYLOAD		0x680	/* F-CKPT-013 */
 #define LOG_POFF_34		0x38	/* F-LOG-004 */
 #define LOG_POFF_314		0x40	/* F-LOG-004 */
-#define CONT_FLAGS_DONE		0xF	/* F-FEAT-051, F-WR-126 */
+#define CONT_AREA_W10		0x10	/* reservations x C (F-WR-130) */
 #define OBJ_HEAT		0x30	/* F-OBJ-016 */
 #define OBJ_40			0x40	/* F-OBJ-017 */
 
@@ -53,6 +52,7 @@ static const char *const state_names[] = {
 	[REFS_UPG_SOURCE] = "source",
 	[REFS_UPG_HALF_VBR] = "half-done upgrade (VBR written, checkpoints not)",
 	[REFS_UPG_HALF_CK] = "half-done upgrade (one checkpoint written)",
+	[REFS_UPG_HALF_BAK] = "half-done upgrade (the backup VBR not written)",
 	[REFS_UPG_TARGET] = "upgraded",
 	[REFS_UPG_OTHER] = "not upgradable",
 };
@@ -100,7 +100,7 @@ static void read_ck(struct refs_dev *dev, const struct refs_vbr *v, u64 lcn,
 	if (refs_read_cluster(dev, v, lcn, buf))
 		return;
 	minor = refs_le16(buf + REFS_CKPT_MINOR_OFF);
-	if (minor != 4 && minor != 7 && minor != 14)
+	if (!((minor >= 1 && minor <= 4) || minor == 7 || minor == 14))
 		return;
 	tv.minor = minor;
 	if (refs_ckpt_parse(buf, &tv, lcn, &ck))
@@ -115,16 +115,45 @@ static void read_ck(struct refs_dev *dev, const struct refs_vbr *v, u64 lcn,
 	k->pl_len = ck.pl_len;
 }
 
+/*
+ * Spec 048: a row of table 0x21 with flags 0x6 (reserved, all free, no
+ * bitmap) is the 3.1 to 3.3 form (F-WR-130); 3.4 and later reserve with
+ * bitmap rows 0x5 (F-WR-126 "Table 0x21"), and Server 2019's step to 3.4
+ * keeps the 0x6 rows (F-WR-126 "Server 2019 to 3.4")
+ */
+#define T21_FLAGS_OFF		0x12
+#define T21_FLAGS_RESERVE6	0x6
+
+static int row06(void *ctx, const struct refs_row *row)
+{
+	bool *found = ctx;
+
+	if (row->val_len >= T21_FLAGS_OFF + 2 &&
+	    refs_le16(row->val + T21_FLAGS_OFF) == T21_FLAGS_RESERVE6) {
+		*found = true;
+		return REFS_ITER_STOP;
+	}
+	return 0;
+}
+
 /* The values the reader gives, where the volume opens */
 static void read_vol(struct refs_dev *dev, struct refs_upg_class *c)
 {
 	struct refs_open_opts oo = {};
 	struct refs_volume *vol;
 	struct refs_object o;
+	struct refs_tree t = {};
 
 	if (refs_volume_open(dev, &oo, &vol))
 		return;
+	t.pc = &vol->pc;
+	t.cmap = &vol->cmap;
+	t.root = &vol->ck.roots[REFS_ROOT_ALLOC_MEDIUM];
+	t.table_id = refs_global_roots[REFS_ROOT_ALLOC_MEDIUM].table_id;
+	if (refs_tree_iter(&t, row06, &c->rows06, NULL) < 0)
+		c->rows06 = false;
 	c->have_cont = !refs_wallow_cont_root_flags(vol, &c->cont_flags);
+	c->have_w10 = !refs_wallow_cont_root_u64(vol, CONT_AREA_W10, &c->cont_w10);
 	c->log_poff = refs_wgate_log_poff(vol);
 	c->obj30 = !refs_obj_lookup(vol, OBJ_HEAT, &o);
 	c->obj40 = !refs_obj_lookup(vol, OBJ_40, &o);
@@ -135,7 +164,7 @@ static bool ck_source(const struct refs_upg_step *s,
 		      const struct refs_upg_ckinfo *k)
 {
 	return k->valid && k->minor == s->from && k->self_off == CK_SRC_SELF &&
-	       k->ref_size == REFS_REF_SIZE_LARGE && k->flags == CK_SRC_FLAGS;
+	       k->ref_size == REFS_REF_SIZE_LARGE && k->flags == s->src_ck_flags;
 }
 
 static bool ck_target(const struct refs_upg_step *s,
@@ -151,8 +180,33 @@ static bool ck_target(const struct refs_upg_step *s,
 }
 
 /*
+ * A checkpoint of the target's version, flags and reference form without
+ * a payload: Server 2019's checkpoints in the middle of its upgrading
+ * mount (F-WR-126 "Server 2019 to 3.4": "checkpoints at the next log
+ * position without payload"; its last checkpoints have one)
+ */
+static bool ck_target_nopl(const struct refs_upg_step *s,
+			   const struct refs_upg_ckinfo *k)
+{
+	if (!k->valid || k->minor != s->to || k->flags != s->ck_flags ||
+	    k->pl_len)
+		return false;
+	if (s->ck_form == REFS_WCKPT_FORM_KEEP)
+		return k->self_off == CK_SRC_SELF &&
+		       k->ref_size == REFS_REF_SIZE_LARGE;
+	return k->self_off == CK_314_SELF && k->ref_size == REFS_REF_SIZE_SMALL;
+}
+
+/*
  * The half-done states and the result of step @s on a volume whose VBR
- * names its target (FR-022, FR-024); false when the marks do not fit
+ * names its target (FR-022, FR-024); false when the marks do not fit.
+ * HALF_BAK (F-WR-126 U-1 (7), V): Server 2019 writes the backup VBR last
+ * and never rewrites it when it finishes a cut upgrade, so a volume whose
+ * VBR and both checkpoints are the target's with the backup still the
+ * source's is finished by writing that copy. A cut in the middle of the
+ * mount (checkpoints without payload: the schema rows and row 0x520 come
+ * later in the mount, which this run does not redo) is refused with what
+ * to do.
  */
 static bool half_or_target(const struct refs_upg_step *s,
 			   struct refs_upg_class *c)
@@ -178,14 +232,31 @@ static bool half_or_target(const struct refs_upg_step *s,
 			return false;
 		c->state = REFS_UPG_HALF_CK;
 	} else if (ck_target(s, nw) && od_dst) {
-		if (s->vbr_both ? !bak_dst : !bak_src)
+		/* U-1 (7): a step of both copies with the backup not written */
+		if (s->vbr_both ? !(bak_dst || bak_src) : !bak_src)
 			return false;
 		if (s->log == REFS_UPG_LOG_NEW && c->log_poff != LOG_POFF_314)
 			return false;
-		if (s->cont_migrate &&
-		    (!c->have_cont || c->cont_flags != CONT_FLAGS_DONE))
+		if (s->cont_flags_to &&
+		    (!c->have_cont || c->cont_flags != s->cont_flags_to))
 			return false;
-		c->state = REFS_UPG_TARGET;
+		/* spec 048: the old rows stay where nothing migrates them */
+		if (s->from < 4 && !s->cont_migrate && !c->rows06)
+			return false;
+		c->state = s->vbr_both && bak_src ? REFS_UPG_HALF_BAK :
+			   REFS_UPG_TARGET;
+	} else if (s->vbr_both && (bak_src || bak_dst) &&
+		   ck_target_nopl(s, nw)) {
+		if (bak_src)
+			other(c, REFS_UPG_WHY_MIXED,
+			      "a 3.%u to 3.%u upgrade by %s cut during its mount (checkpoints without payload, the backup VBR still 3.%u); mount it read-write on %s or later to finish it, then run refs-upgrade --to 3.%u again to write the backup VBR",
+			      s->from, s->to, s->windows, s->from, s->windows,
+			      s->to);
+		else
+			other(c, REFS_UPG_WHY_MIXED,
+			      "a 3.%u to 3.%u upgrade by %s cut during its mount (checkpoints without payload); mount it read-write on %s or later to finish it",
+			      s->from, s->to, s->windows, s->windows);
+		return true;
 	} else {
 		return false;
 	}
@@ -196,17 +267,55 @@ static bool half_or_target(const struct refs_upg_step *s,
 	return true;
 }
 
+/*
+ * The results of some steps carry the same marks (spec 048: U4 and U5, U7
+ * and U8, U10 and U11 from 3.1 and 3.2; U1 and U9 from 3.4 and 3.3): the
+ * text names every row the result fits
+ */
+static void target_text(struct refs_upg_class *c)
+{
+	const struct refs_upg_step *tab, *first = c->step;
+	struct refs_upg_class t;
+	size_t n, i, at;
+	char from[64] = "";
+
+	tab = refs_upg_steps(&n);
+	at = snprintf(c->text, sizeof(c->text), "%s (%s", refs_upg_state_name(c->state),
+		      first->id);
+	snprintf(from, sizeof(from), "3.%u", first->from);
+	for (i = 0; i < n; i++) {
+		if (&tab[i] == first || tab[i].to != first->to)
+			continue;
+		t = *c;
+		if (!half_or_target(&tab[i], &t) || t.state != REFS_UPG_TARGET)
+			continue;
+		if (at < sizeof(c->text))
+			at += snprintf(c->text + at, sizeof(c->text) - at, " or %s",
+				       tab[i].id);
+		snprintf(from + strlen(from), sizeof(from) - strlen(from),
+			 " or 3.%u", tab[i].from);
+	}
+	if (at < sizeof(c->text))
+		snprintf(c->text + at, sizeof(c->text) - at, ", %s to 3.%u)", from,
+			 first->to);
+	c->step = first;
+}
+
 /* FR-011: the source form of step @s, each refusal with its own reason */
 static int source(const struct refs_upg_step *s, struct refs_upg_class *c)
 {
 	u32 i;
 
-	if (c->vbr_flags == VBR_FLAGS_FROM31)
+	if (c->vbr_flags == VBR_FLAGS_FROM31 && c->vbr_minor >= 4)
 		return other(c, REFS_UPG_WHY_FROM31,
-			     "VBR flags 0x0A: a volume that began as 3.1 or 3.2 (release 2.3)");
-	if (c->vbr_minor == 7 && c->vbr_flags == 0x06)
-		return other(c, REFS_UPG_WHY_UP34,
-			     "a 3.4 volume Server 2022 upgraded to 3.7 (VBR flags 0x06); Server 2025's step from it is not known yet (G-10)");
+			     "VBR flags 0x0A: a 3.1 or 3.2 volume a Windows upgraded to 3.%u; it is past this tool's steps from 3.1 and 3.2",
+			     c->vbr_minor);
+	/* spec 048 FR-004: 3.3 under the upgrade cap of a newer Windows */
+	if (c->vbr_minor == 3 && (c->obj30 || c->obj40 ||
+				  (c->ck[0].valid && c->ck[0].self_off == CK_314_SELF) ||
+				  (c->ck[1].valid && c->ck[1].self_off == CK_314_SELF)))
+		return other(c, REFS_UPG_WHY_CAPPED,
+			     "a 3.3 volume a newer Windows wrote under an upgrade cap (F-WR-087)");
 	for (i = 0; i < 2; i++)
 		if (c->ck[i].valid && c->ck[i].self_off == CK_314_SELF)
 			return other(c, REFS_UPG_WHY_DRIVER314,
@@ -224,6 +333,11 @@ static int source(const struct refs_upg_step *s, struct refs_upg_class *c)
 		return other(c, REFS_UPG_WHY_VALUE,
 			     "VBR checksum type 0x%x, not 0 as on a native 3.%u volume",
 			     c->vbr_csum_type, s->from);
+	/* the container size field: 0 on 3.1 and 3.2, set on 3.3 and later */
+	if (s->vbr_cont_size != c->vbr_cont_default)
+		return other(c, REFS_UPG_WHY_VALUE,
+			     "VBR container size +0x40 %s, not as on a native 3.%u volume",
+			     c->vbr_cont_default ? "0" : "set", s->from);
 	for (i = 0; i < 2; i++) {
 		const struct refs_upg_ckinfo *k = &c->ck[i];
 
@@ -231,9 +345,10 @@ static int source(const struct refs_upg_step *s, struct refs_upg_class *c)
 			continue;
 		if (!ck_source(s, k))
 			return other(c, REFS_UPG_WHY_VALUE,
-				     "checkpoint at LCN 0x%llx: version 3.%u, self offset 0x%x, reference size 0x%x, flags 0x%x; a native 3.%u checkpoint has 0xD0, 0x68, 0x2",
+				     "checkpoint at LCN 0x%llx: version 3.%u, self offset 0x%x, reference size 0x%x, flags 0x%x; a native 3.%u checkpoint has 0xD0, 0x68, 0x%x",
 				     (unsigned long long)k->lcn, k->minor,
-				     k->self_off, k->ref_size, k->flags, s->from);
+				     k->self_off, k->ref_size, k->flags, s->from,
+				     s->src_ck_flags);
 		if (k->pl_len && k->pl_off != CK_SRC_PAYLOAD)
 			return other(c, REFS_UPG_WHY_VALUE,
 				     "checkpoint at LCN 0x%llx: payload offset 0x%x, not 0x680",
@@ -250,11 +365,25 @@ static int source(const struct refs_upg_step *s, struct refs_upg_class *c)
 		return other(c, REFS_UPG_WHY_VALUE,
 			     "log control records with payload offset 0x%x, not 0x38 (0: not readable)",
 			     c->log_poff);
+	/*
+	 * spec 048: the result of a step that migrates nothing must keep a
+	 * 0x6 row, or it looks like a native volume of the target
+	 */
+	if (s->from < 4 && !s->cont_migrate && !c->rows06)
+		return other(c, REFS_UPG_WHY_VALUE,
+			     "no reserved row of flags 0x6 in table 0x21: the 3.%u volume is not of a form this step knows (F-WR-130)",
+			     s->from);
 	c->state = REFS_UPG_SOURCE;
 	c->why = REFS_UPG_WHY_NONE;
 	c->step = s;
-	snprintf(c->text, sizeof(c->text), "a native 3.%u volume (%s, 3.%u to 3.%u)",
-		 s->from, s->id, s->from, s->to);
+	if (s->from == 7 && s->src_vbr_flags == 0x06)
+		snprintf(c->text, sizeof(c->text),
+			 "a 3.4 volume Server 2022 upgraded to 3.7 (%s, 3.%u to 3.%u)",
+			 s->id, s->from, s->to);
+	else
+		snprintf(c->text, sizeof(c->text),
+			 "a native 3.%u volume (%s, 3.%u to 3.%u)", s->from,
+			 s->id, s->from, s->to);
 	return 0;
 }
 
@@ -290,6 +419,8 @@ int refs_upg_classify(struct refs_dev *dev, u8 to, struct refs_upg_class *c)
 	}
 	c->vbr_minor = v.minor;
 	c->vbr_flags = v.flags;
+	c->vbr_cont_default = !refs_le64(buf + REFS_VBR_CONT_SIZE_OFF);
+	c->cluster_size = v.cluster_size;
 	c->vbr_csum_type = refs_le16(buf + REFS_VBR_CSUM_TYPE_OFF);
 	/* the copy in the volume's last sector (F-VBR-026) */
 	if (v.sectors && !refs_dev_read(dev, (v.sectors - 1) * v.sector_size,
@@ -351,8 +482,11 @@ void refs_upg_decide(struct refs_upg_class *c, u8 to)
 	if (c->vbr_minor == to) {
 		tab = refs_upg_steps(&n);
 		for (i = 0; i < n; i++)
-			if (tab[i].to == to && half_or_target(&tab[i], c))
+			if (tab[i].to == to && half_or_target(&tab[i], c)) {
+				if (c->state == REFS_UPG_TARGET)
+					target_text(c);
 				return;
+			}
 		if (c->ck[c->newest].minor == to)
 			other(c, REFS_UPG_WHY_NATIVE,
 			      "the volume is 3.%u already and no run of refs-upgrade made it so; no step from 3.%u to 3.%u",
@@ -363,7 +497,7 @@ void refs_upg_decide(struct refs_upg_class *c, u8 to)
 			      to, c->ck[c->newest].minor);
 		return;
 	}
-	s = refs_upg_step_find(c->vbr_minor, to);
+	s = refs_upg_step_src(c->vbr_minor, to, c->vbr_flags);
 	if (!s) {
 		refs_upg_steps_from(c->vbr_minor, list, sizeof(list));
 		other(c, REFS_UPG_WHY_NOSTEP, "no step from 3.%u to 3.%u; steps from 3.%u: %s",

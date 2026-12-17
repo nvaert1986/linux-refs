@@ -59,6 +59,14 @@
  * @commits: commits so far (tests, log)
  * @commit_s: commit= seconds
  * @data_bound: file data that commits early (REFS_WSESS_BOUND_DATA; tests lower it)
+ * @test_ctl: test tools only (refs-wstep with REFS_TEST_Q119=newlog,
+ *	docs/format questions Q-119), set before refs_wsess_start(): the log
+ *	control block hook of the session's first commit (struct
+ *	refs_wtx_opts @ctl), which writes a new log's control blocks; NULL
+ *	for every driver and shipped tool
+ * @test_ctl_ctx: its context
+ * @test_log_pos: the new log's position, which the first commit's
+ *	checkpoint carries (struct refs_wtx_opts @log_pos)
  */
 struct refs_wsess {
 	struct refs_dev *dev;
@@ -85,6 +93,9 @@ struct refs_wsess {
 	u32 commits;
 	unsigned int commit_s;
 	u64 data_bound;
+	int (*test_ctl)(void *ctx, u64 lsn);
+	void *test_ctl_ctx;
+	u64 test_log_pos;
 };
 
 int refs_wsess_start(struct refs_wsess *w, struct refs_dev *dev,

@@ -128,6 +128,10 @@ static const char * const refs_aq_text[REFS_AQ_COUNT] = {
 		"F-WR-096: the reserve (Total Reserved) is not known at this cluster size, so no data or page may be taken",
 	[REFS_AQ_FORMAT_CS] =
 		"F-WR-066, F-WR-096: the layout of a new volume is known for 4 KiB and 64 KiB clusters only",
+	[REFS_AQ_RUNS_FULL] =
+		"F-WR-130: where pages of tables 0x20 and 0x22 go once their runs on 3.1 to 3.3 are full is not known (W-7 of spec 046)",
+	[REFS_AQ_META_CONT0] =
+		"3.1 to 3.3: metadata pages stay in the format-time metadata container (real cluster 0) until it is full; no page goes into another container: metadata outside the format-time container (Server 2016 fails, cause open, RE 2026-12-16)",
 };
 
 /**
@@ -245,11 +249,19 @@ u64 refs_arow_set_bits(const struct refs_arow *a)
 
 /*
  * Flags seen (V, F-WR-016): 0x1, 0x2 and 0x5 on 3.4, 3.7 and 3.14, 0x9 on
- * 3.14 only; 0x1, 0x5 and 0x9 go with a bitmap, 0x2 without one. Anything
- * else is unknown.
+ * 3.14 only; 0x1, 0x5 and 0x9 go with a bitmap, 0x2 without one. 3.1 to
+ * 3.3 (F-WR-130, F-WR-125 Q-110 (3)): only 0x1, 0x2 and 0x6, the last
+ * without a bitmap (an all-free reserved range, never used). Anything else
+ * is unknown.
  */
 static bool flags_known(u16 flags, bool bitmap, unsigned int minor)
 {
+	const struct refs_ver_rules *vr = refs_ver_rules(minor);
+
+	if (vr && vr->old)
+		return bitmap ? flags == REFS_AF_BITMAP :
+		       flags == REFS_AF_WHOLE ||
+		       flags == (REFS_AF_WHOLE | REFS_AF_RESERVE4);
 	if (!bitmap)
 		return flags == REFS_AF_WHOLE;
 	return flags == REFS_AF_BITMAP ||
@@ -265,20 +277,23 @@ static bool flags_known(u16 flags, bool bitmap, unsigned int minor)
  * multiple of 8 the bits behind it are set, as Windows writes the
  * 12-cluster rows of table 0x22: up to the end of the byte on 3.7 and 3.14
  * (`00f0 0000 0000 0000`), up to the end of the u32 on 3.4 (`00f0 ffff 0000
- * 0000`), the rest 0 (V for those rows; applied to any such length). Only
- * the bitmap fields are set; flags and the free count are the caller's.
+ * 0000`), the rest 0 (V for those rows; applied to any such length). On
+ * 3.1 to 3.3 only the first row of table 0x22 has padding bits, every
+ * other short row none (F-WR-130): no bits are set here. Only the bitmap
+ * fields are set; flags and the free count are the caller's.
  *
  * Return: 0 or -ENOMEM; @r is unchanged on failure.
  */
 int refs_arow_make_bitmap(struct refs_arow *r)
 {
+	const struct refs_ver_rules *vr = refs_ver_rules(r->minor);
 	u32 bl = refs_arow_bm_bytes(r->len);
 	u64 i, padend = r->len;
 	u8 *bm = refs_zalloc(bl);
 
 	if (!bm)
 		return -ENOMEM;
-	if (r->len % 8) {
+	if (r->len % 8 && !(vr && vr->old)) {
 		u64 unit = r->minor == 4 ? 32 : 8;
 
 		padend = (r->len + unit - 1) / unit * unit;
@@ -295,7 +310,7 @@ int refs_arow_make_bitmap(struct refs_arow *r)
 /**
  * refs_arow_decode() - decode one leaf row of table 0x20, 0x21 or 0x22
  * @row: the row; its value starts with the key (F-BTREE-066)
- * @minor: minor version of the volume: 4, 7 or 14
+ * @minor: minor version of the volume: 1, 2, 3, 4, 7 or 14
  * @cont_clusters: clusters per container, the longest a bitmap row can be
  *	(V, F-WR-016); 0 when not known (REFS_AROW_BM_MAX)
  * @tbl: the table the row is from
@@ -312,8 +327,9 @@ int refs_arow_make_bitmap(struct refs_arow *r)
  * that are not known for the version (flags_known()) and a row format other
  * than the table's (refs_arow_fmt()).
  *
- * Return: 0, -REFS_EFSCORRUPTED, -EOPNOTSUPP for a version other than 3.4,
- * 3.7 and 3.14, -EINVAL for a table that does not exist, -ENOMEM.
+ * Return: 0, -REFS_EFSCORRUPTED, -EOPNOTSUPP for a version without
+ * allocator rules (refs_ver_rules()), -EINVAL for a table that does not
+ * exist, -ENOMEM.
  */
 int refs_arow_decode(const struct refs_row *row, unsigned int minor,
 		     u64 cont_clusters, enum refs_atab tbl,
@@ -327,7 +343,7 @@ int refs_arow_decode(const struct refs_row *row, unsigned int minor,
 	memset(out, 0, sizeof(*out));
 	if ((unsigned int)tbl >= REFS_AT_COUNT)
 		return -EINVAL;
-	if (minor != 4 && minor != 7 && minor != 14)
+	if (!refs_ver_rules(minor))
 		return -EOPNOTSUPP;
 	if (row->key_len != REFS_AROW_KEY_LEN ||
 	    row->val_len < REFS_AROW_BM_OFF)

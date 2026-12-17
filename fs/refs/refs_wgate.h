@@ -26,6 +26,13 @@ struct refs_wtx;
 #define REFS_WGATE_RW		0x1	/* writing was asked for (spec 042) */
 #define REFS_WGATE_SPACES	0x2	/* the device is a Storage Spaces space */
 #define REFS_WGATE_RODEV	0x4	/* the device cannot be written */
+/*
+ * refs-upgrade's check of a source (spec 048 FR-004): the tool writes the
+ * step's global tables only, never a record, so the version's readiness
+ * switch and the 3.1/3.2 record-form refusal do not apply; every other
+ * gate and the allow-list do. Userspace only.
+ */
+#define REFS_WGATE_UPGRADE	0x8
 
 /* Item kinds of the allow-list (034 FR-035) */
 enum refs_wal_kind {
@@ -57,6 +64,7 @@ bool refs_wallow_ckpt_flags(u8 minor, u32 flags);
 bool refs_wallow_cont_flags(u8 minor, u32 flags);
 bool refs_wallow_cont_root(u8 minor, u32 flags);
 int refs_wallow_cont_root_flags(struct refs_volume *vol, u32 *flags);
+int refs_wallow_cont_root_u64(struct refs_volume *vol, u32 off, u64 *val);
 bool refs_wallow_schema(u8 minor, u32 schema);
 bool refs_wallow_schema_row(u8 minor, u32 vbr, u32 ck, u32 schema);
 bool refs_wallow_object(u8 minor, u64 id);
@@ -89,6 +97,8 @@ static inline bool refs_wgate_asked(bool ro, bool rw, bool alias)
 int refs_wgate_unclean(struct refs_volume *vol, u64 clock, char *msg,
 		       size_t len);
 int refs_wgate_volume(struct refs_volume *vol, char *msg, size_t len);
+bool refs_wgate_old_record(const struct refs_vbr *v, u64 holder, u16 type,
+			   u32 schema);
 int refs_wgate_early(struct refs_volume *vol, unsigned int flags, char *msg,
 		     size_t len);
 int refs_wgate_mount_replayed(struct refs_volume *vol, unsigned int flags,

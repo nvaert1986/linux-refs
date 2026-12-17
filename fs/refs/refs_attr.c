@@ -204,6 +204,27 @@ int refs_attr_key(const u8 *key, u16 len, bool simple, struct refs_attr *a)
 	return key_noncompact(key, len, a);
 }
 
+/**
+ * refs_attr_set_header() - the key of a stream set's header row
+ * @key: a logical attribute key of a 3.7 or 3.14 record (after the 8-byte
+ *	prefix)
+ * @len: its length
+ *
+ * The header row (F-FEAT-013) is the element (8, 8, 1) of a set
+ * (F-FEAT-012): in the compact key of the unnamed data stream (attribute
+ * 0x80, sub-key type 0x0E, F-REC-034) or, on 3.14, in the non-compact key
+ * of a named stream's 0x200 set (F-STRM-014, F-STRM-017).
+ *
+ * Return: true for either key, false for any other.
+ */
+bool refs_attr_set_header(const u8 *key, u16 len)
+{
+	struct refs_attr a;
+
+	return !refs_attr_key(key, len, false, &a) && a.has_elem &&
+	       a.elem[0] == 8 && a.elem[1] == 8 && a.elem[2] == 1;
+}
+
 /* One row of the record: its logical key and its part of the value */
 struct apart {
 	u8 *key;

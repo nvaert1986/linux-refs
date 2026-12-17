@@ -123,6 +123,13 @@ struct refs_wusn_q {
  * @tail: the last queued record
  * @queued: their number
  * @queued_bytes: their encoded length
+ * @unw: 3.1/3.2: the stream is written from VCN 0 up to @written clusters
+ *	and unwritten (0x40) after it, in one contiguous run (F-WR-132 W-13);
+ *	a commit converts the clusters its records reach
+ * @vlcn0: with @unw, the virtual LCN of VCN 0
+ * @clusters: with @unw, the clusters of the stream
+ * @written: with @unw, the written clusters from VCN 0
+ * @cluster_size: with @unw, bytes per cluster
  */
 struct refs_wusn {
 	u8 minor;
@@ -135,6 +142,11 @@ struct refs_wusn {
 	struct refs_wusn_q *head, *tail;
 	u32 queued;
 	u32 queued_bytes;
+	bool unw;
+	u64 vlcn0;
+	u64 clusters;
+	u64 written;
+	u32 cluster_size;
 };
 
 /**
@@ -185,6 +197,7 @@ u64 refs_wusn_first_usn(u64 next, u64 max_size);
 
 /* state */
 struct refs_ns;
+struct refs_wext_map;
 int refs_wusn_info_row(const u8 *key, u32 klen, const u8 *val, u32 vlen,
 		       bool simple, u64 *max_size, u64 *journal_id);
 int refs_wusn_open(struct refs_ns *ns, struct refs_wusn **out);
@@ -247,8 +260,11 @@ int refs_wusn_unlink(struct refs_wusn *j, enum refs_wusn_unlink kind,
 		     const struct refs_wusn_ent *remaining);
 
 int refs_wusn_commit(struct refs_wusn *j, const struct refs_wusn_sink *s);
+u64 refs_wusn_written_need(const struct refs_wusn *j);
+int refs_wusn_split31(struct refs_wext_map *m, u64 need);
 bool refs_wusn_want_commit(const struct refs_wusn *j);
 
+struct refs_cmap;
 struct refs_dev;
 struct refs_stream;
 struct refs_vbr;
@@ -258,13 +274,19 @@ struct refs_vbr;
  * @s: the journal stream (reader)
  * @dev: the writable device
  * @v: the volume geometry
- * @buf: one cluster (read, patch, write of a 64 KiB cluster)
+ * @cmap: the container map (3.1/3.2: the stream's clusters by VCN)
+ * @j: the journal (3.1/3.2: where the stream lies, @j->unw)
+ * @buf: one cluster
+ * @buf_cl: the stream cluster @buf holds, U64_MAX for none (read, patch, write of a 64 KiB cluster)
  */
 struct refs_wusn_io {
 	struct refs_stream *s;
 	struct refs_dev *dev;
 	const struct refs_vbr *v;
+	const struct refs_cmap *cmap;
+	const struct refs_wusn *j;
 	u8 *buf;
+	u64 buf_cl;
 };
 
 int refs_wusn_io_open(struct refs_ns *ns, struct refs_dev *dev,

@@ -67,6 +67,12 @@ static int cycle_open(struct refs_wsess *w, bool session)
 		opts.flags = REFS_WTX_SESSION;
 		opts.session_clock = w->clock;
 	}
+	/* test tools only: a new log before the first commit's checkpoint */
+	if (w->test_ctl && !w->committed) {
+		opts.ctl = w->test_ctl;
+		opts.ctl_ctx = w->test_ctl_ctx;
+		opts.log_pos = w->test_log_pos;
+	}
 	ret = refs_wtx_begin(w->tx, &w->vol->pc, &w->vol->cmap, &w->vol->sb,
 			     &w->ops, w->al, &opts);
 	if (ret)
@@ -177,21 +183,50 @@ void refs_wsess_ctx(struct refs_wsess *w, struct refs_wns_ctx *c)
 	c->usn = w->usn;
 }
 
+/*
+ * 3.1 to 3.3: pages stay in container 0 (refs_alloc_open(), F-WR-130
+ * follow-up). With less room there than one delete of the margin may take
+ * (a volume Windows itself filled further), every change is refused before
+ * it starts instead of failing inside and stopping the writer for the
+ * mount.
+ */
+static int wsess_cont0(const struct refs_wsess *w)
+{
+	u32 cpp;
+	u64 need;
+
+	if (!w->al || !w->al->meta_cont0 || !w->vol)
+		return 0;
+	cpp = w->vol->vbr.clusters_per_page;
+	if (!cpp)
+		return 0;
+	need = w->margin / cpp / REFS_WMARGIN_OPS + 1;
+	if (refs_alloc_meta_room(w->al, cpp, need) >= need)
+		return 0;
+	refs_log_ratelimited(REFS_LOG_WARN,
+			     "refs: change refused (ENOSPC): no room for its pages; %s",
+			     refs_alloc_qtext(REFS_AQ_META_CONT0));
+	w->al->why = REFS_AQ_META_CONT0;
+	return -ENOSPC;
+}
+
 /**
  * refs_wsess_check() - may an operation change the volume now
  * @w: the writer
  *
  * After a poisoning the mount is read-only (owner decision 2026-12-07,
  * 038 FR-006, as ext4's errors=remount-ro): later changes get -EROFS; the
- * change that failed got -EIO.
+ * change that failed got -EIO. On 3.1 to 3.3 a change also needs room
+ * for its pages in container 0 (wsess_cont0()).
  *
- * Return: 0, or -EROFS once the mount is poisoned or dismounted.
+ * Return: 0, -EROFS once the mount is poisoned or dismounted, -ENOSPC
+ * without that room.
  */
 int refs_wsess_check(const struct refs_wsess *w)
 {
 	if (w->poisoned || w->closed || !w->tx)
 		return -EROFS;
-	return refs_wgate_check(&w->gate);
+	return refs_wgate_check(&w->gate) ?: wsess_cont0(w);
 }
 
 /* FR-009: drop the batch, stop writing, keep reading the last commit */
@@ -243,15 +278,22 @@ int refs_wsess_done(struct refs_wsess *w, int ret, u64 data)
 /*
  * Pages a change that adds data or names must find in the first metadata
  * container: the 64 pages the drivers allow one change (037 FR-015) plus
- * the margin's pages, which stay for deletes, renames and truncates.
+ * the margin's pages, which stay for deletes, renames and truncates. On
+ * 3.1 to 3.3 container 0 is all the metadata room the volume has
+ * (refs_alloc_open()), little for the whole margin on a small format:
+ * there the pages of one delete of the margin stay (the room
+ * wsess_cont0() asks of every change).
  */
 #define WSESS_META_PAGES	64
 
 static u64 wsess_meta_want(const struct refs_wsess *w)
 {
 	u32 cpp = w->vol->vbr.clusters_per_page;
+	u64 keep = cpp ? w->margin / cpp : 0;
 
-	return WSESS_META_PAGES + (cpp ? w->margin / cpp : 0) + 1;
+	if (w->al && w->al->meta_cont0)
+		keep = keep / REFS_WMARGIN_OPS + 1;
+	return WSESS_META_PAGES + keep + 1;
 }
 
 /*
@@ -336,8 +378,22 @@ int refs_wsess_commit(struct refs_wsess *w)
 	if (w->usn && w->usn->queued) {
 		struct refs_wusn_sink sink;
 		struct refs_wusn_io io;
+		u64 need = refs_wusn_written_need(w->usn);
 
+		/*
+		 * 3.1/3.2: the clusters the records reach become written in
+		 * this transaction (F-WR-132 W-13)
+		 */
+		if (need > w->usn->written) {
+			struct refs_wns_ctx c;
+
+			refs_wsess_ctx(w, &c);
+			ret = refs_wns_journal_written(w->tx, &c, need);
+			if (ret)
+				return poison(w, ret, "the journal's written clusters");
+		}
 		ret = refs_wusn_io_open(w->ns, w->dev, &io, &sink);
+		io.j = w->usn;
 		if (!ret)
 			ret = refs_wusn_commit(w->usn, &sink);
 		refs_wusn_io_close(&io);
@@ -351,6 +407,8 @@ int refs_wsess_commit(struct refs_wsess *w)
 	if (ret)
 		return poison(w, ret, "the commit");
 	w->clock = refs_wtx_base(w->tx)->clock;
+	if (w->usn && w->usn->unw)
+		w->usn->written = refs_wusn_written_need(w->usn);
 	refs_wids_commit(&w->ids);
 	w->committed = true;
 	w->changed = false;
@@ -436,7 +494,8 @@ u64 refs_wsess_free_clusters(const struct refs_wsess *w)
  *
  * 0 also when the first metadata container cannot hold the pages of one
  * more change and the margin's (Windows' rule for the next one is not
- * known, Q-097 (1)): the change is then refused with ENOSPC before it
+ * known, Q-097 (1); 3.1 to 3.3: pages stay in container 0 above its floor,
+ * refs_alloc_open()): the change is then refused with ENOSPC before it
  * begins, instead of failing inside it and poisoning the mount (found by
  * the soak runs: 858 folders in one folder on a 64 KiB volume). Logged
  * once per mount.
@@ -454,7 +513,11 @@ u64 refs_wsess_budget(struct refs_wsess *w)
 	cpp = w->vol->vbr.clusters_per_page;
 	want = wsess_meta_want(w);
 	if (refs_alloc_meta_room(w->al, cpp, want) < want) {
-		if (!w->meta_full)
+		if (!w->meta_full && w->al->meta_cont0)
+			refs_log(REFS_LOG_WARN,
+				 "the format-time metadata container is full: new data and names are refused (ENOSPC), deletes go on; %s",
+				 refs_alloc_qtext(REFS_AQ_META_CONT0));
+		else if (!w->meta_full)
 			refs_log(REFS_LOG_WARN,
 				 "the first metadata container is full: new data and names are refused (ENOSPC), deletes go on; not supported yet: the next metadata container (Q-097 (1))");
 		w->meta_full = true;

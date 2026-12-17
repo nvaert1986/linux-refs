@@ -20,7 +20,7 @@ enum refs_wdata_form {
 /**
  * struct refs_wdata_policy - what the data writer knows of one version;
  *	constants only, every one with its fact in refs_wpolicy_data.c
- * @minor: minor version (4, 7, 14)
+ * @minor: minor version (1, 2, 3, 4, 7, 14)
  * @resident_ok: unnamed data can be resident in the record (F-WR-057)
  * @resident_max: the most bytes resident data holds (F-WR-057)
  * @table_schema: schema of a data stream table (F-REC-005)
@@ -37,6 +37,8 @@ enum refs_wdata_form {
  * @bytes_alloc_eq_alloc: the bytes actually allocated of a file that is
  *	not sparse equal its allocated size; 3.4 writes 0 (F-REC-062)
  * @last_access_on_write: data writes set the last access time (F-WR-028)
+ * @attr_refused: attribute bits a set refuses with EINVAL, writing nothing
+ *	and no USN record: 0x80000 and 0x100000 on 3.1 (F-WR-087 "3.1 only")
  */
 struct refs_wdata_policy {
 	u8 minor;
@@ -51,6 +53,7 @@ struct refs_wdata_policy {
 	u32 stream_max;
 	bool bytes_alloc_eq_alloc;
 	bool last_access_on_write;
+	u32 attr_refused;
 };
 
 int refs_wdata_policy_get(u8 minor, const struct refs_wdata_policy **out);

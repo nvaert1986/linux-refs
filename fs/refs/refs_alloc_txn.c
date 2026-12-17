@@ -485,6 +485,9 @@ void refs_alloc_commit(struct refs_alloc *al)
 	tx->settled = 0;
 	took_reset(tx);
 	tx->active = false;
+	/* the rows a free made keep the clock they were written with */
+	for (i = 0; i < al->t[REFS_AT_MEDIUM].n; i++)
+		al->t[REFS_AT_MEDIUM].rows[i].stamp = false;
 }
 
 /**

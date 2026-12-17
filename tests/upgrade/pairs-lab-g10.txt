@@ -1,0 +1,4 @@
+# beta4 (G-10): Server 2025 on a 3.4 volume Server 2022 upgraded to 3.7 (F-WR-126 G-10):
+# the source tr34-37.m2 (Server 2022's upgrade of EXP-232 s3, nothing opened) and Server 2025's
+# result after its upgrading mount (tr3437-314.m2, RE suff22/up2)
+U13 /mnt/vm/linux-refs/suff22/tr/tr34-37.m2.raw /mnt/vm/linux-refs/suff22/up2/tr3437-314.m2.raw

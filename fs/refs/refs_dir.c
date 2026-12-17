@@ -104,7 +104,8 @@ static struct dentry *refs_lookup(struct inode *dir, struct dentry *dentry,
  * argument form, 7.0.14 the five): the form this kernel's
  * inode_operations has is picked by its type, not by a version number
  */
-static int refs_dir_create4(struct mnt_idmap *idmap, struct inode *dir,
+static int refs_dir_create4(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+			    struct inode *dir,
 			    struct dentry *dentry, umode_t mode)
 {
 	return refs_kns_create(idmap, dir, dentry, mode, false);

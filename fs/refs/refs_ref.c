@@ -254,8 +254,8 @@ int refs_wr_vbr_csum_check(const struct refs_vbr *v)
  * @minor: minor version of the volume
  * @digest_len: digest length of the volume's metadata checksum
  *
- * 0x68 on 3.4 and 3.7, 0x30 on 3.14 (F-CSUM-008), the metadata checksum
- * being CRC-64 (digest 8). Only these three observed sizes are accepted,
+ * 0x68 on 3.1 to 3.4 and 3.7, 0x30 on 3.14 (F-CSUM-008), the metadata
+ * checksum being CRC-64 (digest 8). Only these observed sizes are accepted,
  * not the 3.14 rule for other digest lengths (D, so refused); the size
  * does not depend on the type of the self checksum. A reader takes the size
  * from the structure; this is the size a writer produces.
@@ -267,7 +267,8 @@ int refs_wr_ckpt_ref_size(u8 minor, u32 digest_len)
 {
 	if (digest_len != 8)
 		return -EOPNOTSUPP;
-	if (minor == 4 || minor == 7)
+	/* 3.1 to 3.3: F-V31-002, F-V32-004 */
+	if ((minor >= 1 && minor <= 4) || minor == 7)
 		return REFS_REF_SIZE_LARGE;
 	if (minor == 14)
 		return REFS_REF_SIZE_SMALL;

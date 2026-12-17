@@ -276,6 +276,8 @@ struct rb_tree_args {
  * @ns_fault: defect in directory RB_NS_FAULT_DIR (enum rb_ns_fault)
  * @cont4_flags: the flags word (value +0x14, F-FEAT-027) of container 4
  *	in both container tables
+ * @cont4_slot: the first byte of container 4's +0x50 area (F-CONT-010,
+ *	checksum slots when not zero, Q-116 (e)) in both container tables
  * @cz: container 4 compressed and compacted into container 5 (needs
  *	RB_BIG_CLUSTERS clusters; replaces the @csigns root 10 row)
  * @rc_rows: rows of the block reference count table (global root 6,
@@ -362,6 +364,7 @@ struct rb_vol_opts {
 	int ns_fault;
 	unsigned int csigns;
 	u32 cont4_flags;
+	u8 cont4_slot;
 	const struct rb_cz *cz;
 	const struct rb_row *rc_rows;
 	u32 rc_n;

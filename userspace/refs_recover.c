@@ -990,6 +990,17 @@ int refs_rr_read(struct refs_rr *rr, const struct refs_rr_file *f,
 	if (refs_stream_open_rec(rr->vol, &rv, REFS_S_DATA, NULL, 0, &s))
 		return 0;
 	refs_stream_stat(s, &si);
+	/*
+	 * Both record sizes 0 while the stream has data: a row from before
+	 * the open that sets the sizes (F-LOG-019 "EXP-824"). A live file is
+	 * read so; an old copy may be from before its data was written (an
+	 * allocated, unwritten extent reads as zeros), so its bytes are no
+	 * confirmed state: unreadable, as before that rule
+	 */
+	if (!f->rec.size && !f->rec.alloc_size && si.size) {
+		refs_stream_close(s);
+		return 0;
+	}
 	res->size = si.size;
 	res->resident = si.resident;
 	buf = malloc(RR_READ_CHUNK);

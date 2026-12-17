@@ -54,6 +54,7 @@ struct refs_mkfs_pend {
  * @npend: their number
  * @cap: room in @pend
  * @pages: pages written
+ * @oa: 3.1 to 3.3: the places come from this allocator, not from @al
  */
 struct refs_mkfs_fmt {
 	struct refs_dev *dev;
@@ -71,6 +72,7 @@ struct refs_mkfs_fmt {
 	u32 npend;
 	u32 cap;
 	u64 pages;
+	struct refs_mkfs_oalloc *oa;
 };
 
 extern const struct refs_wtree_ops refs_mkfs_fmt_ops;
@@ -82,6 +84,10 @@ int refs_mkfs_fmt_table(struct refs_mkfs_fmt *f, u64 table_id, u32 schema,
 int refs_mkfs_fmt_reserve(struct refs_mkfs_fmt *f, struct refs_mkfs_q *q,
 			  enum refs_walloc_kind k, u32 pages);
 void refs_mkfs_fmt_q_free(struct refs_mkfs_q *q);
+int refs_mkfs_fmt_leaf(struct refs_mkfs_fmt *f,
+		       const struct refs_walloc_place *pl, u64 table_id,
+		       u32 schema, const struct refs_row *rows, u32 n,
+		       struct refs_pageref *ref);
 int refs_mkfs_fmt_flush(struct refs_mkfs_fmt *f);
 void refs_mkfs_fmt_free(struct refs_mkfs_fmt *f);
 int refs_mkfs_fmt_cont_rows(struct refs_mkfs_fmt *f, struct refs_row **rows,

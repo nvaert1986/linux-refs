@@ -10,6 +10,7 @@
 #include "refs_le.h"
 #include "refs_ns.h"
 #include "refs_obj.h"
+#include "refs_stream.h"
 #include "refs_upcase.h"
 #include "refs_util.h"
 
@@ -492,6 +493,39 @@ static int keep_recval(struct refs_recval *rv, const struct refs_row *row,
 	return 0;
 }
 
+/*
+ * F-LOG-019 "EXP-824" (V): Windows sets a file record's sizes (F-REC-017,
+ * F-REC-018) from its data stream when the file is opened, not at replay
+ * or mount, so after a cut a record can say 0 while its data stream holds
+ * the data, and a clean dismount leaves it so. A reader takes the size
+ * from the data stream then. Only the case seen (both record sizes 0) is
+ * looked up; a stream that cannot be read leaves the record's sizes,
+ * reading it reports the error.
+ */
+static void stream_sizes(struct refs_ns *ns, const struct refs_row *row,
+			 struct refs_entry *e)
+{
+	struct refs_recval rv = { .rec = e->rec };
+	struct refs_stream_info si;
+	struct refs_stream *s;
+
+	if (ns->vol->vbr.v1x || e->rec_err || e->subtype != NAME_FILE ||
+	    e->rec.is_dir || e->rec.size || e->rec.alloc_size)
+		return;
+	if (keep_recval(&rv, row, e->dir_id))
+		return;
+	if (!refs_stream_open_rec(ns->vol, &rv, REFS_S_DATA_RAW, NULL, 0,
+				  &s)) {
+		refs_stream_stat(s, &si);
+		e->rec.size = si.size;
+		if (si.layers <= 1)
+			e->rec.alloc_size = si.sparse ? si.bytes :
+							si.alloc_size;
+		refs_stream_close(s);
+	}
+	refs_recval_free(&rv);
+}
+
 /* The directory's own record: the key type 0x10 row (F-NS-002) */
 static int own_row(void *ctx, const struct refs_row *row)
 {
@@ -599,6 +633,7 @@ static int list_row(void *ctx, const struct refs_row *row)
 	ret = refs_ns_row_entry_ex(row, lc->dir, lc->ns->vol->vbr.v1x, &e);
 	if (ret)
 		return ret;
+	stream_sizes(lc->ns, row, &e);
 	if (e.subtype == NAME_REF && (lc->flags & REFS_NS_INFO))
 		e.rec_err = e.is_dir ?
 			refs_ns_stat_dir(lc->ns, e.dir_id, &e.rec) :
@@ -831,6 +866,7 @@ static int search_row(void *ctx, const struct refs_row *row)
 	ret = refs_ns_row_entry_ex(row, sc->dir, sc->v1x, &e);
 	if (ret)
 		return ret;
+	stream_sizes(sc->f->ns, row, &e);
 	keep(sc->f, &e);
 	sc->f->exact = true;
 	return 0;

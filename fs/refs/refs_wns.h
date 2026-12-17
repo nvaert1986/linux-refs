@@ -251,6 +251,8 @@ int refs_wns_write(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		   const u8 *data, u32 len, u64 time);
 int refs_wns_setsize(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		     u64 dir_id, const u8 *name, u16 units, u64 size, u64 time);
+int refs_wns_journal_written(struct refs_wtx *tx,
+			     const struct refs_wns_ctx *ns, u64 need);
 int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		   struct refs_wids *ids, u64 dir_id, const u8 *name,
 		   u16 units, u64 time, u64 *new_id);

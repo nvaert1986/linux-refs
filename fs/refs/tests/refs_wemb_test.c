@@ -21,6 +21,8 @@
 #include "../refs_wpolicy.h"
 #include "../refs_wrec.h"
 #include "../refs_wres.h"
+#include "../refs_wsplit.h"
+#include "../refs_wver.h"
 #include "../refs_wtree.h"
 #include "refs_build.h"
 #include "refs_wchk.h"
@@ -30,8 +32,9 @@
 #define VLEN		24
 #define MAXM		4096
 
-static const struct refs_bparams embp[3] = {
+static const struct refs_bparams embp[4] = {
 	{ 4, 4096, 8192 }, { 7, 4096, 8192 }, { 14, 4096, 8192 },
+	{ 1, 4096, 8192 },
 };
 
 struct eh {
@@ -54,6 +57,8 @@ struct eh {
 	u64 *m;
 	u32 nm;
 	u8 maxlevel;
+	/* the value size of the rows (0: VLEN) */
+	u32 vlen;
 };
 
 static u32 st_slot(const struct eh *h, const struct refs_pageref *r)
@@ -229,16 +234,29 @@ static int eit_row(void *ctx, const struct refs_row *row)
 {
 	struct eit *c = ctx;
 	u8 k[16], v[VLEN];
+	u32 j;
 
 	if (c->i >= c->h->nm) {
 		c->bad++;
 		return 0;
 	}
 	mkkey(c->h->m[c->i], k);
-	mkval(c->h->m[c->i], 0, v);
-	if (row->key_len != 16 || memcmp(row->key, k, 16) ||
-	    row->val_len != VLEN || memcmp(row->val, v, VLEN))
+	if (row->key_len != 16 || memcmp(row->key, k, 16)) {
 		c->bad++;
+	} else if (c->h->vlen) {
+		/* long values: the bytes of mkval() past VLEN as well */
+		if (row->val_len != c->h->vlen)
+			c->bad++;
+		for (j = 0; row->val_len == c->h->vlen && j < c->h->vlen; j++)
+			if (row->val[j] != (u8)(c->h->m[c->i] * 5 + j)) {
+				c->bad++;
+				break;
+			}
+	} else {
+		mkval(c->h->m[c->i], 0, v);
+		if (row->val_len != VLEN || memcmp(row->val, v, VLEN))
+			c->bad++;
+	}
 	c->i++;
 	return 0;
 }
@@ -317,12 +335,23 @@ static u32 m_pos(const struct eh *h, u64 vcn)
 static int eh_insert(struct eh *h, u64 vcn)
 {
 	u8 k[16], v[VLEN];
-	u32 pos;
+	u32 pos, j;
 	int ret;
 
 	mkkey(vcn, k);
-	mkval(vcn, 0, v);
-	ret = refs_wtree_insert(&h->wt, k, 16, v, VLEN, 0);
+	if (h->vlen) {
+		u8 *lv = refs_alloc(h->vlen);
+
+		if (!lv)
+			return -ENOMEM;
+		for (j = 0; j < h->vlen; j++)
+			lv[j] = (u8)(vcn * 5 + j);
+		ret = refs_wtree_insert(&h->wt, k, 16, lv, h->vlen, 0);
+		refs_free(lv);
+	} else {
+		mkval(vcn, 0, v);
+		ret = refs_wtree_insert(&h->wt, k, 16, v, VLEN, 0);
+	}
 	if (ret)
 		return ret;
 	pos = m_pos(h, vcn);
@@ -1597,8 +1626,498 @@ static void wemb_wr118_bulk_same(struct kunit *test)
 	}
 }
 
+/*
+ * 3.1 and 3.2 (spec 046, F-WR-087 byte map and "Record header words and
+ * growth"; F-WR-131 W-3a): a 0x110 record of 400 bytes never keeps a row
+ * in its root: the first row goes to a leaf page below a one-row root
+ * (level 1, flags 0x3, the empty-key row 0x40 bytes at +0xD0 with flag
+ * 0x2, the key index entry 0xFFFF0028 at +0x18C, +0x18 = 1, +0x20 = the
+ * rows); at the first split the root holds two rows (the left leaf's last
+ * key, then the empty key with flag 0x2), from the third leaf on one
+ * row over an index page (level 2), and past that index page level 3
+ * (wemb_31_record_levels()). A refusal comes before any page is put: the
+ * handle stays usable
+ */
+static u32 emb_rows(const u8 *e)
+{
+	return refs_le32(e + refs_le32(e) + REFS_IHDR_ROW_COUNT_OFF);
+}
+
+static u8 emb_level(const u8 *e)
+{
+	return e[refs_le32(e) + REFS_IHDR_LEVEL_OFF];
+}
+
+static void wemb_31_record_leaf(struct kunit *test)
+{
+	struct eh *h = refs_zalloc(sizeof(*h));
+	u32 i, inuse, npend, refused = 0, lv;
+	bool two = false, index = false;
+	u8 k[16], v[VLEN];
+	const u8 *e;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	eh_open(test, h, 3, 0x110);
+	KUNIT_EXPECT_EQ(test, h->wt.emb_cap, 400);
+	KUNIT_EXPECT_TRUE(test, h->wt.flags & REFS_WTREE_EMB_LEAF);
+	KUNIT_ASSERT_EQ(test, eh_insert(h, 7), 0);
+	eh_check(test, h);
+	e = h->wt.emb;
+	KUNIT_ASSERT_EQ(test, h->wt.emb_len, 400);
+	KUNIT_EXPECT_EQ(test, refs_le32(e), 0xA8);
+	KUNIT_EXPECT_EQ(test, refs_le32(e + 0x0C), 0x110);
+	KUNIT_EXPECT_EQ(test, refs_le64(e + 0x18), 1);
+	KUNIT_EXPECT_EQ(test, refs_le64(e + 0x20), 1);
+	KUNIT_EXPECT_EQ(test, e[0xA8 + REFS_IHDR_LEVEL_OFF], 1);
+	KUNIT_EXPECT_EQ(test, refs_le32(e + 0xD0), 0x40);
+	KUNIT_EXPECT_EQ(test, refs_le32(e + 0x18C), 0xFFFF0028U);
+	for (i = 8; i < 3000 && !refused && (!index || i % 128); i++) {
+		inuse = h->inuse;
+		npend = h->npend;
+		mkkey(i, k);
+		mkval(i, 0, v);
+		ret = refs_wtree_insert(&h->wt, k, 16, v, VLEN, 0);
+		if (ret == -EOPNOTSUPP) {
+			refused = i;
+			/* nothing put, nothing freed, the handle not failed */
+			KUNIT_EXPECT_EQ(test, h->inuse, inuse);
+			KUNIT_EXPECT_EQ(test, h->npend, npend);
+			KUNIT_EXPECT_FALSE(test, h->wt.failed);
+			break;
+		}
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		h->m[h->nm++] = i;
+		e = h->wt.emb;
+		lv = e[0xA8 + REFS_IHDR_LEVEL_OFF];
+		/* the root's forms (F-WR-131 W-3a) */
+		KUNIT_ASSERT_TRUE(test, lv == 1 || lv == 2);
+		KUNIT_ASSERT_TRUE(test, emb_rows(e) <= (lv == 1 ? 2U : 1U));
+		if (lv == 1 && emb_rows(e) == 2)
+			two = true;
+		if (lv == 2)
+			index = true;
+		KUNIT_ASSERT_FALSE(test, index && lv == 1);
+		if (i % 97 == 0)
+			eh_check(test, h);
+	}
+	KUNIT_EXPECT_TRUE(test, two);
+	KUNIT_EXPECT_TRUE(test, index);
+	eh_check(test, h);
+	/* deletes keep the rows below the root (no row comes back up) */
+	for (i = 0; i < 40 && h->nm > 1; i++)
+		KUNIT_ASSERT_EQ(test, eh_delete(h, h->m[h->nm - 1]), 0);
+	eh_check(test, h);
+	KUNIT_EXPECT_TRUE(test, h->wt.emb[0xA8 + REFS_IHDR_LEVEL_OFF] >= 1);
+	eh_close(h);
+	refs_free(h);
+}
+
+/*
+ * F-WR-131 W-3a: a full record leaf splits by bytes, the left page keeps
+ * the first existing rows up to about half their bytes, the rest and the
+ * new row go right (refs_wsplit_half_old(); the fit of Windows' three
+ * splits: 2,000-byte streams k = 8 left the data row and three, k = 11
+ * leaves of 4, 3 and 5)
+ */
+static void wemb_31_half_old(struct kunit *test)
+{
+	struct refs_wnode *n = refs_zalloc(sizeof(*n));
+	static const u32 sizes[8] = { 384, 2112, 2112, 2112, 2112, 2112, 2112,
+				      2112 };
+	u32 left = 0, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	n->rows = refs_zalloc(8 * sizeof(*n->rows));
+	KUNIT_ASSERT_NOT_NULL(test, n->rows);
+	n->space = 16384 - 0x80;
+	for (i = 0; i < 8; i++) {
+		n->rows[i].size = sizes[i];
+		n->used += sizes[i] + REFS_WNODE_SLOT;
+	}
+	n->nrows = 8;
+	/* the data row and st01..st07, st08 new at the end: 4 rows left */
+	KUNIT_EXPECT_EQ(test, refs_wsplit_half_old(n, 8, 2112, &left), 0);
+	KUNIT_EXPECT_EQ(test, left, 4U);
+	/* seven equal rows, the eighth new: 3 left (the shorter on a tie) */
+	n->rows[0].size = 2112;
+	n->nrows = 7;
+	KUNIT_EXPECT_EQ(test, refs_wsplit_half_old(n, 7, 2112, &left), 0);
+	KUNIT_EXPECT_EQ(test, left, 3U);
+	/* the new row inside the left part counts there */
+	KUNIT_EXPECT_EQ(test, refs_wsplit_half_old(n, 1, 2112, &left), 0);
+	KUNIT_EXPECT_EQ(test, left, 4U);
+	n->nrows = 1;
+	KUNIT_EXPECT_EQ(test, refs_wsplit_half_old(n, 1, 2112, &left),
+			-EINVAL);
+	refs_free(n->rows);
+	refs_free(n);
+}
+
+/*
+ * F-WR-132 (b): a full 3.1/3.2 record index page splits by bytes as the
+ * leaves do (refs_wsplit_half_index(), the free choice the facts leave):
+ * the prefix nearest to half of all bytes, the shorter on a tie, one row
+ * at least on each side
+ */
+static void wemb_31_half_index(struct kunit *test)
+{
+	struct refs_wnode *n = refs_zalloc(sizeof(*n));
+	u32 left = 0, i;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	n->rows = refs_zalloc(9 * sizeof(*n->rows));
+	KUNIT_ASSERT_NOT_NULL(test, n->rows);
+	n->space = 16384 - 0x80;
+	n->level = 1;
+	for (i = 0; i < 9; i++) {
+		n->rows[i].size = 72;
+		n->used += 72 + REFS_WNODE_SLOT;
+	}
+	n->nrows = 8;
+	KUNIT_EXPECT_EQ(test, refs_wsplit_half_index(n, &left), 0);
+	KUNIT_EXPECT_EQ(test, left, 4U);
+	/* nine equal rows: four left (the shorter on a tie) */
+	n->nrows = 9;
+	KUNIT_EXPECT_EQ(test, refs_wsplit_half_index(n, &left), 0);
+	KUNIT_EXPECT_EQ(test, left, 4U);
+	/* a long first row: it stays alone on the left */
+	n->rows[0].size = 600;
+	KUNIT_EXPECT_EQ(test, refs_wsplit_half_index(n, &left), 0);
+	KUNIT_EXPECT_EQ(test, left, 1U);
+	n->nrows = 1;
+	KUNIT_EXPECT_EQ(test, refs_wsplit_half_index(n, &left), -EINVAL);
+	n->nrows = 9;
+	n->level = 0;
+	KUNIT_EXPECT_EQ(test, refs_wsplit_half_index(n, &left), -EINVAL);
+	refs_free(n->rows);
+	refs_free(n);
+}
+
+/* The level-2 index page of a level 3 record tree (F-WR-132 (b)) */
+static void lv2_check(struct kunit *test, struct eh *h)
+{
+	struct refs_page *root = NULL, *p2 = NULL, *p1 = NULL;
+	struct refs_pageref ref;
+	struct refs_row row, last;
+	struct refs_tree t;
+	u32 i;
+
+	st_commit(h);
+	eh_view(h, &t);
+	KUNIT_ASSERT_EQ(test, refs_tree_root(&t, &root), 0);
+	KUNIT_EXPECT_EQ(test, root->level, 3);
+	KUNIT_EXPECT_EQ(test, root->node_flags, 0x3);
+	KUNIT_ASSERT_EQ(test, root->nrows, 1U);
+	refs_page_row(root, 0, &row);
+	KUNIT_EXPECT_EQ(test, row.key_len, 0);
+	KUNIT_EXPECT_EQ(test, row.flags, REFS_ROW_FLAG_LAST);
+	KUNIT_ASSERT_EQ(test, refs_pageref_parse(row.val, row.val_len,
+						 REFS_REF_ROW_SIZE,
+						 h->v.clusters_per_page, &ref),
+			0);
+	KUNIT_ASSERT_EQ(test, refs_page_read(&h->pc, NULL, &ref, TID,
+					     refs_tree_page_flags(&t), &p2), 0);
+	KUNIT_EXPECT_EQ(test, p2->level, 2);
+	KUNIT_EXPECT_EQ(test, p2->node_flags, 0x1);
+	KUNIT_EXPECT_GE(test, p2->nrows, 2U);
+	for (i = 0; i < p2->nrows; i++) {
+		refs_page_row(p2, i, &row);
+		KUNIT_ASSERT_EQ(test, refs_pageref_parse(row.val, row.val_len,
+							 REFS_REF_ROW_SIZE,
+							 h->v.clusters_per_page,
+							 &ref), 0);
+		KUNIT_ASSERT_EQ(test, refs_page_read(&h->pc, NULL, &ref, TID,
+						     refs_tree_page_flags(&t),
+						     &p1), 0);
+		KUNIT_EXPECT_EQ(test, p1->level, 1);
+		KUNIT_EXPECT_EQ(test, p1->node_flags, 0x1);
+		refs_page_row(p1, p1->nrows - 1, &last);
+		KUNIT_EXPECT_EQ(test, last.flags, REFS_ROW_FLAG_LAST);
+		if (i + 1 < p2->nrows) {
+			/* keyed by the child's last key, which it keeps */
+			KUNIT_EXPECT_EQ(test, row.flags, 0);
+			KUNIT_EXPECT_EQ(test, row.key_len, last.key_len);
+			KUNIT_EXPECT_EQ(test, memcmp(row.key, last.key,
+						     row.key_len), 0);
+		} else {
+			KUNIT_EXPECT_EQ(test, row.flags, REFS_ROW_FLAG_LAST);
+			KUNIT_EXPECT_EQ(test, row.key_len, 0);
+			KUNIT_EXPECT_EQ(test, last.key_len, 0);
+		}
+		refs_page_put(p1);
+	}
+	refs_page_put(p2);
+	refs_page_put(root);
+}
+
+/*
+ * F-WR-132 (b): a 3.1/3.2 record tree past one index page. Rows of 2,000
+ * bytes (a few per leaf) in key order: the root holds two rows only at
+ * level 1 and one row above it; when the level-1 index page splits, the
+ * tree grows to level 3, a root of one row over one level-2 index page
+ * over the level-1 pages (lv2_check()). Deletes in a scattered order leave
+ * a valid tree.
+ */
+static void wemb_31_record_levels(struct kunit *test)
+{
+	struct eh *h = refs_zalloc(sizeof(*h));
+	u32 i, lv, at3 = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	eh_open(test, h, 3, 0x110);
+	h->vlen = 2000;
+	for (i = 1; i < 1600 && (!at3 || i < at3 + 200); i++) {
+		KUNIT_ASSERT_EQ(test, eh_insert(h, i), 0);
+		lv = emb_level(h->wt.emb);
+		KUNIT_ASSERT_TRUE(test, lv >= 1 && lv <= 3);
+		KUNIT_ASSERT_TRUE(test, emb_rows(h->wt.emb) <=
+				  (lv == 1 ? 2U : 1U));
+		KUNIT_ASSERT_FALSE(test, at3 && lv != 3);
+		if (lv == 3 && !at3) {
+			at3 = i;
+			eh_check(test, h);
+			lv2_check(test, h);
+		}
+		if (i % 157 == 0)
+			eh_check(test, h);
+	}
+	KUNIT_ASSERT_NE(test, at3, 0U);
+	eh_check(test, h);
+	lv2_check(test, h);
+	/* a scattered delete order: every seventh key first, then the rest */
+	for (i = 0; i < h->nm;) {
+		if (h->m[i] % 7) {
+			i++;
+			continue;
+		}
+		KUNIT_ASSERT_EQ(test, eh_delete(h, h->m[i]), 0);
+	}
+	eh_check(test, h);
+	while (h->nm) {
+		KUNIT_ASSERT_EQ(test, eh_delete(h, h->m[h->nm / 2]), 0);
+		lv = emb_level(h->wt.emb);
+		KUNIT_ASSERT_TRUE(test, lv <= 3);
+		KUNIT_ASSERT_TRUE(test, emb_rows(h->wt.emb) <=
+				  (lv == 1 ? 2U : 1U));
+		if (h->nm % 101 == 0)
+			eh_check(test, h);
+	}
+	eh_check(test, h);
+	eh_close(h);
+	refs_free(h);
+}
+
+/* Per level of a record tree: its pages, and the first key of each leaf */
+struct wshape {
+	u32 root_level;
+	u32 root_rows;
+	u32 pages[4];
+	u32 top_rows;		/* rows of the one page below the root */
+	u64 first[MAXM];	/* first key of each leaf, in key order */
+	u32 nleaf;
+};
+
+static void ws_walk(struct kunit *test, struct eh *h, const struct refs_tree *t,
+		    const struct refs_pageref *ref, struct wshape *s,
+		    bool top)
+{
+	struct refs_page *p = NULL;
+	struct refs_pageref cref;
+	struct refs_row row;
+	u32 i;
+
+	KUNIT_ASSERT_EQ(test, refs_page_read(&h->pc, NULL, ref, TID,
+					     refs_tree_page_flags(t), &p), 0);
+	KUNIT_ASSERT_TRUE(test, p->level < 4);
+	s->pages[p->level]++;
+	if (top)
+		s->top_rows = p->nrows;
+	if (!p->level) {
+		refs_page_row(p, 0, &row);
+		if (p->nrows && s->nleaf < MAXM)
+			s->first[s->nleaf++] = refs_le64(row.key);
+		refs_page_put(p);
+		return;
+	}
+	for (i = 0; i < p->nrows; i++) {
+		refs_page_row(p, i, &row);
+		KUNIT_ASSERT_EQ(test, refs_pageref_parse(row.val, row.val_len,
+							 REFS_REF_ROW_SIZE,
+							 h->v.clusters_per_page,
+							 &cref), 0);
+		ws_walk(test, h, t, &cref, s, false);
+	}
+	refs_page_put(p);
+}
+
+static void ws_get(struct kunit *test, struct eh *h, struct wshape *s)
+{
+	struct refs_page *root = NULL;
+	struct refs_pageref ref;
+	struct refs_row row;
+	struct refs_tree t;
+	u32 i;
+
+	memset(s, 0, sizeof(*s));
+	st_commit(h);
+	eh_view(h, &t);
+	KUNIT_ASSERT_EQ(test, refs_tree_root(&t, &root), 0);
+	s->root_level = root->level;
+	s->root_rows = root->nrows;
+	for (i = 0; i < root->nrows; i++) {
+		refs_page_row(root, i, &row);
+		KUNIT_ASSERT_EQ(test, refs_pageref_parse(row.val, row.val_len,
+							 REFS_REF_ROW_SIZE,
+							 h->v.clusters_per_page,
+							 &ref), 0);
+		ws_walk(test, h, &t, &ref, s, root->nrows == 1);
+	}
+	refs_page_put(root);
+}
+
+/* Leaves of @s that still hold a key of the model (none split) */
+static u32 ws_live(const struct eh *h, const struct wshape *s)
+{
+	u32 i, j = 0, n = 0;
+
+	for (i = 0; i < s->nleaf; i++) {
+		u64 hi = i + 1 < s->nleaf ? s->first[i + 1] : U64_MAX;
+
+		while (j < h->nm && h->m[j] < s->first[i])
+			j++;
+		if (j < h->nm && h->m[j] < hi)
+			n++;
+	}
+	return n;
+}
+
+/*
+ * W-15 (a) (EXP-865 Server 2016, EXP-866 Windows 10 1703): deletes from a
+ * 3.1/3.2 record tree of level 3, from the end and from the start. Emptied
+ * leaves are freed, a leaf merges with a neighbour only when both take at
+ * most three quarters of a page (so never more leaves than the original
+ * ones that still hold a row, and no two neighbours that would fit that
+ * share); an index page below a one-row root that is left with one child
+ * goes and the root's level drops, down to level 1 with one row over a
+ * single leaf (never back into the record); a page below the root with
+ * two rows stays (no two-row root again); the level-1 pages that fit one
+ * page become one (Windows' 75-row page after deletes from the end).
+ * +0x18 (the pages below the root) follows exactly. The forms against
+ * Windows' own: tests/review/s046-w15-delete.sh.
+ */
+static void wemb_31_record_fold(struct kunit *test)
+{
+	struct wshape *s0 = refs_zalloc(sizeof(*s0));
+	struct wshape *s = refs_zalloc(sizeof(*s));
+	u32 order;
+
+	KUNIT_ASSERT_TRUE(test, s0 && s);
+	for (order = 0; order < 2; order++) {
+		struct eh *h = refs_zalloc(sizeof(*h));
+		u32 i, at3 = 0, half = 0, n0;
+
+		KUNIT_ASSERT_NOT_NULL(test, h);
+		eh_open(test, h, 3, 0x110);
+		h->vlen = 2000;
+		for (i = 1; i < 1600 && (!at3 || i < at3 + 200); i++) {
+			KUNIT_ASSERT_EQ(test, eh_insert(h, i), 0);
+			if (!at3 && emb_level(h->wt.emb) == 3)
+				at3 = i;
+		}
+		KUNIT_ASSERT_NE(test, at3, 0U);
+		ws_get(test, h, s0);
+		KUNIT_ASSERT_EQ(test, s0->root_level, 3U);
+		KUNIT_ASSERT_TRUE(test, s0->pages[1] >= 2);
+		n0 = h->nm;
+		while (h->nm > 1) {
+			KUNIT_ASSERT_EQ(test, eh_delete(h, h->m[order ? 0 :
+								  h->nm - 1]),
+					0);
+			if (h->nm % 37 && h->nm > 8)
+				continue;
+			ws_get(test, h, s);
+			/* never two rows in a root above level 1, no pair again */
+			KUNIT_EXPECT_LE(test, s->root_rows, 1U);
+			KUNIT_EXPECT_GE(test, s->root_level, 1U);
+			/* the page below a one-row root above level 1: 2 rows */
+			if (s->root_level >= 2)
+				KUNIT_EXPECT_GE(test, s->top_rows, 2U);
+			/* leaves: freed when empty, merged only below 3/4 */
+			KUNIT_EXPECT_LE(test, s->pages[0], ws_live(h, s0));
+			KUNIT_EXPECT_EQ(test, (u64)s->pages[0] + s->pages[1] +
+					s->pages[2], h->wt.pages_below);
+			if (!half && h->nm <= n0 / 2) {
+				/* the level-1 pages fit one: one page, root 2 */
+				half = h->nm;
+				KUNIT_EXPECT_EQ(test, s->pages[1], 1U);
+				KUNIT_EXPECT_EQ(test, s->pages[2], 0U);
+				KUNIT_EXPECT_EQ(test, s->root_level, 2U);
+			}
+			if (h->nm % 111 == 0)
+				eh_check(test, h);
+		}
+		eh_check(test, h);
+		ws_get(test, h, s);
+		/* one row left (the data row of a record without streams) */
+		KUNIT_EXPECT_EQ(test, s->root_level, 1U);
+		KUNIT_EXPECT_EQ(test, s->root_rows, 1U);
+		KUNIT_EXPECT_EQ(test, s->pages[0], 1U);
+		KUNIT_EXPECT_EQ(test, h->wt.pages_below, 1ULL);
+		eh_close(h);
+		refs_free(h);
+	}
+	refs_free(s0);
+	refs_free(s);
+}
+
+/*
+ * 3.1 and 3.2, F-WR-131 W-3b: a 0x120 root holds at most 5 extent rows
+ * (level 0, node flags 0x6), the 6th moves them to one leaf below a
+ * one-row root; the leaf may split, and the root then holds one row over an index page (level 2),
+ * never a second reference
+ */
+static void wemb_31_stream_forms(struct kunit *test)
+{
+	struct eh *h = refs_zalloc(sizeof(*h));
+	u32 i, lv;
+
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	eh_open(test, h, 3, 0x120);
+	KUNIT_EXPECT_TRUE(test, h->wt.flags & REFS_WTREE_EMB_S31);
+	/* level 0: at most 5 rows (fewer when they fill the value) */
+	for (i = 0; !emb_level(h->wt.emb ? h->wt.emb : h->t.emb); i++) {
+		KUNIT_ASSERT_TRUE(test, i <= REFS_WTREE_ROOT_MAX_S31);
+		KUNIT_ASSERT_EQ(test, eh_insert(h, 100 + 3 * i), 0);
+		if (!emb_level(h->wt.emb))
+			KUNIT_ASSERT_TRUE(test, emb_rows(h->wt.emb) <=
+					  REFS_WTREE_ROOT_MAX_S31);
+	}
+	KUNIT_EXPECT_EQ(test, emb_rows(h->wt.emb), 1U);
+	KUNIT_EXPECT_EQ(test, h->wt.pages_below, 1);
+	eh_check(test, h);
+	for (; i < 1500; i++) {
+		KUNIT_ASSERT_EQ(test, eh_insert(h, 100 + 3 * i), 0);
+		lv = emb_level(h->wt.emb);
+		KUNIT_ASSERT_TRUE(test, lv == 1 || lv == 2);
+		KUNIT_ASSERT_EQ(test, emb_rows(h->wt.emb), 1U);
+		if (i % 101 == 0)
+			eh_check(test, h);
+	}
+	KUNIT_EXPECT_EQ(test, emb_level(h->wt.emb), 2);
+	eh_check(test, h);
+	eh_close(h);
+	refs_free(h);
+}
+
 static struct kunit_case refs_wemb_test_cases[] = {
 	KUNIT_CASE(wemb_emit_same),
+	KUNIT_CASE(wemb_31_record_leaf),
+	KUNIT_CASE(wemb_31_half_old),
+	KUNIT_CASE(wemb_31_half_index),
+	KUNIT_CASE(wemb_31_record_levels),
+	KUNIT_CASE(wemb_31_record_fold),
+	KUNIT_CASE(wemb_31_stream_forms),
 	KUNIT_CASE(wemb_stream_grow),
 	KUNIT_CASE(wemb_record_shuffled),
 	KUNIT_CASE(wemb_314_room),

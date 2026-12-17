@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS 5 2026-12-10 "linux-refs 2.0.0-beta3" "File Formats"
+.TH REFS 5 2026-12-10 "linux-refs 2.0.0-beta4" "File Formats"
 .nh
 .SH NAME
 refs \- the ReFS kernel driver: mount options, writing, fstab
@@ -19,7 +19,9 @@ mounts ReFS volumes: ReFS 1.1 and 1.2 and 3.1 to 3.14, made by Windows
 Server 2012 to 2025, Windows 10 and Windows 11. It reads every version.
 With
 .B CONFIG_REFS_FS_WRITE
-(the default) it also writes ReFS 3.4, 3.7 and 3.14 (beta), but only
+(the default) it also writes ReFS 3.1 to 3.4, 3.7 and 3.14 (beta; on 3.1
+and 3.2 the shapes the format facts do not cover yet, such as creating
+folders, fail with EOPNOTSUPP), but only
 when a mount asks for writing; every other mount is read-only and writes
 nothing to the device.
 .PP

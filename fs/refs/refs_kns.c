@@ -243,7 +243,8 @@ static bool refs_kns_ro_del(struct inode *inode)
  *
  * Return: 0 or a negative errno.
  */
-int refs_kns_permission(struct mnt_idmap *idmap, struct inode *inode,
+int refs_kns_permission(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+			struct inode *inode,
 			int mask)
 {
 	if ((mask & MAY_WRITE) && refs_kns_ro(inode))
@@ -348,13 +349,14 @@ out:
 }
 
 /* mknod of a regular file (and creat without atomic_open): by path */
-int refs_kns_create(struct mnt_idmap *idmap, struct inode *dir,
+int refs_kns_create(REFS_IDMAP_CONST struct mnt_idmap *idmap, struct inode *dir,
 		    struct dentry *dentry, umode_t mode, bool excl)
 {
 	return refs_kns_new(dir, dentry, false, NULL);
 }
 
-struct dentry *refs_kns_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+struct dentry *refs_kns_mkdir(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+			      struct inode *dir,
 			      struct dentry *dentry, umode_t mode)
 {
 	return ERR_PTR(refs_kns_new(dir, dentry, true, NULL));
@@ -366,13 +368,14 @@ struct dentry *refs_kns_mkdir(struct mnt_idmap *idmap, struct inode *dir,
  * Without these the VFS answered EPERM. A regular file of mknod(2) goes
  * to ->create.
  */
-int refs_kns_symlink(struct mnt_idmap *idmap, struct inode *dir,
+int refs_kns_symlink(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		     struct inode *dir,
 		     struct dentry *dentry, const char *target)
 {
 	return -EOPNOTSUPP;
 }
 
-int refs_kns_mknod(struct mnt_idmap *idmap, struct inode *dir,
+int refs_kns_mknod(REFS_IDMAP_CONST struct mnt_idmap *idmap, struct inode *dir,
 		   struct dentry *dentry, umode_t mode, dev_t rdev)
 {
 	return -EOPNOTSUPP;
@@ -1085,7 +1088,8 @@ static void refs_kns_replaced(struct inode *target, struct inode *ndir,
  * In the open transaction, as every change; the renamed inode is
  * addressed by its new name from now on.
  */
-int refs_kns_rename(struct mnt_idmap *idmap, struct inode *odir,
+int refs_kns_rename(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		    struct inode *odir,
 		    struct dentry *odentry, struct inode *ndir,
 		    struct dentry *ndentry, unsigned int flags)
 {
@@ -1303,7 +1307,8 @@ int refs_kns_write(struct inode *inode, loff_t pos, const void *data, u32 len)
  * size change sets itself (ATTR_MTIME without ATTR_MTIME_SET) are the
  * core's, as SetLength's (F-USN-008: no "Basic info change")
  */
-int refs_kns_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+int refs_kns_setattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		     struct dentry *dentry,
 		     struct iattr *attr)
 {
 	struct inode *inode = d_inode(dentry);

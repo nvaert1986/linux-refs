@@ -85,9 +85,16 @@ int refs_upg_clean(struct refs_volume *vol, const struct refs_upg_step *s,
 		clean = false;
 	if (clean)
 		return 0;
+	/*
+	 * spec 048 FR-005 with 043 FR-010: refs-upgrade never replays. Since
+	 * F-LOG-019's seventh pass (W-9) linux-refs replays 3.1 to 3.3 logs
+	 * as 3.4's, and since spec 046 (2026-12-15) it writes 3.1 and 3.2
+	 * too, so all three are replayed read-write by linux-refs 2.3 where
+	 * its rules allow, or on their Windows
+	 */
 	return say(err, errlen, REFS_UPG_EXIT_REFUSED,
-		   "not shut down cleanly: mount it read-write with linux-refs 2.2 or on the Windows of version 3.%u (%s) to replay its log, then run refs-upgrade again; nothing was written",
-		   s->from, s->src_windows);
+		   "not shut down cleanly: mount it read-write with linux-refs %s or on the Windows of version 3.%u (%s) to replay its log, then run refs-upgrade again; nothing was written",
+		   s->from < 4 ? "2.3" : "2.2", s->from, s->src_windows);
 }
 
 /* The census (FR-013) */
@@ -112,6 +119,17 @@ static void count(struct refs_upg_census *c, const char *feature)
 		c->schema++;
 }
 
+static bool old_taken(const struct census *w, u16 type,
+		      const struct refs_row *row)
+{
+	u32 schema;
+
+	if (row->val_len < REFS_IROOT_SCHEMA_OFF + 4)
+		return false;
+	schema = refs_le32(row->val + REFS_IROOT_SCHEMA_OFF);
+	return refs_wgate_old_record(&w->vol->vbr, w->cur, type, schema);
+}
+
 static int census_row(void *ctx, const struct refs_row *row)
 {
 	struct census *w = ctx;
@@ -132,8 +150,14 @@ static int census_row(void *ctx, const struct refs_row *row)
 	else
 		return 0;
 	w->c->files++;
+	/*
+	 * an older record the writer takes on this volume (U13's source: the
+	 * 3.4 records Server 2022 left, F-WR-126 G-10) is no refusal here
+	 */
 	ret = refs_wgate_entry(&w->vol->pc, &w->vol->cmap, w->cur, row->val,
-			       row->val_len, dir, 0, &feature);
+			       row->val_len, dir,
+			       old_taken(w, type, row) ? REFS_WGATE_F_SCHEMA : 0,
+			       &feature);
 	if (ret == -EOPNOTSUPP && feature) {
 		count(w->c, feature);
 		return 0;
@@ -426,6 +450,11 @@ int refs_upg_checks(struct refs_volume *vol, const struct refs_upg_step *s,
 		return say(err, errlen, REFS_UPG_EXIT_REFUSED,
 			   "not supported: upgrade of a %u KiB cluster volume; nothing was written",
 			   vol->vbr.cluster_size / 1024);
+	/* spec 048 FR-006: the 64 KiB rules are stated for 3.4 and 3.7 only */
+	if (vol->vbr.cluster_size == 65536 && s->from < 4)
+		return say(err, errlen, REFS_UPG_EXIT_REFUSED,
+			   "not supported yet: upgrade of a 3.%u volume with 64 KiB clusters (U-6); nothing was written",
+			   s->from);
 	if (vol->vbr.cluster_size == 65536 && vol->vbr.sector_size != 512)
 		return say(err, errlen, REFS_UPG_EXIT_REFUSED,
 			   "not supported yet: upgrade of a 64 KiB cluster volume on %u-byte sectors (G-7: not run on Windows); nothing was written",
@@ -458,7 +487,7 @@ int refs_upg_checks(struct refs_volume *vol, const struct refs_upg_step *s,
 		return REFS_UPG_EXIT_REFUSED;
 	}
 	refs_strict_free(&sr);
-	ret = refs_wgate_mount(vol, REFS_WGATE_RW |
+	ret = refs_wgate_mount(vol, REFS_WGATE_RW | REFS_WGATE_UPGRADE |
 			       (rodev ? REFS_WGATE_RODEV : 0), msg, sizeof(msg));
 	if (ret == -EROFS)
 		return say(err, errlen, REFS_UPG_EXIT_REFUSED,
@@ -471,6 +500,10 @@ int refs_upg_checks(struct refs_volume *vol, const struct refs_upg_step *s,
 	if (ret)
 		return say(err, errlen, REFS_UPG_EXIT_IO,
 			   "the system directory cannot be read (%d)", ret);
+	if (jnl && s->journal == REFS_UPG_JNL_REFUSE)
+		return say(err, errlen, REFS_UPG_EXIT_REFUSED,
+			   "not supported yet: upgrade of a 3.%u volume with a change journal (U-4: what %s does with it is not known); nothing was written",
+			   s->from, s->windows);
 	if (jnl && out && s->journal == REFS_UPG_JNL_RESTART)
 		out_add(out, outlen,
 			"note: the change journal restarts with a new ID and no records, as %s does (F-WR-126)\n",

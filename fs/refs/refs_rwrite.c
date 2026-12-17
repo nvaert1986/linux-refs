@@ -438,6 +438,19 @@ int refs_replay_prepare(struct refs_dev *dev, const struct refs_open_opts *oo,
 		ret = set_why(out, p->why, p->detail, p->text);
 		goto out;
 	}
+	/*
+	 * 3.1 to 3.3: F-LOG-019's seventh pass replayed volumes with the
+	 * change journal off only (W-9); one that has it on is refused
+	 */
+	if (vol->vbr.minor < 4) {
+		ret = journal_on(vol, &jon);
+		if (ret)
+			goto out;
+		if (jon) {
+			ret = set_why(out, REFS_RWHY_JOURNAL, 0, NULL);
+			goto out;
+		}
+	}
 	if (p->complete) {
 		/*
 		 * the replay is in the newest checkpoint already: R1 reads
@@ -467,6 +480,7 @@ int refs_replay_prepare(struct refs_dev *dev, const struct refs_open_opts *oo,
 	ret = refs_rovl_create(dev, false, REFS_REPLAY_MAX_BYTES, &ovl);
 	if (ret)
 		goto out;
+	p->memory = mode == REFS_REPLAY_MEMORY;
 	ret = build(ovl, &o, p, vol, mode, out);
 	if (ret)
 		goto out;

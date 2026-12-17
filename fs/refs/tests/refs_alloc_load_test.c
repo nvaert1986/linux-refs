@@ -31,6 +31,7 @@ enum av_bad {
 	AV_OLDER_BAD,		/* the older checkpoint is damaged */
 	AV_NO_EXTRA,		/* both checkpoints reach the same pages */
 	AV_OLDER_PAGE_BAD,	/* the older-only page fails its checksum */
+	AV_SLOTS,		/* container 4's row holds checksum slots */
 };
 
 struct av {
@@ -194,6 +195,8 @@ static int av_build(struct av *a, const struct refs_bparams *bp, enum av_bad bad
 		a->bp.clusters = RB_BIG_CLUSTERS;
 	if (bad == AV_COMPRESSED)
 		o.cont4_flags = REFS_CONT_FLAG_COMPRESSED;
+	if (bad == AV_SLOTS)
+		o.cont4_slot = 0x5A;
 	a->img = rb_volume_ex(&a->bp, &o);
 	if (!a->img)
 		return -ENOMEM;
@@ -419,6 +422,45 @@ static void load_open(struct kunit *test)
 		done++;
 	}
 	KUNIT_EXPECT_EQ(test, done, 6);
+}
+
+/*
+ * Q-116 (e): a container table row with a non-zero +0x50 area (F-CONT-010)
+ * is marked as holding checksum slots
+ */
+static void load_slots(struct kunit *test)
+{
+	u32 l, done = 0, withfour = 0;
+
+	for (l = 0; l < RB_NLAYOUTS; l++) {
+		const struct refs_bparams *bp = &rb_layouts[l];
+		struct av a;
+		struct refs_alloc *alp = fx_new(test);
+		struct refs_volume *vol;
+		struct refs_dev *dev;
+		u32 i, marked = 0, four = 0;
+
+		if (!real_layout(bp))
+			continue;
+		KUNIT_ASSERT_EQ(test, av_build(&a, bp, AV_SLOTS), 0);
+		KUNIT_ASSERT_EQ(test, av_open(&a, &no_log, alp, &vol, &dev), 0);
+		for (i = 0; i < alp->ncont; i++) {
+			KUNIT_EXPECT_EQ(test, alp->cont[i].slots,
+					alp->cont[i].id == 4);
+			marked += alp->cont[i].slots;
+			four += alp->cont[i].id == 4;
+		}
+		/* the layouts with fewer containers have no container 4 */
+		KUNIT_EXPECT_EQ(test, marked, four);
+		refs_alloc_release(alp);
+		refs_volume_close(vol);
+		refs_dev_put(dev);
+		av_free(&a);
+		done++;
+		withfour += four;
+	}
+	KUNIT_EXPECT_EQ(test, done, 6);
+	KUNIT_EXPECT_GE(test, withfour, 3);
 }
 
 /* T023: the hold seeded from the older checkpoint */
@@ -687,6 +729,7 @@ static void load_fallback(struct kunit *test)
 
 static struct kunit_case refs_alloc_load_test_cases[] = {
 	KUNIT_CASE(load_open),
+	KUNIT_CASE(load_slots),
 	KUNIT_CASE(load_seed),
 	KUNIT_CASE(load_refuse),
 	KUNIT_CASE(load_asum),

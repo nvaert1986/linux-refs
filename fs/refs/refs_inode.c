@@ -427,7 +427,8 @@ void refs_report_err(struct inode *inode, int ret)
 		refs_fs_error(inode->i_sb, inode, -ret, false);
 }
 
-int refs_getattr(struct mnt_idmap *idmap, const struct path *path,
+int refs_getattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		 const struct path *path,
 		 struct kstat *stat, u32 request_mask, unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);

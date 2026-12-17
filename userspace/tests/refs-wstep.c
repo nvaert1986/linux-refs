@@ -24,6 +24,15 @@
  *   --save-cut N:F   the image after cut N as a sparse file
  *   --no-listing     checks without the listing (strict and reader only)
  *
+ * REFS_TEST_WRITE_OLD in the environment writes the versions whose
+ * readiness switch is off (spec 046 FR-042: 3.3; test tooling only).
+ * REFS_TEST_Q119=newlog starts a new log in the 0x40 form at the first
+ * commit on a 3.14 volume whose log Windows 11 rewrote to the 0x38 form,
+ * for the images of docs/format questions Q-119 (test tooling only; enum
+ * ws_q119). Without it the writer leaves such a log as it is, as shipped;
+ * either way the clean dismount keeps the checkpoint layout it found
+ * (Windows 11's included, F-CKPT-052).
+ *
  * The verdict is the caller's (tests/lab/wfuzz/wfuzz.py): this program
  * records what happened. Exit status: 0 ran, 2 usage or setup, 3 too
  * large, 4 the writer did not start.
@@ -35,6 +44,8 @@
 
 #include "refs_sha256.h"
 #include "refs_user.h"
+#include "refs_wckpt.h"
+#include "refs_wver.h"
 #include "tests/refs_wstep.h"
 
 struct run {
@@ -107,6 +118,16 @@ static const struct {
 	{ "symlink", WS_SYMLINK, 2, false }, { "mknod", WS_MKNOD, 2, false },
 	{ "unsupported", WS_UNSUPPORTED, 1, false },
 };
+
+/*
+ * The writer refused with ENOSPC by the 3.1 to 3.3 page rule: the budget
+ * found container 0 full, or a page take met its end
+ */
+static bool cont0_full(const struct refs_wsess *w)
+{
+	return w->al && w->al->meta_cont0 &&
+	       (w->meta_full || w->al->why == REFS_AQ_META_CONT0);
+}
 
 static u64 num(const char *s)
 {
@@ -238,6 +259,9 @@ int main(int argc, char **argv)
 	char path[4096], msg[REFS_WGATE_MSG_LEN] = "", *line = NULL;
 	size_t cap = 0;
 	FILE *in, *ops, *res;
+
+	if (getenv("REFS_TEST_WRITE_OLD"))
+		refs_wver_test_old = true;
 	struct refs_sha256 sh;
 	u8 dig[32];
 	char hex[65];
@@ -305,7 +329,11 @@ int main(int argc, char **argv)
 	}
 	if (!image || !flat || !out || optind != argc)
 		return bad_args();
-	refs_user_set_log_quiet(true);
+	if (ws_q119_mode(getenv("REFS_TEST_Q119"), &r.s.q119)) {
+		fprintf(stderr, "refs-wstep: REFS_TEST_Q119 is newlog\n");
+		return 2;
+	}
+	refs_user_set_log_quiet(!getenv("REFS_TEST_LOG"));
 	mkdir(out, 0755);
 	in = fopen(flat, "r");
 	snprintf(path, sizeof(path), "%s/checks.jsonl", out);
@@ -358,6 +386,12 @@ int main(int argc, char **argv)
 		fp1 = r.s.w.commits == c0 ? ws_fingerprint(&r.s) : fp0;
 		fprintf(ops, "%s{\"index\":%ld,\"errno\":%d,\"start_ns\":%u,",
 			index ? ",\n" : "\n", index, -ret, e0);
+		/*
+		 * 3.1 to 3.3: ENOSPC because pages stay in container 0
+		 * (refs_alloc_open(), F-WR-130 follow-up)
+		 */
+		if (ret == -ENOSPC && cont0_full(&r.s.w))
+			fputs("\"why\":\"cont0\",", ops);
 		fprintf(ops, "\"end_ns\":%u,\"dirty\":%s}",
 			refs_wdev_nevents(r.s.rec),
 			ret && !r.s.w.poisoned && fp0 != fp1 ? "true" : "false");

@@ -46,7 +46,10 @@
  *    0x20 row gets the new name; a directory's reference row is re-keyed
  *    (the change time set on 3.14 only, F-WR-113), its own name row
  *    rewritten and its own record's times kept (F-WR-114, F-WR-084,
- *    F-WR-113; on 3.4 the 0x38 row with the record's times, F-WR-045 s6);
+ *    F-WR-113; on 3.4 the 0x38 row with the record's times, F-WR-045 s6)
+ *    but on 3.14 the same change time as the row (F-WR-129);
+ *  - a directory's standard information written again on 3.14 gets 0 at
+ *    +0x58, the 3.7 counter an upgrade left (F-WR-129, F-REC-022);
  *    the record's +0x58 is the number of its 0x20 row on every volume
  *    Windows wrote (F-NS-042; checked against the row's name);
  *  - a directory move rewrites only the moved folder's name row in its
@@ -141,6 +144,7 @@
 #include "refs_wres.h"
 #include "refs_wtree.h"
 #include "refs_wtx_int.h"
+#include "refs_wver.h"
 
 /* The 8-byte prefix of a record row's key (F-REC-028 to F-REC-034) */
 #define WN_PREFIX	8
@@ -445,6 +449,26 @@ static int dir_parent(struct refs_wtx *tx, u64 dir_id, const u8 *rec, u32 len,
 	return ret;
 }
 
+/*
+ * A directory's standard information written again on 3.14: +0x58 becomes
+ * 0. A 3.7 volume upgraded to 3.14 keeps the 3.7 file number counter there
+ * (F-REC-022, F-V3X-008); Windows writes 0 whenever it rewrites a folder's
+ * standard information on 3.14 and leaves the counter in the folders it
+ * does not touch (F-WR-129, "Windows on a converted volume another writer
+ * changed"). On 3.4 and 3.7 the field is the counter and stays.
+ */
+static bool dir_si_zero58(const struct refs_wtx *tx)
+{
+	return tx->pc->v->minor == 14;
+}
+
+static int dir_si_rewritten(const struct refs_wtx *tx, u8 *rec, u32 len)
+{
+	if (!dir_si_zero58(tx))
+		return 0;
+	return refs_wrec_patch_si(rec, len, REFS_WREC_F_NUMBER, 0);
+}
+
 /* Everything the parent-times step needs, off the stack */
 struct wn_ptimes {
 	struct wn_row own;
@@ -459,7 +483,8 @@ struct wn_ptimes {
  * last access time; the reference row naming it in its parent the same
  * (FR-005, F-NS-012). The root directory has no reference row. The own
  * record is written again without 0x10000000 (F-WR-043 corrected
- * 2026-12-06: Windows drops it when it rewrites the record, a writer may).
+ * 2026-12-06: Windows drops it when it rewrites the record, a writer may)
+ * and on 3.14 with 0 at +0x58 (dir_si_rewritten()).
  */
 static int dir_times(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		     u64 dir_id, u64 time)
@@ -492,6 +517,8 @@ static int dir_times(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = refs_wrec_patch_si(p->own.val, p->own.vlen,
 					 REFS_WREC_F_ATTR,
 					 attr & ~(u64)REFS_WREC_ATTR_DIR_FORM);
+	if (!ret)
+		ret = dir_si_rewritten(tx, p->own.val, p->own.vlen);
 	if (!ret)
 		ret = dir_parent(tx, dir_id, p->own.val, p->own.vlen, &parent,
 				 p->name, &units);
@@ -654,6 +681,9 @@ static int rows_none(void *ctx, const struct refs_row *row)
  * so a count off there stays off, and one exact there stays exact. A
  * folder made in this transaction is the writer's own.
  */
+static int rec_root_clean(struct refs_wtx *tx, u64 holder, const u8 *rec,
+			  u32 len);
+
 static int count_refused(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			 u64 dir_id)
 {
@@ -663,7 +693,26 @@ static int count_refused(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	struct refs_tree t;
 	int ret;
 
-	if (v->minor == 4 || !refs_wns_rules34(v))
+	/*
+	 * 3.1/3.2: a folder's own record keeps its rows in a leaf page
+	 * (F-WR-087); the operation reads them through the reader when it
+	 * sets the folder's times (dir_times(), dir_parent()), so a leaf this
+	 * transaction rewrote (a rename or move of the folder) is committed
+	 * first (-EAGAIN, as rec_clean(); fuzz seed 31002 on EXP-841 s1)
+	 */
+	if (refs_wver_rf31(v->minor)) {
+		u8 okey[REFS_WDIR_OWN_KEY_LEN];
+		struct wn_row own = {};
+
+		refs_wdir_own_key(okey);
+		ret = dir_find(tx, ns, dir_id, refs_ns_key_cmp, okey,
+			       sizeof(okey), false, &own);
+		if (!ret)
+			ret = rec_root_clean(tx, dir_id, own.val, own.vlen);
+		row_free(&own);
+		return ret;
+	}
+	if (refs_wver_rf34(v->minor) || !refs_wns_rules34(v))
 		return 0;
 	ret = base_dir(tx, ns, dir_id, &o, &t);
 	if (ret == -EAGAIN)
@@ -736,7 +785,16 @@ static int sd_scan_dir(struct wn_sd *c, u64 id)
 	return ret ? ret : c->err;
 }
 
-/* A directory @d whose reference is the one wanted: scanned once */
+/*
+ * A directory @d whose reference is the one wanted: scanned once. @d comes
+ * from the base's parent-child table, so a directory the base's object
+ * table does not hold (base_dir()'s -EAGAIN) is not new in this
+ * transaction: it is gone, and its row stays (3.1 and 3.2: rmdir of a
+ * folder that holds a moved-out file's forwarding row keeps the folder's
+ * object and parent-child rows, F-WR-131 W-4b; a later rmdir of its
+ * parent leaves that row naming a parent that no longer exists); it is
+ * skipped, else every create after it would ask for a commit forever
+ */
 static int sd_try_parent(struct wn_sd *c, u64 d)
 {
 	u64 ref;
@@ -745,6 +803,8 @@ static int sd_try_parent(struct wn_sd *c, u64 d)
 	if (d == c->parent || d < REFS_NS_ROOT)
 		return 0;
 	ret = sd_of_dir(c->tx, c->ns, d, &ref);
+	if (ret == -EAGAIN)
+		return 0;
 	if (ret || ref != c->want)
 		return ret;
 	return sd_scan_dir(c, d);
@@ -1164,7 +1224,21 @@ struct wn_create {
 	u8 ival[REFS_WDIR_NAMED_MAX];
 	u8 obj[WN_OBJ_VAL_MAX];
 	u8 rec[REFS_WREC_MAX];
+	u8 *nrec;		/* 3.1/3.2: the record over its leaf page */
+	u32 nrlen;
 };
+
+/* Room for a new file's empty data rows (refs_wdata_empty_rows()) */
+#define WN_DATA_ROWBUF	1024
+
+static int rec31_fill(struct refs_wtx *tx, u64 holder, const u8 *rec,
+		      u32 len, u16 rklen, u8 **out, u32 *olen);
+static int mkdir31_rows(struct refs_wtx *tx, const struct refs_vbr *v,
+			const struct refs_wrec_new *in, u64 id, const u8 *rec,
+			u32 len, u8 **out, u32 *olen);
+static int rec_slots(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		     u64 dir_id, u64 holder, const u8 *key, u16 klen,
+		     const u8 *rec, u32 len);
 
 /* The highest key of a directory's 0x20 rows (F-NS-004) */
 static int maxid_cb(void *ctx, const struct refs_row *row)
@@ -1304,6 +1378,11 @@ int refs_wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	}
 	if (ret != -ENOENT)
 		goto out;
+	/*
+	 * 3.1/3.2: a new file's record carries its own integrity type at
+	 * +0x16 (F-WR-132 W-14, refs_wrec_new_file()), also in a folder
+	 * whose table has +0x16 set
+	 */
 	/* FR-017: a matching object's reference, else the computed one */
 	ret = refs_wns_sd_pick(tx, ns, dir_id, false, &c->in.sd_hash,
 			       &c->in.sd_index);
@@ -1350,17 +1429,26 @@ int refs_wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (ret)
 		goto out;
 	ret = sd_add(tx, ns, &c->sd, &c->ed);
+	/* 3.1/3.2: the rows into a leaf page below the record (F-WR-087) */
+	if (!ret && refs_wver_rf31(v->minor))
+		ret = rec31_fill(tx, dir_id, c->rec, rlen, nkl, &c->nrec,
+				 &c->nrlen);
 	if (!ret)
 		ret = edit_open(tx, ns, dir_id, &c->ed);
 	if (!ret)
 		ret = refs_wtree_insert(&c->ed.wt, c->ikey, sizeof(c->ikey),
 					c->ival, ilen, 0);
 	if (!ret)
-		ret = refs_wtree_insert(&c->ed.wt, c->nkey, nkl, c->rec, rlen,
-					v->minor == 4 ? 0 :
+		ret = refs_wtree_insert(&c->ed.wt, c->nkey, nkl,
+					c->nrec ? c->nrec : c->rec,
+					c->nrec ? c->nrlen : rlen,
+					refs_wver_rf34(v->minor) ? 0 :
 					REFS_ROW_FLAG_EMBEDDED);
 	if (!ret)
 		ret = edit_close(&c->ed);
+	if (!ret && c->nrec)
+		ret = rec_slots(tx, ns, dir_id, dir_id, c->nkey, nkl, c->nrec,
+				c->nrlen);
 	if (!ret)
 		ret = dir_times(tx, ns, dir_id, time);
 	if (ret)
@@ -1368,6 +1456,7 @@ int refs_wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 out:
 	row_free(&c->own);
 	row_free(&c->hit);
+	refs_free(c->nrec);
 	refs_free(c);
 	return ret;
 }
@@ -1376,6 +1465,8 @@ out:
 struct wn_mkdir {
 	struct wn_row own;
 	struct wn_row hit;
+	u8 *nrec;		/* 3.1/3.2: the record over its leaf page */
+	u32 nrlen;
 	struct wn_edit ed;
 	struct wn_sdrow sd;
 	struct refs_wrec_new in;
@@ -1481,6 +1572,10 @@ int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	}
 	if (ret != -ENOENT)
 		goto out;
+	/*
+	 * 3.1/3.2: the folder's table copies the parent's +0x16, its own
+	 * record root keeps 0 (F-WR-132 W-14, refs_wrec_new_dir())
+	 */
 	ret = refs_wns_sd_pick(tx, ns, dir_id, true, &c->in.sd_hash,
 			       &c->in.sd_index);
 	if (ret == -EOPNOTSUPP)
@@ -1545,11 +1640,19 @@ int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	c->wb.upcase = ns->upcase;
 	c->wb.root16 = root16;
 	ret = sd_add(tx, ns, &c->sd, &c->ed);
+	/*
+	 * 3.1/3.2 (F-WR-131 W-2b): the name and `$I30` rows go to a leaf page
+	 * of the folder's own table below its record
+	 */
+	if (!ret && refs_wver_rf31(v->minor))
+		ret = mkdir31_rows(tx, v, &c->in, id, c->rec, rlen, &c->nrec,
+				   &c->nrlen);
 	if (ret)
 		goto fail;
 	own = (struct refs_row){ .key = okey, .key_len = sizeof(okey),
-				 .val = c->rec, .val_len = rlen,
-				 .flags = v->minor == 4 ? 0 :
+				 .val = c->nrec ? c->nrec : c->rec,
+				 .val_len = c->nrec ? c->nrlen : rlen,
+				 .flags = refs_wver_rf34(v->minor) ? 0 :
 					  REFS_ROW_FLAG_EMBEDDED };
 	ret = refs_wtree_bulk(&c->wb, &own, 1, &root, &pages, &rows);
 	if (ret)
@@ -1561,6 +1664,9 @@ int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	ret = refs_wobj_add(tx, &c->orow, wp->root_fields ? id : 0);
 	if (!ret)
 		ret = refs_wobj_set_root(tx, id, &root);
+	if (!ret && c->nrec)
+		ret = rec_slots(tx, ns, id, id, okey, sizeof(okey), c->nrec,
+				c->nrlen);
 	if (!ret)
 		ret = refs_pc_add(tx, dir_id, id);
 	if (!ret)
@@ -1581,6 +1687,7 @@ fail:
 out:
 	row_free(&c->own);
 	row_free(&c->hit);
+	refs_free(c->nrec);
 	refs_free(c);
 	return ret;
 }
@@ -2042,6 +2149,14 @@ static int fwd_find(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		     refs_le64(r.val + 16) != dir_id))
 		ret = idrow_refused(tx);
 	row_free(&r);
+	/*
+	 * its form-1 row goes: a folder whose count is off stays (Q-111);
+	 * first, as dir_named() reads the folder's own record (on 3.1/3.2
+	 * a leaf this transaction may have rewritten: a folder rename, then
+	 * commit first)
+	 */
+	if (!ret)
+		ret = count_refused(tx, ns, odir);
 	if (!ret)
 		ret = dir_named(tx, ns, odir, &named, &fw->parent, &fw->own);
 	if (!ret && !named) {
@@ -2067,9 +2182,6 @@ static int fwd_find(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			fw->release = !cnt.names && !cnt.other &&
 				      cnt.moved == 1 && !ti.root_level;
 	}
-	/* its form-1 row goes: a folder whose count is off stays (Q-111) */
-	if (!ret)
-		ret = count_refused(tx, ns, odir);
 	if (!ret)
 		fw->dir = odir;
 	return ret;
@@ -2130,7 +2242,7 @@ static int idrow_refused(struct refs_wtx *tx)
 {
 	const struct refs_vbr *v = tx->pc->v;
 
-	return v->minor != 4 && refs_wns_rules34(v) ? -EOPNOTSUPP :
+	return !refs_wver_rf34(v->minor) && refs_wns_rules34(v) ? -EOPNOTSUPP :
 	       -REFS_EFSCORRUPTED;
 }
 
@@ -2234,7 +2346,7 @@ static int id_row_check_ex(struct refs_wtx *tx,
 	    12u + refs_le16(idr->val + 10) > idr->vlen ||
 	    memcmp(idr->val + 12, src->key + 4, src->klen - 4))
 		return idrow_refused(tx);
-	if (v->minor == 4 || !refs_wns_rules34(v))
+	if (refs_wver_rf34(v->minor) || !refs_wns_rules34(v))
 		return 0;
 	ret = refs_wrec_get_si(src->val, src->vlen, REFS_WREC_F_ORIG_NUMBER,
 			       &onum);
@@ -2747,7 +2859,7 @@ static int wns_unlink(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		/* a directory, or a reference to a 0x40 record */
 		if (c->src.vlen >= 0x48 && !refs_le64(c->src.val))
 			ret = -EISDIR;
-		else if (tx->pc->v->minor == 4)
+		else if (refs_wver_rf34(tx->pc->v->minor))
 			ret = -REFS_EFSCORRUPTED;	/* no 0x40 rows on 3.4 */
 		else
 			ret = unlink_ref(tx, ns, dir_id, c, time, hc);
@@ -2947,8 +3059,11 @@ int refs_wns_rmdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	 * moved-out records (F-WR-114): the folder's name row goes, its object
 	 * stays with the 0x40 records and their form-2 0x20 rows (3.7, 3.14:
 	 * the parent-child row goes) or with the form-1 rows of the files
-	 * moved out (3.4: the parent-child row stays); the last delete of such
-	 * a file releases it (fwd_drop(), holder_release())
+	 * moved out (3.1 to 3.4: the parent-child row stays, F-WR-131 W-4b);
+	 * the last delete of such a file releases it (fwd_drop(),
+	 * holder_release()). A plain rmdir removes the object row, the
+	 * parent-child row and the name row and frees the pages, the parent's
+	 * counter kept (F-WR-131 W-4b on 3.1 and 3.2, as 3.4)
 	 */
 	ret = refs_wns_policy_vbr(tx->pc->v, &pol);
 	if (!ret && cnt.moved && pol->rmdir_keep != REFS_WNS_KEEP_OBJ &&
@@ -3425,11 +3540,18 @@ static int rec_unspill(struct refs_wtx *tx, u64 holder, const u8 *rec,
  * when they fit (rec_unspill(), F-WR-129 "After the conversion, a
  * write"); its old pages go back to the allocator once the edit is done.
  */
+/*
+ * Flag of rec_edit_flags(): a trial through refs_wtree_attach_dry() that
+ * reads through the transaction and changes nothing (3.1/3.2 records)
+ */
+#define WN_EDIT_DRY	0x100
+
 static int rec_edit_flags(struct refs_wtx *tx, u64 holder, const u8 *rec,
 			  u32 len, u16 rklen, const struct wn_redit *ed, u32 n,
 			  u8 **out, u32 *olen, unsigned int flags)
 {
 	const struct refs_wpolicy *pol;
+	struct refs_wtree_dry *dry = NULL;
 	struct refs_wtree_tx ctx;
 	struct refs_wtree *wt;
 	struct refs_tree t = {};
@@ -3439,7 +3561,7 @@ static int rec_edit_flags(struct refs_wtx *tx, u64 holder, const u8 *rec,
 
 	if (ret)
 		return ret;
-	if (!(flags & REFS_WTREE_EMB_TRY)) {
+	if (!(flags & (REFS_WTREE_EMB_TRY | WN_EDIT_DRY))) {
 		ret = rec_unspill(tx, holder, rec, len, rklen, &flat, &flen);
 		if (ret)
 			return ret;
@@ -3458,9 +3580,14 @@ static int rec_edit_flags(struct refs_wtx *tx, u64 holder, const u8 *rec,
 	ret = refs_wtree_open(wt, &t, pol);
 	if (ret)
 		goto out;
-	wt->flags |= flags;
+	wt->flags |= flags & ~WN_EDIT_DRY;
 	refs_wtree_emb_key(wt, rklen);
-	ret = refs_wtree_attach(wt, &ctx, tx);
+	if (flags & WN_EDIT_DRY) {
+		dry = refs_zalloc(sizeof(*dry));
+		ret = dry ? refs_wtree_attach_dry(wt, dry, tx) : -ENOMEM;
+	} else {
+		ret = refs_wtree_attach(wt, &ctx, tx);
+	}
 	for (i = 0; !ret && i < n; i++) {
 		const struct refs_row *r = &ed[i].row;
 
@@ -3482,6 +3609,10 @@ static int rec_edit_flags(struct refs_wtx *tx, u64 holder, const u8 *rec,
 		}
 	}
 	refs_wtree_close(wt);
+	if (dry) {
+		refs_wtree_dry_release(dry);
+		refs_free(dry);
+	}
 	/* the pages the rows came back from (F-WR-129, F-WR-045) */
 	if (!ret && flat)
 		ret = drop_below(tx, holder, rec, len);
@@ -3520,6 +3651,18 @@ static int rec_fits(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len,
 	u32 olen = 0;
 	int ret;
 
+	/*
+	 * 3.1/3.2: the rows live in a leaf page; the trial reads it and puts
+	 * nothing, so the refusals of the tree writer (a record tree past
+	 * level 3, W-3a; a 0x120 index page that would split, W-3b) come
+	 * before any change
+	 */
+	if (refs_wver_rf31(tx->pc->v->minor)) {
+		ret = rec_edit_flags(tx, holder, rec, len, rklen, ed, n, &out,
+				     &olen, WN_EDIT_DRY);
+		refs_free(out);
+		return ret;
+	}
 	if (tx->pc->v->minor != 14 || len < REFS_REC_IHDR_OFF + REFS_IHDR_SIZE ||
 	    rec[REFS_REC_IHDR_OFF + REFS_IHDR_LEVEL_OFF])
 		return 0;
@@ -3527,6 +3670,68 @@ static int rec_fits(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len,
 			     REFS_WTREE_EMB_TRY);
 	refs_free(out);
 	return ret == -EFBIG ? 0 : ret;
+}
+
+/*
+ * 3.1/3.2: a new file's record (refs_wrec_new_file(), no rows) gets its
+ * empty data rows in a leaf page of @holder's table below a one-row root
+ * (F-WR-087 byte map: +0x18 1, +0x20 the rows, the page reference row
+ * with an empty key and flag 0x2), through the tree writer: the rows no
+ * root of these records holds move to a page (REFS_WTREE_EMB_LEAF)
+ */
+static int rec31_fill(struct refs_wtx *tx, u64 holder, const u8 *rec,
+		      u32 len, u16 rklen, u8 **out, u32 *olen)
+{
+	const struct refs_vbr *v = tx->pc->v;
+	struct wn_redit ed[2] = {};
+	struct refs_row rows[2];
+	u64 attr = 0;
+	u8 *buf;
+	u32 n = 0, i;
+	int ret = refs_wrec_get_si(rec, len, REFS_WREC_F_ATTR, &attr);
+
+	if (ret)
+		return ret;
+	buf = refs_alloc(WN_DATA_ROWBUF);
+	if (!buf)
+		return -ENOMEM;
+	ret = refs_wdata_empty_rows(v, attr & REFS_WREC_ATTR_INTEGRITY, rows,
+				    ARRAY_SIZE(rows), &n, buf, WN_DATA_ROWBUF);
+	for (i = 0; !ret && i < n; i++)
+		ed[i].row = rows[i];
+	if (!ret)
+		ret = rec_edit(tx, holder, rec, len, rklen, ed, n, out, olen);
+	refs_free(buf);
+	return ret;
+}
+
+/*
+ * 3.1/3.2: a new folder's own record (refs_wrec_new_dir(), no rows) gets
+ * the 0x38 name row and the `$I30` row in a leaf page of the folder's own
+ * table @id below a one-row root (F-WR-131 W-2b: +0x18 1, +0x20 2, the
+ * leaf's table ID the folder's own object ID), through the tree writer as
+ * a file's data rows (rec31_fill())
+ */
+static int mkdir31_rows(struct refs_wtx *tx, const struct refs_vbr *v,
+			const struct refs_wrec_new *in, u64 id, const u8 *rec,
+			u32 len, u8 **out, u32 *olen)
+{
+	struct wn_redit ed[2] = {};
+	struct refs_row rows[2];
+	u8 *buf = refs_alloc(2 * REFS_WREC_ROWBUF);
+	int ret;
+
+	if (!buf)
+		return -ENOMEM;
+	ret = refs_wrec_dir_rows(v, in, rows, buf);
+	if (!ret) {
+		ed[0].row = rows[0];
+		ed[1].row = rows[1];
+		ret = rec_edit(tx, id, rec, len, REFS_WDIR_OWN_KEY_LEN, ed, 2,
+			       out, olen);
+	}
+	refs_free(buf);
+	return ret;
 }
 
 static int rec_insert(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len,
@@ -4866,6 +5071,7 @@ static int setinfo(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		   const struct wn_setinfo *si, u64 time)
 {
 	const struct refs_wns_policy *pol;
+	const struct refs_wdata_policy *dpol = NULL;
 	struct wn_del *c;
 	struct wn_link *l = NULL;
 	u8 okey[REFS_WDIR_OWN_KEY_LEN];
@@ -4875,6 +5081,14 @@ static int setinfo(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!tx || !ns || !name)
 		return -EINVAL;
 	ret = refs_wns_policy_vbr(tx->pc->v, &pol);
+	if (!ret)
+		ret = refs_wdata_policy_get(tx->pc->v->minor, &dpol);
+	/*
+	 * 3.1: the pinned and unpinned bits are refused on files and folders,
+	 * nothing written, no USN record (F-WR-087 "3.1 only", V)
+	 */
+	if (!ret && si->set_attr && (si->attr & dpol->attr_refused))
+		ret = -EINVAL;
 	if (!ret)
 		ret = conv_prep(tx, ns, dir_id, name, units);
 	if (ret)
@@ -4931,6 +5145,8 @@ static int setinfo(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		if (!ret)
 			ret = setinfo_rec(c->drec.val, c->drec.vlen, si, true, time);
 		if (!ret)
+			ret = dir_si_rewritten(tx, c->drec.val, c->drec.vlen);
+		if (!ret)
 			ret = refs_wrec_get_si(c->drec.val, c->drec.vlen,
 					       REFS_WREC_F_ATTR, &attr);
 		/* "Basic info change" (F-WR-060); +0x40 in its own record */
@@ -4975,7 +5191,7 @@ static int setinfo(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	 * a name of a 0x40 record (3.7, 3.14); the journal's "Basic info
 	 * change" names the file as usn_link_ent() says (F-USN-010)
 	 */
-	ret = tx->pc->v->minor == 4 ? -REFS_EFSCORRUPTED : 0;
+	ret = refs_wver_rf34(tx->pc->v->minor) ? -REFS_EFSCORRUPTED : 0;
 	if (!ret && si->set_attr && (si->attr & ~(WN_ATTR_KEEP | WN_ATTR_TEMP |
 						  WN_ATTR_IGNORED)))
 		ret = -EINVAL;
@@ -5226,8 +5442,8 @@ static int usn_entry(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	ret = entry_find(tx, ns, dir_id, name, units, c);
 	if (!ret && refs_le16(c->src.key + 2) != REFS_WDIR_SUB_RECORD) {
 		/* a 0x40 record's name (3.7, 3.14), or a directory */
-		ret = tx->pc->v->minor != 4 && c->src.vlen >= 0x48 &&
-		      refs_le64(c->src.val) ?
+		ret = !refs_wver_rf34(tx->pc->v->minor) &&
+		      c->src.vlen >= 0x48 && refs_le64(c->src.val) ?
 		      usn_entry40(tx, ns, dir_id, c, time, hide, note) :
 		      -EOPNOTSUPP;
 		goto out;
@@ -6015,7 +6231,7 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (file40) {
 		ret = -EOPNOTSUPP;	/* a directory: 035 T028 */
 		if (o->c->src.vlen < 0x48 || !refs_le64(o->c->src.val) ||
-		    tx->pc->v->minor == 4)
+		    refs_wver_rf34(tx->pc->v->minor))
 			goto out;
 		o->l = refs_zalloc(sizeof(*o->l));
 		ret = o->l ? link_load(tx, ns, dir_id, &o->c->src, o->l, &holder,
@@ -6860,11 +7076,13 @@ static int table_fits(struct refs_wtx *tx, u64 holder, const u8 *rec,
 
 /*
  * @data with @len at @off (a write), or the size @size (@data NULL: a
- * SetLength, up or down) for the file @name; see refs_wns_write()
+ * SetLength, up or down) for the file @name; see refs_wns_write(). @jrn:
+ * the 3.1/3.2 change journal's stream gets @size written clusters from
+ * VCN 0 (refs_wns_journal_written()), nothing else of the record changes
  */
 static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		   u64 dir_id, const u8 *name, u16 units, u64 off,
-		   const u8 *data, u32 len, u64 size, u64 time)
+		   const u8 *data, u32 len, u64 size, u64 time, bool jrn)
 {
 	const struct refs_wdata_policy *dp;
 	const struct refs_wns_policy *pol;
@@ -6909,7 +7127,7 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		if (o->c->src.vlen < 0x48 || !refs_le64(o->c->src.val))
 			goto out;
 		ret = -REFS_EFSCORRUPTED;
-		if (v->minor == 4)
+		if (refs_wver_rf34(v->minor))
 			goto out;
 		o->l = refs_zalloc(sizeof(*o->l));
 		ret = o->l ? link_load(tx, ns, dir_id, &o->c->src, o->l, &holder,
@@ -7016,6 +7234,10 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	c.size = o->info.size;
 	c.sparse = o->info.sparse;
 	c.integrity = integ;
+	if (jrn && (o->info.resident || o->ml)) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
 	if (o->info.resident &&
 	    refs_wres_stays_resident(v, false, integ, false, nsize)) {
 		/* 3.14 resident data stays resident: the new value */
@@ -7077,7 +7299,7 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	 * writes no record (F-USN-010); a file kept as a 0x40 record is named
 	 * as usn_link_ent() says (F-USN-010).
 	 */
-	if (ns->usn) {
+	if (ns->usn && !jrn) {
 		struct refs_wusn_ent ent;
 		u32 r = 0;
 
@@ -7156,7 +7378,9 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	} else {
 		ret = refs_wext_clone(&o->om, &o->m);
 		o->om_loaded = !ret;
-		if (!ret && data)
+		if (!ret && jrn)
+			ret = refs_wusn_split31(&o->m, size);
+		else if (!ret && data)
 			ret = refs_wdata_write(&c, off, data, len);
 		else if (!ret && size > c.size)
 			ret = refs_wdata_extend(&c, size);
@@ -7181,7 +7405,7 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 				break;
 		if (!ret && i == o->f.n)
 			ret = -REFS_EFSCORRUPTED;
-		if (!ret && v->minor == 4) {
+		if (!ret && refs_wver_rf34(v->minor)) {
 			/*
 			 * the one row: its key as stored, the prefix's total
 			 * length the new table's (F-REC-028, F-STRM-007)
@@ -7219,20 +7443,21 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	 * last write and change time (3.14 also last access, F-WR-028), the
 	 * archive bit (F-WR-063)
 	 */
-	ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_SIZE, nsize);
-	if (!ret)
+	if (!jrn)
+		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_SIZE, nsize);
+	if (!ret && !jrn)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_ALLOC, alloc);
-	if (!ret)
+	if (!ret && !jrn)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_WTIME, time);
-	if (!ret)
+	if (!ret && !jrn)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_CHTIME, time);
-	if (!ret && dp->last_access_on_write)
+	if (!ret && !jrn && dp->last_access_on_write)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_ATIME, time);
-	if (!ret)
+	if (!ret && !jrn)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_ATTR,
 					 attr | REFS_WREC_ATTR_ARCHIVE);
 	/* +0x40/+0x48: the record queued above (F-REC-019) */
-	if (!ret && !same)
+	if (!ret && !same && !jrn)
 		ret = usn_patch(ns, rec, rlen);
 	/* 3.14: flag 0x8 marks a file with resident data (F-REC-015) */
 	if (!ret && o->info.resident &&
@@ -7336,7 +7561,8 @@ int refs_wns_write(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 {
 	if (!data)
 		return -EINVAL;
-	return data_op(tx, ns, dir_id, name, units, off, data, len, 0, time);
+	return data_op(tx, ns, dir_id, name, units, off, data, len, 0, time,
+		       false);
 }
 
 /**
@@ -7360,7 +7586,41 @@ int refs_wns_write(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 int refs_wns_setsize(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		     u64 dir_id, const u8 *name, u16 units, u64 size, u64 time)
 {
-	return data_op(tx, ns, dir_id, name, units, 0, NULL, 0, size, time);
+	return data_op(tx, ns, dir_id, name, units, 0, NULL, 0, size, time,
+		       false);
+}
+
+/**
+ * refs_wns_journal_written() - the 3.1/3.2 change journal's stream gets
+ *	@need written clusters from VCN 0 (F-WR-132 W-13)
+ * @tx: the transaction
+ * @ns: upcase table, the volume
+ * @need: the written clusters (refs_wusn_written_need())
+ *
+ * Windows turns the clusters a commit's records reach from unwritten to
+ * written by splitting the front off the unwritten run; the stream table
+ * gets one written row from VCN 0 plus the unwritten rest
+ * (refs_wusn_split31()). The record's sizes, times and attributes stay
+ * (the file's size stays 0).
+ *
+ * Return: as refs_wns_write(); -EOPNOTSUPP for a stream of another form.
+ */
+int refs_wns_journal_written(struct refs_wtx *tx,
+			     const struct refs_wns_ctx *ns, u64 need)
+{
+	static const char cj[] = "Change Journal";
+	u8 uname[2 * (sizeof(cj) - 1)];
+	u32 i;
+
+	if (!tx || !refs_wver_rf31(tx->pc->v->minor))
+		return -EOPNOTSUPP;
+	for (i = 0; i < sizeof(cj) - 1; i++) {
+		uname[2 * i] = (u8)cj[i];
+		uname[2 * i + 1] = 0;
+	}
+	/* the journal file is in object 0x520 (F-USN-001) */
+	return data_op(tx, ns, 0x520, uname, sizeof(cj) - 1, 0, NULL, 0,
+		       need, 0, true);
 }
 
 /* Everything a file move needs, off the stack */
@@ -7965,8 +8225,14 @@ static int move_file_34(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		if (!ret)
 			ret = edit_close(&f->ed);
 	}
-	/* 3.4: the pages below the record take @to's ID (F-REC-008) */
-	if (!ret && tx->pc->v->minor == 4)
+	/*
+	 * 3.3 and 3.4: the pages below the record take @to's ID (F-REC-008);
+	 * 3.1 and 3.2 leave them as they are, a move does not write the
+	 * record's leaf page (F-WR-131 W-4c: a page keeps the ID of the
+	 * folder it was last written in, also after a move back)
+	 */
+	if (!ret && refs_wver_rf34(tx->pc->v->minor) &&
+	    !refs_wver_rf31(tx->pc->v->minor))
 		ret = retag_emb(tx, from, to, c->src.val, c->src.vlen, true,
 				&pages);
 	refs_wdir_id_key(nw.number, f->ikey);
@@ -8004,10 +8270,12 @@ out:
 struct wn_rename;
 static int dir_rec_renamed(struct refs_wtx *tx, u64 sub, u64 parent,
 			   struct wn_rename *c, const u8 *name, u16 units,
-			   u32 *len);
+			   const u64 *chtime, u32 *len);
 static struct wn_row *wn_rename_drec(struct wn_rename *c);
 static u8 *wn_rename_rec(struct wn_rename *c);
 static size_t wn_rename_size(void);
+static int dir_rec31_apply(struct refs_wtx *tx, u64 sub, struct wn_rename *c,
+			   u32 *len);
 
 /*
  * The name @nname of @to that a move from another folder replaces
@@ -8087,7 +8355,7 @@ static int move_ref(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	bool replaced = false;
 	int ret;
 
-	if (tx->pc->v->minor == 4)
+	if (refs_wver_rf34(tx->pc->v->minor))
 		return -REFS_EFSCORRUPTED;	/* no 0x40 rows on 3.4 */
 	ret = refs_wpend_check_new(ns->pend, ns->upcase, false, to, nname,
 				   nunits);
@@ -8129,6 +8397,14 @@ static int move_file(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = fmove_rec_check(c->src.val, c->src.vlen);
 	if (ret)
 		return ret;
+	/*
+	 * 3.1/3.2: the first move of a file is V (F-WR-087 W-4), so are a
+	 * move back into the folder +0x68 names, a replace across folders
+	 * (F-WR-131 W-4c: 3.4's rows, F-WR-123, F-WR-124) and a move on into
+	 * a third folder (F-WR-132 (a): the origin's forwarding row names the
+	 * new folder, the middle one keeps nothing, the origin fields stay);
+	 * a moved record keeps its +0x16 (F-WR-132 W-14)
+	 */
 	ret = refs_wpend_check_new(ns->pend, ns->upcase, false, to, nname,
 				   nunits);
 	if (ret)
@@ -8202,7 +8478,8 @@ static int move_file(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
  * both parents' times change (FR-006). Its own name row names the parent
  * (F-WR-043) and is the only part of its record written again (F-WR-045
  * s6 corrected 2026-12-06): 0x39 under the new parent's key on 3.7 and
- * 3.14, 0x38 with the new parent and the record's times on 3.4.
+ * 3.14, 0x38 with the new parent and the record's times on 3.4; on 3.14
+ * +0x58 of its standard information becomes 0 (dir_si_rewritten()).
  *
  * Return: 0; with the transaction untouched: -ENOENT, -EINVAL for a move
  * below itself or a bad name, -EBUSY for a pending name, -EOPNOTSUPP for
@@ -8296,7 +8573,8 @@ int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 				 wn_rename_drec(r)->vlen, true,
 				 REFS_WGATE_F_REPARSE);
 	if (!ret)
-		ret = dir_rec_renamed(tx, sub, to, r, nname, nunits, &rlen);
+		ret = dir_rec_renamed(tx, sub, to, r, nname, nunits, NULL,
+				      &rlen);
 	if (!ret && ns->usn) {
 		struct refs_wusn_ent o, n;
 
@@ -8314,13 +8592,18 @@ int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		goto out;
 
 	/* from here on an error fails the transaction */
-	ret = edit_open(tx, ns, sub, &c->ed);
+	ret = dir_rec31_apply(tx, sub, r, &rlen);
+	if (!ret)
+		ret = edit_open(tx, ns, sub, &c->ed);
 	if (!ret)
 		ret = refs_wtree_update(&c->ed.wt, okey, sizeof(okey),
 					wn_rename_rec(r), rlen,
 					wn_rename_drec(r)->flags);
 	if (!ret)
 		ret = edit_close(&c->ed);
+	if (!ret && refs_wver_rf31(tx->pc->v->minor))
+		ret = rec_slots(tx, ns, sub, sub, okey, sizeof(okey),
+				wn_rename_rec(r), rlen);
 	if (!ret)
 		ret = edit_open(tx, ns, to, &c->ed);
 	if (!ret)
@@ -8377,6 +8660,9 @@ struct wn_rename {
 	u8 ival[REFS_WDIR_NAMED_MAX];
 	u8 rbuf[2 * REFS_WREC_ROWBUF];
 	u8 rec[REFS_WREC_MAX];
+	/* 3.1/3.2: the old name row's key, replaced by dir_rec31_apply() */
+	u8 r31key[REFS_WREC_ROWBUF];
+	u16 r31klen;
 };
 
 static struct wn_row *wn_rename_drec(struct wn_rename *c)
@@ -8472,20 +8758,26 @@ static u16 rec_row_type(const struct refs_row *row)
  * A directory's own record with a new name or parent (a rename, a move):
  * its rows and standard information as they are, the one name row (0x38
  * on 3.4, 0x39 on 3.7 and 3.14) replaced in its place (F-WR-045 s6,
- * F-WR-113: the folder's own record keeps its times on a rename and a
- * move, F-WR-114). The rows of a record sort by attribute type first
- * (F-BTREE-070), and the new name row is the only row of its type, so its
- * place is the old one's. A record with two name rows, more than one
- * level or more rows than WN_REC_ROWS is refused. On 3.4 the 0x38 row is
- * written again in its form (F-WR-043: the stored length 12 + the data
- * rounded up to 8, +0x4A to +0x4D 0) with the record's current creation,
- * last-write, change and access times at +0x10 to +0x28 (F-WR-045 s6,
- * Q-103 part 6 (3): the writer rule; +0x28 is one of the two values
- * Windows writes there) and the old row's +0x30 to +0x47 (attributes).
+ * F-WR-114: the folder's own record keeps its times on a move, and on a
+ * rename on 3.4 and 3.7, F-WR-113). @chtime, given for a rename on 3.14,
+ * is the change time the record takes, the same its reference row in the
+ * parent takes: Windows rewrote such a row with the record's times where
+ * the two differed (F-WR-129, "Windows on a converted volume another
+ * writer changed"), so one time in both places matches it. On 3.14 +0x58
+ * is written as 0 (dir_si_rewritten()). The rows of a record sort by
+ * attribute type first (F-BTREE-070), and the new name row is the only
+ * row of its type, so its place is the old one's. A record with two name
+ * rows, more than one level or more rows than WN_REC_ROWS is refused. On
+ * 3.4 the 0x38 row is written again in its form (F-WR-043: the stored
+ * length 12 + the data rounded up to 8, +0x4A to +0x4D 0) with the
+ * record's current creation, last-write, change and access times at +0x10
+ * to +0x28 (F-WR-045 s6, Q-103 part 6 (3): the writer rule; +0x28 is one
+ * of the two values Windows writes there) and the old row's +0x30 to
+ * +0x47 (attributes).
  */
 static int dir_rec_renamed(struct refs_wtx *tx, u64 sub, u64 parent,
 			   struct wn_rename *c, const u8 *name, u16 units,
-			   u32 *len)
+			   const u64 *chtime, u32 *len)
 {
 	const struct refs_vbr *v = tx->pc->v;
 	const struct refs_wns_policy *pol;
@@ -8501,7 +8793,8 @@ static int dir_rec_renamed(struct refs_wtx *tx, u64 sub, u64 parent,
 	if (c->drec.vlen < ih + REFS_IHDR_SIZE || refs_le32(r) != ih ||
 	    refs_le32(r + 0x0C) != pol->dir_schema)
 		return -REFS_EFSCORRUPTED;
-	if (r[ih + REFS_IHDR_LEVEL_OFF])
+	/* 3.1/3.2 keep the rows in a leaf page (F-WR-087): dir_rec31_apply() */
+	if (r[ih + REFS_IHDR_LEVEL_OFF] && !refs_wver_rf31(v->minor))
 		return -EOPNOTSUPP;
 	rr = refs_zalloc(sizeof(*rr));
 	if (!rr)
@@ -8529,6 +8822,10 @@ static int dir_rec_renamed(struct refs_wtx *tx, u64 sub, u64 parent,
 	if (ret)
 		goto out;
 	memcpy(si, r + REFS_WREC_SI0, sizeof(si));
+	if (chtime)
+		refs_put_le64(si + REFS_WREC_SI_CHTIME, *chtime);
+	if (dir_si_zero58(tx))
+		refs_put_le64(si + REFS_WREC_SI_NUMBER, 0);
 	if (refs_wrec_n38_word3(v)) {
 		/* upgraded 3.4: the 0x38 row, times zero (F-WR-125 Q-107) */
 		struct refs_wrec_n38 n38 = {
@@ -8539,7 +8836,7 @@ static int dir_rec_renamed(struct refs_wtx *tx, u64 sub, u64 parent,
 					 &c->rows[0], c->rbuf, REFS_WREC_ROWBUF);
 		if (ret)
 			goto out;
-	} else if (v->minor == 4) {
+	} else if (refs_wver_rf34(v->minor)) {
 		const struct refs_row *o = &rr->r[slot];
 		struct refs_wrec_n38 n38 = {
 			.val_len = refs_wrec_n38_len(units) };
@@ -8564,6 +8861,24 @@ static int dir_rec_renamed(struct refs_wtx *tx, u64 sub, u64 parent,
 			goto out;
 	}
 	c->rows[0].flags = rr->r[slot].flags;
+	if (refs_wver_rf31(v->minor)) {
+		/*
+		 * the record as it is with the new standard information; the
+		 * name row is replaced in its leaf page once the operation
+		 * changes the volume (dir_rec31_apply())
+		 */
+		ret = -EOPNOTSUPP;
+		if (c->drec.vlen > sizeof(c->rec) ||
+		    rr->r[slot].key_len > sizeof(c->r31key))
+			goto out;
+		memcpy(c->rec, r, c->drec.vlen);
+		memcpy(c->rec + REFS_WREC_SI0, si, sizeof(si));
+		memcpy(c->r31key, rr->r[slot].key, rr->r[slot].key_len);
+		c->r31klen = rr->r[slot].key_len;
+		*len = c->drec.vlen;
+		ret = 0;
+		goto out;
+	}
 	rr->r[slot] = c->rows[0];
 	ret = refs_wrec_build(v, sub, pol->dir_schema, refs_le16(r + 0x16), si,
 			      rr->r, rr->n, c->rec, sizeof(c->rec), len);
@@ -8573,12 +8888,47 @@ out:
 	return ret;
 }
 
+/*
+ * 3.1/3.2 (F-WR-087): the folder's own record keeps its rows in a leaf
+ * page of its own table; dir_rec_renamed() left the record in @c->rec with
+ * the new standard information and the new name row in @c->rows[0]: the
+ * old row goes and the new one comes through the tree writer (the leaf
+ * written again copy-on-write with the folder's table ID), @len gets the
+ * new length. Called after the operation's first change; a record of
+ * another version is left as it is.
+ */
+static int dir_rec31_apply(struct refs_wtx *tx, u64 sub, struct wn_rename *c,
+			   u32 *len)
+{
+	struct wn_redit ed[2] = {};
+	u8 *out = NULL;
+	u32 olen = 0;
+	int ret;
+
+	if (!c->r31klen)
+		return 0;
+	ed[0].row = (struct refs_row){ .key = c->r31key,
+				       .key_len = c->r31klen };
+	ed[1].row = c->rows[0];
+	ret = rec_edit(tx, sub, c->rec, *len, REFS_WDIR_OWN_KEY_LEN, ed, 2,
+		       &out, &olen);
+	if (!ret && olen > sizeof(c->rec))
+		ret = -EIO;
+	if (!ret) {
+		memcpy(c->rec, out, olen);
+		*len = olen;
+	}
+	refs_free(out);
+	return ret;
+}
+
 static int rename_dir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		      u64 dir_id, struct wn_rename *c, const u8 *name,
 		      u16 units, u64 time, u16 nkl)
 {
 	u8 okey[REFS_WDIR_OWN_KEY_LEN];
 	u64 sub = refs_le64(c->src.val + 8);
+	bool ch14 = tx->pc->v->minor == 14;
 	u32 rlen;
 	int ret;
 
@@ -8588,8 +8938,14 @@ static int rename_dir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!ret)
 		ret = entry_gate(tx, sub, c->drec.val, c->drec.vlen, true,
 				 REFS_WGATE_F_REPARSE);
+	/*
+	 * On 3.14 the change time goes into the folder's own record and its
+	 * reference row alike (F-WR-113, F-WR-129); on 3.4 and 3.7 neither
+	 * changes (Q-103 part 6)
+	 */
 	if (!ret)
-		ret = dir_rec_renamed(tx, sub, dir_id, c, name, units, &rlen);
+		ret = dir_rec_renamed(tx, sub, dir_id, c, name, units,
+				      ch14 ? &time : NULL, &rlen);
 	if (!ret && ns->usn) {
 		struct refs_wusn_ent o, n;
 
@@ -8604,21 +8960,23 @@ static int rename_dir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	}
 	if (ret)
 		return ret;
-	/*
-	 * The reference row: on 3.14 the change time, on 3.4 and 3.7 nothing
-	 * (F-WR-113, Q-103 part 6)
-	 */
-	if (tx->pc->v->minor == 14)
+	/* the reference row: the record's change time (above) */
+	if (ch14)
 		refs_put_le64(c->src.val + WN_REF_TIMES + 16, time);
 	refs_put_le16(c->nkey + 2, REFS_WDIR_SUB_REF);
 
 	/* from here on an error fails the transaction */
-	ret = edit_open(tx, ns, sub, &c->ed);
+	ret = dir_rec31_apply(tx, sub, c, &rlen);
+	if (!ret)
+		ret = edit_open(tx, ns, sub, &c->ed);
 	if (!ret)
 		ret = refs_wtree_update(&c->ed.wt, okey, sizeof(okey), c->rec,
 					rlen, c->drec.flags);
 	if (!ret)
 		ret = edit_close(&c->ed);
+	if (!ret && c->r31klen)
+		ret = rec_slots(tx, ns, sub, sub, okey, sizeof(okey), c->rec,
+				rlen);
 	if (!ret)
 		ret = edit_open(tx, ns, dir_id, &c->ed);
 	if (!ret)
@@ -8844,7 +9202,7 @@ int refs_wns_rename(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = rename_file(tx, ns, dir_id, c, name, units, time, nkl);
 	else if (c->src.vlen >= 0x48 && !refs_le64(c->src.val))
 		ret = rename_dir(tx, ns, dir_id, c, name, units, time, nkl);
-	else if (c->src.vlen >= 0x48 && tx->pc->v->minor != 4)
+	else if (c->src.vlen >= 0x48 && !refs_wver_rf34(tx->pc->v->minor))
 		/* a name of a 0x40 record */
 		ret = rename_ref(tx, ns, dir_id, &c->src, dir_id, name, units,
 				 time);

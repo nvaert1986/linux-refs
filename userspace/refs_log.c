@@ -44,6 +44,11 @@
 #define CTL_COUNTER		0x00	/* one higher in the newer copy (H) */
 #define CTL_LSN			0x18
 #define CTL_GUID		0x28
+#define CTL_GEN			0x38	/* F-LOG-009: the generation */
+/* The entry header's generation and the record header's form (F-LOG-004) */
+#define ENT_GEN			0x20
+#define ENT_REC_POFF		(LOG_HDR_LEN + 0x28)
+#define ENT_REC_FORM		(LOG_HDR_LEN + 0x34)
 
 static const char *const op_names[] = {
 	[0x00] = "open table", [0x01] = "insert row", [0x02] = "delete row",
@@ -152,6 +157,7 @@ static void read_control(struct refs_volume *vol, struct refs_log_info *li)
 		li->ctl_lsn[0] = refs_le64(a + CTL_LSN);
 		li->ctl_lsn[1] = refs_le64(a + CTL_LSN + 8);
 		memcpy(li->guid, a + CTL_GUID, 16);
+		li->generation = refs_le32(a + CTL_GEN);
 		li->have_guid = true;
 		li->have_ctl = true;
 	}
@@ -233,11 +239,34 @@ static int read_entry(struct refs_volume *vol, struct refs_log_info *li,
 	return 0;
 }
 
-/* An entry listed by the walk: +0x04 counted once per entry (F-LOG-003) */
+/*
+ * An entry counted by its record header form (F-LOG-004: payload offset
+ * 0x38 with form 0, 0x40 with form 1 or 3 when a MAC follows)
+ */
+static void note_form(struct refs_log_info *li, const u8 *buf)
+{
+	u32 poff, form;
+
+	poff = refs_le32(buf + ENT_REC_POFF);
+	form = refs_le32(buf + ENT_REC_FORM);
+	if (poff == 0x38 && form == 0)
+		li->gen_form[REFS_LOG_FORM_38]++;
+	else if (poff == 0x40 && (form == 1 || form == 3))
+		li->gen_form[REFS_LOG_FORM_40]++;
+	else
+		li->gen_form[REFS_LOG_FORM_OTHER]++;
+}
+
+/*
+ * An entry listed by the walk: +0x04 counted once per entry (F-LOG-003);
+ * one of the control area's generation counted by its form
+ */
 static void note_sig(struct refs_log_info *li, const u8 *buf)
 {
 	if (refs_le32(buf + LOG_VOLSIG) != li->volsig)
 		li->sig_bad++;
+	if (li->have_ctl && refs_le32(buf + ENT_GEN) == li->generation)
+		note_form(li, buf);
 }
 
 struct rec_tramp {
@@ -365,6 +394,58 @@ int refs_log_walk(struct refs_volume *vol, struct refs_log_info *li,
 		ret = refs_log_entry_records(buf, nblk, lsn, true, fn, ctx);
 		cur = lsn;
 		nb += nblk;
+	}
+	free(buf);
+	return ret;
+}
+
+/**
+ * refs_log_gen_scan() - the record header forms of every entry of the
+ *	current generation in the log area
+ * @vol: the open volume
+ * @li: from refs_log_find(), with the control area read (@li->have_ctl);
+ *	@li->gen_form is set again from the scan
+ *
+ * Entries of a generation stay in the log area beside the chain from the
+ * checkpoint (a clean volume's chain may hold none of them; F-LOG-004:
+ * "a check of the form applies to the control blocks and the current
+ * generation only"), so every 4 KiB block of the area is read: a redo
+ * entry (F-LOG-003, F-LOG-004 type 2) with the log's GUID, the control
+ * area's generation and a valid checksum (F-LOG-008) is counted by its
+ * form. Reads the whole area: for the tools, not per commit.
+ *
+ * Return: 0, -EINVAL without a control area, -ENOMEM or a read error.
+ */
+int refs_log_gen_scan(struct refs_volume *vol, struct refs_log_info *li)
+{
+	const u64 chunk = 256;	/* blocks per read: 1 MiB */
+	u64 base = li->start * vol->vbr.cluster_size, b, n, i;
+	u8 *buf;
+	int ret = 0;
+
+	if (!li->have_ctl)
+		return -EINVAL;
+	buf = malloc(chunk * LOG_BLOCK);
+	if (!buf)
+		return -ENOMEM;
+	memset(li->gen_form, 0, sizeof(li->gen_form));
+	for (b = 0; b < li->blocks && !ret; b += n) {
+		n = li->blocks - b < chunk ? li->blocks - b : chunk;
+		ret = refs_dev_read(vol->dev, base + b * LOG_BLOCK, buf,
+				    n * LOG_BLOCK);
+		for (i = 0; i < n && !ret; i++) {
+			const u8 *e = buf + i * LOG_BLOCK;
+
+			if (memcmp(e, "MLog", 4) ||
+			    refs_le32(e + 0x0C) != LOG_BLOCK ||
+			    refs_le32(e + 0x54) != LOG_HDR_LEN ||
+			    memcmp(e + 0x10, li->guid, 16) ||
+			    refs_le32(e + ENT_GEN) != li->generation ||
+			    refs_le32(e + LOG_HDR_LEN + 0x30) !=
+			    REFS_MLOG_TYPE_REDO || !refs_mlog_csum_ok(e))
+				continue;
+			note_form(li, e);
+		}
 	}
 	free(buf);
 	return ret;

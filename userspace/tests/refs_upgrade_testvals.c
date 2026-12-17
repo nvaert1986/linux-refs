@@ -11,12 +11,26 @@
  * volume, so the Windows runner (tests/lab/w20/wincheck.sh) refuses every
  * result of a test run.
  */
+#include <stdlib.h>
+#include <string.h>
+
 #include "refs_upgrade.h"
 
 #define MARKER		"MKFSTEST"
+/*
+ * Spec 048: the oracle compare of a step with an open gap (pairs.sh
+ * --test-build) runs it on a copy of a Windows-made source, which has no
+ * marker. Such a result is compared and deleted, never given to Windows.
+ */
+#define ORACLE_ENV	"REFS_UPG_ORACLE"
 
 static const struct refs_upg_testvals refs_upg_testvals_data = {
 	.marker = MARKER,
+};
+
+static const struct refs_upg_testvals refs_upg_testvals_oracle = {
+	.marker = MARKER,
+	.any_volume = true,
 };
 
 /**
@@ -24,7 +38,10 @@ static const struct refs_upg_testvals refs_upg_testvals_data = {
  */
 void refs_upg_testvals_enable(void)
 {
-	refs_upg_testvals = &refs_upg_testvals_data;
+	const char *e = getenv(ORACLE_ENV);
+
+	refs_upg_testvals = e && !strcmp(e, "1") ? &refs_upg_testvals_oracle :
+			    &refs_upg_testvals_data;
 }
 
 /**

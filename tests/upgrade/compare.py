@@ -25,12 +25,13 @@ keys, so they are not compared until a tool exposes them:
 Row and page counts of the global tables stand in for the first two.
 
 Usage:
-  compare.py --step U1|U2|U3 [--tools DIR] [--offset-ours N] [--offset-win N]
+  compare.py --step U1..U13 [--tools DIR] [--offset-ours N] [--offset-win N]
              [--no-hash] [--json] [--report FILE] OURS.img WINDOWS.img
-  compare.py --step U1|U2|U3 --dump-ours FILE.json --dump-win FILE.json
+  compare.py --step U1..U13 --dump-ours FILE.json --dump-win FILE.json
   compare.py --dump [--tools DIR] [--offset N] [--no-hash] IMAGE
 Exit status: 0 no difference outside the allowed list, 1 a difference, 2 usage
-or a tool failed.
+or a tool failed, 3 every difference outside the allowed list waits for an
+open question (OPEN_GAPS; spec 048).
 """
 import importlib.util
 import json
@@ -44,14 +45,16 @@ _spec = importlib.util.spec_from_file_location("refsraw", os.path.join(HERE, "re
 refsraw = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(refsraw)
 
-STEPS = ("U1", "U2", "U3")
+STEPS = tuple("U%d" % i for i in range(1, 14))
+# The steps from 3.1 and 3.2 (spec 048), and their targets
+OLD12 = ["U4", "U5", "U7", "U8", "U10", "U11"]
+TO314 = ["U2", "U3", "U10", "U11", "U12", "U13"]
 ABSENT = "<absent>"
 
 GAPS = [
-    "schema table rows of roots 3 and 9 (refs-info exposes row counts only)",
     "object list (refs-info exposes the object count only)",
     "record schema per file and directory (no tool exposes it)",
-    "container table flags word and rows (F-WR-126; no tool exposes them)",
+    "allocator bitmaps, free counts and +0x16 (mount allocations change them)",
 ]
 
 
@@ -90,6 +93,18 @@ ALLOWED = [
     {"id": "vbr-backup-mark-sum", "fact": "F-VBR-030",
      "pattern": r"vbr\.backup\.checksum", "steps": ["U3"],
      "why": "the backup checksum that follows from the mark"},
+    {"id": "vbr-backup-mark-33", "fact": "F-VBR-030, F-WR-126",
+     "pattern": r"vbr\.backup\.flags", "steps": ["U12"], "ours": 0x06, "windows": 0x86,
+     "why": "Windows leaves 0x86 in the backup boot sector of a 3.3 source, the mark of its first mount (048 FR-013)"},
+    {"id": "vbr-backup-mark-33-sum", "fact": "F-VBR-030",
+     "pattern": r"vbr\.backup\.checksum", "steps": ["U12"],
+     "why": "the backup checksum that follows from the mark"},
+    {"id": "vbr-backup-mark-g10", "fact": "F-VBR-030, F-WR-126 G-10",
+     "pattern": r"vbr\.backup\.flags", "steps": ["U13"], "ours": 0x06, "windows": 0x86,
+     "why": "Server 2025 leaves the backup boot sector of a 3.4 volume Server 2022 upgraded at 3.7 with 0x86, the mark of its first mount (F-WR-126 G-10)"},
+    {"id": "vbr-backup-mark-g10-sum", "fact": "F-VBR-030",
+     "pattern": r"vbr\.backup\.checksum", "steps": ["U13"],
+     "why": "the backup checksum that follows from the mark"},
     {"id": "objects-created-at-mount", "fact": "F-OBJ-016, F-WR-085",
      "pattern": r"info\.objects", "steps": None, "check": _windows_ge,
      "why": "object 0x30 (heat table) and the System Volume Information folder are made by Windows at its mount"},
@@ -103,10 +118,19 @@ ALLOWED = [
      "pattern": r"roots\.0x2[012]\.(rows|pages)", "steps": None, "provisional": True,
      "why": "allocator tables: page places and the unowned page slot of Server 2025; FR-029 names no key, review"},
     {"id": "container-status", "fact": "F-CONT-015, F-WR-126",
-     "pattern": r"container\..*", "steps": ["U1", "U2"], "provisional": True,
-     "why": "container table status bits of root 8: the migration writes root 7 for every container, root 8 only where a mount rewrites the row (F-WR-126, H)"},
+     "pattern": r"struct\.cont[78]\.status\.\w+", "steps": None, "provisional": True,
+     "why": "status bits 0x2000/0x4000 follow table 0x21, which the target Windows' own mount allocations change; root 8 gets them only where a mount rewrites the row (F-WR-126)"},
+    {"id": "container-state-root8", "fact": "F-WR-126",
+     "pattern": r"struct\.cont8\.state\.\w+", "steps": None, "provisional": True,
+     "why": "the second copy (root 8) is rewritten per row by Windows' mount only (F-WR-126 'Container table')"},
+    {"id": "container-words314", "fact": "F-WR-126 U-11 (\"The 3.14 words of the container roots\", V+D)",
+     "pattern": r"struct\.cont[78]\.w(58|78|80)", "steps": ["U3", "U13"], "ours": 0,
+     "why": "Server 2025 fills the container roots' +0x58, +0x78, +0x7C, +0x80 at its first read-write mount when they are 0, whatever the version; not required, an upgrade tool may leave them 0"},
+    {"id": "root11-split", "fact": "F-WR-126",
+     "pattern": r"roots\.0x0f\.(rows|pages)", "steps": ["U10"], "check": _windows_ge,
+     "why": "Server 2025 splits root 11's one row from 3.1 into three at its mount; Server 2022 keeps it (F-WR-126 'Root 11')"},
     {"id": "mount-parent-child-rows", "fact": "F-OBJ-016, F-WR-126",
-     "pattern": r"roots\.0x04\.(rows|pages)", "steps": ["U2", "U3"], "check": _windows_ge,
+     "pattern": r"roots\.0x04\.(rows|pages)", "steps": TO314, "check": _windows_ge,
      "why": "root 4 gets the parent-child rows of objects 0x30 and 0x40, which Server 2025 creates at its first mount (G-8)"},
     {"id": "mount-log-entries", "fact": "F-LOG-003, F-WR-126",
      "pattern": r"log\.forms\[\d+\]", "steps": None, "ours": "<absent>",
@@ -118,6 +142,21 @@ ALLOWED = [
      "pattern": r"records\..*", "steps": None, "check": _windows_ge, "provisional": True,
      "why": "records Windows converted (a newer schema on its side, never the reverse) and their 0x38 name rows"},
 ]
+
+
+# Differences the oracle shows that no fact covers yet: none since U-8 to U-11
+# (spec 048 QUESTIONS-DRAFT, G-10) are facts (F-WR-126 "Container table and
+# table 0x21's summary from 3.1 to 3.3"). An entry {"id", "pattern", "steps"}
+# keeps a difference a failure that the report names by its question.
+OPEN_GAPS = []
+
+
+def open_gap(key, step):
+    """The open question a difference waits for, or None."""
+    for g in OPEN_GAPS:
+        if step in g["steps"] and re.fullmatch(g["pattern"], key):
+            return g["id"]
+    return None
 
 
 def allowed_entry(key, ours, win, step):
@@ -176,12 +215,19 @@ def compare_dumps(ours, win, step):
             continue
         e = allowed_entry(key, va, vb, step)
         diffs.append({"key": key, "ours": va, "windows": vb, "allowed": e is not None,
-                      "fact": e["fact"] if e else None, "entry": e["id"] if e else None})
+                      "fact": e["fact"] if e else None, "entry": e["id"] if e else None,
+                      "gap": None if e else open_gap(key, step)})
     return diffs
 
 
 def verdict(diffs):
     return not any(not d["allowed"] for d in diffs)
+
+
+def only_gaps(diffs):
+    """True when every difference outside the allowed list waits for an open gap."""
+    bad = [d for d in diffs if not d["allowed"]]
+    return bool(bad) and all(d.get("gap") for d in bad)
 
 
 def render(diffs, step, gaps=GAPS):
@@ -190,7 +236,8 @@ def render(diffs, step, gaps=GAPS):
     ok = [d for d in diffs if d["allowed"]]
     lines.append("compare %s: %d differences outside the allowed list, %d allowed" % (step, len(bad), len(ok)))
     for d in bad:
-        lines.append("  FAIL %s: ours %r, windows %r" % (d["key"], d["ours"], d["windows"]))
+        lines.append("  FAIL%s %s: ours %r, windows %r" % (" [open %s]" % d["gap"] if d.get("gap") else "",
+                                                       d["key"], d["ours"], d["windows"]))
     for d in ok:
         lines.append("  allowed [%s, %s] %s: ours %r, windows %r" % (d["entry"], d["fact"], d["key"],
                                                                   d["ours"], d["windows"]))
@@ -238,6 +285,80 @@ def dump_files(tools, image, offset, hashes):
     return files
 
 
+def _u64(b, o):
+    return int.from_bytes(b[o:o + 8], "little") if len(b) >= o + 8 else None
+
+
+def _tsa(area):
+    """The table-specific area of a root's index root (its offset at +4)."""
+    off = int.from_bytes(area[4:6], "little")
+    return area[off:]
+
+
+def dump_struct(tools, image, offset=0):
+    """The structure rb-tdump shows (spec 048): table 0x21's summary words and
+    rows, the container table's root words and state words, the schema IDs,
+    the object table roots' words, row 0x520 of objects 0x500/0x501."""
+    if offset:
+        return {"skipped": "offset"}
+    rc, out = _run_lines(tools, "rb-tdump", [image])
+    if rc != 0:
+        raise RuntimeError("rb-tdump failed (%d) on %s" % (rc, image))
+    area = {}
+    rows = {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) >= 3 and f[1] == "rootarea":
+            area[f[0]] = bytes.fromhex(f[2])
+        elif len(f) >= 4 and f[1] == "row" and f[3].startswith("k="):
+            v = f[4][2:] if len(f) > 4 and f[4].startswith("v=") else ""
+            rows.setdefault(f[0], []).append((bytes.fromhex(f[3][2:]), bytes.fromhex(v)))
+    d = {}
+    if "root1" in area:
+        t = _tsa(area["root1"])
+        zones = []
+        for i in range(20):
+            o = 0x38 + 18 * i
+            if len(t) < o + 18 or not _u64(t, o + 8):
+                break
+            zones.append("%x+%x:%03x" % (_u64(t, o), _u64(t, o + 8), int.from_bytes(t[o + 16:o + 18], "little")))
+        d["alloc21"] = {"word": _u64(t, 0), "zones": zones, "rows": []}
+        for k, v in rows.get("root1", []):
+            if len(v) < 0x18:
+                continue
+            flags = int.from_bytes(v[0x12:0x14], "little")
+            r = "%x+%x fmt%d" % (_u64(v, 0), _u64(v, 8), v[0x15])
+            if flags & 0xC:
+                r += " reserve%x %s" % (flags & 0xC, "bitmap" if v[0x14] else "whole")
+            d["alloc21"]["rows"].append(r)
+    for root in ("root7", "root8"):
+        if root not in area:
+            continue
+        t = _tsa(area[root])
+        c = {"w10": _u64(t, 0x10), "flags": int.from_bytes(t[0x28:0x2C], "little"),
+             "w58": _u64(t, 0x58), "w78": _u64(t, 0x78), "w80": _u64(t, 0x80),
+             "state": {}, "status": {}}
+        for k, v in rows.get(root, []):
+            if len(v) < 0x18:
+                continue
+            st = int.from_bytes(v[0x14:0x18], "little")
+            cid = "%x" % _u64(v, 0)
+            c["state"][cid] = st & ~0x6000
+            c["status"][cid] = st & 0x6000
+        d["cont" + root[4:]] = c
+    for root in ("root3", "root9"):
+        d["schema" + root[4:]] = ["%x" % int.from_bytes(k[:4], "little") for k, _ in rows.get(root, [])]
+    for root in ("root0", "root5"):
+        if root in area:
+            t = _tsa(area[root])
+            d["obj" + root[4:]] = {"one": _u64(t, 0), "lastid": _u64(t, 0x10)}
+    for obj in ("obj500", "obj501"):
+        for k, v in rows.get(obj, []):
+            if _u64(k, 0) == 0x520 and len(v) >= 0xB8:
+                d[obj] = {"version": v[0x80:0x84].hex(), "b0": _u64(v, 0xB0)}
+    return d
+
+
 def dump_image(tools, image, offset=0, hashes=True):
     """The dump of one image (everything the compare looks at)."""
     prim, backup = refsraw.vbr_copies(image, offset)
@@ -270,6 +391,7 @@ def dump_image(tools, image, offset=0, hashes=True):
         "roots": {},
         "log": refsraw.log_control(image, offset),
         "files": dump_files(tools, image, offset, hashes),
+        "struct": dump_struct(tools, image, offset),
     }
     d["log"]["forms"] = [list(x) for x in d["log"]["forms"]]
     for lcn, _, f in cks:
@@ -343,7 +465,7 @@ def main(argv):
             print(json.dumps(dump_image(tools, rest[0], off_d, hashes), indent=1, sort_keys=True))
             return 0
         if step not in STEPS:
-            sys.stderr.write("compare.py: --step U1, U2 or U3 is required\n")
+            sys.stderr.write("compare.py: --step U1 to U13 is required\n")
             return 2
         if dump_o and dump_w and not rest:
             with open(dump_o) as f:
@@ -369,7 +491,9 @@ def main(argv):
         with open(report, "w") as f:
             f.write(text + "\n")
     print(text)
-    return 0 if ok else 1
+    if ok:
+        return 0
+    return 3 if only_gaps(diffs) else 1
 
 
 if __name__ == "__main__":

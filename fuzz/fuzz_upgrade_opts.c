@@ -43,7 +43,8 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 	} else {
 		FUZZ_ASSERT(ret == 0);
 		if (!o.help && !o.version) {
-			FUZZ_ASSERT(o.to == 7 || o.to == 14);
+			/* spec 048: 3.4 is a target from 3.1 to 3.3 */
+			FUZZ_ASSERT(o.to == 4 || o.to == 7 || o.to == 14);
 			FUZZ_ASSERT(o.target);
 			FUZZ_ASSERT(o.stop_after == 0 || o.stop_after == 1 ||
 				    o.stop_after == 3 || o.stop_after == 4 ||

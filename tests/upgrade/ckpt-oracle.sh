@@ -20,10 +20,13 @@
 #                            it (for example upgrade/nos34-314: the source
 #                            rebuilt by T041, and its capture); the step is
 #                            taken from the two versions: 3.4 to 3.7 (U1),
-#                            3.4 to 3.14 (U2), 3.7 to 3.14 (U3)
+#                            3.4 to 3.14 (U2), 3.7 to 3.14 (U3, or U13 from
+#                            VBR flags 0x06, G-10)
 #   --tool PATH              the refs-upgrade to run (default: the shipped build; the
 #                            test build only works on mkfs images, which have no
 #                            Windows capture: only for testing this script)
+#   --test-build             refs-upgrade.test with REFS_UPG_ORACLE=1: a step
+#                            with an open gap runs on the copy too (spec 048)
 #
 # The shipped build refuses a step with an open format gap (none since
 # F-WR-126; "not supported yet: the step"); the script then prints "blocked"
@@ -37,17 +40,22 @@ set -euo pipefail
 
 B="$UPG_REPO/userspace/build"
 TOOL=""
+ORACLE=0
 declare -a PAIRS=()
 while (($#)); do
 	case "$1" in
 	--build) B="${2:?--build needs a directory}"; shift 2 ;;
 	--tool) TOOL="${2:?--tool needs a path}"; shift 2 ;;
-	-h | --help) sed -n '3,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	--test-build) ORACLE=1; shift ;;
+	-h | --help) sed -n '3,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	-*) echo "ckpt-oracle: unknown option $1" >&2; exit 2 ;;
 	*) PAIRS+=("$1"); shift ;;
 	esac
 done
-[[ -n "$TOOL" ]] || TOOL="$B/refs-upgrade"
+if [[ -z "$TOOL" ]]; then
+	TOOL="$B/refs-upgrade"
+	((ORACLE)) && TOOL="$B/refs-upgrade.test"
+fi
 upg_need_bins "$TOOL" "$B/refs-info"
 ((${#PAIRS[@]})) || { echo "ckpt-oracle: no pairs (SOURCE:WINDOWS_CAPTURE, see --help)" >&2; exit 2; }
 upg_tmpdir
@@ -62,7 +70,7 @@ for pair in "${PAIRS[@]}"; do
 	fi
 	from=$(upg_version "$src" "$B")
 	to=$(upg_version "$win" "$B")
-	step=$(upg_step_of "$from" "$to")
+	step=$(upg_step_of "$from" "$to" "$(upg_vbr_flags "$src" "$B")")
 	if [[ -z "$step" ]]; then
 		echo "FAIL: $(basename -- "$src"): no step from ${from:-?} to ${to:-?}"
 		differ=$((differ + 1))
@@ -71,9 +79,9 @@ for pair in "${PAIRS[@]}"; do
 	w="$TMP/ours.img"
 	upg_copy "$src" "$w"
 	rc=0
-	"$TOOL" -y -q --to "$to" "$w" >"$TMP/up.log" 2>&1 </dev/null || rc=$?
+	REFS_UPG_ORACLE=$ORACLE "$TOOL" -y -q --to "$to" "$w" >"$TMP/up.log" 2>&1 </dev/null || rc=$?
 	if ((rc == 1)) && grep -q "not supported yet: the step" "$TMP/up.log"; then
-		echo "blocked: $step $(basename -- "$src"): $(grep -o 'G-[0-9]*' "$TMP/up.log" | sort -u | tr '\n' ' ')"
+		echo "blocked: $step $(basename -- "$src"): $(grep -oE '[GU]-[0-9]+' "$TMP/up.log" | sort -u | tr '\n' ' ')"
 		blocked=$((blocked + 1))
 		continue
 	fi

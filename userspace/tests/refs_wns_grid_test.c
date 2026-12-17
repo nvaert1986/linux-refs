@@ -44,6 +44,8 @@
 #include "refs_wns.h"
 #include "refs_wrec.h"
 #include "refs_wsd.h"
+#include "refs_mkfs.h"
+#include "refs_upgrade.h"
 
 #define MAX_IMAGES	64
 
@@ -1549,8 +1551,20 @@ static void rename_on(struct kunit *test, struct refs_dev *dev, u32 minor)
 		KUNIT_EXPECT_EQ(test, resolve(&o, "times", &f, nb), -ENOENT);
 		KUNIT_ASSERT_EQ(test, found_rec(&o, "times-renamed", &f, nb, &b),
 				0);
-		/* F-WR-113: the folder's own record keeps its times */
-		KUNIT_EXPECT_NE(test, b.rec.t.change, T_RTIME);
+		/*
+		 * F-WR-113: the folder's own record keeps its times on 3.4
+		 * and 3.7; on 3.14 it takes the rename's change time, the
+		 * same as its reference row (F-WR-129), and 0 at +0x58
+		 */
+		KUNIT_EXPECT_EQ(test, b.rec.t.change == T_RTIME, minor == 14);
+		if (minor == 14) {
+			u64 n58 = U64_MAX;
+
+			KUNIT_EXPECT_EQ(test, refs_wrec_get_si(b.val, b.len,
+							       REFS_WREC_F_NUMBER,
+							       &n58), 0);
+			KUNIT_EXPECT_EQ(test, n58, 0ULL);
+		}
 		{
 			/* its reference row: 3.14 the change time, else kept */
 			struct dtab t = {};
@@ -1567,6 +1581,9 @@ static void rename_on(struct kunit *test, struct refs_dev *dev, u32 minor)
 					seen++;
 					KUNIT_EXPECT_EQ(test, ch == T_RTIME,
 							minor == 14);
+					if (minor == 14)
+						KUNIT_EXPECT_EQ(test, ch,
+								b.rec.t.change);
 					KUNIT_EXPECT_EQ(test, wr, b.rec.t.write);
 				}
 			KUNIT_EXPECT_EQ(test, seen, 1u);
@@ -5935,6 +5952,347 @@ static void wns_create(struct kunit *test)
 		kunit_skip(test, "no 3.4, 3.7 or 3.14 base image in REFS_LAB_LIST");
 }
 
+/*
+ * F-WR-129 on a 3.7 volume of mkfs.refs' test build upgraded to 3.14 by
+ * refs-upgrade: the folders keep the 3.7 file number counter at +0x58
+ * (F-REC-022). A folder rename on 3.14 writes 0 there in the renamed
+ * folder and in the parent whose times change, puts the same change time
+ * in the renamed folder's record and in its reference row, and leaves the
+ * counter of a folder it does not touch; a settimes of a folder writes 0
+ * too. Before the upgrade a 3.7 rename keeps the record's change time and
+ * the counter. Invented names only.
+ */
+static void up_mkfs(struct kunit *test, char *path, size_t plen,
+		    const char *ver)
+{
+	struct refs_mkfs_opts o;
+	struct refs_mkfs_target t;
+	struct refs_mkfs_layout l;
+	struct refs_mkfs_in in;
+	char err[512];
+	const char *argv[16];
+	int fd, n = 0;
+
+	snprintf(path, plen, "%s/wns-up-XXXXXX",
+		 getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+	fd = mkstemp(path);
+	KUNIT_ASSERT_TRUE(test, fd >= 0);
+	close(fd);
+	unlink(path);
+	argv[n++] = "mkfs.refs";
+	argv[n++] = "-V";
+	argv[n++] = ver;
+	argv[n++] = "-c";
+	argv[n++] = "4096";
+	argv[n++] = "--size";
+	argv[n++] = "2147483648";
+	argv[n++] = "--seed";
+	argv[n++] = "11";
+	argv[n++] = "--time";
+	argv[n++] = "133000000000000000";
+	argv[n++] = "-q";
+	argv[n++] = path;
+	argv[n] = NULL;
+	refs_mkfs_testvals_enable();
+	KUNIT_ASSERT_EQ(test, refs_mkfs_opts_parse(n, (char *const *)argv, &o,
+						   err, sizeof(err)), 0);
+	KUNIT_ASSERT_EQ(test, refs_mkfs_dev_check(&o, NULL, &t, err,
+						  sizeof(err)), 0);
+	in.minor = o.minor;
+	in.target_bytes = t.bytes;
+	in.cluster_size = o.cluster_size;
+	in.sector_size = t.sector_size;
+	in.min_containers = o.min_containers;
+	KUNIT_ASSERT_EQ(test, refs_mkfs_layout_compute(&in, &l), 0);
+	KUNIT_ASSERT_EQ(test, refs_mkfs_build(&o, &t, &l, err, sizeof(err)),
+			0);
+	refs_mkfs_layout_free(&l);
+}
+
+/* a folder's +0x58 and change time; the root for @path "" */
+struct up_dir {
+	u64 n58;
+	u64 change;
+	u64 row_change;		/* its reference row in the root, or 0 */
+};
+
+static void up_dir_get(struct kunit *test, struct refs_dev *dev,
+		       const char *path, struct up_dir *d)
+{
+	struct nopen o = { .dev = dev };
+	struct refs_recval rv;
+	struct refs_entry e;
+	struct dtab t = {};
+	u8 nb[512];
+	u32 k;
+
+	memset(d, 0, sizeof(*d));
+	d->n58 = U64_MAX;
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &o.vol), 0);
+	KUNIT_ASSERT_EQ(test, refs_ns_open(o.vol, &o.ns), 0);
+	if (*path) {
+		KUNIT_ASSERT_EQ(test, found_rec(&o, path, &e, nb, &rv), 0);
+	} else {
+		memset(&e, 0, sizeof(e));
+		e.is_dir = true;
+		e.dir_id = REFS_NS_ROOT;
+		KUNIT_ASSERT_EQ(test, refs_ns_record(o.ns, &e, &rv), 0);
+	}
+	KUNIT_EXPECT_EQ(test, refs_wrec_get_si(rv.val, rv.len,
+					       REFS_WREC_F_NUMBER, &d->n58), 0);
+	d->change = rv.rec.t.change;
+	refs_recval_free(&rv);
+	if (*path) {
+		KUNIT_ASSERT_EQ(test, dir_rows(&o, REFS_NS_ROOT, &t), 0);
+		for (k = 0; k < t.n; k++)
+			if (refs_le16(t.r[k].key) == 0x30 &&
+			    refs_le16(t.r[k].key + 2) == 2 &&
+			    t.r[k].vlen >= 0x30 &&
+			    refs_le64(t.r[k].val + 8) == e.dir_id)
+				d->row_change = refs_le64(t.r[k].val + 0x20);
+		dtab_free(&t);
+		KUNIT_EXPECT_NE(test, d->row_change, 0ULL);
+	}
+	refs_ns_close(o.ns);
+	refs_volume_close(o.vol);
+}
+
+static u32 up_strict(struct kunit *test, struct refs_dev *dev)
+{
+	struct refs_volume *vol = NULL;
+	u32 e;
+
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+	e = strict_errors(test, vol);
+	refs_volume_close(vol);
+	return e;
+}
+
+static void wns_upgraded37(struct kunit *test)
+{
+	static const char *const dirs[] = { "alpha", "beta", "gamma",
+					    "delta" };
+	struct refs_upg_opts uo = { .to = 14, .yes = true, .target = "img" };
+	struct up_dir a, b, g, d, r, x;
+	struct refs_wns_new nw = {};
+	struct refs_upg_run run = { .opts = &uo };
+	struct refs_upg_class c;
+	struct refs_dev *dev = NULL;
+	char path[4096], err[512], *out = malloc(16384);
+	u32 i, e0;
+	u64 dir;
+
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	up_mkfs(test, path, sizeof(path), "3.7");
+	KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(path, &dev), 0);
+	/* each folder holds a file: its counter is set (F-WR-026) */
+	KUNIT_ASSERT_EQ(test, op_once(test, dev, "", "top.txt", false, &nw,
+				      &dir), 0);
+	for (i = 0; i < ARRAY_SIZE(dirs); i++) {
+		KUNIT_ASSERT_EQ(test, op_once(test, dev, "", dirs[i], true,
+					      &nw, &dir), 0);
+		KUNIT_ASSERT_EQ(test, op_once(test, dev, dirs[i], "f.txt",
+					      false, &nw, &dir), 0);
+	}
+	/* 3.7: a rename keeps the record's change time and its counter */
+	up_dir_get(test, dev, "gamma", &g);
+	KUNIT_EXPECT_NE(test, g.n58, 0ULL);
+	KUNIT_ASSERT_EQ(test, op_run(test, dev, "", "gamma", OP_RENAME,
+				     "gamma-37", &nw, &dir), 0);
+	up_dir_get(test, dev, "gamma-37", &x);
+	KUNIT_EXPECT_EQ(test, x.n58, g.n58);
+	KUNIT_EXPECT_EQ(test, x.change, g.change);
+	KUNIT_EXPECT_EQ(test, x.row_change, g.row_change);
+
+	/* refs-upgrade to 3.14 (spec 043) */
+	run.dev = dev;
+	KUNIT_ASSERT_EQ(test, refs_upg_plan(dev, &uo, false, &c, out, 16384,
+					    err, sizeof(err)), 0);
+	KUNIT_ASSERT_EQ(test, refs_upg_apply(&run, &c, err, sizeof(err)), 0);
+	up_dir_get(test, dev, "alpha", &a);
+	up_dir_get(test, dev, "beta", &b);
+	up_dir_get(test, dev, "delta", &d);
+	up_dir_get(test, dev, "", &r);
+	KUNIT_EXPECT_NE(test, a.n58, 0ULL);
+	KUNIT_EXPECT_NE(test, b.n58, 0ULL);
+	KUNIT_EXPECT_NE(test, d.n58, 0ULL);
+	KUNIT_EXPECT_NE(test, r.n58, 0ULL);
+	KUNIT_EXPECT_NE(test, a.change, T_RTIME);
+	e0 = up_strict(test, dev);
+
+	/* 3.14: alpha renamed in the root */
+	KUNIT_ASSERT_EQ(test, op_run(test, dev, "", "alpha", OP_RENAME,
+				     "alpha-314", &nw, &dir), 0);
+	up_dir_get(test, dev, "alpha-314", &x);
+	KUNIT_EXPECT_EQ(test, x.n58, 0ULL);
+	KUNIT_EXPECT_EQ(test, x.change, T_RTIME);
+	KUNIT_EXPECT_EQ(test, x.row_change, x.change);
+	/* the root's times changed: its record written again */
+	up_dir_get(test, dev, "", &x);
+	KUNIT_EXPECT_EQ(test, x.n58, 0ULL);
+	/* beta and delta untouched: the counter stays */
+	up_dir_get(test, dev, "beta", &x);
+	KUNIT_EXPECT_EQ(test, x.n58, b.n58);
+	up_dir_get(test, dev, "delta", &x);
+	KUNIT_EXPECT_EQ(test, x.n58, d.n58);
+
+	/* 3.14: delta's times set (its standard information rewritten) */
+	op_times[0] = 0x01DB2C3D4E5F0001ULL;
+	op_times[1] = 0x01DB2C3D4E5F0002ULL;
+	op_times[2] = 0x01DB2C3D4E5F0003ULL;
+	KUNIT_ASSERT_EQ(test, op_run(test, dev, "", "delta", OP_SETTIMES, NULL,
+				     &nw, &dir), 0);
+	up_dir_get(test, dev, "delta", &x);
+	KUNIT_EXPECT_EQ(test, x.n58, 0ULL);
+	KUNIT_EXPECT_EQ(test, x.row_change, x.change);
+	up_dir_get(test, dev, "beta", &x);
+	KUNIT_EXPECT_EQ(test, x.n58, b.n58);
+	KUNIT_EXPECT_EQ(test, up_strict(test, dev), e0);
+
+	refs_dev_put(dev);
+	unlink(path);
+	free(out);
+}
+
+/*
+ * Spec 046: writing ReFS 3.1 and 3.2 on mkfs.refs test-build volumes (2,048
+ * MiB is not a captured size; 1,984 MiB is). A new file's record is 400
+ * bytes with its rows in a leaf page of the folder's table (F-WR-087 byte
+ * map: level 1, +0x14 2, +0x16 0, +0x18 1 page, +0x20 the rows, the one
+ * page reference row at +0xD0, the key index entry 0xFFFF0028 at +0x18C);
+ * a write gives the stream table an extent in that page; the pinned bit
+ * 0x80000 is refused on 3.1 with EINVAL and kept on 3.2 (F-WR-087 "3.1
+ * only"); a folder is made, gets a file and is removed again (F-WR-131
+ * W-2b, W-4b); the volume stays strict-clean.
+ * Invented names only.
+ */
+static void w3132_mkfs(struct kunit *test, char *path, size_t plen,
+		       const char *ver)
+{
+	struct refs_mkfs_opts o;
+	struct refs_mkfs_target t;
+	struct refs_mkfs_layout l;
+	struct refs_mkfs_in in;
+	char err[512];
+	const char *argv[16];
+	int fd, n = 0;
+
+	snprintf(path, plen, "%s/wns-31-XXXXXX",
+		 getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+	fd = mkstemp(path);
+	KUNIT_ASSERT_TRUE(test, fd >= 0);
+	close(fd);
+	unlink(path);
+	argv[n++] = "mkfs.refs";
+	argv[n++] = "-V";
+	argv[n++] = ver;
+	argv[n++] = "--size";
+	argv[n++] = "2080374784";
+	argv[n++] = "--seed";
+	argv[n++] = "31";
+	argv[n++] = "--time";
+	argv[n++] = "133000000000000000";
+	argv[n++] = "-q";
+	argv[n++] = path;
+	argv[n] = NULL;
+	refs_mkfs_testvals_enable();
+	KUNIT_ASSERT_EQ(test, refs_mkfs_opts_parse(n, (char *const *)argv, &o,
+						   err, sizeof(err)), 0);
+	KUNIT_ASSERT_EQ(test, refs_mkfs_dev_check(&o, NULL, &t, err,
+						  sizeof(err)), 0);
+	in.minor = o.minor;
+	in.target_bytes = t.bytes;
+	in.cluster_size = o.cluster_size;
+	in.sector_size = t.sector_size;
+	in.min_containers = o.min_containers;
+	KUNIT_ASSERT_EQ(test, refs_mkfs_layout_compute(&in, &l), 0);
+	KUNIT_ASSERT_EQ(test, refs_mkfs_build(&o, &t, &l, err, sizeof(err)),
+			0);
+	refs_mkfs_layout_free(&l);
+}
+
+static void w3132_rec(struct kunit *test, struct refs_dev *dev,
+		      const char *name, u64 rows)
+{
+	struct nopen o = { .dev = dev };
+	struct refs_recval rv;
+	struct refs_entry e;
+	u8 nb[512];
+
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &o.vol), 0);
+	KUNIT_ASSERT_EQ(test, refs_ns_open(o.vol, &o.ns), 0);
+	KUNIT_ASSERT_EQ(test, found_rec(&o, name, &e, nb, &rv), 0);
+	KUNIT_EXPECT_EQ(test, rv.len, 400U);
+	KUNIT_EXPECT_EQ(test, refs_le32(rv.val), 0xA8U);
+	KUNIT_EXPECT_EQ(test, refs_le32(rv.val + 0x0C), 0x110U);
+	KUNIT_EXPECT_EQ(test, refs_le16(rv.val + 0x14), 2);
+	KUNIT_EXPECT_EQ(test, refs_le16(rv.val + 0x16), 0);
+	KUNIT_EXPECT_EQ(test, refs_le64(rv.val + 0x18), 1ULL);
+	KUNIT_EXPECT_EQ(test, refs_le64(rv.val + 0x20), rows);
+	KUNIT_EXPECT_EQ(test, rv.val[0xA8 + REFS_IHDR_LEVEL_OFF], 1);
+	KUNIT_EXPECT_EQ(test, refs_le32(rv.val + 0xD0), 0x40U);
+	KUNIT_EXPECT_EQ(test, refs_le32(rv.val + 0x18C), 0xFFFF0028U);
+	refs_recval_free(&rv);
+	refs_ns_close(o.ns);
+	refs_volume_close(o.vol);
+}
+
+static void wns_w3132(struct kunit *test)
+{
+	static const char *const vers[] = { "3.1", "3.2" };
+	static u8 data[3 * 4096 + 100];
+	struct refs_wns_new nw = {};
+	char path[4096];
+	u32 i, j;
+	u64 dir;
+
+	for (j = 0; j < sizeof(data); j++)
+		data[j] = (u8)(j * 7 + 3);
+	for (i = 0; i < ARRAY_SIZE(vers); i++) {
+		struct refs_dev *dev = NULL;
+		int want;
+
+		w3132_mkfs(test, path, sizeof(path), vers[i]);
+		KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(path, &dev), 0);
+		KUNIT_ASSERT_EQ(test, op_once(test, dev, "", "file-a.txt", false,
+					      &nw, &dir), 0);
+		w3132_rec(test, dev, "file-a.txt", 1);
+		op_off = 0;
+		op_wdata = data;
+		op_wlen = sizeof(data);
+		KUNIT_ASSERT_EQ(test, op_run(test, dev, "", "file-a.txt",
+					     OP_WRITE, NULL, &nw, &dir), 0);
+		w3132_rec(test, dev, "file-a.txt", 1);
+		/* 0x80000 (pinned): 3.1 refuses, 3.2 keeps it */
+		want = i ? 0 : -EINVAL;
+		op_attr = 0x80020;
+		KUNIT_EXPECT_EQ(test, op_run(test, dev, "", "file-a.txt",
+					     OP_SETATTR, NULL, &nw, &dir), want);
+		/* mkdir and rmdir (F-WR-131 W-2b, W-4b) */
+		KUNIT_ASSERT_EQ(test, op_once(test, dev, "", "dir-b", true, &nw,
+					      &dir), 0);
+		KUNIT_EXPECT_EQ(test, up_strict(test, dev), 0U);
+		KUNIT_ASSERT_EQ(test, op_once(test, dev, "dir-b", "file-d.txt",
+					      false, &nw, &dir), 0);
+		KUNIT_EXPECT_EQ(test, up_strict(test, dev), 0U);
+		KUNIT_ASSERT_EQ(test, op_run(test, dev, "dir-b", "file-d.txt",
+					     OP_UNLINK, NULL, &nw, &dir), 0);
+		KUNIT_ASSERT_EQ(test, op_run(test, dev, "", "dir-b", OP_RMDIR,
+					     NULL, &nw, &dir), 0);
+		KUNIT_EXPECT_EQ(test, up_strict(test, dev), 0U);
+		KUNIT_ASSERT_EQ(test, op_run(test, dev, "", "file-a.txt",
+					     OP_RENAME, "file-c.txt", &nw, &dir),
+				0);
+		w3132_rec(test, dev, "file-c.txt", 1);
+		KUNIT_EXPECT_EQ(test, up_strict(test, dev), 0U);
+		KUNIT_ASSERT_EQ(test, op_run(test, dev, "", "file-c.txt",
+					     OP_UNLINK, NULL, &nw, &dir), 0);
+		KUNIT_EXPECT_EQ(test, up_strict(test, dev), 0U);
+		refs_dev_put(dev);
+		unlink(path);
+	}
+}
+
 static struct kunit_case refs_wns_grid_test_cases[] = {
 	KUNIT_CASE(wns_modes),
 	KUNIT_CASE(wns_key_order),
@@ -5958,6 +6316,8 @@ static struct kunit_case refs_wns_grid_test_cases[] = {
 	KUNIT_CASE(wns_xmove),
 	KUNIT_CASE(wns_taken),
 	KUNIT_CASE(wns_sdinherit),
+	KUNIT_CASE(wns_w3132),
+	KUNIT_CASE_SLOW(wns_upgraded37),
 	{}
 };
 

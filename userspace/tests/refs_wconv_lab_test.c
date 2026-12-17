@@ -224,6 +224,16 @@ static int img_open(const char *path, struct img *im)
 	w->vol = im->vol;
 	w->ents = im->ents;
 	ret = walk_dir(w, 0x600, 0);
+	/*
+	 * WCONV_SYS520: object 0x520 too, under the path prefix "$520" (its
+	 * records are never changed by the writer; Server 2025 converts some
+	 * of them on the fifth path, F-WR-126 G-10), numbers only
+	 */
+	if (!ret && getenv("WCONV_SYS520")) {
+		memcpy(w->path, "$520", 4);
+		w->plen = 4;
+		ret = walk_dir(w, 0x520, 0);
+	}
 	im->n = w->n;
 	free(w);
 	return ret;

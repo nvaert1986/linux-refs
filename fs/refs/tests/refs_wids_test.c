@@ -22,9 +22,17 @@ static const struct refs_wobj_policy *pol_of(struct kunit *test, u8 minor)
 static void wids_policy(struct kunit *test)
 {
 	const struct refs_wobj_policy *p;
-	u8 bad[] = { 0, 1, 2, 3, 5, 6, 8, 10, 13, 15, 255 };
+	u8 bad[] = { 0, 5, 6, 8, 10, 13, 15, 255 };
 	unsigned int i;
 
+	/* 3.1, 3.2 and 3.3 take 3.4's rules (spec 046, F-WR-087, F-WR-089) */
+	for (i = 1; i <= 3; i++) {
+		const struct refs_wobj_policy *p3 = pol_of(test, i);
+		struct refs_wobj_policy x = *p3;
+
+		x.minor = 4;
+		KUNIT_EXPECT_EQ(test, memcmp(&x, pol_of(test, 4), sizeof(x)), 0);
+	}
 	p = pol_of(test, 4);
 	KUNIT_EXPECT_EQ(test, p->id_rule, REFS_WID_FROM_TABLE);
 	KUNIT_EXPECT_EQ(test, p->ctr_rule, REFS_WCTR_NEXT);

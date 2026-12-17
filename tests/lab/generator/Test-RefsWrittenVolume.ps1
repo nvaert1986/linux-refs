@@ -86,6 +86,10 @@ function Invoke-Stage {
         $entry['ok'] = $false
         $entry['error'] = "$($_.Exception.Message)"
         Add-Error $Name "$($_.Exception.Message)"
+        Write-Log "position in ${Name}: $($_.InvocationInfo.PositionMessage)"
+        Write-Log "stack in ${Name}: $($_.ScriptStackTrace)"
+        $entry['position'] = "$($_.InvocationInfo.PositionMessage)"
+        $entry['stack'] = "$($_.ScriptStackTrace)"
     }
     $sw.Stop()
     $entry['seconds'] = [math]::Round($sw.Elapsed.TotalSeconds, 2)
@@ -101,29 +105,69 @@ function Get-TestDisk {
     return $disks[0]
 }
 
+# Windows 10 1703 (build 15063) and 1709 (16299): onlining a disk read-only
+# there gives the volume no drive letter, and Add-PartitionAccessPath
+# -AssignDriveLetter fails with "Not Supported". The diskpart route keeps the
+# existing letter, so it is used on these builds.
+function Test-DiskpartBuild {
+    $b = [Environment]::OSVersion.Version.Build
+    return ($b -eq 15063 -or $b -eq 16299)
+}
+
+function Invoke-Diskpart {
+    param([string[]] $Lines)
+    $f = Join-Path $OutDir ('diskpart-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
+    [IO.File]::WriteAllText($f, (($Lines -join "`r`n") + "`r`n"))
+    try {
+        $out = & diskpart.exe /s $f 2>&1 | Out-String
+        Write-Log "diskpart $($Lines -join '; '): exit $LASTEXITCODE, $($out.Trim())"
+        if ($LASTEXITCODE -ne 0) { throw "diskpart failed (exit $LASTEXITCODE): $($out.Trim())" }
+    } finally {
+        Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Set-TestDiskState {
     param([int] $Number, [bool] $Offline, [bool] $ReadOnly)
     if ($Offline) {
         Set-Disk -Number $Number -IsOffline $true
         return
     }
-    Set-Disk -Number $Number -IsReadOnly $ReadOnly
-    Set-Disk -Number $Number -IsOffline $false
+    if (Test-DiskpartBuild) {
+        # the disk is offline here: set or clear the attribute, then online
+        $attr = if ($ReadOnly) { 'attributes disk set readonly' } else { 'attributes disk clear readonly' }
+        Invoke-Diskpart @("select disk $Number", 'offline disk noerr', $attr, 'online disk noerr')
+        return
+    }
+    # Change a property only when it differs: Windows 10 1709 answers
+    # "Not Supported" to a Set-Disk that sets the value the disk already has.
+    $disk = Get-Disk -Number $Number
+    if ([bool]$disk.IsReadOnly -ne $ReadOnly) {
+        Set-Disk -Number $Number -IsReadOnly $ReadOnly
+    }
+    if ([bool]$disk.IsOffline) {
+        Set-Disk -Number $Number -IsOffline $false
+    }
 }
 
 # Drive letter of the data partition of the disk; assign one when it has none.
 function Get-TestLetter {
-    param([int] $Number)
+    param([int] $Number, [bool] $ReadOnly = $false)
+    # On 1703/1709 a read-only disk keeps its letter and cannot be given one
+    $waitOnly = $ReadOnly -and (Test-DiskpartBuild)
     $deadline = (Get-Date).AddSeconds(60)
     $p = $null
     while ((Get-Date) -lt $deadline) {
         $p = @(Get-Partition -DiskNumber $Number -ErrorAction SilentlyContinue |
                 Where-Object { $_.Type -eq 'Basic' }) | Select-Object -First 1
-        if ($p) { break }
+        if ($p -and (-not $waitOnly -or ($p.DriveLetter -and [int][char]$p.DriveLetter -ne 0))) { break }
         Start-Sleep -Seconds 2
     }
     if (-not $p) { throw 'no basic data partition found on the test disk' }
-    if (-not $p.DriveLetter -or [int][char]$p.DriveLetter -eq 0) {
+    if ($waitOnly -and (-not $p.DriveLetter -or [int][char]$p.DriveLetter -eq 0)) {
+        throw 'the read-only data partition has no drive letter after 60 s'
+    }
+    if (-not $waitOnly -and (-not $p.DriveLetter -or [int][char]$p.DriveLetter -eq 0)) {
         Add-PartitionAccessPath -DiskNumber $Number -PartitionNumber $p.PartitionNumber -AssignDriveLetter
         $p = Get-Partition -DiskNumber $Number -PartitionNumber $p.PartitionNumber
     }
@@ -237,6 +281,29 @@ function Invoke-Captured {
     return $r
 }
 
+# refsutil leak: its snapshot step now and then fails with GLE 21 or 433 on
+# Server 2025 (F-WR-014 H-a, Windows behaviour). Rerun up to 2 more times
+# before the failure counts; every attempt is logged and kept.
+function Invoke-LeakWithRetry {
+    param([string] $Exe, [string] $Volume)
+    $attempts = @()
+    $r = $null
+    for ($i = 1; $i -le 3; $i++) {
+        $r = Invoke-Captured $Exe @('leak', '/d', '/v', $Volume)
+        $text = "$($r.stdout)`n$($r.stderr)"
+        $gle = ($r.exit_code -eq 21 -or $r.exit_code -eq 433) -or
+               ($text -match '(?i)\b(error|gle|status|code)\W{0,3}(21|433)\b')
+        $incomplete = $text -match '(?i)leak\s+detection\s+and\s+fixing\s+did\s+not\s+complete'
+        $retry = $gle -and $incomplete -and $i -lt 3
+        Write-Log "refsutil leak attempt ${i}: exit $($r.exit_code), gle 21/433 $gle, incomplete $incomplete, retry $retry"
+        $attempts += [ordered]@{ attempt = $i; exit_code = $r.exit_code; incomplete = $incomplete; retried = $retry }
+        if (-not $retry) { break }
+        Start-Sleep -Seconds 5
+    }
+    $r['attempts'] = $attempts
+    return $r
+}
+
 $diskNumber = -1
 try {
     $result.windows = Get-LabWindowsInfo
@@ -249,7 +316,7 @@ try {
         Set-TestDiskState $diskNumber $true $false
         Set-TestDiskState $diskNumber $false $true
         $d = Get-Disk -Number $diskNumber
-        $l = Get-TestLetter $diskNumber
+        $l = Get-TestLetter $diskNumber $true
         Assert-VolumeAnswers $l $diskNumber
         $n = Write-Manifest (Join-Path $OutDir 'manifest-ro.json') $l $diskNumber
         $parts = @(Get-Partition -DiskNumber $diskNumber | Where-Object { $_.Type -eq 'Basic' })
@@ -355,7 +422,7 @@ try {
         [ordered]@{
             salvage_workdir = $work
             salvage = Invoke-Captured $exe @('salvage', '-D', $x, $work)
-            leak    = Invoke-Captured $exe @('leak', '/d', '/v', $x)
+            leak    = Invoke-LeakWithRetry $exe $x
         }
     } }
 

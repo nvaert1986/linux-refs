@@ -23,6 +23,7 @@
 #include "refs_obj.h"
 #include "refs_replay.h"
 #include "refs_user.h"
+#include "refs_vbr.h"
 #include "refs_wckpt.h"
 #include "refs_wdev.h"
 #include "refs_wdirrow.h"
@@ -736,6 +737,418 @@ static void replay_plan_rules(struct kunit *test)
 	free(p);
 }
 
+/* both boot sectors' flags word, with their checksums (F-VBR-013) */
+static void rt_vbr_flags(struct kunit *test, struct rt *r, u32 flags)
+{
+	u8 b[REFS_VBR_SECTOR_SIZE];
+	u64 at[2] = { 0, 0 };
+	int i;
+
+	pread_all(test, r->path, 0, b, sizeof(b));
+	at[1] = (refs_le64(b + REFS_VBR_SECTORS_OFF) - 1) * REFS_VBR_SECTOR_SIZE;
+	for (i = 0; i < 2; i++) {
+		u16 len;
+
+		pread_all(test, r->path, at[i], b, sizeof(b));
+		len = refs_le16(b + REFS_VBR_LEN_OFF);
+		refs_put_le32(b + REFS_VBR_FLAGS_OFF, flags);
+		refs_put_le16(b + REFS_VBR_CSUM_OFF, refs_vbr_checksum(b, len));
+		pwrite_all(test, r->path, at[i], b, sizeof(b));
+	}
+}
+
+/* the newest checkpoint's flags (+0x78); rt_unclean() seals it */
+static void rt_ck_flags(struct kunit *test, struct rt *r, u32 flags)
+{
+	u8 f[4];
+
+	refs_put_le32(f, flags);
+	pwrite_all(test, r->path, r->ck_lcn * r->cs + REFS_CKPT_FLAGS_OFF, f,
+		   sizeof(f));
+}
+
+/*
+ * FR-021, G-16: a 3.4 volume Server 2025 upgraded to 3.14 (boot sector
+ * flags 0x06, checkpoint flags 0x2602) is replayed when its records name
+ * the new forms (F-LOG-019 third pass); a record naming an older table
+ * form refuses, in its path or in 0x0A's source path; the other upgraded
+ * forms (3.7 to 3.14: 0x26; 3.4 to 3.7: 0x06 on 3.7) stay refused
+ */
+static void replay_upgraded(struct kunit *test)
+{
+	u8 k[REFS_WDIR_NAME_KEY_MAX], v[16], one[8] = { 1 }, z8[8] = {};
+	u8 cpath[48] = {};
+	u16 kl;
+	struct rmb_elt root = { OBJ_SCHEMA, REFS_SCHEMA_DIRECTORY, NULL, 16 };
+	struct rmb_elt old[2] = {
+		{ OBJ_SCHEMA, REFS_SCHEMA_DIRECTORY, NULL, 16 },
+		{ REFS_SCHEMA_DIRECTORY, REFS_SCHEMA_FILE_34, NULL, 0 },
+	};
+	struct rmb_val ins[] = { { k, 0 }, { v, 16 } };
+	struct rmb_val clone[] = { { cpath, sizeof(cpath) }, { z8, 8 },
+				   { z8, 8 }, { one, 8 } };
+	struct refs_rplan *p = calloc(1, sizeof(*p));
+	struct rt *r = calloc(1, sizeof(*r));
+	static const struct {
+		const char *ver;
+		u32 vbr;
+		u32 ck;
+	} other[] = {
+		{ "3.14", 0x26, 0x2602 },	/* 3.7 upgraded to 3.14 */
+		{ "3.7", 0x06, 0x2 },		/* 3.4 upgraded to 3.7 */
+	};
+	size_t i;
+
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	name_key(k, &kl, "gamma.txt");
+	ins[0].len = kl;
+	old[1].key = k;
+	old[1].klen = kl;
+	memset(v, 0x5a, sizeof(v));
+	refs_put_le32(cpath, 1);
+	refs_put_le32(cpath + 4, 8);
+	refs_put_le32(cpath + 8, 16);
+	refs_put_le32(cpath + 12, 28);
+	refs_put_le32(cpath + 16, OBJ_SCHEMA);
+	refs_put_le32(cpath + 20, REFS_SCHEMA_DIRREC_34);
+	rmb_obj_key(cpath + 28, 0x7002);
+
+	/* the new forms: replayed, the plan marks the volume */
+	rt_init(test, r, "3.14");
+	root.key = r->dkey;
+	rt_vbr_flags(test, r, 0x06);
+	rt_ck_flags(test, r, 0x2602);
+	{
+		struct rmb_rec rec = { 0x01, 0x3, 1, 1, &root, 1, ins, 2 };
+
+		plan_of(test, r, &rec, 1, 0, p);
+		KUNIT_EXPECT_EQ_MSG(test, p->why, REFS_RWHY_OK, "%s", p->text);
+		KUNIT_EXPECT_TRUE(test, p->upgraded);
+		KUNIT_EXPECT_EQ(test, p->applied, 1);
+		refs_rplan_free(p);
+	}
+	rt_free(r);
+
+	/* a 3.4 record in the path: refused, the schema named */
+	rt_init(test, r, "3.14");
+	old[0].key = r->dkey;
+	rt_vbr_flags(test, r, 0x06);
+	rt_ck_flags(test, r, 0x2602);
+	{
+		struct rmb_rec rec = { 0x01, 0x3, 1, 1, old, 2, ins, 2 };
+
+		plan_of(test, r, &rec, 1, 0, p);
+		KUNIT_EXPECT_EQ(test, p->why, REFS_RWHY_UPG_FORM);
+		KUNIT_EXPECT_EQ(test, p->detail, REFS_SCHEMA_FILE_34);
+		refs_rplan_free(p);
+	}
+	rt_free(r);
+
+	/* a block clone whose source path names a 3.4 directory record */
+	rt_init(test, r, "3.14");
+	root.key = r->dkey;
+	rt_vbr_flags(test, r, 0x06);
+	rt_ck_flags(test, r, 0x2602);
+	{
+		struct rmb_rec rec = { 0x0A, 0x3, 1, 1, &root, 1, clone, 4 };
+
+		plan_of(test, r, &rec, 1, REFS_REPLAY_UNVERIFIED, p);
+		KUNIT_EXPECT_EQ(test, p->why, REFS_RWHY_UPG_FORM);
+		KUNIT_EXPECT_EQ(test, p->detail, REFS_SCHEMA_DIRREC_34);
+		refs_rplan_free(p);
+	}
+	rt_free(r);
+
+	/* the upgraded forms no fact covers */
+	for (i = 0; i < ARRAY_SIZE(other); i++) {
+		struct rmb_rec rec = { 0x01, 0x3, 1, 1, &root, 1, ins, 2 };
+
+		rt_init(test, r, other[i].ver);
+		root.key = r->dkey;
+		rt_vbr_flags(test, r, other[i].vbr);
+		rt_ck_flags(test, r, other[i].ck);
+		plan_of(test, r, &rec, 1, 0, p);
+		KUNIT_EXPECT_EQ_MSG(test, p->why, REFS_RWHY_UPGRADED, "%s",
+				    other[i].ver);
+		KUNIT_EXPECT_FALSE(test, p->upgraded);
+		refs_rplan_free(p);
+		rt_free(r);
+	}
+	free(r);
+	free(p);
+}
+
+/*
+ * FR-021, W-9: 3.1, 3.2 and 3.3 in their own forms (VBR flags 0x0A, 0x0A,
+ * 0x06; checkpoint flags 0, 0x2, 0x2) replay as 3.4 does (F-LOG-019
+ * seventh pass); a first record's flag bit is 0x1000 as on 3.4 (F-LOG-019
+ * "Other answers"), 0x2000 only on the pair of replay_pair_2000(); another
+ * boot sector form refuses
+ */
+static void replay_old_versions(struct kunit *test)
+{
+	u8 k[REFS_WDIR_NAME_KEY_MAX], v[16];
+	u16 kl;
+	struct rmb_elt root = { OBJ_SCHEMA, REFS_SCHEMA_DIRECTORY, NULL, 16 };
+	struct rmb_val ins[] = { { k, 0 }, { v, 16 } };
+	struct refs_rplan *p = calloc(1, sizeof(*p));
+	struct rt *r = calloc(1, sizeof(*r));
+	static const char *const olds[] = { "3.1", "3.2", "3.3" };
+	static const struct {
+		u32 flags;
+		enum refs_rwhy why;
+	} fl[] = {
+		{ 0x1003, REFS_RWHY_OK },
+		{ 0x1007, REFS_RWHY_OK },
+		{ 0x2003, REFS_RWHY_FLAGS },
+		{ 0x2007, REFS_RWHY_FLAGS },
+		{ 0x3003, REFS_RWHY_FLAGS },
+		{ 0x8003, REFS_RWHY_FLAGS },
+	};
+	size_t i;
+
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	name_key(k, &kl, "delta.txt");
+	ins[0].len = kl;
+	memset(v, 0x3c, sizeof(v));
+	for (i = 0; i < ARRAY_SIZE(olds); i++) {
+		struct rmb_rec rec = { 0x01, 0x3, 1, 1, &root, 1, ins, 2 };
+
+		rt_init(test, r, olds[i]);
+		root.key = r->dkey;
+		plan_of(test, r, &rec, 1, 0, p);
+		KUNIT_EXPECT_EQ_MSG(test, p->why, REFS_RWHY_OK, "%s: %s",
+				    olds[i], p->text);
+		KUNIT_EXPECT_EQ(test, p->applied, 1);
+		refs_rplan_free(p);
+		rt_free(r);
+	}
+	for (i = 0; i < ARRAY_SIZE(fl); i++) {
+		struct rmb_rec rec = { 0x01, fl[i].flags, 1, 1, &root, 1, ins,
+				       2 };
+
+		rt_init(test, r, "3.3");
+		root.key = r->dkey;
+		plan_of(test, r, &rec, 1, 0, p);
+		KUNIT_EXPECT_EQ_MSG(test, p->why, fl[i].why, "flags 0x%x",
+				    fl[i].flags);
+		refs_rplan_free(p);
+		rt_free(r);
+	}
+	/* 3.3 with 3.1's boot sector flags: no form of the version */
+	{
+		struct rmb_rec rec = { 0x01, 0x3, 1, 1, &root, 1, ins, 2 };
+
+		rt_init(test, r, "3.3");
+		root.key = r->dkey;
+		rt_vbr_flags(test, r, 0x0A);
+		plan_of(test, r, &rec, 1, 0, p);
+		KUNIT_EXPECT_EQ(test, p->why, REFS_RWHY_UPGRADED);
+		refs_rplan_free(p);
+		rt_free(r);
+	}
+	free(r);
+	free(p);
+}
+
+/*
+ * W-9 (F-LOG-019 "Other answers", V): on 3.1 to 3.4 the one transaction
+ * with 0x2000 is an UpdateRow on object 0x500 (flags 0x2001) and one on
+ * object 0x501 (flags 0x2), each with two values: row 0x510's 8-byte
+ * key and an empty new value (RE 65c1d0c). The flag check takes exactly
+ * that pair; any other shape with 0x2000 refuses with the
+ * flags reason. The objects are invented and absent, so the accepted pair
+ * may still stop later for another reason, never for its flags.
+ */
+static void replay_pair_2000(struct kunit *test)
+{
+	u8 k500[16], k501[16], k600[16], key[8] = { 0x10, 0x05 };
+	u8 other[8] = { 0x20, 0x05 }, v8[8] = { 2 };
+	struct rmb_elt e500 = { OBJ_SCHEMA, REFS_SCHEMA_DIRECTORY, k500, 16 };
+	struct rmb_elt e501 = { OBJ_SCHEMA, REFS_SCHEMA_DIRECTORY, k501, 16 };
+	struct rmb_elt e600 = { OBJ_SCHEMA, REFS_SCHEMA_DIRECTORY, k600, 16 };
+	struct rmb_val u8v[] = { { key, 8 }, { v8, 0 } };
+	struct rmb_val nonempty[] = { { key, 8 }, { v8, 8 } };
+	struct rmb_val okey[] = { { other, 8 }, { v8, 0 } };
+	static const char *const olds[] = { "3.1", "3.2", "3.3", "3.4", "3.7" };
+	struct refs_rplan *p = calloc(1, sizeof(*p));
+	struct rt *r = calloc(1, sizeof(*r));
+	const struct {
+		const char *what;
+		struct rmb_rec rec[3];
+		u32 n;
+		bool flags;
+	} cases[] = {
+		{ "the pair",
+		  { { 0x03, 0x2001, 1, 1, &e500, 1, u8v, 2 },
+		    { 0x03, 0x2, 1, 1, &e501, 1, u8v, 2 } }, 2, false },
+		{ "first record on another object",
+		  { { 0x03, 0x2001, 1, 1, &e600, 1, u8v, 2 },
+		    { 0x03, 0x2, 1, 1, &e501, 1, u8v, 2 } }, 2, true },
+		{ "second record on another object",
+		  { { 0x03, 0x2001, 1, 1, &e500, 1, u8v, 2 },
+		    { 0x03, 0x2, 1, 1, &e600, 1, u8v, 2 } }, 2, true },
+		{ "a non-empty new value",
+		  { { 0x03, 0x2001, 1, 1, &e500, 1, nonempty, 2 },
+		    { 0x03, 0x2, 1, 1, &e501, 1, u8v, 2 } }, 2, true },
+		{ "a key other than row 0x510",
+		  { { 0x03, 0x2001, 1, 1, &e500, 1, u8v, 2 },
+		    { 0x03, 0x2, 1, 1, &e501, 1, okey, 2 } }, 2, true },
+		{ "not an UpdateRow",
+		  { { 0x01, 0x2001, 1, 1, &e500, 1, u8v, 2 },
+		    { 0x03, 0x2, 1, 1, &e501, 1, u8v, 2 } }, 2, true },
+		{ "a third record",
+		  { { 0x03, 0x2001, 1, 1, &e500, 1, u8v, 2 },
+		    { 0x03, 0x0, 1, 1, &e501, 1, u8v, 2 },
+		    { 0x03, 0x2, 1, 1, &e501, 1, u8v, 2 } }, 3, true },
+		{ "committed alone",
+		  { { 0x03, 0x2003, 1, 1, &e500, 1, u8v, 2 } }, 1, true },
+	};
+	size_t i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	rmb_obj_key(k500, 0x500);
+	rmb_obj_key(k501, 0x501);
+	rmb_obj_key(k600, 0x600);
+	for (j = 0; j < ARRAY_SIZE(olds); j++) {
+		for (i = 0; i < ARRAY_SIZE(cases); i++) {
+			/* 3.7 writes 0x2000 on every first record */
+			bool want = j == 4 ? false : cases[i].flags;
+
+			rt_init(test, r, olds[j]);
+			plan_of(test, r, cases[i].rec, cases[i].n, 0, p);
+			KUNIT_EXPECT_EQ_MSG(test, p->why == REFS_RWHY_FLAGS,
+					    want, "%s, %s: %s", olds[j],
+					    cases[i].what, p->text);
+			refs_rplan_free(p);
+			rt_free(r);
+		}
+	}
+	free(r);
+	free(p);
+}
+
+/*
+ * Both log control blocks in the 0x38 form Windows 11 writes on 3.14
+ * (F-LOG-004: payload offset 0x38, header form 0; the control area moves
+ * to +0xB0, F-WR-036), and the entries built from now on in that form
+ */
+static void rt_log_38(struct kunit *test, struct rt *r)
+{
+	struct refs_volume *vol;
+	struct refs_mlog log;
+	struct refs_dev *raw;
+	enum refs_rwhy why;
+	u8 *blk = calloc(1, REFS_MLOG_BLOCK);
+	u64 det, at[2];
+	int b;
+
+	KUNIT_ASSERT_NOT_NULL(test, blk);
+	KUNIT_ASSERT_EQ(test, refs_filedev_open(r->path, &raw), 0);
+	KUNIT_ASSERT_EQ(test, refs_volume_open(raw, NULL, &vol), 0);
+	KUNIT_ASSERT_EQ(test, refs_mlog_open(vol, &log, &why, &det), 0);
+	KUNIT_ASSERT_EQ(test, log.poff, REFS_MLOG_POFF_314);
+	at[0] = log.ctl_lcn[0] * r->cs;
+	at[1] = log.ctl_lcn[1] * r->cs;
+	refs_mlog_close(&log);
+	refs_volume_close(vol);
+	refs_dev_put(raw);
+	for (b = 0; b < 2; b++) {
+		pread_all(test, r->path, at[b], blk, REFS_MLOG_BLOCK);
+		memmove(blk + 0x78 + REFS_MLOG_POFF_34,
+			blk + 0x78 + REFS_MLOG_POFF_314, REFS_MLOG_CTL_PAYLOAD);
+		memset(blk + 0x78 + REFS_MLOG_POFF_34 + REFS_MLOG_CTL_PAYLOAD, 0,
+		       REFS_MLOG_POFF_314 - REFS_MLOG_POFF_34);
+		refs_put_le32(blk + 0x78 + 0x28, REFS_MLOG_POFF_34);
+		refs_put_le32(blk + 0x78 + 0x34, 0);
+		refs_put_le64(blk + 0x80, refs_mlog_csum(blk, REFS_MLOG_BLOCK));
+		pwrite_all(test, r->path, at[b], blk, REFS_MLOG_BLOCK);
+	}
+	r->lg.poff = REFS_MLOG_POFF_34;
+	r->lg.form = 0;
+	free(blk);
+}
+
+/*
+ * Q-119 (a): a 0x38 log on 3.14 is replayed as Windows 11 does on a volume
+ * Windows 11 formatted (checkpoint flags 0x682, F-CKPT-028) and refused,
+ * naming Q-119, on a volume another writer formatted (Server 2025's flags
+ * 0x2682); never classed as an upgrade. A Windows 11 volume with a 0x40
+ * log and 3.14 checkpoint flags no replay was seen on are refused too.
+ */
+#define W11_LOG_MSG \
+	"not supported yet: a log in Windows 11's 0x38 form on 3.14 (Q-119)"
+
+static void replay_w11_log(struct kunit *test)
+{
+	u8 k[REFS_WDIR_NAME_KEY_MAX], v[16];
+	u16 kl;
+	struct rmb_elt root = { OBJ_SCHEMA, REFS_SCHEMA_DIRECTORY, NULL, 16 };
+	struct rmb_val ins[] = { { k, 0 }, { v, 16 } };
+	struct rmb_rec rec = { 0x01, 0x3, 1, 1, &root, 1, ins, 2 };
+	struct refs_rplan *p = calloc(1, sizeof(*p));
+	struct rt *r = calloc(1, sizeof(*r));
+
+	KUNIT_ASSERT_NOT_NULL(test, p);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	name_key(k, &kl, "delta.txt");
+	ins[0].len = kl;
+	memset(v, 0x3c, sizeof(v));
+
+	/* Windows 11's own volume and log: replayed */
+	rt_init(test, r, "3.14");
+	root.key = r->dkey;
+	rt_log_38(test, r);
+	rt_ck_flags(test, r, 0x682);
+	plan_of(test, r, &rec, 1, 0, p);
+	KUNIT_EXPECT_EQ_MSG(test, p->why, REFS_RWHY_OK, "%s", p->text);
+	KUNIT_EXPECT_TRUE(test, p->w11);
+	KUNIT_EXPECT_FALSE(test, p->upgraded);
+	KUNIT_EXPECT_EQ(test, p->log.poff, REFS_MLOG_POFF_34);
+	KUNIT_EXPECT_EQ(test, p->applied, 1);
+	refs_rplan_free(p);
+	rt_free(r);
+
+	/* a 0x38 log on a volume Server 2025 formatted: Q-119 named */
+	rt_init(test, r, "3.14");
+	root.key = r->dkey;
+	rt_log_38(test, r);
+	plan_of(test, r, &rec, 1, 0, p);
+	KUNIT_EXPECT_EQ(test, p->why, REFS_RWHY_LOG_W11);
+	refs_rplan_text(p);
+	KUNIT_EXPECT_EQ(test, strcmp(p->text, W11_LOG_MSG), 0);
+	refs_rplan_free(p);
+	rt_free(r);
+
+	/* Windows 11's flags with a 0x40 log: not seen */
+	rt_init(test, r, "3.14");
+	root.key = r->dkey;
+	rt_ck_flags(test, r, 0x682);
+	plan_of(test, r, &rec, 1, 0, p);
+	KUNIT_EXPECT_EQ(test, p->why, REFS_RWHY_LOG_FORM);
+	refs_rplan_free(p);
+	rt_free(r);
+
+	/* 3.14's own boot sector, other checkpoint flags: not an upgrade */
+	rt_init(test, r, "3.14");
+	root.key = r->dkey;
+	rt_log_38(test, r);
+	rt_ck_flags(test, r, 0x6C2);
+	plan_of(test, r, &rec, 1, 0, p);
+	KUNIT_EXPECT_EQ(test, p->why, REFS_RWHY_CK_FORM);
+	KUNIT_EXPECT_EQ(test, p->detail, 0x6C2);
+	refs_rplan_text(p);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(p->text, "flags 0x6c2"));
+	KUNIT_EXPECT_NULL(test, strstr(p->text, "upgraded"));
+	refs_rplan_free(p);
+	rt_free(r);
+	free(r);
+	free(p);
+}
+
 /* The newest checkpoint's allocator clock (+0x68) */
 static u64 rt_aclock(struct kunit *test, struct rt *r)
 {
@@ -1350,6 +1763,10 @@ static struct kunit_case replay_cases[] = {
 	KUNIT_CASE(replay_refusals),
 	KUNIT_CASE(replay_skips),
 	KUNIT_CASE(replay_plan_rules),
+	KUNIT_CASE(replay_upgraded),
+	KUNIT_CASE(replay_old_versions),
+	KUNIT_CASE(replay_pair_2000),
+	KUNIT_CASE(replay_w11_log),
 	KUNIT_CASE(replay_skip_rule),
 	KUNIT_CASE(replay_damage),
 	KUNIT_CASE(replay_wrap),

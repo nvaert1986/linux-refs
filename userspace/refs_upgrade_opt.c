@@ -5,8 +5,10 @@
  * it any number of times), the usage and the help text.
  *
  * Choices, not spec text:
- *  - --to takes exactly "3.7" or "3.14"; any other value is a usage error
- *    that lists the steps, as mkfs.refs lists its versions (FR-001, FR-006);
+ *  - --to takes exactly "3.4", "3.7" or "3.14"; any other value is a usage
+ *    error that lists the steps, as mkfs.refs lists its versions (FR-001,
+ *    FR-006); "3.2" and "3.3" say why they are no targets (spec 048
+ *    FR-002);
  *  - the hidden options (--seed, --time, --stop-after) are accepted by every
  *    build and listed nowhere: --stop-after makes the half-done states for
  *    the Windows runs (plan block I.6), whose images must not carry the test
@@ -28,7 +30,7 @@
 const char *refs_upg_usage(void)
 {
 	return "refs-upgrade [-n|--check] [-y] [-q] [--no-check] [--partition N]\n"
-	       "                    --to 3.7|3.14 TARGET";
+	       "                    --to 3.4|3.7|3.14 TARGET";
 }
 
 /**
@@ -41,7 +43,7 @@ const char *refs_upg_help(void)
 	return "Upgrade an unmounted ReFS volume to a newer version, as the Windows\n"
 	       "of that version upgrades it at mount. TARGET is a block device, a\n"
 	       "partition or an image file.\n\n"
-	       "  --to VERSION     3.7 or 3.14 (required, no default)\n"
+	       "  --to VERSION     3.4, 3.7 or 3.14 (required, no default)\n"
 	       "  -n, --check      run every check and print the changes; write nothing\n"
 	       "  -y, --yes        do not ask before writing\n"
 	       "  -q, --quiet      print errors only\n"
@@ -102,14 +104,22 @@ static const struct optdef defs[] = {
 	{ "stop-after", 0, O_STOP, true },
 };
 
-/* --to: "3.7" or "3.14" exactly (FR-001, FR-006) */
+/* --to: "3.4", "3.7" or "3.14" exactly (FR-001, FR-006; spec 048 FR-002) */
 static int parse_to(struct refs_upg_opts *o, const char *val, char *err,
 		    size_t errlen)
 {
-	char list[256], msg[160];
+	char list[640], msg[160];
 
 	o->to_arg = val;
-	if (!strcmp(val, "3.7"))
+	if (!strcmp(val, "3.2") || !strcmp(val, "3.3")) {
+		if (err && errlen)
+			snprintf(err, errlen,
+				 "3.2 and 3.3 are not targets: Windows 10 1703 and 1709 volumes are upgraded to 3.4 or later, or left alone (F-WR-086)");
+		return REFS_UPG_EXIT_USAGE;
+	}
+	if (!strcmp(val, "3.4"))
+		o->to = 4;
+	else if (!strcmp(val, "3.7"))
 		o->to = 7;
 	else if (!strcmp(val, "3.14"))
 		o->to = 14;
@@ -119,7 +129,7 @@ static int parse_to(struct refs_upg_opts *o, const char *val, char *err,
 	snprintf(msg, sizeof(msg), "%.60s", val);
 	if (err && errlen)
 		snprintf(err, errlen,
-			 "no step to '%s': --to takes 3.7 or 3.14; the steps are: %s",
+			 "no step to '%s': --to takes 3.4, 3.7 or 3.14; the steps are: %s",
 			 msg, list);
 	return REFS_UPG_EXIT_USAGE;
 }
@@ -206,7 +216,7 @@ static const struct optdef *find_short(char c)
 static int check_combination(const struct refs_upg_opts *o, char *err,
 			     size_t errlen)
 {
-	char list[256];
+	char list[640];
 
 	if (!o->to) {
 		refs_upg_steps_text(list, sizeof(list));

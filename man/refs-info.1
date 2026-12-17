@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-INFO 1 2026-12-09 "linux-refs 2.0.0-beta2" "User Commands"
+.TH REFS-INFO 1 2026-12-09 "linux-refs 2.0.0-beta4" "User Commands"
 .nh
 .SH NAME
 refs-info \- show what a ReFS volume holds and check its metadata
@@ -57,17 +57,32 @@ not.
 .B \-\-strict
 Run
 .B \-\-check
-and then the checks Windows itself does not make (ReFS 3.4, 3.7 and 3.14
-only; other versions are refused with exit status 2): file sizes and
+and then the checks Windows itself does not make (ReFS 3.1, 3.2, 3.3,
+3.4, 3.7 and 3.14; other versions are refused with exit status 2): file sizes and
 allocated sizes in each file's record against its data, link counts
 against the names, both object table copies equal, the free counts of
 the allocation tables against their bitmaps and summaries, the form of
-the clean-dismount mark, the log position against the log control area
-(3.4, 3.7), the two log control blocks in the form Windows accepts and
+the clean-dismount mark, on 3.14 the checkpoint layout (Server 2025's or
+Windows 11's; another one is a warning), the log position against the log control area
+(3.3, 3.4, 3.7), the two log control blocks in the form Windows accepts and
 the volume signature in every log entry (check S15; without it Windows
-mounts the volume without its log), the highest container ID in the
+mounts the volume without its log), one record header form (payload
+offset 0x38 or 0x40) in the control blocks and the entries of the current
+log generation (S15 reads the whole log area for them; the 0x38 form
+Windows 11 writes on 3.14 is valid and reported as a warning: Server 2025
+replaces it at its next read-write mount and logs event 138), the highest container ID in the
 data block of the container table roots (check S16; Windows' refsutil
 sizes its cluster map from it), and page clocks above the checkpoint's.
+On 3.1, 3.2 and 3.3 (new in 2.0.0-beta4) it also checks the version form
+(check S18: boot sector and checkpoint fields, the schema table, record and
+stream table schemas, the system objects, the allocator summary, the row
+count of global table 11), the leaf pages of the 3.1 and 3.2 record form
+(check S19: each page readable, one level below its record's root, with the
+table ID of the folder that holds the record, named by one record only),
+the container counters (check S9) and the words of the container table
+root data block; what the format facts do not state yet is listed once as
+"not checked" with its gap ID (C-3: the log form the old drivers write;
+C-6: container row +0x28 on 3.2 and 3.3).
 Windows mounts a volume with most of these wrong and reports nothing, so
 this is the check to run on a volume another program wrote.
 Each finding names its check and the format fact it rests on; errors

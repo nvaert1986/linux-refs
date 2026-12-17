@@ -81,6 +81,16 @@
  *	the allocator refuses, a run not free before 0x06)
  * @REFS_RWHY_RC_PAGE: a block clone whose reference count page (root 6)
  *	lies outside table 0x20's range (F-WR-017; detail: its real LCN)
+ * @REFS_RWHY_UPG_FORM: a record of an upgraded volume that names a table
+ *	form F-LOG-019's third pass did not see there (detail: the schema)
+ * @REFS_RWHY_LOG_W11: a log in the 0x38 form (Windows 11's, F-LOG-004) on a
+ *	3.14 volume other than the one Windows 11's replay was seen on (Q-119)
+ * @REFS_RWHY_CK_FORM: a 3.14 volume in its own boot sector form (not
+ *	upgraded) whose checkpoint flags no replay was seen on (detail: the
+ *	flags)
+ * @REFS_RWHY_META_CONT0: 3.1 to 3.3: the replay's pages do not fit the
+ *	format-time metadata container, and the writer puts none in another
+ *	container (refs_alloc_open())
  * @REFS_RWHY_COUNT: the number of reasons
  */
 enum refs_rwhy {
@@ -121,6 +131,10 @@ enum refs_rwhy {
 	REFS_RWHY_FORM_GAP,
 	REFS_RWHY_ALLOC,
 	REFS_RWHY_RC_PAGE,
+	REFS_RWHY_UPG_FORM,
+	REFS_RWHY_LOG_W11,
+	REFS_RWHY_CK_FORM,
+	REFS_RWHY_META_CONT0,
 	REFS_RWHY_COUNT,
 };
 

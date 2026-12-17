@@ -8,9 +8,10 @@
  * overlay device. The bases: the synthetic 3.x namespace volumes (builder
  * layouts) and, so that the allocator accounting (S6 to S8), the log
  * control blocks (S15) and the container table roots (S16) are reached
- * with real content, a fresh mkfs.refs volume of each version (the
- * minimum size, 4 KiB clusters, a sparse file in TMPDIR, made once per
- * process and unlinked at once).
+ * with real content, a fresh mkfs.refs volume of each version (1,152 MiB,
+ * 4 KiB clusters, a sparse file in TMPDIR, made once per process and
+ * unlinked at once); 3.1, 3.2 and 3.3 (spec 049 T014) from the test build
+ * of spec 047 (their shipped build refuses while gaps are open).
  * The checks must end without a crash, a hang or a leak, and their counts
  * must agree with the findings.
  */
@@ -22,13 +23,14 @@
 #include "refs_strict.h"
 #include "tests/refs_overlay.h"
 
-#define NMKFS	3
+#define NMKFS	6
 static struct refs_dev *base[RB_NLAYOUTS + NMKFS];
 
-/* A fresh mkfs.refs volume of 3.4, 3.7 or 3.14 (the minimum, 18 containers) */
+/* A fresh mkfs.refs volume of 3.4, 3.7, 3.14, 3.1, 3.2 or 3.3 (18 containers) */
 static int mkfs_base(unsigned int k, struct refs_dev **out)
 {
-	static const char *const vers[NMKFS] = { "3.4", "3.7", "3.14" };
+	static const char *const vers[NMKFS] = { "3.4", "3.7", "3.14", "3.1",
+						 "3.2", "3.3" };
 	const char *tmp = getenv("TMPDIR");
 	char path[4096], err[512];
 	struct refs_mkfs_opts o;
@@ -45,6 +47,8 @@ static int mkfs_base(unsigned int k, struct refs_dev **out)
 		return -1;
 	close(fd);
 	unlink(path);
+	if (k >= 3)
+		refs_mkfs_testvals_enable();
 	ret = refs_mkfs_opts_parse(7, (char *const *)argv, &o, err, sizeof(err));
 	if (!ret)
 		ret = refs_mkfs_dev_check(&o, NULL, &t, err, sizeof(err));
@@ -64,6 +68,7 @@ static int mkfs_base(unsigned int k, struct refs_dev **out)
 	if (!ret)
 		ret = refs_filedev_open(path, out);
 	unlink(path);
+	refs_mkfs_testvals_disable();
 	return ret;
 }
 

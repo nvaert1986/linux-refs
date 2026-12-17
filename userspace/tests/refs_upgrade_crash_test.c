@@ -11,7 +11,8 @@
  * second run must end as the upgraded volume, byte for byte the
  * uninterrupted run's result. The steps write everything F-WR-126 gives:
  * table 0x21 and the container table (U1, U2), row 0x520 and the object
- * table roots, the new log after the VBR (U2, U3); at 4 and 64 KiB.
+ * table roots, the new log after the VBR (U2, U3, U13); at 4 and 64 KiB.
+ * U13 (G-10) runs on U1's uninterrupted result.
  *
  * The images are copy-on-write overlays over the source file (no copy of
  * the 2 GiB image per cut). Torn writes: every write at every 512-byte
@@ -227,7 +228,10 @@ static u64 counts_of(struct refs_dev *dev, u32 *errors)
 
 static int upgrade(struct refs_dev *dev, u8 to, enum refs_upg_state *st)
 {
-	struct refs_upg_opts o = { .to = to, .yes = true, .target = "img" };
+	/* a fixed time: row 0x520's +0xA0 (spec 048) is the same in every run */
+	struct refs_upg_opts o = { .to = to, .yes = true, .target = "img",
+				   .have_time = true,
+				   .filetime = 133000000000000000ULL };
 	struct refs_upg_run r = { .dev = dev, .opts = &o };
 	struct refs_upg_class c;
 	char err[4096], *out = calloc(1, 16384);
@@ -293,8 +297,12 @@ static void tear_points(size_t len, size_t *pt, u32 max, u32 *np)
 		pt[(*np)++] = b;
 }
 
-static void crash_step(struct kunit *test, const char *ver, u8 to,
-		       const char *sector, const char *cs, const char *name)
+/*
+ * @pre: a step run first, uninterrupted, on the fresh volume (U1 for U13's
+ * source: a 3.4 volume upgraded to 3.7 with VBR flags 0x06, G-10); 0: none
+ */
+static void crash_chain(struct kunit *test, const char *ver, u8 pre, u8 to,
+			const char *sector, const char *cs, const char *name)
 {
 	struct refs_mkfs_opts o;
 	struct refs_mkfs_target t;
@@ -344,6 +352,12 @@ static void crash_step(struct kunit *test, const char *ver, u8 to,
 	KUNIT_ASSERT_EQ(test, refs_mkfs_layout_compute(&in, &l), 0);
 	KUNIT_ASSERT_EQ(test, refs_mkfs_build(&o, &t, &l, err, sizeof(err)), 0);
 	refs_mkfs_layout_free(&l);
+	if (pre) {
+		KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(path, &c.base), 0);
+		KUNIT_ASSERT_EQ(test, upgrade(c.base, pre, &st), 0);
+		KUNIT_ASSERT_EQ(test, st, REFS_UPG_TARGET);
+		refs_dev_put(c.base);
+	}
 
 	KUNIT_ASSERT_EQ(test, refs_filedev_open(path, &c.base), 0);
 	c.counts = counts_of(c.base, &errors);
@@ -390,6 +404,12 @@ static void crash_step(struct kunit *test, const char *ver, u8 to,
 	unlink(path);
 }
 
+static void crash_step(struct kunit *test, const char *ver, u8 to,
+		       const char *sector, const char *cs, const char *name)
+{
+	crash_chain(test, ver, 0, to, sector, cs, name);
+}
+
 static void crash_u1(struct kunit *test)
 {
 	refs_upg_testvals_enable();
@@ -430,12 +450,73 @@ static void crash_64k(struct kunit *test)
 	refs_upg_testvals_disable();
 }
 
+/*
+ * Spec 048 T020: the steps from 3.1, 3.2 and 3.3 (with U-8 to U-10 since
+ * F-WR-126 answered them: the container marks and table 0x21's summary in
+ * the one commit). A cut must leave the source, a half-done state or the
+ * result, read clean and finished by a second run.
+ */
+static void crash_old_u4_u6(struct kunit *test)
+{
+	refs_upg_testvals_enable();
+	crash_step(test, "3.1", 4, "512", "4096", "U4");
+	crash_step(test, "3.2", 4, "512", "4096", "U5");
+	crash_step(test, "3.3", 4, "512", "4096", "U6");
+	refs_upg_testvals_disable();
+}
+
+static void crash_old_u7_u9(struct kunit *test)
+{
+	refs_upg_testvals_enable();
+	crash_step(test, "3.1", 7, "512", "4096", "U7");
+	crash_step(test, "3.2", 7, "512", "4096", "U8");
+	crash_step(test, "3.3", 7, "512", "4096", "U9");
+	refs_upg_testvals_disable();
+}
+
+static void crash_old_u10_u12(struct kunit *test)
+{
+	refs_upg_testvals_enable();
+	crash_step(test, "3.1", 14, "512", "4096", "U10");
+	crash_step(test, "3.2", 14, "512", "4096", "U11");
+	crash_step(test, "3.3", 14, "512", "4096", "U12");
+	refs_upg_testvals_disable();
+}
+
+/* the old sources on 4096-byte sectors (048 FR-006: F-WR-087) */
+static void crash_old_4k(struct kunit *test)
+{
+	refs_upg_testvals_enable();
+	crash_step(test, "3.1", 4, "4096", "4096", "U4 4Kn");
+	crash_step(test, "3.1", 14, "4096", "4096", "U10 4Kn");
+	crash_step(test, "3.3", 7, "4096", "4096", "U9 4Kn");
+	refs_upg_testvals_disable();
+}
+
+/*
+ * G-10: U13 on U1's result (3.7 with VBR flags 0x06), at 4 KiB on 512- and
+ * 4096-byte sectors and at 64 KiB (U-11 is a fact: the row runs)
+ */
+static void crash_u13(struct kunit *test)
+{
+	refs_upg_testvals_enable();
+	crash_chain(test, "3.4", 7, 14, "512", "4096", "U13");
+	crash_chain(test, "3.4", 7, 14, "4096", "4096", "U13 4Kn");
+	crash_chain(test, "3.4", 7, 14, "512", "65536", "U13 64K");
+	refs_upg_testvals_disable();
+}
+
 static struct kunit_case refs_upgrade_crash_test_cases[] = {
 	KUNIT_CASE_SLOW(crash_u1),
 	KUNIT_CASE_SLOW(crash_u2),
 	KUNIT_CASE_SLOW(crash_u3),
 	KUNIT_CASE_SLOW(crash_4k),
 	KUNIT_CASE_SLOW(crash_64k),
+	KUNIT_CASE_SLOW(crash_old_u4_u6),
+	KUNIT_CASE_SLOW(crash_old_u7_u9),
+	KUNIT_CASE_SLOW(crash_old_u10_u12),
+	KUNIT_CASE_SLOW(crash_old_4k),
+	KUNIT_CASE_SLOW(crash_u13),
 	{}
 };
 

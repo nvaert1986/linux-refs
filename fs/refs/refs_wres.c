@@ -71,6 +71,8 @@
 #include "refs_wdata.h"
 #include "refs_wext.h"
 #include "refs_wres.h"
+#include "refs_wtree.h"
+#include "refs_wver.h"
 
 #define WR_PREFIX		8
 #define WR_HDR			0x3C	/* value header up to the data */
@@ -208,7 +210,7 @@ int refs_wres_stream_value(const struct refs_vbr *v, const u8 *data, u32 size,
 	refs_put_le64(out + 0x18, size);
 	refs_put_le64(out + 0x20, size);
 	refs_put_le64(out + 0x28, size);
-	refs_put_le32(out + 0x30, v->minor == 4 ? 0 : size);
+	refs_put_le32(out + 0x30, refs_wver_rf34(v->minor) ? 0 : size);
 	refs_put_le32(out + 0x38, low);
 	if (size)
 		memcpy(out + WR_HDR, data, size);
@@ -220,7 +222,7 @@ static u32 stream_key(u8 minor, const u8 *name, u16 units, u8 *k)
 {
 	u32 at;
 
-	if (minor == 4) {
+	if (refs_wver_rf34(minor)) {
 		refs_put_le16(k, WR_ATTR_STREAM);
 		refs_put_le16(k + 2, 0);
 		at = 4;
@@ -507,6 +509,9 @@ int refs_wres_table(const struct refs_vbr *v, const struct refs_wext_map *m,
 	for (i = 0; i < m->n; i++)
 		rlen += refs_wext_row_len(&m->g, &m->r[i]);
 	if (rlen > max)
+		return -E2BIG;
+	/* 3.1/3.2: a 0x120 root holds at most 5 extent rows (F-WR-131 W-3b) */
+	if (refs_wver_rf31(v->minor) && m->n > REFS_WTREE_ROOT_MAX_S31)
 		return -E2BIG;
 	ret = wr_summary(v, p, m, size, sparse, sum);
 	if (ret)

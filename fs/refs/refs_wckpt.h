@@ -22,6 +22,22 @@
 #define REFS_WCKPT_EXTRA_LEN		0x48
 #define REFS_WCKPT_EXTRA_OFF_OFF	0xA4
 #define REFS_WCKPT_EXTRA_LEN_OFF	0xA8
+/*
+ * Windows 11's 3.14 checkpoint layout (F-CKPT-052 "Windows 11's layout",
+ * F-CKPT-006, F-CKPT-016, F-CKPT-017): self reference at 0xE0, the root
+ * offset array at +0xA8 (0x38 bytes), the 13 roots from 0x110 in steps of
+ * 0x30, the clean payload at 0x380, 8 zero bytes, and with flag 0x2000 the
+ * extra area at 0x3A8 as +0xA4 says; +0xA8 is the first root offset there
+ */
+#define REFS_WCKPT_W11_SELF		0xE0
+#define REFS_WCKPT_W11_REF_SIZE		0x30
+#define REFS_WCKPT_W11_ARR		0xA8
+#define REFS_WCKPT_W11_ARR_LEN		0x38
+#define REFS_WCKPT_W11_ROOT0		0x110
+#define REFS_WCKPT_W11_PAYLOAD		0x380
+#define REFS_WCKPT_W11_EXTRA		0x3A8
+/* Bytes from the start of a checkpoint that hold the whole layout */
+#define REFS_WCKPT_W11_END		(REFS_WCKPT_W11_EXTRA + REFS_WCKPT_EXTRA_LEN)
 /* The most a log position may lie past the control area's LSN (F-WR-003) */
 #define REFS_WCKPT_LOG_SLACK		0x100
 
@@ -36,8 +52,9 @@
  *	the new one is made from (F-WR-002: accepted unchanged)
  * @REFS_WCKPT_PL_CLEAN: the clean-dismount payload: offset = self offset +
  *	14 x reference size, length 0x20, four zero USN values, and the extra
- *	area where flag 0x2000 is set (F-CKPT-048, F-CKPT-052, F-WR-010); for
- *	a new volume and a clean unmount
+ *	area where flag 0x2000 is set (F-CKPT-048, F-CKPT-052, F-WR-010; in
+ *	Windows 11's layout where +0xA4 puts it); for a new volume and a clean
+ *	unmount
  * @REFS_WCKPT_PL_NONE: no payload, offset and length both 0 (F-WR-006,
  *	F-WR-007): the volume reads as not shut down cleanly
  */
@@ -221,6 +238,7 @@ bool refs_wckpt_root_allowed(u8 minor, unsigned int idx);
 u32 refs_wckpt_required(u8 minor);
 int refs_wckpt_check_changed(u8 minor, u32 changed, unsigned int flags);
 int refs_wckpt_log_ok(u64 pos, u64 floor);
+bool refs_wckpt_w11_layout(const u8 *ck, u32 len);
 int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 		     u8 *out);
 int refs_wckpt_convert(const struct refs_vbr *v,

@@ -18,6 +18,7 @@ struct refs_volume;
 
 bool refs_volinfo_known(const struct refs_volume *vol);
 int refs_volume_label(struct refs_volume *vol, u8 *utf16, u32 *units);
+int refs_volume_label_old(struct refs_volume *vol, u8 *utf16, u32 *units);
 int refs_security_get(struct refs_volume *vol, u32 hash, u32 index, u8 *buf,
 		      u32 cap, u32 *len);
 

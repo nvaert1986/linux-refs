@@ -164,7 +164,8 @@ static int parse_root_list(const u8 *buf, u32 size, struct refs_ckpt *ck,
  * A half-done refs-upgrade (spec 043 FR-022, the states after line 3 and
  * line 4; our own tool's state, no Windows writes it): the VBR already names
  * the step's target version while a checkpoint still has the source's
- * version and form: 3.4 under a 3.7 or 3.14 VBR, 3.7 under 3.14, with the
+ * version and form: 3.4 under a 3.7 or 3.14 VBR, 3.7 under 3.14, 3.1 to 3.3
+ * under 3.4, 3.7 or 3.14 (spec 048 T008), with the
  * source's reference size 0x68 (F-CKPT-007, F-CSUM-008). Such a checkpoint is
  * read like the source's own; the strict checker reports the state and no
  * writer takes the volume (refs_wtx_begin(), refs_wgate_mount() compare the
@@ -175,6 +176,9 @@ static bool ckpt_upg_half(const struct refs_vbr *v, u16 major, u16 minor,
 {
 	if (major != 3 || v->major != 3 || ref_size != REFS_REF_SIZE_LARGE)
 		return false;
+	/* spec 048: 3.1, 3.2, 3.3 under a 3.4, 3.7 or 3.14 VBR */
+	if (minor >= 1 && minor <= 3)
+		return v->minor == 4 || v->minor == 7 || v->minor == 14;
 	return (minor == 4 && (v->minor == 7 || v->minor == 14)) ||
 	       (minor == 7 && v->minor == 14);
 }

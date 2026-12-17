@@ -173,6 +173,13 @@ def verdicts(states, observed, between=None):
             if states[i].get(p) != states[i + 1].get(p):
                 changed_by.setdefault(i, []).append(p)
     prefixes = [k for k in range(nops + 1) if states[k] == observed]
+    # an overwrite under way whose emptied file was committed (its open
+    # with O_TRUNC, then a commit before its write: 3.1/3.2 commit first
+    # when the write needs the record the truncate rewrote): the tree
+    # after the operations before it, that operation itself "either"
+    if prefixes and between:
+        prefixes += [i + 1 for i, v in between.items()
+                     if v == observed and i + 1 not in prefixes]
     if prefixes:
         result = []
         for i in range(nops):

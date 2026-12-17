@@ -90,6 +90,7 @@ struct refs_value {
 typedef int (*refs_attr_fn)(void *ctx, const struct refs_attr *a);
 
 int refs_attr_key(const u8 *key, u16 len, bool simple, struct refs_attr *a);
+bool refs_attr_set_header(const u8 *key, u16 len);
 int refs_attr_iter(struct refs_volume *vol, const struct refs_recval *rv,
 		   refs_attr_fn fn, void *ctx);
 int refs_attr_value(const struct refs_attr *a, u16 data_csum,

@@ -536,10 +536,15 @@ static void build_integrity_root(struct kunit *test)
 	}
 }
 
-/* The S15 findings the strict check gives on an image */
-static u32 s15_count(struct kunit *test, const char *path, const char *want)
+/*
+ * The S15 findings the strict check gives on an image (@area: S15 reads the
+ * whole log area, as refs-info does); without @want, info lines are not
+ * counted
+ */
+static u32 s15_count_at(struct kunit *test, const char *path,
+			const char *want, bool area, enum refs_strict_sev *sev)
 {
-	struct refs_strict_report sr = {};
+	struct refs_strict_report sr = { .log_area = area };
 	struct refs_open_opts oo = {};
 	struct refs_volume *vol;
 	struct refs_dev *d;
@@ -550,12 +555,21 @@ static u32 s15_count(struct kunit *test, const char *path, const char *want)
 	KUNIT_ASSERT_EQ(test, refs_strict_run(vol, &sr), 0);
 	for (i = 0; i < sr.n; i++)
 		if (!strcmp(sr.f[i].check, "S15") &&
-		    (!want || strstr(sr.f[i].text, want)))
+		    (!want || strstr(sr.f[i].text, want)) &&
+		    (want || sr.f[i].sev != REFS_STRICT_INFO)) {
 			n++;
+			if (sev)
+				*sev = sr.f[i].sev;
+		}
 	refs_strict_free(&sr);
 	refs_volume_close(vol);
 	refs_dev_put(d);
 	return n;
+}
+
+static u32 s15_count(struct kunit *test, const char *path, const char *want)
+{
+	return s15_count_at(test, path, want, false, NULL);
 }
 
 /* What a case changes; AREA + n is the control area + n */
@@ -582,7 +596,10 @@ static const struct s15_cut {
 	{ "3.14", 4096, 0x78, 0x10000000F, 8, "record LSN" },
 	{ "3.14", 4096, 0x98, 0xF50, 4, "payload length" },
 	{ "3.14", 4096, 0xA0, 0x30, 4, "payload offset" },
-	{ "3.14", 4096, 0xA0, 0x38, 4, "0x40 (3.14)" },
+	/* the record header form (F-LOG-004): +0x34 0 or 1 with the offset */
+	{ "3.14", 4096, 0xAC, 0, 4, "record header form" },
+	{ "3.14", 4096, 0xAC, 2, 4, "record header form" },
+	{ "3.4", 4096, 0xAC, 1, 4, "record header form" },
 	{ "3.14", 4096, 0xA8, 2, 4, "record type" },
 	{ "3.14", 4096, NOSEAL | 0x400, 0x5A, 1, "checksum" },
 	{ "3.14", 4096, AREA + 0x28, 0x77, 1, "GUID" },
@@ -710,6 +727,166 @@ static void build_log_entry_sig(struct kunit *test)
 	mk_free(&m);
 }
 
+/* The log's place and its control area's generation on a made volume */
+static void s15_log(struct kunit *test, const char *path,
+		    struct refs_log_info *li, u32 *volsig)
+{
+	struct refs_open_opts oo = {};
+	struct refs_volume *vol;
+	struct refs_dev *d;
+
+	KUNIT_ASSERT_EQ(test, refs_filedev_open(path, &d), 0);
+	KUNIT_ASSERT_EQ(test, refs_volume_open(d, &oo, &vol), 0);
+	KUNIT_ASSERT_EQ(test, refs_log_find(vol, li), 0);
+	KUNIT_ASSERT_TRUE(test, li->have_ctl);
+	*volsig = vol->sb.volsig;
+	refs_volume_close(vol);
+	refs_dev_put(d);
+}
+
+/*
+ * Control block @i of a 3.14 volume in the 0x38 form, as Windows 11 writes
+ * it (F-LOG-004): the control area moves from +0xB8 to +0xB0, payload
+ * offset 0x38, +0x34 = 0, resealed (F-LOG-008)
+ */
+static void s15_ctl38(struct kunit *test, const char *path,
+		      const struct refs_log_info *li, int i)
+{
+	struct refs_dev *d;
+	u8 blk[4096];
+	u64 at = li->control[i] * 4096;
+
+	KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(path, &d), 0);
+	KUNIT_ASSERT_EQ(test, refs_dev_read(d, at, blk, sizeof(blk)), 0);
+	KUNIT_ASSERT_EQ(test, refs_le32(blk + 0x78 + 0x28), 0x40u);
+	memmove(blk + 0x78 + 0x38, blk + 0x78 + 0x40, 0xE48);
+	memset(blk + 0x78 + 0x38 + 0xE48, 0, 8);
+	refs_put_le32(blk + 0x78 + 0x28, 0x38);
+	refs_put_le32(blk + 0x78 + 0x34, 0);
+	refs_put_le64(blk + 0x80, 0);
+	refs_put_le64(blk + 0x80, refs_mkfs_log_csum(blk, sizeof(blk)));
+	KUNIT_ASSERT_EQ(test, refs_dev_write(d, at, blk, sizeof(blk)), 0);
+	refs_dev_put(d);
+}
+
+/*
+ * A redo entry (F-LOG-003, F-LOG-004 type 2) at block @nb of the log area,
+ * of generation @gen, with payload offset @poff and form @form, sealed
+ */
+static void s15_entry(struct kunit *test, const char *path,
+		      const struct refs_log_info *li, u32 volsig, u32 nb,
+		      u32 gen, u32 poff, u32 form)
+{
+	struct refs_dev *d;
+	u8 blk[4096] = {};
+
+	memcpy(blk, "MLog", 4);
+	refs_put_le32(blk + 0x04, volsig);
+	refs_put_le32(blk + 0x08, 1);
+	refs_put_le32(blk + 0x0C, 4096);
+	memcpy(blk + 0x10, li->guid, 16);
+	refs_put_le32(blk + 0x20, gen);
+	refs_put_le64(blk + 0x28, 1ULL << 32 | nb);
+	refs_put_le32(blk + 0x38, 1);
+	refs_put_le32(blk + 0x3C, 1);
+	refs_put_le32(blk + 0x54, 0x78);
+	refs_put_le64(blk + 0x78, 1ULL << 32 | nb);
+	refs_put_le32(blk + 0x78 + 0x20, 0xF50);
+	refs_put_le32(blk + 0x78 + 0x28, poff);
+	refs_put_le32(blk + 0x78 + 0x30, 2);
+	refs_put_le32(blk + 0x78 + 0x34, form);
+	refs_put_le64(blk + 0x80, refs_mkfs_log_csum(blk, sizeof(blk)));
+	KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(path, &d), 0);
+	KUNIT_ASSERT_EQ(test, refs_dev_write(d, li->start * 4096 +
+					     (u64)nb * 4096, blk,
+					     sizeof(blk)), 0);
+	refs_dev_put(d);
+}
+
+/*
+ * S15 (F-LOG-004, 2026-12-12): Windows 11 24H2 writes the 0x38 form on 3.14
+ * after its read-write mount, also over a 0x40 log; the 0x38 form
+ * throughout the control blocks and the current generation is valid (a
+ * warning: Server 2025 replaces it with event 138, F-WR-125 "Q-119 (b)"),
+ * entries of earlier generations are not judged, a 0x40 entry of the
+ * current generation is a mix (an error, without "Windows mounts without
+ * the log": no read path checks the form)
+ */
+static void build_log_form38_314(struct kunit *test)
+{
+	enum refs_strict_sev sev = REFS_STRICT_INFO;
+	struct refs_log_info li;
+	struct mk m;
+	char err[512];
+	u32 volsig;
+
+	mk_init(test, &m, "3.14", 4096, SIZE_2G, "18");
+	m.o.no_check = true;
+	KUNIT_ASSERT_EQ(test, refs_mkfs_build(&m.o, &m.t, &m.l, err, sizeof(err)),
+			0);
+	s15_log(test, m.path, &li, &volsig);
+	s15_ctl38(test, m.path, &li, 0);
+	s15_ctl38(test, m.path, &li, 1);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, NULL, true, NULL), 1);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, "0x38 form on 3.14",
+					   true, &sev), 1);
+	KUNIT_EXPECT_EQ(test, sev, REFS_STRICT_WARN);
+	/* this generation's entries in the same form; an older one's not */
+	s15_entry(test, m.path, &li, volsig, 7, li.generation, 0x38, 0);
+	s15_entry(test, m.path, &li, volsig, 8, li.generation - 1, 0x40, 1);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, NULL, true, NULL), 1);
+	/* a 0x40 entry of this generation: a mix */
+	s15_entry(test, m.path, &li, volsig, 9, li.generation, 0x40, 1);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, "mixes the forms",
+					   true, &sev), 1);
+	KUNIT_EXPECT_EQ(test, sev, REFS_STRICT_ERR);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, "without the log",
+					   true, NULL), 0);
+	/* the chain from the checkpoint does not reach it: the 0x38 warning */
+	KUNIT_EXPECT_EQ(test, s15_count(test, m.path, NULL), 1);
+	KUNIT_EXPECT_EQ(test, s15_count(test, m.path, "0x38 form on 3.14"), 1);
+	mk_free(&m);
+}
+
+/*
+ * S15: control blocks in two forms, a 0x40 entry of the current generation
+ * on 3.4, and an entry of another pair are errors (F-LOG-004)
+ */
+static void build_log_form_mix(struct kunit *test)
+{
+	struct refs_log_info li;
+	struct mk m;
+	char err[512];
+	u32 volsig;
+
+	mk_init(test, &m, "3.14", 4096, SIZE_2G, "18");
+	m.o.no_check = true;
+	KUNIT_ASSERT_EQ(test, refs_mkfs_build(&m.o, &m.t, &m.l, err, sizeof(err)),
+			0);
+	s15_log(test, m.path, &li, &volsig);
+	s15_ctl38(test, m.path, &li, 1);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, "two forms", true,
+					   NULL), 1);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, NULL, true, NULL), 1);
+	mk_free(&m);
+
+	mk_init(test, &m, "3.4", 4096, SIZE_2G, "18");
+	m.o.no_check = true;
+	KUNIT_ASSERT_EQ(test, refs_mkfs_build(&m.o, &m.t, &m.l, err, sizeof(err)),
+			0);
+	s15_log(test, m.path, &li, &volsig);
+	s15_entry(test, m.path, &li, volsig, 7, li.generation, 0x38, 0);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, NULL, true, NULL), 0);
+	s15_entry(test, m.path, &li, volsig, 8, li.generation, 0x38, 1);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, "other than", true,
+					   NULL), 1);
+	s15_entry(test, m.path, &li, volsig, 8, li.generation, 0x40, 1);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, "mixes the forms",
+					   true, NULL), 1);
+	KUNIT_EXPECT_EQ(test, s15_count_at(test, m.path, NULL, true, NULL), 1);
+	mk_free(&m);
+}
+
 /*
  * A shipped build (no refs_mkfs_testvals) makes every Server version with
  * the values of the facts and no marker (Q-100); it refuses only the
@@ -813,6 +990,8 @@ static struct kunit_case build_cases[] = {
 	KUNIT_CASE(build_integrity_root),
 	KUNIT_CASE(build_log_ctl_checked),
 	KUNIT_CASE(build_log_entry_sig),
+	KUNIT_CASE(build_log_form38_314),
+	KUNIT_CASE(build_log_form_mix),
 	{}
 };
 

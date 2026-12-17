@@ -24,9 +24,35 @@
 # image must stay byte for byte as it was (SHA-256).
 # --rw: the read-write replay through refs-fuse -o rw on a copy (in
 # REPLAY_TMP, default build/replay-tmp, deleted after each image), then
-# the same comparisons on the copy, a clean unmount and refs-info --check.
+# the same comparisons on the copy and a clean unmount.
+# Both modes: refs-info --check --strict on the replayed state (R1: of the
+# replay, --rw: of the written copy) must find no error, for every case
+# that is not refused (a named stream whose stream set the replay left
+# unreadable gives equal listings and data, but strict errors).
 # A refused replay is reported with its reason and is no failure; a
-# replay that runs and differs from Windows is.
+# replay that runs and differs from Windows is. --rw refusals that
+# replay-cases.sh documents (refuse_rw: the case and its rule) are counted
+# apart as documented.
+#
+#   F-LOG-019 seventh pass (W-9): the 3.1, 3.2 and 3.3 cuts EXP-813 to
+#     EXP-827 against Windows' replayed images.
+#
+# Record sizes: Windows sets a file record's sizes (F-REC-017, F-REC-018)
+# from its data stream when the file is opened, not at replay or mount
+# (F-LOG-019 "EXP-824", V), and its replayed images were taken after a
+# scan that opened every file. The listings compare the sizes the reader
+# reports, which are the data stream's when both record sizes are 0
+# (refs_ns.c stream_sizes()), so a record that still says 0 there is
+# equal to Windows' (EXP-824's big\L105.bin).
+#
+# Not checkable (replay-cases.sh nocheck, with the fact that says so):
+# the listing may differ only by an allocated size that Windows trimmed
+# after its replay (listing-compare.py --trimmed-alloc); the data must
+# still be equal and refs-info --strict must find no error (as on every
+# case). Counted apart from the reproduced ones.
+#
+# REPLAY_ONLY (a bash regular expression) limits the run to the cases
+# whose name matches.
 #
 # Usage: tests/lab/itest-replay.sh [--rw] [TOOLS_DIR]
 # Exit status: 0 no failure, 1 a failure, 77 no oracle found.
@@ -50,7 +76,7 @@ mkdir -p "$work/mnt"
 mode=R1
 ((rw)) && mode=rw
 
-n=0 ok=0 refused=0 fails=0
+n=0 ok=0 nc=0 refused=0 documented=0 fails=0 strict=0
 declare -A why
 
 # the oracles: cases=("name|image|kind|oracle" ...)
@@ -80,8 +106,26 @@ rw_replay() {
 	return 3
 }
 
+# refs-info --check --strict finds no error: of the copy (--rw) or of
+# the replay (R1)
+strict_ok() {
+	if ((rw)); then
+		"$B/refs-info" --check --strict "$work/rw.raw" \
+			>"$work/strict" 2>&1
+	else
+		"$B/refs-info" --check --strict --replay --unverified replay \
+			"$1" >"$work/strict" 2>&1
+	fi
+}
+
+# the strict result of the last strict_ok(), for the report
+strict_text() {
+	grep -o '[0-9]* errors, [0-9]* warnings' "$work/strict" | tail -1
+}
+
 check() {
 	local name=$1 img=$2 kind=$3 oracle=$4 rc r before after
+	local fact=${nocheck[$name]:-} lc=() lr=0 cr
 	before=$(sha256sum "$img" | cut -d' ' -f1)
 	if ((rw)); then
 		rw_replay "$img"
@@ -91,8 +135,6 @@ check() {
 				2>>"$work/err" || rc=4
 			grep -q 'Shut down cleanly: *yes' \
 				<("$B/refs-info" "$work/rw.raw" 2>/dev/null) || rc=5
-			"$B/refs-info" --check "$work/rw.raw" >"$work/check" 2>&1 ||
-				rc=6
 		fi
 	else
 		"$B/refs-ls" -R --json --replay --unverified replay "$img" \
@@ -105,26 +147,43 @@ check() {
 		fails=$((fails + 1))
 		return
 	fi
-	if ((rc == 1)) || { ((rw)) && grep -q 'log replay refused' "$work/err"; }; then
-		r=$(grep -o 'log replay refused: .*' "$work/err" | head -1)
+	# --rw: the writer may refuse the version before any replay (3.1 and
+	# 3.2, spec 046 W-1 to W-4): a refusal too
+	if ((rc == 1)) || { ((rw)) && grep -qE '(log replay|read-write) refused' "$work/err"; }; then
+		r=$(grep -oE '(log replay|read-write) refused: .*' "$work/err" | head -1)
 		if [[ -z $r ]]; then
 			echo "itest-replay: FAIL $name: exit 1 without a refusal"
 			sed 's/^/    /' "$work/err" | head -4
 			fails=$((fails + 1))
 		else
 			r=${r%%; use -o ro to read}
-			echo "itest-replay: $name: $r"
+			if ((rw)) && [[ ${refuse_rw[$name]:-} == cont0 &&
+			      $r == *"format-time metadata container"* ]]; then
+				echo "itest-replay: $name: documented refusal (replay-cases.sh refuse_rw): $r"
+				documented=$((documented + 1))
+			else
+				echo "itest-replay: $name: $r"
+			fi
 			refused=$((refused + 1))
-			why[${r#log replay refused: }]=$((${why[${r#log replay refused: }]:-0} + 1))
+			r=${r#log replay refused: }
+			why[$r]=$((${why[$r]:-0} + 1))
 		fi
 		return
 	fi
 	if ((rc != 0)); then
 		echo "itest-replay: FAIL $name: $mode exit $rc"
-		sed 's/^/    /' "$work/err" "$work/check" 2>/dev/null | head -6
+		sed 's/^/    /' "$work/err" | head -6
 		fails=$((fails + 1))
 		return
 	fi
+	if ! strict_ok "$img"; then
+		echo "itest-replay: FAIL $name: $mode refs-info --check --strict: $(strict_text)"
+		grep -E '^ *(error|Result)' "$work/strict" | sed 's/^/    /' | head -6
+		fails=$((fails + 1))
+		rm -f "$work/rw.raw"
+		return
+	fi
+	strict=$((strict + 1))
 	if ((rw)); then
 		extract "$work/rw.raw" "$work/ours"
 	else
@@ -136,14 +195,24 @@ check() {
 			python3 -I "$repo/tests/lab/extract-check.py" "$oracle" \
 				"$work/ours" >>"$work/mc"
 	else
+		[[ -n $fact ]] && lc=(--trimmed-alloc "$fact")
 		"$B/refs-ls" -R --json "$oracle" >"$work/theirs.json" 2>/dev/null &&
-			python3 -I "$repo/tests/lab/listing-compare.py" \
-				"$work/ls.json" "$work/theirs.json" >"$work/mc" &&
+			{
+				python3 -I "$repo/tests/lab/listing-compare.py" \
+					"${lc[@]}" "$work/ls.json" \
+					"$work/theirs.json" >"$work/mc"
+				lr=$?
+				((lr == 0 || (lr == 3 && ${#lc[@]})))
+			} &&
 			extract "$oracle" "$work/theirs" &&
 			diff -rq "$work/ours" "$work/theirs" >>"$work/mc"
 	fi
-	if (($? == 0)); then
-		echo "itest-replay: $name: reproduced ($(grep -o 'window.*' "$work/err" | head -1))"
+	cr=$?
+	if ((cr == 0 && lr == 3)); then
+		echo "itest-replay: $name: not checkable ($fact): $(grep -c '^not checkable' "$work/mc") allocated size(s); data equal, refs-info --strict: $(strict_text)"
+		nc=$((nc + 1))
+	elif ((cr == 0)); then
+		echo "itest-replay: $name: reproduced ($(grep -o 'window.*' "$work/err" | head -1); strict: $(strict_text))"
 		ok=$((ok + 1))
 	else
 		echo "itest-replay: FAIL $name: the replayed volume differs from Windows'"
@@ -156,6 +225,7 @@ check() {
 for c in "${cases[@]}"; do
 	IFS='|' read -r name img kind oracle <<<"$c"
 	[[ -f $img && -f $oracle ]] || continue
+	[[ -z ${REPLAY_ONLY:-} || $name =~ $REPLAY_ONLY ]] || continue
 	n=$((n + 1))
 	check "$name" "$img" "$kind" "$oracle"
 done
@@ -163,7 +233,7 @@ if ((n == 0)); then
 	echo "itest-replay: no replay oracles in $cache or $lab"
 	exit 77
 fi
-echo "itest-replay: $mode reproduced $ok of $n replayed oracle images; $refused refused; $fails failures"
+echo "itest-replay: $mode reproduced $ok of $n replayed oracle images; $nc not checkable; $refused refused ($documented documented); $fails failures; refs-info --check --strict clean on $strict"
 for r in "${!why[@]}"; do
 	echo "itest-replay:   refused ${why[$r]}x: $r"
 done

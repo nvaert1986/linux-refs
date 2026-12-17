@@ -115,13 +115,20 @@ static void wpage_geometry(struct kunit *test)
 		tvol_open(test, bp, &t);
 		args_for(&a, &t, TID, 0xE030, 0, true, lcns);
 		a.tsa_len = 8;
-		ret = refs_wpage_init(&pg, &a);
 		if (bp->minor == 1) {
-			/* 3.1 is not written (F-WR-072 range of the core) */
-			KUNIT_EXPECT_EQ(test, ret, -EOPNOTSUPP);
-			tvol_close(&t);
-			continue;
+			/*
+			 * 3.1 writes 3.4's pages for every table: the system
+			 * tables (spec 048, F-V31-002) and since spec 046 the
+			 * directory tables and record leaves (F-WR-087)
+			 */
+			args_for(&a, &t, TID, 0x130, 0, true, lcns);
+			a.tsa_len = 8;
+			KUNIT_EXPECT_EQ(test, refs_wpage_init(&pg, &a), 0);
+			refs_wpage_free(&pg);
+			args_for(&a, &t, TID, 0xE030, 0, true, lcns);
+			a.tsa_len = 8;
 		}
+		ret = refs_wpage_init(&pg, &a);
 		KUNIT_ASSERT_EQ(test, ret, 0);
 		KUNIT_EXPECT_EQ(test, pg.size, bp->cluster_size == 4096 ?
 				16384 : 65536);

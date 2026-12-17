@@ -151,7 +151,8 @@ int refs_alloc_check(const struct refs_alloc *al, struct refs_acheck *rep)
 				    al->hold.runs[i - 1].len)
 			return fail(rep, REFS_ACK_HOLD, REFS_AT_COUNT, h->start);
 	}
-	if (al->minor == 4) {
+	if (refs_ver_rules(al->minor) &&
+	    refs_ver_rules(al->minor)->cmode == REFS_CM_LIVE) {
 		for (i = 0; i < al->ncont; i++) {
 			const struct refs_acont *c = &al->cont[i];
 

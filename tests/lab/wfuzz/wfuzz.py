@@ -452,6 +452,17 @@ def without_other(man):
                               if e["type"] != "other"])
 
 
+# the versions whose pages stay in container 0 (refs_alloc_open())
+OLD_VERSIONS = ("3.1", "3.2", "3.3")
+
+
+def cont0(got, rec, version):
+    """An ENOSPC of the 3.1 to 3.3 page rule (refs-wstep's "why":
+    "cont0": container 0 has no room for the pages)."""
+    return got == errnomod.ENOSPC and rec.get("why") == "cont0" and \
+        version in OLD_VERSIONS
+
+
 def judge(step, version, profile, run_dir, fault=False):
     """The verdict of one executed run (the outputs in @run_dir)."""
     v = Verdict()
@@ -544,12 +555,19 @@ def judge(step, version, profile, run_dir, fault=False):
         if pred is not None:
             rule = model.last_rule
             if got and errname(got) == pred or \
-                    got == errnomod.EOPNOTSUPP:
+                    got == errnomod.EOPNOTSUPP or cont0(got, rec, version):
                 # EOPNOTSUPP: refused as not supported yet before the
-                # rule's own check (a folder move, 034): still no change
+                # rule's own check (a folder move, 034): still no change.
+                # ENOSPC for container 0 on 3.1 to 3.3: the writer's
+                # room check comes before every change, the rule's own
+                # check too (refs_wsess_check(); wfuzz seed 10000048, a
+                # bad name on a nearly full container 0): no change either
                 if errname(got) == pred:
                     v.refused += 1
                     v.count("refuse:" + rule)
+                elif got == errnomod.ENOSPC:
+                    v.nospace += 1
+                    v.count("nospace-cont0:" + kind)
                 else:
                     v.unsupported += 1
                     v.count("unsupported:" + kind)
@@ -574,6 +592,35 @@ def judge(step, version, profile, run_dir, fault=False):
         elif pred_ok and got == errnomod.EOPNOTSUPP:
             v.unsupported += 1
             v.count("unsupported:" + kind)
+        elif pred_ok and cont0(got, rec, version):
+            # (before the fullvol rule below: wfuzz seed 10000398, a
+            # fullvol run on 3.1-cont0)
+            # 3.1 to 3.3: pages stay in container 0
+            # (F-WR-130 follow-up): each call of the writer is refused
+            # before any change. A data operation is several calls
+            # (refs_wstep.c: create, then its data, then the remove of
+            # the new file; overwrite's truncate, then the data; a data
+            # call in parts with a commit between): refused in a later
+            # call, the earlier calls' changes stay or show in a commit
+            # inside it (wfuzz seeds 10000123, 10000135: an empty new
+            # file, a truncated one), as open(O_TRUNC) then a write with
+            # ENOSPC in any file system. A create removes its new file
+            # again, but its folder keeps the times of both changes
+            # (wfuzz seed 10001162). The model does not follow those
+            # partial changes: no model check from here (the image checks
+            # of the cuts and the unmount stay)
+            v.nospace += 1
+            v.count("nospace-cont0:" + kind)
+            if op["op"] in DATA_OPS and (rec.get("dirty") or cl):
+                v.count("nospace-cont0-partial:" + kind)
+                if diverged is None:
+                    diverged = ("op %d (%s): refused for container 0 in a "
+                                "later call of it" %
+                                (i, steplib.format_op(op)))
+            elif rec.get("dirty"):
+                v.fail("dirty:cont0",
+                       "op %d (%s): refused for container 0 but the open "
+                       "transaction changed" % (i, steplib.format_op(op)))
         elif pred_ok and got == errnomod.ENOSPC and profile == "fullvol" \
                 and op["op"] in DATA_OPS + ("mkdir", "link", "hold"):
             v.nospace += 1
@@ -875,7 +922,8 @@ def images(rset, versions):
             continue
         base = name[5:] if name.startswith("mkfs-") else name
         version = base.split("-")[0]
-        if version not in steplib.VERSIONS or version not in versions:
+        if (version not in steplib.VERSIONS + steplib.EXTRA_VERSIONS or
+                version not in versions):
             continue
         # a 3.4 volume Windows upgraded (spec 045): 3.4's link rule
         if "-upg34" in base:
@@ -888,6 +936,24 @@ def images(rset, versions):
     return out
 
 
+def gen_for(seed, args, version, profile, image):
+    """The v2 step of a seed: below a new top folder "wf<seed>"; on a
+    version where the writer makes no folder (3.1, 3.2: no_mkdir) at the
+    root, the folders the seed image has (dirs.txt beside seed.raw, one
+    path a line) used as parents."""
+    rules = steplib.RULES[version]
+    prefix, dirs = "wf%d" % seed, ()
+    if rules.no_mkdir:
+        prefix = None
+        lst = os.path.join(os.path.dirname(image), "dirs.txt")
+        if os.path.exists(lst):
+            with open(lst, encoding="utf-8") as f:
+                dirs = [x.strip() for x in f if x.strip()]
+    return steplib.gen_step(seed, args.ops, version, args.max_size,
+                            prefix, fmt="v2", profile=profile,
+                            refuse=args.refuse, dirs=dirs)
+
+
 def run_one(args, seed, keep=False, min_budget=None):
     """Generate, execute and judge one seed; returns a dict (the run
     line's fields)."""
@@ -897,9 +963,7 @@ def run_one(args, seed, keep=False, min_budget=None):
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
     t0 = time.time()
-    step = steplib.gen_step(seed, args.ops, version, args.max_size,
-                            "wf%d" % seed, fmt="v2", profile=profile,
-                            refuse=args.refuse)
+    step = gen_for(seed, args, version, profile, image)
     rng = random.Random(seed ^ 0x5EED)
     fault = rng.random() < args.fault
     fail_at = rng.randrange(1, max(2, args.ops * 6)) if fault else None
@@ -1027,10 +1091,11 @@ def keep_failure(args, step, image, version, profile, res, work, budget):
         if mini is not None:
             f.write("minimized to %d operation(s): min.step\n"
                     % len(mini["ops"]))
-        f.write("reproduce: %s repro --seed %d --rset %s --out DIR "
-                "--ops %d --max-size %d --cuts %d --fault %s\n"
+        f.write("reproduce: %s repro --seed %d --rset %s --versions %s "
+                "--out DIR --ops %d --max-size %d --cuts %d --fault %s\n"
                 % (os.path.join(HERE, "wfuzz.sh"), seed, args.rset,
-                   args.ops, args.max_size, args.cuts, args.fault))
+                   ",".join(args.versions), args.ops, args.max_size,
+                   args.cuts, args.fault))
         f.write("or: %s step %s --image %s --version %s --out DIR\n"
                 % (os.path.join(HERE, "wfuzz.sh"),
                    os.path.join(d, "min.step" if mini else "step.txt"),
@@ -1196,11 +1261,12 @@ def summarize(args, results, secs):
     for ver in sorted(per):
         # hdelete counts as delete (the step line is the same)
         low = [k for k in steplib.KINDS_V2 if k != "hdelete" and
-               not (k == "link" and ver == "3.4") and
+               not (k == "link" and ver in ("3.1", "3.2", "3.3", "3.4")) and
                per[ver].get("kind:" + k, 0) < args.floor]
         low += ["refuse:" + k for k in steplib.REFUSE_KINDS
                 if per[ver].get("refuse:" + k, 0) < args.floor and
-                not (k == "link34" and ver != "3.4")]
+                not (k == "link34" and
+                     ver not in ("3.1", "3.2", "3.3", "3.4"))]
         out.append("  coverage %s: %s" % (ver, ", ".join(
             "%s %d" % kv for kv in sorted(per[ver].items()))))
         if low:
@@ -1247,9 +1313,7 @@ def cmd_agree(args):
         d = os.path.join(args.out, str(seed))
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
-        step = steplib.gen_step(seed, args.ops, version, args.max_size,
-                                "wf%d" % seed, fmt="v2", profile=profile,
-                                refuse=args.refuse)
+        step = gen_for(seed, args, version, profile, image)
         r = run_step(args, step, image, version, profile, d)
         fuse = os.path.join(d, "fuse")
         p = subprocess.run(

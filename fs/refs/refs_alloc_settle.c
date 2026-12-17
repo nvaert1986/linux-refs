@@ -57,6 +57,7 @@
  *    words go into both roots' areas after the last round (F-WR-126).
  */
 #include "refs_alloc.h"
+#include "refs_cont.h"
 #include "refs_format.h"
 #include "refs_le.h"
 #include "refs_shim.h"
@@ -224,6 +225,20 @@ static int cd_add(struct sctx *c, u32 idx)
 	return 0;
 }
 
+/*
+ * 3.1 at 4 KiB: a bit change of table 0x21 in container @k makes it one
+ * whose checksum slots the commits recompute (F-CONT-010) when a page was
+ * taken or freed there (@meta) or its row holds slots already; never the
+ * format-time container, which keeps zeros (Windows' own images)
+ */
+static void cslot_mark(struct refs_alloc *al, int k, bool meta)
+{
+	struct refs_acont *ct = &al->cont[k];
+
+	if (al->cslot && ct->start && (meta || ct->slots))
+		ct->cslot = true;
+}
+
 /* The rows and containers the log entries from @from to @to touched */
 static int collect(struct sctx *c, u32 from, u32 to)
 {
@@ -256,6 +271,7 @@ static int collect(struct sctx *c, u32 from, u32 to)
 
 					if (k < 0)
 						break;
+					cslot_mark(al, k, u->meta);
 					if (live || refs_alloc_data_state(al, k, &st))
 						ret = cd_add(c, k);
 					lcn = al->cont[k].start + al->cont[k].len;
@@ -271,6 +287,10 @@ static int collect(struct sctx *c, u32 from, u32 to)
 			break;
 		}
 	}
+	/* the slots of every container the session keeps, at every commit */
+	for (e = 0; !ret && al->cslot && e < al->ncont; e++)
+		if (al->cont[e].cslot)
+			ret = cd_add(c, e);
 	return ret;
 }
 
@@ -437,7 +457,12 @@ static int write_cont(struct sctx *c, u32 k)
 		} else {
 			refs_put_le32(nv + REFS_CONT_FLAGS_OFF, st);
 		}
-		if (ret || !memcmp(nv, val, olen))
+		/*
+		 * a container whose slots the commit writes is rewritten
+		 * always, so that its leaf is dirty when
+		 * refs_alloc_cslot_seal() fills the slots
+		 */
+		if (ret || (!memcmp(nv, val, olen) && !c->al->cont[k].cslot))
 			continue;
 		ret = refs_wtree_update(&s->wt, key, sizeof(key), nv, olen, 0);
 	}
@@ -502,12 +527,112 @@ static int upg_status_all(struct sctx *c)
 
 /* Container table root area (F-FEAT-051, F-WR-126): flags word, 3.14 words */
 #define UPG_AREA_FLAGS		0x28
+#define UPG_AREA_W10		0x10
 #define UPG_AREA_W58		0x58
 #define UPG_AREA_W78		0x78
 #define UPG_AREA_W80		0x80
 #define UPG_AREA_MIN		0x88
 
-/* spec 043: the flags word (and Server 2025's words) in both roots' areas */
+/*
+ * Container state bits of an upgrade from 3.1 or 3.2 (F-WR-126 "Container
+ * table and table 0x21's summary from 3.1 to 3.3"): a reserved container
+ * (0x0040, 0x0400 for a row with flags 0x8), "overlaps a table 0x20 row"
+ * (0x0200, F-WR-130) and Server 2019's 0x0100 next to it
+ */
+#define UPG_CS_RESERVED		0x0040
+#define UPG_CS_RESERVED8	0x0400
+#define UPG_CS_STATIONARY	0x0100
+#define UPG_CS_T20		0x0200
+
+/* The reserve bits a container gets from the reserved rows it overlaps */
+static u32 upg_reserve_bits(const struct refs_alloc *al, u32 k)
+{
+	const struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	const struct refs_acont *ct = &al->cont[k];
+	u32 i, bits = 0;
+
+	for (i = 0; i < t->n; i++) {
+		const struct refs_arow *r = &t->rows[i];
+
+		if (!(r->flags & (REFS_AF_RESERVE4 | REFS_AF_RESERVE8)) ||
+		    r->start >= ct->start + ct->len ||
+		    ct->start >= r->start + r->len)
+			continue;
+		bits |= UPG_CS_RESERVED;
+		if (r->flags & REFS_AF_RESERVE8)
+			bits |= UPG_CS_RESERVED8;
+	}
+	return bits;
+}
+
+/*
+ * spec 048 U-8, U-10 (F-WR-126 "Container table and table 0x21's summary
+ * from 3.1 to 3.3", "Reserved containers" V+D, "0x0100 on Server 2019" V
+ * for the rule): the state words of both copies, before the rounds; a row
+ * this rewrites in root 8 takes the status bits along (as Windows' own
+ * rewrite does, F-WR-126 "Container table"), root 7 gets them from
+ * upg_status_all(). The clusters of the reserved rows go to +0x10.
+ */
+static int upg_cont_marks(struct sctx *c)
+{
+	static const unsigned int roots[2] = { REFS_ROOT_CONTAINER,
+					       REFS_ROOT_CONTAINER2 };
+	struct refs_alloc *al = c->al;
+	const struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	u8 key[REFS_CONT_KEY_LEN] = {}, okey[REFS_CONT_KEY_LEN];
+	u32 i, k, olen, old, st;
+	u8 *val;
+	int ret = 0;
+
+	al->upg.w10_add = 0;
+	if (al->upg.reserve)
+		for (i = 0; i < t->n; i++)
+			if (t->rows[i].flags &
+			    (REFS_AF_RESERVE4 | REFS_AF_RESERVE8))
+				al->upg.w10_add += t->rows[i].len;
+	val = refs_alloc(CONT_VMAX);
+	if (!val)
+		return -ENOMEM;
+	memcpy(key + REFS_CONT_KEY_TAIL_OFF, REFS_CONT_KEY_TAIL, 8);
+	for (i = 0; !ret && i < 2; i++) {
+		struct stab *s;
+
+		ret = tab_get(c, roots[i], &s);
+		for (k = 0; !ret && k < al->ncont; k++) {
+			refs_put_le64(key + REFS_CONT_KEY_ID_OFF, al->cont[k].id);
+			ret = tree_row(c, s, al->cont[k].id, okey, val,
+				       CONT_VMAX, &olen);
+			if (ret)
+				break;
+			if (olen < REFS_CONT_FLAGS_OFF + 4 ||
+			    memcmp(okey, key, sizeof(key))) {
+				ret = -REFS_EFSCORRUPTED;
+				break;
+			}
+			old = refs_le32(val + REFS_CONT_FLAGS_OFF);
+			st = old;
+			if (al->upg.reserve)
+				st |= upg_reserve_bits(al, k);
+			if (al->upg.stationary && (st & UPG_CS_T20))
+				st |= UPG_CS_STATIONARY;
+			if (st == old)
+				continue;
+			if (i && al->upg.status)
+				st = upg_state(al, k, st);
+			refs_put_le32(val + REFS_CONT_FLAGS_OFF, st);
+			ret = refs_wtree_update(&s->wt, key, sizeof(key), val,
+						olen, 0);
+		}
+	}
+	refs_free(val);
+	return ret;
+}
+
+/*
+ * spec 043: the flags word (and Server 2025's words) in both roots' areas;
+ * spec 048: +0x10 of a 3.1 or 3.2 source grows by the reserved rows'
+ * clusters (U-8, U-10)
+ */
 static int upg_cont_area(struct sctx *c)
 {
 	static const unsigned int roots[2] = { REFS_ROOT_CONTAINER,
@@ -525,6 +650,10 @@ static int upg_cont_area(struct sctx *c)
 		if (!n || !n->tsa || n->tsa_len < UPG_AREA_MIN)
 			return -EINVAL;
 		refs_put_le32(n->tsa + UPG_AREA_FLAGS, u->cont_flags);
+		if (u->reserve)
+			refs_put_le64(n->tsa + UPG_AREA_W10,
+				      refs_le64(n->tsa + UPG_AREA_W10) +
+				      u->w10_add);
 		if (u->words314) {
 			refs_put_le64(n->tsa + UPG_AREA_W58, 1);
 			refs_put_le64(n->tsa + UPG_AREA_W78, 0x1400069780ULL);
@@ -650,6 +779,7 @@ int refs_alloc_settle(struct refs_alloc *al, struct refs_wtx *tx)
 		return 0;
 	if (al->minor != tx->pc->v->minor)
 		return -EINVAL;
+	refs_alloc_stamp(al, tx->new_clock);
 	c = refs_zalloc(sizeof(*c));
 	if (!c)
 		return -ENOMEM;
@@ -668,9 +798,15 @@ int refs_alloc_settle(struct refs_alloc *al, struct refs_wtx *tx)
 		if (!c->tab[i].wt.root_changed)
 			ret = touch_root(c, &c->tab[i]);
 	/* spec 043: table 0x21 of an upgrade, after its last bit change */
+	if (!ret && (al->upg.reserve || al->upg.stationary))
+		ret = upg_cont_marks(c);
 	if (!ret && al->upg.rows) {
 		ret = refs_alloc_upg_rows(al);
 		al->upg.rows = false;
+	}
+	if (!ret && al->upg.zones) {
+		ret = refs_alloc_upg_zones(al);
+		al->upg.zones = false;
 	}
 	if (!ret)
 		ret = settle_rounds(c, max);
@@ -684,5 +820,98 @@ int refs_alloc_settle(struct refs_alloc *al, struct refs_wtx *tx)
 		ret = refs_wtree_store_root(&c->tab[i].wt, c->tab[i].idx);
 	sctx_free(c);
 	refs_free(c);
+	return ret;
+}
+
+/*
+ * The dirty row of container @k in the container table of root @idx: the
+ * leaf on the path to its key must be a page of this transaction
+ */
+static int cslot_row(struct refs_wtx *tx, unsigned int idx,
+		     const struct refs_acont *ct, struct refs_tree_step *steps,
+		     struct refs_wrow **out)
+{
+	u8 key[REFS_CONT_KEY_LEN] = {};
+	struct refs_wtx_tbl tbl;
+	struct refs_wnode *n;
+	u32 depth, pos;
+	bool found, exact;
+	int ret;
+
+	refs_put_le64(key + REFS_CONT_KEY_ID_OFF, ct->id);
+	memcpy(key + REFS_CONT_KEY_TAIL_OFF, REFS_CONT_KEY_TAIL, 8);
+	ret = refs_wtx_global_tbl(idx, &tbl);
+	if (!ret)
+		ret = refs_wtx_path(tx, &tbl, refs_wtx_root(tx, idx), key,
+				    sizeof(key), steps, REFS_MAX_DEPTH, &depth,
+				    &found);
+	if (ret)
+		return ret;
+	n = refs_wtx_dirty_node(tx, tbl.table_id, &steps[depth - 1].ref);
+	if (!n || n->level)
+		return -EINVAL;
+	ret = refs_wnode_search(n, key, sizeof(key), &pos, &exact);
+	if (ret)
+		return ret;
+	if (!exact || pos >= n->nrows)
+		return -REFS_EFSCORRUPTED;
+	*out = &n->rows[pos];
+	return 0;
+}
+
+/**
+ * refs_alloc_cslot_seal() - write the checksum slots of the containers the
+ *	session keeps (3.1 at 4 KiB, F-CONT-010)
+ * @al: the allocator, settled
+ * @tx: the write transaction: every page outside the container tables is
+ *	sealed and written, the container table pages are not
+ *
+ * For every container with @cslot (struct refs_acont) the 16 parity words
+ * are computed from its allocated clusters as they are now on the device
+ * (refs_alloc_cslot()) and stored at +0x50 of its row in both copies of
+ * the container table; the settle made those rows dirty (write_cont()).
+ * Nothing else changes, so no place is taken.
+ *
+ * Return: 0; -EINVAL when a row is not in a dirty leaf or its area does not
+ * hold the slots; -REFS_EFSCORRUPTED when the row is missing; read errors.
+ */
+int refs_alloc_cslot_seal(struct refs_alloc *al, struct refs_wtx *tx)
+{
+	static const unsigned int roots[2] = { REFS_ROOT_CONTAINER,
+					       REFS_ROOT_CONTAINER2 };
+	struct refs_tree_step *steps;
+	u32 p[REFS_CSLOT_WORDS];
+	u32 k, i;
+	int ret = 0;
+
+	if (!al->cslot)
+		return 0;
+	steps = refs_zalloc(REFS_MAX_DEPTH * sizeof(*steps));
+	if (!steps)
+		return -ENOMEM;
+	for (k = 0; !ret && k < al->ncont; k++) {
+		if (!al->cont[k].cslot)
+			continue;
+		ret = refs_alloc_cslot(al, tx->pc->dev, tx->pc->v, k, p);
+		for (i = 0; !ret && i < ARRAY_SIZE(roots); i++) {
+			struct refs_wrow *r;
+			u32 count;
+
+			ret = cslot_row(tx, roots[i], &al->cont[k], steps, &r);
+			if (ret)
+				break;
+			count = r->val_len < REFS_CSLOT_OFF ? U32_MAX :
+				refs_le32(r->val + REFS_CONT_RANGE_COUNT_OFF);
+			/* the area between the fixed part and the ranges */
+			if (count > REFS_CONT_MAX_RANGES ||
+			    r->val_len != REFS_CSLOT_OFF + REFS_CSLOT_BYTES +
+					  count * REFS_CONT_RANGE_SIZE) {
+				ret = -EINVAL;
+				break;
+			}
+			refs_cslot_put(r->val + REFS_CSLOT_OFF, p);
+		}
+	}
+	refs_free(steps);
 	return ret;
 }

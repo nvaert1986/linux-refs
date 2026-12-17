@@ -104,7 +104,9 @@ echo "== mkfs test build"
 # test options and the MKFSTEST marker) is never in the library a shipped
 # tool links, and the test tool is never installed
 tv_out=$(grep -nE '^(LIB_SRC|LIB_EXTRA_W|CORE_SRC)[^#]*testvals' userspace/Makefile || true)
-tv_out+=$(grep -nE 'mkfs\.refs\.test|testvals' Makefile packaging -r 2>/dev/null || true)
+# (the gate script below, which make test runs too, is no build of it)
+tv_out+=$(grep -nE 'mkfs\.refs\.test|testvals' Makefile packaging -r 2>/dev/null |
+	grep -v 'tests/mkfs/testvals-gate\.sh' || true)
 if [[ -n "$tv_out" ]]; then
 	echo "the mkfs test build reaches a shipped build:"
 	echo "$tv_out"
@@ -112,6 +114,9 @@ if [[ -n "$tv_out" ]]; then
 else
 	echo "clean"
 fi
+# spec 047 T026: the entries of the test values file (with their gap IDs) are
+# in no shipped binary and no shipped source (exit 77: no test build yet)
+tests/mkfs/testvals-gate.sh userspace/build || [[ $? == 77 ]] || fail=1
 
 echo "== manual pages"
 # man --warnings (groff) and mandoc's lint on every page (spec 006 FR-041)

@@ -155,12 +155,21 @@ for m in v11 v12 v12-badsupb v12-badckpt v12-badobj v12-badcsum v12-baddir \
 	j+=("$r::hostile")
 done
 
+# A KASAN kernel runs the KUnit suites (about 280 s of 900 alone in 2.3)
+# and the walks several times slower: batch a's first VM (the twelve
+# 10,000-file base images) ran out of time in the 2.3 gate with two other
+# lab VMs beside it. Twice the time for KASAN kernels.
+slow=1
+grep -qs '^CONFIG_KASAN=y' "$(dirname "$(dirname "$(dirname "$(dirname "$bz")")")")/.config" &&
+	slow=2
+
 fail=0
 for x in "${@:-a b g k o c d e f h j}"; do
 	for y in $x; do
 		declare -n arr=$y
 		t=900
 		[[ $y == c ]] && t=3000
+		t=$((t * slow))
 		echo "=== batch $y (${#arr[@]} disks) $(date +%T)"
 		# at most 24 disks per VM (run.sh takes 25 with ZERO); a batch
 		# that grew past that runs in several VMs, one after the other,

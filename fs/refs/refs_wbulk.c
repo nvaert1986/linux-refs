@@ -17,7 +17,9 @@
  *  - V, exact root counters: pages below the root, leaf rows (F-BTREE-023,
  *    F-BTREE-024), for an embedded root the rows of its own tree;
  *  - V, the table-specific area lengths per schema (F-BTREE-068);
- *  - V, the size of an embedded root: fixed on 3.4 and 3.7 (640 for the
+ *  - V, the size of an embedded root: fixed on 3.1 and 3.2 (400 for the
+ *    records 0x110 and 0x170, 352 for the stream table 0x120, F-WR-087,
+ *    F-WR-127), fixed on 3.4 and 3.7 (640 for the
  *    schemas 0x180, 0x190, 0x1D0, 0x1F0, 800 for 0x1C0 and 0x1E0, 376 for
  *    the stream tables), on 3.14 the used bytes rounded up to 8, at least
  *    248 for a 0x200 stream table (F-WR-095); the key index ends at the
@@ -61,10 +63,11 @@
 struct wb_schema {
 	u32 schema;
 	u16 tsa_len;
-	u16 emb_fixed;	/* embedded root of a new record, 3.4 and 3.7; 0: none */
+	u16 emb_fixed;	/* embedded root of a new record, 3.1 to 3.7; 0: none */
 };
 
 static const struct wb_schema wb_schemas[] = {
+	{ 0x110, 128, 400 }, { 0x170, 128, 400 }, { 0x120, 96, 352 },
 	{ 0x130, 64, 0 },
 	{ 0x140, 192, 0 }, { 0x150, 192, 0 }, { 0x160, 192, 0 },
 	{ 0x180, 128, 640 }, { 0x190, 128, 640 }, { 0x1C0, 128, 800 },
@@ -118,12 +121,13 @@ int refs_wbulk_tsa_len(u32 schema, u32 *len)
 
 /**
  * refs_wbulk_emb_size() - size of the embedded root of a new record
- * @minor: minor version, 4, 7 or 14
+ * @minor: minor version, 1, 2, 3, 4, 7 or 14
  * @schema: schema ID of the embedded table
  * @used: bytes it needs: index root, area, index header, rows, key index
  * @size: set to the size of the value
  *
- * 3.4 and 3.7: the fixed size of the schema, whatever the content (F-WR-095);
+ * 3.1 to 3.7: the fixed size of the schema, whatever the content
+ * (F-WR-095; 3.3 F-WR-127; 3.1 and 3.2 F-WR-087, F-WR-127);
  * 3.14: @used rounded up to 8, at least 248 for a 0x200 stream table, at
  * most REFS_WTREE_EMB_314_STREAM_MAX for a stream table (F-WR-118).
  *
@@ -139,6 +143,9 @@ int refs_wbulk_emb_size(u8 minor, u32 schema, u32 used, u32 *size)
 	if (!s || !s->emb_fixed)
 		return -EINVAL;
 	switch (minor) {
+	case 1:		/* the 400-byte records, F-WR-087, F-WR-127 */
+	case 2:
+	case 3:		/* the 3.4 record form (spec 046 FR-021) */
 	case 4:
 	case 7:
 		sz = s->emb_fixed;

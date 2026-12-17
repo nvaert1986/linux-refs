@@ -119,6 +119,10 @@ static int fmt_put(void *ctx, const struct refs_wnode *n,
 		if (f->cur->next >= f->cur->n)
 			return -ENOSPC;
 		pl = f->cur->pl[f->cur->next++];
+	} else if (f->oa) {
+		ret = refs_mkfs_oalloc_take(f->oa, k, &pl);
+		if (ret)
+			return ret;
 	} else {
 		ret = refs_alloc_take(&f->al, k, v->clusters_per_page, &pl);
 		if (ret)
@@ -256,13 +260,68 @@ int refs_mkfs_fmt_reserve(struct refs_mkfs_fmt *f, struct refs_mkfs_q *q,
 		return -ENOMEM;
 	q->pl = p;
 	for (i = 0; i < pages; i++) {
-		ret = refs_alloc_take(&f->al, k, f->v.clusters_per_page,
+		ret = f->oa ? refs_mkfs_oalloc_take(f->oa, k, &q->pl[q->n]) :
+		      refs_alloc_take(&f->al, k, f->v.clusters_per_page,
 				      &q->pl[q->n]);
 		if (ret)
 			return ret;
 		q->n++;
 	}
 	return 0;
+}
+
+/**
+ * refs_mkfs_fmt_leaf() - one leaf page of rows at a given place
+ * @f: the format
+ * @pl: the place (taken by the caller)
+ * @table_id: the page's table ID (a directory: the record's holder,
+ *	F-REC-008)
+ * @schema: the schema of the tree it belongs to
+ * @rows: the rows, in key order
+ * @n: their number
+ * @ref: receives the page's reference
+ *
+ * The leaf below a 3.1/3.2 record (F-WR-127): a non-root leaf page in the
+ * page header form of every other page (F-BTREE-001 to F-BTREE-008).
+ *
+ * Return: 0, the page builder's error, -ENOMEM, an I/O error.
+ */
+int refs_mkfs_fmt_leaf(struct refs_mkfs_fmt *f,
+		       const struct refs_walloc_place *pl, u64 table_id,
+		       u32 schema, const struct refs_row *rows, u32 n,
+		       struct refs_pageref *ref)
+{
+	const struct refs_vbr *v = &f->v;
+	u64 lcns[REFS_REF_LCNS] = {};
+	struct refs_wpage_args a = {};
+	struct refs_wpage pg;
+	u32 i;
+	int ret;
+
+	for (i = 0; i < v->clusters_per_page; i++)
+		lcns[i] = pl->vlcn + i;
+	a.v = v;
+	a.volsig = f->volsig;
+	a.table_id = table_id;
+	a.schema = schema;
+	a.clock = f->page_clock;
+	a.lcns = lcns;
+	ret = refs_wpage_init(&pg, &a);
+	for (i = 0; !ret && i < n; i++)
+		ret = refs_wpage_add_row(&pg, &rows[i]);
+	if (!ret)
+		ret = refs_wpage_seal(&pg);
+	if (!ret && f->defer)
+		ret = keep(f, pl->lcn, pg.data, pg.size);
+	else if (!ret)
+		ret = refs_dev_write_clusters(f->dev, v, pl->lcn, pg.data,
+					      v->clusters_per_page);
+	if (!ret) {
+		*ref = pg.ref;
+		f->pages++;
+	}
+	refs_wpage_free(&pg);
+	return ret;
 }
 
 /**

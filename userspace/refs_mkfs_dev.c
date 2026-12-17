@@ -470,7 +470,9 @@ rules:
 				   o->target, refs_mkfs_sig_name(t->sig));
 	}
 	/* 6. the size rules */
-	return refs_mkfs_size_check(t->bytes, o->min_containers, &t->containers,
+	return refs_mkfs_size_check(t->bytes, o->min_containers ?
+				    o->min_containers :
+				    refs_mkfs_min_cont(o->minor), &t->containers,
 				    err, errlen);
 }
 

@@ -61,12 +61,27 @@ upg_version() {
 	"$2/refs-info" --json "$1" | sed -n 's/^{"version":"\([0-9.]*\)".*/\1/p'
 }
 
-# upg_step_of FROM TO: the step name U1, U2, U3 or empty.
+# upg_vbr_flags IMAGE BUILD: the boot sector flags of an image, in decimal.
+upg_vbr_flags() {
+	"$2/refs-info" --json "$1" | sed -n 's/.*"vbr_flags":\([0-9]*\).*/\1/p'
+}
+
+# upg_step_of FROM TO [VBRFLAGS]: the step name U1 to U13 (spec 043, 048;
+# U13 is 3.7 to 3.14 from a source with VBR flags 0x06, G-10) or empty.
 upg_step_of() {
 	case "$1>$2" in
 	3.4\>3.7) echo U1 ;;
 	3.4\>3.14) echo U2 ;;
-	3.7\>3.14) echo U3 ;;
+	3.7\>3.14) if [[ "${3:-}" == 6 ]]; then echo U13; else echo U3; fi ;;
+	3.1\>3.4) echo U4 ;;
+	3.2\>3.4) echo U5 ;;
+	3.3\>3.4) echo U6 ;;
+	3.1\>3.7) echo U7 ;;
+	3.2\>3.7) echo U8 ;;
+	3.3\>3.7) echo U9 ;;
+	3.1\>3.14) echo U10 ;;
+	3.2\>3.14) echo U11 ;;
+	3.3\>3.14) echo U12 ;;
 	esac
 }
 

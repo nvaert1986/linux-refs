@@ -25,7 +25,10 @@
 #include "refs_stream.h"
 #include "refs_util.h"
 #include "refs_volume.h"
+#include "refs_wext.h"
+#include "refs_cont.h"
 #include "refs_wusn.h"
+#include "refs_wver.h"
 
 static u64 page_up(u64 v)
 {
@@ -134,6 +137,14 @@ int refs_wusn_place(struct refs_wusn *j, u32 len, u64 *usn, u64 *off,
 	*wrapped = false;
 	if (!len || len > REFS_WUSN_PAGE || o > j->size)
 		return -EINVAL;
+	/*
+	 * a 3.1/3.2 journal that would wrap: its stream after a wrap is not
+	 * stated (F-WR-132 W-13 covers the written front only); nothing moves
+	 */
+	if (j->unw && o + len + (o % REFS_WUSN_PAGE + len > REFS_WUSN_PAGE ?
+				 REFS_WUSN_PAGE - o % REFS_WUSN_PAGE : 0) >
+		      j->size)
+		return -EOPNOTSUPP;
 	if (o % REFS_WUSN_PAGE + len > REFS_WUSN_PAGE) {
 		j->next += REFS_WUSN_PAGE - o % REFS_WUSN_PAGE;
 		o = refs_wusn_offset(j, j->next);
@@ -171,7 +182,7 @@ int refs_wusn_init(struct refs_wusn *j, u8 minor, u64 journal_id,
 	u64 e = payload[3];
 
 	memset(j, 0, sizeof(*j));
-	if (minor != 4 && minor != 7 && minor != 14)
+	if (!refs_wver_rf_built(minor))
 		return -EOPNOTSUPP;
 	if (!size || size % REFS_WUSN_PAGE || size != max_size)
 		return -EOPNOTSUPP;
@@ -479,7 +490,7 @@ int refs_wusn_link(struct refs_wusn *j, const struct refs_wusn_ent *ent)
 {
 	if (!j)
 		return 0;
-	if (j->minor == 4)
+	if (refs_wver_rf34(j->minor))
 		return -EOPNOTSUPP;
 	return refs_wusn_queue(j, ent, REFS_USN_HARD_LINK | REFS_USN_CLOSE);
 }
@@ -532,11 +543,11 @@ int refs_wusn_unlink(struct refs_wusn *j, enum refs_wusn_unlink kind,
 	case REFS_WUSN_UL_LAST:
 		return refs_wusn_queue(j, removed, del);
 	case REFS_WUSN_UL_LAST_LINKED:
-		if (j->minor == 4)
+		if (refs_wver_rf34(j->minor))
 			return -EINVAL;	/* no 0x40 file rows on 3.4 */
 		return refs_wusn_queue(j, removed, del);
 	case REFS_WUSN_UL_ONE_OF:
-		if (j->minor == 4)
+		if (refs_wver_rf34(j->minor))
 			return -EINVAL;	/* no hard links on 3.4 */
 		if (j->minor == 14)
 			return refs_wusn_queue(j, removed, hl);
@@ -575,7 +586,7 @@ int refs_wusn_unlink(struct refs_wusn *j, enum refs_wusn_unlink kind,
 		return refs_wusn_queue(j, removed, del | REFS_USN_HARD_LINK);
 	case REFS_WUSN_UL_REPLACED:
 		/* no record without Close, also on 3.7 (F-WR-124) */
-		if (j->minor == 4)
+		if (refs_wver_rf34(j->minor))
 			return -EINVAL;	/* no hard links on 3.4 */
 		return refs_wusn_queue(j, removed, hl);
 	}
@@ -689,6 +700,74 @@ bool refs_wusn_want_commit(const struct refs_wusn *j)
 	       j->queued >= REFS_WUSN_QUEUE_MAX / 2;
 }
 
+/**
+ * refs_wusn_written_need() - the written clusters a 3.1/3.2 journal needs
+ * @j: the journal, NULL when off
+ *
+ * After each commit Windows' written part is exactly the clusters up to
+ * Next USN rounded up to a cluster, from VCN 0 (F-WR-132 W-13).
+ *
+ * Return: that number, 0 without an unwritten journal.
+ */
+u64 refs_wusn_written_need(const struct refs_wusn *j)
+{
+	if (!j || !j->unw || !j->cluster_size)
+		return 0;
+	return j->next / j->cluster_size + !!(j->next % j->cluster_size);
+}
+
+/**
+ * refs_wusn_split31() - turn the front of a 3.1/3.2 journal stream into
+ *	written clusters (F-WR-132 W-13)
+ * @m: the stream's extent map: written runs from VCN 0, then one
+ *	unwritten (0x40) run, all one contiguous range of virtual LCNs
+ * @need: the written clusters wanted from VCN 0
+ *
+ * The written row keeps the LCN of the front it takes, the unwritten row
+ * moves up by the same number of clusters; the written runs become one
+ * (the simplest form Windows itself produces). On an error @m is
+ * unchanged.
+ *
+ * Return: 0; -EOPNOTSUPP for a map of another form (more than one
+ * unwritten run, a gap in the LCNs, a written run after the unwritten
+ * one) or @need beyond the stream or below its written part; -ENOMEM.
+ */
+int refs_wusn_split31(struct refs_wext_map *m, u64 need)
+{
+	struct refs_wext run = { 0 };
+	u64 at = 0, written = 0;
+	u32 i, unw = 0;
+
+	if (!m || !m->n)
+		return -EOPNOTSUPP;
+	for (i = 0; i < m->n; i++) {
+		const struct refs_wext *e = &m->r[i];
+
+		if (e->vcn != at || e->dig ||
+		    e->vlcn != m->r[0].vlcn + at)
+			return -EOPNOTSUPP;
+		if (e->flags == REFS_WEXT_WRITTEN && !unw)
+			written += e->n;
+		else if (e->flags == REFS_WEXT_UNWRITTEN)
+			unw++;
+		else
+			return -EOPNOTSUPP;
+		at += e->n;
+	}
+	if (unw > 1 || need < written || need > at)
+		return -EOPNOTSUPP;
+	/* nothing to convert, the written part one run already */
+	if (need == written && (!written || m->r[0].n == written))
+		return 0;
+	run.vcn = 0;
+	run.vlcn = m->r[0].vlcn;
+	run.n = (u32)need;
+	run.flags = REFS_WEXT_WRITTEN;
+	if (run.n != need)
+		return -EOPNOTSUPP;
+	return refs_wext_replace(m, 0, need, &run, 1, NULL, NULL);
+}
+
 /* Where the journal is (F-USN-001) and its information attribute */
 #define WUSN_DIR		0x520
 #define WUSN_ATTR_INFO		0xF0
@@ -768,17 +847,44 @@ static int info_row(void *ctx, const struct refs_row *row)
 }
 
 struct wusn_rows {
+	bool old;		/* 3.1/3.2: written front, unwritten rest */
 	bool bad;
+	bool split;		/* the unwritten rest is more than one run */
+	u32 unw_rows;
 	u64 clusters;
+	u64 written;
+	u64 vlcn0;
+	u64 vnext;
 };
 
+/*
+ * 3.4 and later: written rows only (F-WR-047 (1)). 3.1/3.2: written rows
+ * from VCN 0, then the unwritten rest (F-WR-132 W-13), all of it one
+ * contiguous range of virtual LCNs: the form Windows makes on a fresh
+ * volume, which one written row from VCN 0 plus the unwritten rest keeps
+ */
 static int rows_fn(void *ctx, u32 layer, u64 vcn, u32 count, u64 vlcn,
 		   u16 flags)
 {
 	struct wusn_rows *r = ctx;
 
-	if (layer || flags != WUSN_ROW_WRITTEN || vcn != r->clusters)
+	if (layer || vcn != r->clusters || !count)
 		r->bad = true;
+	if (!r->old && flags != WUSN_ROW_WRITTEN)
+		r->bad = true;
+	if (r->old) {
+		if (!r->clusters)
+			r->vlcn0 = vlcn;
+		else if (vlcn != r->vnext)
+			r->split = true;
+		r->vnext = vlcn + count;
+		if (flags == WUSN_ROW_WRITTEN && !r->unw_rows)
+			r->written += count;
+		else if (flags == REFS_WEXT_UNWRITTEN)
+			r->unw_rows++;
+		else
+			r->bad = true;
+	}
 	r->clusters += count;
 	return 0;
 }
@@ -839,7 +945,7 @@ static int wusn_open(struct refs_ns *ns, bool recreated,
 	struct refs_entry e;
 	struct refs_wusn *j;
 	u64 jid;
-	u32 i;
+	u32 i, cs;
 	int ret;
 
 	*out = NULL;
@@ -887,11 +993,20 @@ static int wusn_open(struct refs_ns *ns, bool recreated,
 	if (ret)
 		goto out;
 	refs_stream_stat(s, &si);
+	rows.old = refs_wver_rf31(vol->vbr.minor);
 	ret = refs_stream_extents(s, rows_fn, &rows);
-	if (!ret && (rows.bad || si.resident ||
-		     rows.clusters * vol->vbr.cluster_size != si.size ||
+	cs = vol->vbr.cluster_size;
+	/* 3.1/3.2: the file's size stays 0 (F-WR-132 W-13) */
+	if (!ret && rows.old && !si.size)
+		si.size = rows.clusters * cs;
+	if (!ret && (rows.bad || si.resident || rows.clusters * cs != si.size ||
 		     (!vol->ck.have_usn && !recreated)))
 		ret = -EOPNOTSUPP;
+	if (!ret && rows.old && (rows.split || rows.unw_rows > 1)) {
+		refs_log_ratelimited(REFS_LOG_WARN, "refs: write refused: %s",
+				     "a 3.1/3.2 change journal whose unwritten part is more than one run (W-13: only the one-run form is stated)");
+		ret = -EOPNOTSUPP;
+	}
 	if (ret)
 		goto out;
 	j = refs_zalloc(sizeof(*j));
@@ -901,6 +1016,19 @@ static int wusn_open(struct refs_ns *ns, bool recreated,
 	}
 	ret = refs_wusn_init(j, vol->vbr.minor, jid, in.max_size,
 			     si.size, recreated ? empty : vol->ck.usn);
+	if (!ret && rows.old) {
+		j->unw = true;
+		j->vlcn0 = rows.vlcn0;
+		j->clusters = rows.clusters;
+		j->written = rows.written;
+		j->cluster_size = cs;
+		/*
+		 * Windows' written part is exactly the clusters up to Next
+		 * USN (F-WR-132 W-13); the recreated journal has none
+		 */
+		if (j->w || rows.written != refs_wusn_written_need(j))
+			ret = -EOPNOTSUPP;
+	}
 	if (ret)
 		refs_free(j);
 	else
@@ -938,6 +1066,18 @@ static int io_place(struct refs_wusn_io *io, u64 off, u64 *coff, u64 *lcn)
 	int ret;
 
 	*coff = off - off % cs;
+	/*
+	 * 3.1/3.2: the stream is one contiguous range of virtual LCNs, its
+	 * front written and the rest unwritten until this commit converts it
+	 * (F-WR-132 W-13); the file's size stays 0, so the reader does not
+	 * map it
+	 */
+	if (io->j && io->j->unw) {
+		if (*coff / cs >= io->j->clusters)
+			return -EOPNOTSUPP;
+		return refs_vlcn_to_lcn(io->cmap, io->j->vlcn0 + *coff / cs,
+					lcn);
+	}
 	ret = refs_stream_map_lcn(io->s, *coff, &len, &mapped, lcn, &csum);
 	if (ret)
 		return ret;
@@ -970,9 +1110,20 @@ static int io_write(void *ctx, u64 off, const u8 *page)
 		return ret;
 	if (cs == REFS_WUSN_PAGE)
 		return refs_dev_write_clusters(io->dev, io->v, lcn, page, 1);
-	ret = refs_dev_read(io->dev, lcn * cs, io->buf, cs);
-	if (ret)
-		return ret;
+	/*
+	 * the cluster this commit wrote last is in @buf; a 3.1/3.2 cluster
+	 * this commit turns from unwritten to written starts as zeros (the
+	 * bytes after Next USN are zero, F-WR-132 W-13)
+	 */
+	if (io->buf_cl != coff / cs) {
+		if (io->j && io->j->unw && coff / cs >= io->j->written)
+			memset(io->buf, 0, cs);
+		else
+			ret = refs_dev_read(io->dev, lcn * cs, io->buf, cs);
+		if (ret)
+			return ret;
+		io->buf_cl = coff / cs;
+	}
 	memcpy(io->buf + (off - coff), page, REFS_WUSN_PAGE);
 	return refs_dev_write_clusters(io->dev, io->v, lcn, io->buf, 1);
 }
@@ -998,6 +1149,8 @@ int refs_wusn_io_open(struct refs_ns *ns, struct refs_dev *dev,
 	memset(io, 0, sizeof(*io));
 	io->dev = dev;
 	io->v = &ns->vol->vbr;
+	io->cmap = &ns->vol->cmap;
+	io->buf_cl = U64_MAX;
 	for (i = 0; i < sizeof(cj) - 1; i++) {
 		uname[2 * i] = (u8)cj[i];
 		uname[2 * i + 1] = 0;

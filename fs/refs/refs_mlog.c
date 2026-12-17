@@ -118,6 +118,14 @@ static const char *const rwhy_text[REFS_RWHY_COUNT] = {
 		"not supported yet: a log replay allocator change the writer does not make",
 	[REFS_RWHY_RC_PAGE] =
 		"not supported yet: log replay of a block clone whose reference count page is outside table 0x20's range",
+	[REFS_RWHY_UPG_FORM] =
+		"not supported yet: log replay of an upgraded volume's older table form (G-16)",
+	[REFS_RWHY_LOG_W11] =
+		"not supported yet: a log in Windows 11's 0x38 form on 3.14 (Q-119)",
+	[REFS_RWHY_CK_FORM] =
+		"not supported yet: log replay of a 3.14 volume with these checkpoint flags",
+	[REFS_RWHY_META_CONT0] =
+		"3.1 to 3.3: the replay needs metadata pages outside the format-time container (Server 2016 fails there, RE 2026-12-16)",
 };
 
 /**
@@ -810,8 +818,9 @@ static int rec_strict(const struct refs_mlog_rec *r)
  * @buf: the entry (its header checked by the caller)
  * @len: its length in bytes, a multiple of 4096
  * @lsn: its LSN
- * @poff: with REFS_MLOG_STRICT, the payload offset of the volume's native
- *	form (0x38, or 0x40 on 3.14, FR-021); ignored otherwise
+ * @poff: with REFS_MLOG_STRICT, the payload offset of the form the plan
+ *	takes (0x38, or 0x40 on 3.14; 0x38 on a volume Windows 11 formatted,
+ *	FR-021, Q-119 (a)); ignored otherwise
  * @flags: REFS_MLOG_STRICT for the replay
  * @fn: called per record
  * @ctx: passed to @fn

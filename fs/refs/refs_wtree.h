@@ -30,6 +30,29 @@ struct refs_wtx;
  */
 #define REFS_WTREE_EMB_TRY		0x2
 /*
+ * Flag of struct refs_wtree, set by refs_wtree_open() on 3.1 and 3.2 for a
+ * 0x110 or 0x170 record: its rows always live in leaf pages below the
+ * embedded root, never in the root itself (F-WR-087 "Record header words
+ * and growth": +0x18 = 0 never seen, V). F-WR-131 W-3a (V): the root
+ * holds one row over one leaf, then two (the left leaf's last key, then
+ * an empty key), and from the third leaf on one row over one index page;
+ * a leaf splits by bytes (refs_wsplit_half_old()). F-WR-132 (b) (V): when
+ * that index page splits the tree grows a level, a root of one row over
+ * one level-2 index page over the level-1 index pages (an index page
+ * splits by bytes too, refs_wsplit_half_index()); a level-2 page that
+ * would split (a level 4 root, H) is refused with -EOPNOTSUPP
+ */
+#define REFS_WTREE_EMB_LEAF		0x4
+/*
+ * Flag of struct refs_wtree, set by refs_wtree_open() on 3.1 and 3.2 for a
+ * 0x120 stream table root: at most 5 extent rows at level 0, then one row
+ * over one leaf, and from the first leaf split on one row over one index
+ * page (F-WR-131 W-3b, V); an index page that would split is refused
+ */
+#define REFS_WTREE_EMB_S31		0x8
+/* 3.1 and 3.2: the most extent rows a 0x120 root holds (F-WR-131 W-3b) */
+#define REFS_WTREE_ROOT_MAX_S31		5
+/*
  * 3.14: the largest record the writer grows in place when the key of its
  * row in the parent is not named (refs_wtree_emb_key()): 3,344 bytes, the
  * largest single-level record observed before the size rule was known.
@@ -169,10 +192,31 @@ struct refs_wtree_tx {
 	u64 table_id;
 };
 
+/* Pages one trial edit may write (a record and its leaf, a split's parts) */
+#define REFS_WTREE_DRY_MAX	16
+
+/**
+ * struct refs_wtree_dry - the pages of a trial edit (refs_wtree_attach_dry())
+ * @base: the transaction it reads through
+ * @node: the pages the trial wrote
+ * @ref: their stand-in places
+ * @n: their number
+ */
+struct refs_wtree_dry {
+	struct refs_wtree_tx base;
+	struct refs_wnode node[REFS_WTREE_DRY_MAX];
+	struct refs_pageref ref[REFS_WTREE_DRY_MAX];
+	u32 n;
+};
+
 extern const struct refs_wtree_ops refs_wtree_tx_ops;
+extern const struct refs_wtree_ops refs_wtree_dry_ops;
 
 int refs_wtree_attach(struct refs_wtree *wt, struct refs_wtree_tx *ctx,
 		      struct refs_wtx *tx);
+int refs_wtree_attach_dry(struct refs_wtree *wt, struct refs_wtree_dry *ctx,
+			  struct refs_wtx *tx);
+void refs_wtree_dry_release(struct refs_wtree_dry *ctx);
 int refs_wtree_store_obj(struct refs_wtree *wt, u64 obj_id);
 int refs_wtree_store_root(struct refs_wtree *wt, unsigned int idx);
 

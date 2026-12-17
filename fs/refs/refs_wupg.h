@@ -36,7 +36,7 @@ int refs_wupg_cmp_u64(const void *ctx, const u8 *a, u16 alen, const u8 *b,
 		      u16 blen, int *res);
 int refs_wupg_volinfo(struct refs_wtx *tx, const struct refs_pageref *root500,
 		      const struct refs_pageref *root501, u8 from, u8 to,
-		      bool b0);
+		      bool b0, u64 time);
 int refs_wupg_objroot(struct refs_wtx *tx);
 int refs_wupg_journal(struct refs_wtx *tx, const struct refs_pageref *root,
 		      const u16 *upcase, u64 journal_id);

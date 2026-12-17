@@ -224,8 +224,45 @@ int refs_wformat_vbr_write(struct refs_dev *dev,
  */
 int refs_wformat_vbr_minor(u8 *sector, u32 sector_size, u8 minor)
 {
+	if (minor != 7 && minor != 14)
+		return -EINVAL;
+	return refs_wformat_vbr_upgrade(sector, sector_size, minor, 0);
+}
+
+/* The targets of refs-upgrade's steps (spec 043, 048): 3.4, 3.7, 3.14 */
+static bool vbr_upg_target(u8 minor)
+{
+	switch (minor) {
+	case 4:
+	case 7:
+	case 14:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/**
+ * refs_wformat_vbr_upgrade() - a VBR copy as a refs-upgrade step writes it
+ * @sector: one sector holding a VBR (sector 0 or the copy in the volume's
+ *	last sector), changed in place
+ * @sector_size: its length, 512 or 4096
+ * @minor: the new minor version (4, 7 or 14: the targets of refs-upgrade)
+ * @cont_size: 0 to keep the container size +0x40; else the value it gets
+ *	from 0 (the 3.1 and 3.2 default: spec 048 FR-009, F-WR-086,
+ *	F-VBR-016: every upgrade of a 3.1 or 3.2 volume writes 0x4000000)
+ *
+ * As refs_wformat_vbr_minor(), with the container size in the same sector
+ * buffer, so that one sector write carries both (spec 048 T013).
+ *
+ * Return: 0, or -EINVAL as refs_wformat_vbr_minor() and for a container
+ * size field that is not 0 when @cont_size is given.
+ */
+int refs_wformat_vbr_upgrade(u8 *sector, u32 sector_size, u8 minor,
+			     u64 cont_size)
+{
 	if (!sector || (sector_size != 512 && sector_size != 4096) ||
-	    (minor != 7 && minor != 14))
+	    !vbr_upg_target(minor))
 		return -EINVAL;
 	if (memcmp(sector + REFS_VBR_FSNAME_OFF, REFS_VBR_FSNAME,
 		   REFS_VBR_FSNAME_LEN) ||
@@ -237,7 +274,11 @@ int refs_wformat_vbr_minor(u8 *sector, u32 sector_size, u8 minor)
 	if (sector[REFS_VBR_MAJOR_OFF] != REFS_MAJOR ||
 	    sector[REFS_VBR_MINOR_OFF] >= minor)
 		return -EINVAL;
+	if (cont_size && refs_le64(sector + REFS_VBR_CONT_SIZE_OFF))
+		return -EINVAL;
 	sector[REFS_VBR_MINOR_OFF] = minor;
+	if (cont_size)
+		refs_put_le64(sector + REFS_VBR_CONT_SIZE_OFF, cont_size);
 	refs_put_le16(sector + REFS_VBR_CSUM_OFF,
 		      refs_vbr_checksum(sector, VBR_LEN));
 	return 0;

@@ -850,7 +850,8 @@ static u32 cz_rows(struct rb_czlay *l, struct rb_row *rows, u8 *b5)
 /* A container table page at @slot with table ID @tid; its reference */
 static void rb_cont_table(u8 *vol, u8 *page, const struct refs_bparams *bp,
 			  u32 slot, u64 tid, u8 *ref, u64 ncompressed,
-			  u32 cont4_flags, const struct rb_czlay *cz)
+			  u32 cont4_flags, u8 cont4_slot,
+			  const struct rb_czlay *cz)
 {
 	u8 keys[RB_NCONTS + 2][REFS_CONT_KEY_LEN], vals[RB_NCONTS + 2][0xE0];
 	struct rb_row rows[RB_NCONTS + 2] = {};
@@ -864,6 +865,8 @@ static void rb_cont_table(u8 *vol, u8 *page, const struct refs_bparams *bp,
 		rb_cont_row(keys[i], vals[i], bp, c[0], c[1], c[2], 1);
 		if (c[0] == 4)		/* F-FEAT-027 */
 			rb_put32(vals[i] + REFS_CONT_FLAGS_OFF, cont4_flags);
+		if (c[0] == 4)		/* F-CONT-010: the slot area */
+			vals[i][REFS_CONT_FIXED_SIZE] = cont4_slot;
 		if (c[0] == 4 && cz)
 			cz_row(vals[i], bp, cz);
 		rows[i].key = keys[i];
@@ -887,7 +890,8 @@ static void rb_cont_table(u8 *vol, u8 *page, const struct refs_bparams *bp,
  * refs_free().
  */
 static u8 *rb_volume_base(const struct refs_bparams *bp, u64 ncompressed,
-			  u32 cont4_flags, const struct rb_czlay *cz)
+			  u32 cont4_flags, u8 cont4_slot,
+			  const struct rb_czlay *cz)
 {
 	u32 cs = bp->cluster_size;
 	u64 bytes = rb_bytes(bp);
@@ -906,9 +910,9 @@ static u8 *rb_volume_base(const struct refs_bparams *bp, u64 ncompressed,
 	rb_supb(vol + (bp->clusters - 2) * cs, bp, bp->clusters - 2);
 	rb_supb(vol + (bp->clusters - 3) * cs, bp, bp->clusters - 3);
 	rb_cont_table(vol, page, bp, RB_SLOT_CONT, 0x0B, ref7, ncompressed,
-		      cont4_flags, cz);
+		      cont4_flags, cont4_slot, cz);
 	rb_cont_table(vol, page, bp, RB_SLOT_CONT2, 0x0C, ref8, ncompressed,
-		      cont4_flags, cz);
+		      cont4_flags, cont4_slot, cz);
 	for (c = 0; c < 2; c++) {
 		u64 lcn = c ? RB_CKPT_LCN1 : RB_CKPT_LCN0;
 		u8 *ck = vol + lcn * cs;
@@ -1333,7 +1337,7 @@ u8 *rb_volume_ex(const struct refs_bparams *bp, const struct rb_vol_opts *o)
 		}
 	}
 	vol = rb_volume_base(bp, o->csigns & REFS_VOL_SIGN_COUNT ? 1 : 0,
-			     o->cont4_flags, cz);
+			     o->cont4_flags, o->cont4_slot, cz);
 	oc = refs_zalloc(sizeof(*oc));
 	if (!vol || !oc)
 		goto fail;

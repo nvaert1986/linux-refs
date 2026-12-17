@@ -1,0 +1,27 @@
+# class: errno:mkdir:ok:EIO: on 3.1 a file is moved out of a folder, the
+#   folder and then its parent are removed; the next create asks for a
+#   commit forever (-EAGAIN on a clean transaction, EIO). rmdir of a
+#   folder that holds a moved-out file's forwarding row keeps its object
+#   and parent-child rows (F-WR-131 W-4b); after its parent's rmdir the
+#   parent-child row names a parent the object table no longer holds,
+#   and the security reference pick (refs_wns_sd_pick(), FR-017 step 1)
+#   took that as a directory made in the transaction
+# found: 2026-12-16, wfuzz seed 50260 (profile links, mkfs 3.1 4 KiB; the
+#   3.1 checksum slot run), minimized by wmin.py to 10 operations; 3.1
+#   only (3.4, 3.7 and 3.14 pass)
+# fixed: refs_wns.c sd_try_parent(): a parent the base does not hold is
+#   skipped
+# image: /mnt/vm/linux-refs-work/w23-nofloor/rset/3.1-mkfs4k/seed.raw
+# version: 3.1
+# profile: links
+step v2 seed=50260 gen=2
+mkdir   /wf50260
+mkdir   /wf50260/d4
+rename  /wf50260/d4 /wf50260/d10
+mkdir   /wf50260/d10/d14
+create  /wf50260/d10/d14/f18 size=1 pattern=lab seed=87345
+move    /wf50260/d10/d14/f18 /wf50260/f21
+rmdir   /wf50260/d10/d14
+rmdir   /wf50260/d10
+create  /wf50260/f26 size=1 pattern=lab seed=233710
+mkdir   /wf50260/d29

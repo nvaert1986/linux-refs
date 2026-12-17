@@ -40,6 +40,13 @@
 #include "refs_mlog.h"
 #include "refs_wckpt.h"
 
+/*
+ * 3.1 to 3.3 (F-WR-130 "Checkpoint log position at format", M-8): Windows
+ * leaves (1 << 32) | (n + 1) for n entries; with an empty log 0x100000001
+ * is H, while the empty-log runs of F-WR-127 mounted Healthy with
+ * 0x100000009 in the checkpoints and the control blocks (V): that value
+ */
+#define LOGPOS_OLD	0x100000009ULL
 #define LOGPOS_34	0x10000000FULL
 #define LOGPOS_37	0x10000000CULL
 #define LOGPOS_314	0x10000000AULL
@@ -59,6 +66,16 @@ static const struct refs_mkfs_obj objs_314[] = {
 
 /* Checkpoint clocks and allocator clocks, first and second slot (F-WR-105) */
 static const struct refs_mkfs_content contents[] = {
+	/* 3.1 puts 16/12 in the first slot, the others 15/11 (F-WR-089) */
+	{ .minor = 1, .clock = { 16, 15 }, .aclock = { 12, 11 },
+	  .log_pos = LOGPOS_OLD,
+	  .nobj = ARRAY_SIZE(objs_common), .obj = objs_common },
+	{ .minor = 2, .clock = { 15, 16 }, .aclock = { 11, 12 },
+	  .log_pos = LOGPOS_OLD,
+	  .nobj = ARRAY_SIZE(objs_common), .obj = objs_common },
+	{ .minor = 3, .clock = { 15, 16 }, .aclock = { 11, 12 },
+	  .log_pos = LOGPOS_OLD,
+	  .nobj = ARRAY_SIZE(objs_common), .obj = objs_common },
 	{ .minor = 4, .clock = { 15, 16 }, .aclock = { 11, 12 },
 	  .log_pos = LOGPOS_34,
 	  .nobj = ARRAY_SIZE(objs_common), .obj = objs_common },
@@ -114,7 +131,8 @@ u32 refs_mkfs_obj_rows(u32 minor, u32 cluster_size, u64 id)
  * @oracle: the 3.14 Windows to imitate
  * @dev_drive: a Dev Drive (3.14 only)
  *
- * 0x2 on 3.4 and 3.7 (F-CKPT-024); on 3.14 0x2682 as Server 2025 formats
+ * 0 on 3.1 (F-V31-009), 0x2 on 3.2, 3.3 (F-V32-004), 3.4 and 3.7
+ * (F-CKPT-024); on 3.14 0x2682 as Server 2025 formats
  * it and 0x682 as Windows 11 24H2 does (F-CKPT-025 to F-CKPT-028: the
  * 0x2000 bit is the difference), plus 0x40 for a Dev Drive (F-WR-072,
  * 0x6C2).
@@ -125,6 +143,8 @@ u32 refs_mkfs_ckpt_flags(u32 minor, enum refs_mkfs_oracle oracle, bool dev_drive
 {
 	u32 f;
 
+	if (minor == 1)
+		return 0;
 	if (minor != 14)
 		return 0x2;
 	f = oracle == REFS_MKFS_ORACLE_2025 ? 0x2682 : 0x682;
@@ -193,6 +213,25 @@ const struct refs_mkfs_testvals *refs_mkfs_testvals;
  */
 int refs_mkfs_ready(const struct refs_mkfs_opts *o, char *err, size_t errlen)
 {
+	/*
+	 * 3.1 to 3.3 (spec 047 FR-023): the shipped build refuses while a gap
+	 * of the content is open; the test build writes its test values
+	 * (refs_mkfs_testvals) and marks the volume
+	 */
+	if (refs_mkfs_is_old(o->minor) && refs_mkfs_old_gaps(o->minor) &&
+	    !refs_mkfs_testvals) {
+		if (err && errlen)
+			snprintf(err, errlen,
+				 "not supported yet: mkfs for 3.%u (%s); nothing was written",
+				 o->minor, refs_mkfs_old_gaps(o->minor));
+		return -EOPNOTSUPP;
+	}
+	if (refs_mkfs_is_old(o->minor) && (o->dev_drive || o->oracle_set)) {
+		if (err && errlen)
+			snprintf(err, errlen, "%s",
+				 "--dev-drive and --oracle apply to 3.14 only; nothing was written");
+		return -EOPNOTSUPP;
+	}
 	if (o->minor == 14 &&
 	    !(refs_mkfs_ckpt_flags(o->minor, o->oracle, o->dev_drive) &
 	      REFS_WCKPT_FLAG_EXTRA)) {
@@ -213,6 +252,38 @@ int refs_mkfs_ready(const struct refs_mkfs_opts *o, char *err, size_t errlen)
 		return -EOPNOTSUPP;
 	}
 	return 0;
+}
+
+/**
+ * refs_mkfs_ready_layout() - may a layout of 3.1 to 3.3 be written
+ * @l: the layout
+ * @err: receives "not supported yet: <what>"
+ * @errlen: its size
+ *
+ * Spec 047 FR-008: the shipped build makes a size only where every item is
+ * V; the test build makes any size from the minimum to 100 GiB.
+ *
+ * Return: 0, or -EOPNOTSUPP with the reason in @err.
+ */
+int refs_mkfs_ready_layout(const struct refs_mkfs_layout *l, char *err,
+			   size_t errlen)
+{
+	u32 h = l->is_old ? l->old.h : 0;
+	char sizes[256];
+
+	if (!h || refs_mkfs_testvals)
+		return 0;
+	refs_mkfs_old_sizes(l->al.minor, l->al.cluster_size, sizes,
+			    sizeof(sizes));
+	if (err && errlen)
+		snprintf(err, errlen,
+			 "not supported yet: 3.%u at 0x%llx clusters:%s%s%s (M-6); made only at the sizes Windows' own formats were captured at: %s (the target rounded down to 64 MiB); nothing was written",
+			 l->al.minor, (unsigned long long)l->al.clusters,
+			 h & REFS_MKFS_H_LOG ? " the log length" : "",
+			 h & REFS_MKFS_H_CTL ? " the control block place" : "",
+			 h & REFS_MKFS_H_RESV ? " the reserved containers" : "",
+			 sizes);
+	return -EOPNOTSUPP;
 }
 
 /* ---- the rows of the small tables ---- */
@@ -579,6 +650,91 @@ static const u8 sd_row_b[212] = {
 	0x12, 0x00, 0x00, 0x00,
 };
 
+/*
+ * F-WR-127: the root folder's descriptor Windows 10 1703 and 1709 (3.2,
+ * 3.3) write, hash 0x487E2D1B, 220-byte row: owner Administrators, group
+ * SYSTEM, control 0x8004, DACL at 0x14 of 0xA0 bytes, owner at 0xB4, group
+ * at 0xC4, seven allow ACEs in this order
+ * (O:BAG:SYD:(A;OICI;FA;;;BA)(A;;FA;;;SY)(A;OICIIO;GA;;;SY)(A;;0x1301bf;;;AU)
+ * (A;OICIIO;0xe0010000;;;AU)(A;;0x1200a9;;;BU)(A;OICIIO;0xa0000000;;;BU)),
+ * built here from the list and checked against the hash
+ */
+#define SD_CLIENT_HASH	0x487E2D1BU
+#define SD_CLIENT_LEN	0xD0
+#define ACE_OICI	0x03
+#define ACE_OICIIO	0x0B
+
+enum wk_sid { SID_BA, SID_SY, SID_AU, SID_BU };
+
+static u32 put_sid(u8 *p, enum wk_sid s)
+{
+	/* S-1-5-32-544, S-1-5-18, S-1-5-11, S-1-5-32-545 */
+	static const u32 sub[4][2] = { { 32, 544 }, { 18, 0 }, { 11, 0 },
+				       { 32, 545 } };
+	u32 n = sub[s][1] ? 2 : 1, i;
+
+	p[0] = 1;
+	p[1] = (u8)n;
+	memset(p + 2, 0, 5);
+	p[7] = 5;
+	for (i = 0; i < n; i++)
+		refs_put_le32(p + 8 + 4 * i, sub[s][i]);
+	return 8 + 4 * n;
+}
+
+static void sd_client(u8 *sd)
+{
+	static const struct {
+		u8 flags;
+		u32 mask;
+		enum wk_sid sid;
+	} aces[7] = {
+		{ ACE_OICI, 0x1F01FF, SID_BA },
+		{ 0, 0x1F01FF, SID_SY },
+		{ ACE_OICIIO, 0x10000000, SID_SY },
+		{ 0, 0x1301BF, SID_AU },
+		{ ACE_OICIIO, 0xE0010000, SID_AU },
+		{ 0, 0x1200A9, SID_BU },
+		{ ACE_OICIIO, 0xA0000000, SID_BU },
+	};
+	u32 off = 0x14 + 8, i;
+
+	memset(sd, 0, SD_CLIENT_LEN);
+	sd[0] = 1;
+	refs_put_le16(sd + 2, 0x8004);
+	refs_put_le32(sd + 4, 0xB4);
+	refs_put_le32(sd + 8, 0xC4);
+	refs_put_le32(sd + 16, 0x14);
+	sd[0x14] = 2;
+	refs_put_le16(sd + 0x14 + 2, 0xA0);
+	refs_put_le16(sd + 0x14 + 4, ARRAY_SIZE(aces));
+	for (i = 0; i < ARRAY_SIZE(aces); i++) {
+		u32 sl = put_sid(sd + off + 8, aces[i].sid);
+
+		sd[off] = 0;
+		sd[off + 1] = aces[i].flags;
+		refs_put_le16(sd + off + 2, 8 + sl);
+		refs_put_le32(sd + off + 4, aces[i].mask);
+		off += 8 + sl;
+	}
+	put_sid(sd + 0xB4, SID_BA);
+	put_sid(sd + 0xC4, SID_SY);
+}
+
+/**
+ * refs_mkfs_root_sd_hash() - the hash of the root folder's descriptor row
+ * @minor: the version
+ *
+ * The descriptor follows the Windows edition (F-WR-089, F-WR-127): the
+ * client editions of 3.2 and 3.3 write 0x487E2D1B, the servers 0xC1C574AC.
+ *
+ * Return: the hash.
+ */
+u32 refs_mkfs_root_sd_hash(u32 minor)
+{
+	return minor == 2 || minor == 3 ? SD_CLIENT_HASH : REFS_MKFS_SD_HASH_B;
+}
+
 /**
  * refs_mkfs_rows_security() - the two rows of object 0x530 (F-WR-044,
  *	F-WR-106)
@@ -594,7 +750,25 @@ static const u8 sd_row_b[212] = {
  */
 int refs_mkfs_rows_security(u8 *buf, size_t buflen, struct refs_mkfs_row *rows)
 {
-	static const struct {
+	return refs_mkfs_rows_security_ver(4, buf, buflen, rows);
+}
+
+/**
+ * refs_mkfs_rows_security_ver() - the two rows of object 0x530 of a version
+ * @minor: the version: row B on the servers' versions, the client row of
+ *	F-WR-127 on 3.2 and 3.3 (refs_mkfs_root_sd_hash())
+ * @buf: room for 336 bytes
+ * @buflen: its size
+ * @rows: receives two rows
+ *
+ * Return: 0, -ENOSPC, -EINVAL when the client descriptor does not hash to
+ * 0x487E2D1B (a typing slip never reaches a disk).
+ */
+int refs_mkfs_rows_security_ver(u32 minor, u8 *buf, size_t buflen,
+				struct refs_mkfs_row *rows)
+{
+	u8 client[SD_CLIENT_LEN];
+	struct {
 		const u8 *sd;
 		u32 len;
 	} sds[2] = {
@@ -606,6 +780,13 @@ int refs_mkfs_rows_security(u8 *buf, size_t buflen, struct refs_mkfs_row *rows)
 
 	if (buflen < 336)
 		return -ENOSPC;
+	if (refs_mkfs_root_sd_hash(minor) == SD_CLIENT_HASH) {
+		sd_client(client);
+		if (refs_mkfs_sd_hash(client, sizeof(client)) != SD_CLIENT_HASH)
+			return -EINVAL;
+		sds[1].sd = client;
+		sds[1].len = sizeof(client);
+	}
 	for (i = 0; i < 2; i++) {
 		u32 rl = sds[i].len + 12;
 		u32 h = refs_mkfs_sd_hash(sds[i].sd, sds[i].len);
@@ -820,7 +1001,8 @@ static const struct schema_row schema_314[] = {
  * @buf: room for REFS_MKFS_SCHEMA_MAX values of 80 bytes
  * @buflen: its size
  * @rows: room for REFS_MKFS_SCHEMA_MAX rows
- * @n: receives their number: 27 on 3.4, 30 on 3.7 and 3.14
+ * @n: receives their number: 27 on 3.3 and 3.4, 24 on 3.1 and 3.2, 30 on
+ *	3.7 and 3.14
  *
  * Key: the u32 schema ID. Value: 20 u32 words; the same in every row:
  * +0x00 0x50, +0x04 0x18, +0x08 to +0x14 0, +0x18 0x38, +0x24 and +0x28 the
@@ -834,12 +1016,16 @@ int refs_mkfs_rows_schema(u32 minor, u32 cluster_size, u8 *buf, size_t buflen,
 {
 	const struct schema_row *t;
 	bool big = cluster_size == 65536;
-	u32 cnt, i;
+	u32 cnt, i, k;
 
 	if (cluster_size != 4096 && cluster_size != 65536)
 		return -EINVAL;
 	switch (minor) {
+	case 1:
+	case 2:
+	case 3:
 	case 4:
+		/* 3.3 = 3.4; 3.1, 3.2 without 0x180, 0x190, 0x1A0 (F-WR-127) */
 		t = schema_34;
 		cnt = ARRAY_SIZE(schema_34);
 		break;
@@ -856,8 +1042,12 @@ int refs_mkfs_rows_schema(u32 minor, u32 cluster_size, u8 *buf, size_t buflen,
 	}
 	if (cnt > REFS_MKFS_SCHEMA_MAX || buflen < (size_t)cnt * SCHEMA_VAL_LEN)
 		return -ENOSPC;
-	for (i = 0; i < cnt; i++) {
-		u8 *v = buf + (size_t)i * SCHEMA_VAL_LEN;
+	for (i = 0, k = 0; i < cnt; i++) {
+		u8 *v = buf + (size_t)k * SCHEMA_VAL_LEN;
+
+		if ((minor == 1 || minor == 2) &&
+		    (t[i].id == 0x180 || t[i].id == 0x190 || t[i].id == 0x1A0))
+			continue;
 
 		memset(v, 0, SCHEMA_VAL_LEN);
 		refs_put_le32(v + 0x00, SCHEMA_VAL_LEN);
@@ -877,11 +1067,12 @@ int refs_mkfs_rows_schema(u32 minor, u32 cluster_size, u8 *buf, size_t buflen,
 		refs_put_le32(v + 0x44, t[i].w44);
 		refs_put_le32(v + 0x48, 1);
 		refs_put_le32(v + 0x4C, 0x4B);
-		row_key32(&rows[i], t[i].id);
-		rows[i].val = v;
-		rows[i].vlen = SCHEMA_VAL_LEN;
+		row_key32(&rows[k], t[i].id);
+		rows[k].val = v;
+		rows[k].vlen = SCHEMA_VAL_LEN;
+		k++;
 	}
-	*n = cnt;
+	*n = k;
 	return 0;
 }
 

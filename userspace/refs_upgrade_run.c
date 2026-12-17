@@ -89,13 +89,18 @@ u64 refs_upg_filetime(const struct refs_upg_opts *o)
 /* -ECANCELED: --stop-after ended the run on purpose after a line's flush */
 #define UPG_STOP	(-ECANCELED)
 
+/* The container size an upgrade of a 3.1 or 3.2 volume writes (F-WR-086) */
+#define UPG_CONT_SIZE	0x4000000ULL
+
 /*
- * Line 3: the minor version of one VBR copy, unless it holds the target
- * already (a second run after line 3)
+ * Line 3: the minor version of one VBR copy (and the container size from
+ * 3.1 and 3.2, in the same sector: spec 048 T013), unless it holds the
+ * target already (a second run after line 3)
  */
 static int vbr_copy(struct refs_dev *dev, const struct refs_vbr *v, u64 off,
-		    u8 from, u8 to)
+		    const struct refs_upg_step *s)
 {
+	u8 from = s->from, to = s->to;
 	u8 *sec = calloc(1, v->sector_size);
 	int ret;
 
@@ -107,7 +112,8 @@ static int vbr_copy(struct refs_dev *dev, const struct refs_vbr *v, u64 off,
 	if (!ret && sec[REFS_VBR_MINOR_OFF] != from)
 		ret = -EINVAL;
 	if (!ret)
-		ret = refs_wformat_vbr_minor(sec, v->sector_size, to);
+		ret = refs_wformat_vbr_upgrade(sec, v->sector_size, to,
+					       s->vbr_cont_size ? UPG_CONT_SIZE : 0);
 	if (!ret)
 		ret = refs_dev_write(dev, off, sec, v->sector_size);
 out:
@@ -129,11 +135,11 @@ static int upg_ctl(void *ctx, u64 lsn)
 	if (u->s->vbr_both) {
 		/* F-VBR-026: the volume's last sector, before sector 0 */
 		ret = vbr_copy(u->dev, u->v, (u->v->sectors - 1) * u->v->sector_size,
-			       u->s->from, u->s->to);
+			       u->s);
 		if (ret)
 			return ret;
 	}
-	ret = vbr_copy(u->dev, u->v, 0, u->s->from, u->s->to);
+	ret = vbr_copy(u->dev, u->v, 0, u->s);
 	if (!ret)
 		ret = refs_dev_flush(u->dev);
 	/* the new log's control blocks after the VBR (F-WR-126 "Order") */
@@ -270,7 +276,8 @@ static int other_tables(struct refs_volume *vol, struct refs_wtx *tx,
 		ret = refs_obj_lookup(vol, 0x501, &o501);
 	if (!ret)
 		ret = refs_wupg_volinfo(tx, &o500.root, &o501.root, s->from,
-					s->to, s->vi_b0);
+					s->to, s->vi_b0,
+					s->vi_time ? refs_upg_filetime(o) : 0);
 	if (ret) {
 		snprintf(err, errlen, "row 0x520 of objects 0x500 and 0x501 cannot be changed (%d)",
 			 ret);
@@ -378,10 +385,17 @@ static int run_full(struct refs_upg_run *r, const struct refs_upg_step *s,
 		snprintf(err, errlen, "the allocator does not open (%d)", ret);
 		goto out;
 	}
-	/* table 0x21 and the container table as Windows migrates them */
+	/*
+	 * table 0x21 and the container table as Windows migrates them; from
+	 * 3.1 to 3.3 table 0x21's summary on every target (F-WR-126 U-9)
+	 */
 	al->upg.rows = s->cont_migrate;
 	al->upg.status = s->cont_migrate;
-	al->upg.cont_flags = s->cont_migrate ? 0xF : 0;
+	al->upg.cont_flags = s->cont_flags_to;
+	al->upg.reserve = s->cont_reserve;
+	al->upg.stationary = s->cont_stationary;
+	al->upg.zones = s->from < 4;
+	al->upg.fill_nc = s->fill_nc;
 	al->upg.words314 = s->cont_migrate && s->cont_words314;
 	refs_alloc_walloc_ops(&ops);
 	u.dev = r->dev;
@@ -510,6 +524,37 @@ out:
 	return ret;
 }
 
+/*
+ * HALF_BAK: the backup VBR of a cut Windows upgrade (F-WR-126 U-1 (7):
+ * Server 2019 leaves it at the source version, so the tool writes it)
+ */
+static int run_backup(struct refs_upg_run *r, const struct refs_upg_class *c,
+		      char *err, size_t errlen)
+{
+	struct refs_vbr v;
+	u8 *sec;
+	int ret;
+
+	sec = calloc(1, REFS_VBR_SECTOR_SIZE);
+	if (!sec)
+		return -ENOMEM;
+	ret = refs_dev_read(r->dev, 0, sec, REFS_VBR_SECTOR_SIZE);
+	if (!ret)
+		ret = refs_vbr_parse(sec, REFS_VBR_SECTOR_SIZE, r->dev->size, false,
+				     &v);
+	if (!ret)
+		ret = vbr_copy(r->dev, &v, (v.sectors - 1) * v.sector_size,
+			       c->step);
+	if (!ret)
+		ret = refs_dev_flush(r->dev);
+	if (!ret)
+		r->lines_done = REFS_UPG_LINE_VBR;
+	else
+		snprintf(err, errlen, "writing the backup VBR failed (%d)", ret);
+	free(sec);
+	return ret;
+}
+
 /**
  * refs_upg_final_check() - the strict checker on the result (FR-026)
  * @dev: the device (the volume is opened afresh, read-only)
@@ -607,6 +652,8 @@ int refs_upg_plan(struct refs_dev *dev, const struct refs_upg_opts *o,
 			      "%s: a second run finishes it (%s)\n",
 			      c->text, c->state == REFS_UPG_HALF_CK ?
 			      "line 5: the second checkpoint" :
+			      c->state == REFS_UPG_HALF_BAK ?
+			      "the backup VBR at the volume's last sector" :
 			      "lines 1 to 5: pages, checkpoints");
 	}
 	if (at < outlen)
@@ -666,6 +713,9 @@ int refs_upg_apply(struct refs_upg_run *r, const struct refs_upg_class *c,
 	case REFS_UPG_HALF_CK:
 		ret = run_twin(r, c, why, sizeof(why));
 		break;
+	case REFS_UPG_HALF_BAK:
+		ret = run_backup(r, c, why, sizeof(why));
+		break;
 	case REFS_UPG_TARGET:
 		r->state_after = REFS_UPG_TARGET;
 		return REFS_UPG_EXIT_OK;
@@ -673,8 +723,17 @@ int refs_upg_apply(struct refs_upg_run *r, const struct refs_upg_class *c,
 		snprintf(err, errlen, "%s; nothing was written", c->text);
 		return REFS_UPG_EXIT_REFUSED;
 	}
-	if (refs_upg_classify(r->dev, c->step->to, &after))
+	if (refs_upg_classify(r->dev, c->step->to, &after)) {
 		after.state = REFS_UPG_OTHER;
+		after.why = REFS_UPG_WHY_NONE;
+	}
+	/*
+	 * a finished Windows cut (HALF_BAK) is Windows' own result: native
+	 * to the target, not a result of ours
+	 */
+	if (c->state == REFS_UPG_HALF_BAK && after.state == REFS_UPG_OTHER &&
+	    after.why == REFS_UPG_WHY_NATIVE)
+		after.state = REFS_UPG_TARGET;
 	r->state_after = after.state;
 	if (ret) {
 		snprintf(err, errlen,

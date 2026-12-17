@@ -386,12 +386,87 @@ static void cont_pair_fallback(struct kunit *test)
 	}
 }
 
+/*
+ * F-CONT-010 (3.1 at 4 KiB): the allocated clusters of container 0xA of a
+ * Server 2016 capture (EXP-857 s4: index in the container, CRC32C of the
+ * cluster; 0x98F94189 is a cluster of zeros) and the 16 words its row
+ * stores at +0x50 (container slot parity, RE 2026-12-16, V on EXP-863
+ * s5/s6, EXP-857 s4)
+ */
+static const struct {
+	u32 idx;
+	u32 crc;
+} cslot_857[] = {
+	{ 0xeb6, 0x9D4026EB }, { 0xeb7, 0x98F94189 }, { 0xeb8, 0x98F94189 },
+	{ 0xeb9, 0xA1174841 }, { 0xeba, 0xBC521F31 }, { 0xebb, 0x98F94189 },
+	{ 0xebc, 0x98F94189 }, { 0xebd, 0x1E0F3BAB }, { 0x12de, 0x95D4F545 },
+	{ 0x12df, 0x4D3A6FF5 }, { 0x12e0, 0x98F94189 }, { 0x12e1, 0x1FFDB1D8 },
+	{ 0x12e2, 0x24405BB9 }, { 0x12e3, 0x4D3A6FF5 }, { 0x12e4, 0x98F94189 },
+	{ 0x12e5, 0x1FFDB1D8 }, { 0x12e6, 0x2D518858 }, { 0x12e7, 0x98F94189 },
+	{ 0x12e8, 0x98F94189 }, { 0x12e9, 0x3D71A4A5 }, { 0x12ea, 0x5C20EE34 },
+	{ 0x12eb, 0x98F94189 }, { 0x12ec, 0x98F94189 }, { 0x12ed, 0xF6F99C7C },
+	{ 0x12ee, 0x89E7D443 }, { 0x12ef, 0x4EC9B7CB }, { 0x12f0, 0x9A0CAB31 },
+	{ 0x12f1, 0x93793807 }, { 0x12f2, 0xFA3EBAC6 }, { 0x12f3, 0x98F94189 },
+	{ 0x12f4, 0x98F94189 }, { 0x12f5, 0xC9BEFF9B },
+};
+
+static const u32 cslot_857_words[REFS_CSLOT_WORDS] = {
+	0x68BC0F9A, 0x74689970, 0xD43B2E22, 0xB41A69C6,
+	0xEE65BED4, 0x054694AC, 0x373FF13D, 0xEC9EE74A,
+	0x46463C3E, 0xE27BEE75, 0x968A508B, 0x54E78EF8,
+	0xC82E9FA9, 0xBDB78766, 0xDDFE7506, 0xE5DF97BB,
+};
+
+static void cslot_gf32(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, refs_gf32_mul(0x12345678, 1), 0x12345678U);
+	KUNIT_EXPECT_EQ(test, refs_gf32_mul(0, 0xDEADBEEF), 0U);
+	KUNIT_EXPECT_EQ(test, refs_gf32_mul(0x3, 0x5), 0xFU);
+	/* x^31 * x = x^32 = x^7 + x^3 + x^2 + 1 */
+	KUNIT_EXPECT_EQ(test, refs_gf32_mul(0x80000000U, 2), 0x8DU);
+	KUNIT_EXPECT_EQ(test, refs_gf32_mul(0xA5A5A5A5, 0x3C3C3C3C),
+			refs_gf32_mul(0x3C3C3C3C, 0xA5A5A5A5));
+}
+
+static void cslot_capture(struct kunit *test)
+{
+	u32 p[REFS_CSLOT_WORDS] = { 0 }, q[REFS_CSLOT_WORDS];
+	u8 area[REFS_CSLOT_BYTES];
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(cslot_857); i++)
+		refs_cslot_add(p, cslot_857[i].crc, cslot_857[i].idx);
+	for (i = 0; i < REFS_CSLOT_WORDS; i++)
+		KUNIT_EXPECT_EQ(test, p[i], cslot_857_words[i]);
+	/* the stored form round-trips */
+	refs_cslot_put(area, p);
+	KUNIT_EXPECT_EQ(test, area[0], 0x9A);
+	KUNIT_EXPECT_EQ(test, area[3], 0x68);
+	refs_cslot_get(area, q);
+	KUNIT_EXPECT_EQ(test, memcmp(p, q, sizeof(p)), 0);
+	/* a freed cluster's term leaves again; the order does not matter */
+	refs_cslot_add(p, cslot_857[5].crc, cslot_857[5].idx);
+	KUNIT_EXPECT_NE(test, p[1], cslot_857_words[1]);
+	refs_cslot_add(p, cslot_857[5].crc, cslot_857[5].idx);
+	for (i = 0; i < REFS_CSLOT_WORDS; i++)
+		KUNIT_EXPECT_EQ(test, p[i], cslot_857_words[i]);
+	/* P0 is the XOR of the CRCs, P1 weighs each by its index + 1 */
+	memset(p, 0, sizeof(p));
+	refs_cslot_add(p, 0x11111111, 0);
+	refs_cslot_add(p, 0x22222222, 2);
+	KUNIT_EXPECT_EQ(test, p[0], 0x33333333U);
+	KUNIT_EXPECT_EQ(test, p[1], 0x11111111U ^
+			refs_gf32_mul(0x22222222, 3));
+}
+
 static struct kunit_case refs_cont_test_cases[] = {
 	KUNIT_CASE(cont_load_and_translate),
 	KUNIT_CASE(cont_row_refusals),
 	KUNIT_CASE(cont_load_refusals),
 	KUNIT_CASE(cont_pair_fallback),
 	KUNIT_CASE(cont_compressed_refused),
+	KUNIT_CASE(cslot_gf32),
+	KUNIT_CASE(cslot_capture),
 	{}
 };
 

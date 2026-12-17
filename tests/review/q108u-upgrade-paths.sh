@@ -11,11 +11,17 @@
 #    errors and no warnings (big2's pages and data are owned once they
 #    read; 3.1's allocator bands are placed, Q-110 (3)), but: the Windows
 #    11 upgrades warn about the 0x38 log they keep (S15 F-WR-125, Q-110
-#    (4)), b31-srv2019 about two unowned 16 KiB runs (S8 F-WR-038);
+#    (4)); b31-srv2019 notes (info, not a warning since the RE called it
+#    Windows-normal on 2026-12-16) four leaf pages below 3.1 records that
+#    kept the table ID of the folder the record was moved from (S19 F-WR-125,
+#    spec 049; before S19 read those pages they were two unowned 16 KiB
+#    runs, S8 F-WR-038);
 #  - refs-fuse -o rw,experimental_write mounts plain 3.4 and refuses every
 #    other path with the path named: a 3.1 or 3.2 source (boot sector flags
 #    0x0A) at every version, the Windows 11 upgrade of 3.4, and ReFS 3.1
-#    itself.
+#    itself: since 2026-12-15 3.1 is written (spec 046), but this volume's
+#    change journal has unwritten (0x40) extent rows the journal writer
+#    does not take (F-WR-047 (1); asked as W-13 in questions.md).
 # Exit: 0 clean, 1 a difference, 77 no lab images or python3.
 set -u
 B=${1:-userspace/build/test}
@@ -26,7 +32,7 @@ cases=(
 	"b34-srv2019|rw"
 	"b34-w10|rw"
 	"b34-w11|writing a Windows 11 upgrade to 3.14 (checkpoint flags 0x602)"
-	"a-3.1|writing ReFS 3.1"
+	"a-3.1|writing this volume (-95)"
 	"b31-srv2019|writing a 3.1 or 3.2 volume upgraded to 3.4 (boot sector flags 0xa)"
 	"b31-srv2022|writing a 3.1 or 3.2 volume upgraded to 3.7 (boot sector flags 0xa)"
 	"b31-srv2025|writing a 3.1 or 3.2 volume upgraded to 3.14 (boot sector flags 0xa)"
@@ -71,16 +77,27 @@ for e in json.load(open(sys.argv[1])):
 	if [[ $name != a-3.1 ]]; then
 		"$B/refs-info" --strict "$img" >"$tmp/strict" 2>&1
 		# Q-110 (3): 3.1's bands of tables 0x20 and 0x22 and the
-		# 0x21 rows of flags 0x6 are placed; b31-srv2019 keeps two
-		# 16 KiB runs outside them nothing owns (S8 F-WR-038)
+		# 0x21 rows of flags 0x6 are placed; b31-srv2019 keeps four
+		# leaf pages with a moved record's old table ID (S19: an info
+		# line, Windows-normal after moves and after an upgrade)
 		warn=0
-		[[ $name == *-w11 || $name == b31-srv2019 ]] && warn=2
+		# the 0x38 log a Windows 11 upgrade keeps (S15, F-WR-125
+		# "Q-119 (b)": a warning)
+		[[ $name == *-w11 ]] && warn=1
 		grep -q "Result: *0 errors, $warn warnings" "$tmp/strict" ||
 			{ fail "$name: refs-info --strict, want $warn warnings"
 			  grep -E '^  (error|warning)' "$tmp/strict" | head -5; }
+		if [[ $name == b31-srv2019 ]]; then
+			[[ $(grep -c 'S19 F-WR-125' "$tmp/strict") == 4 ]] ||
+				fail "$name: the moved records' pages not noted (S19)"
+		fi
+		# the 0x38 log a Windows 11 upgrade keeps: Windows 11's own
+		# form on 3.14 (F-LOG-004), a warning (Server 2025 logs event
+		# 138 when it replaces it, F-WR-125 "Q-119 (b)")
 		if [[ $name == *-w11 ]]; then
-			[[ $(grep -c 'S15 F-WR-125' "$tmp/strict") == 2 ]] ||
-				fail "$name: no S15 F-WR-125 warning on the kept 0x38 log"
+			grep -q 'warning .*S15 F-LOG-004 .*0x38 form on 3.14' \
+				"$tmp/strict" ||
+				fail "$name: no S15 warning on the 0x38 log"
 		fi
 	fi
 	if [[ -x $B/refs-fuse && -c /dev/fuse ]] &&

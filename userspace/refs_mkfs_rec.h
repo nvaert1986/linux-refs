@@ -20,16 +20,39 @@
 /* Most rows of either table: 0x520 on 3.4 and 3.7 has 7 (F-WR-069) */
 #define REFS_MKFS_REC_MAXROWS	8
 
+/* The record form of 3.1 and 3.2 (F-WR-127): 400 bytes */
+#define REFS_MKFS_REC31_LEN	400
+
+/*
+ * Writes a leaf page of @n rows of table @table_id (a record whose rows
+ * live in a leaf page, F-WR-127) and gives its reference
+ */
+typedef int (*refs_mkfs_leaf_fn)(void *ctx, u64 table_id,
+				 const struct refs_row *rows, u32 n,
+				 struct refs_pageref *ref);
+
 /**
  * struct refs_mkfs_rec_in - what the rows are built from
- * @v: the volume's geometry: minor version and cluster size
+ * @v: the volume's geometry: minor version and cluster size (3.4 for the
+ *	forms of 3.1 to 3.3, which write their rows as 3.4)
  * @filetime: the four times of every record (a FILETIME)
  * @integrity: -I: attribute 0x8000 on the root directory's record (F-WR-072)
+ * @root_sd: the hash of the root's descriptor row, 0 for
+ *	REFS_MKFS_SD_HASH_B (3.2, 3.3: 0x487E2D1B, F-WR-127)
+ * @rec31: the 400-byte records of 3.1 and 3.2 (F-WR-127), with the rows of
+ *	the root, 0x520 and `Security Descriptor Stream` in leaf pages
+ * @leaf: @rec31: writes those leaf pages, in the order root, 0x520,
+ *	`Security Descriptor Stream`
+ * @leaf_ctx: its context
  */
 struct refs_mkfs_rec_in {
 	const struct refs_vbr *v;
 	u64 filetime;
 	bool integrity;
+	u32 root_sd;
+	bool rec31;
+	refs_mkfs_leaf_fn leaf;
+	void *leaf_ctx;
 };
 
 /**

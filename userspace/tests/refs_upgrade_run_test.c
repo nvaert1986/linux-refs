@@ -34,6 +34,7 @@
 #include "refs_vbr.h"
 #include "refs_wdev.h"
 #include "refs_wformat.h"
+#include "refs_wgate.h"
 
 #define SIZE_2G		(2048ULL << 20)
 #define TIME_FIXED	"133000000000000000"
@@ -422,6 +423,110 @@ static void vbr_minor(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, refs_wformat_vbr_minor(a, 1024, 7), -EINVAL);
 		unlink(path);
 	}
+}
+
+/*
+ * Spec 048 T013: refs_wformat_vbr_upgrade() sets +0x29 and, from a 3.1 or
+ * 3.2 VBR, the container size +0x40 (0 to 0x4000000, F-WR-086) in the same
+ * sector; nothing else but the checksum changes, on both sector sizes
+ */
+static void vbr_upgrade_old(struct kunit *test)
+{
+	static const u32 sectors[] = { 512, 4096 };
+	char path[256];
+	u32 i, j;
+
+	for (i = 0; i < ARRAY_SIZE(sectors); i++) {
+		u8 a[4096], b[4096];
+		struct refs_dev *dev;
+
+		mkimg(test, path, sizeof(path), "3.1", 4096, sectors[i]);
+		KUNIT_ASSERT_EQ(test, refs_filedev_open(path, &dev), 0);
+		KUNIT_ASSERT_EQ(test, refs_dev_read(dev, 0, a, sectors[i]), 0);
+		refs_dev_put(dev);
+		KUNIT_ASSERT_EQ(test, a[0x29], 1);
+		KUNIT_ASSERT_EQ(test, refs_le64(a + 0x40), 0);
+		memcpy(b, a, sectors[i]);
+		KUNIT_ASSERT_EQ(test, refs_wformat_vbr_upgrade(b, sectors[i], 4,
+							       0x4000000), 0);
+		KUNIT_EXPECT_EQ(test, b[0x29], 4);
+		KUNIT_EXPECT_EQ(test, refs_le64(b + 0x40), 0x4000000);
+		KUNIT_EXPECT_EQ(test, refs_le16(b + 0x16), refs_vbr_checksum(b, 0x200));
+		for (j = 0; j < sectors[i]; j++)
+			if (j != 0x29 && j != 0x16 && j != 0x17 &&
+			    (j < 0x40 || j >= 0x48))
+				KUNIT_EXPECT_EQ(test, a[j], b[j]);
+		/* a set container size is never overwritten */
+		KUNIT_EXPECT_EQ(test, refs_wformat_vbr_upgrade(b, sectors[i], 7,
+							       0x4000000), -EINVAL);
+		/* without it only the version: the 043 helper's result */
+		memcpy(b, a, sectors[i]);
+		KUNIT_ASSERT_EQ(test, refs_wformat_vbr_upgrade(b, sectors[i], 14, 0), 0);
+		KUNIT_EXPECT_EQ(test, refs_le64(b + 0x40), 0);
+		memcpy(b, a, sectors[i]);
+		KUNIT_EXPECT_EQ(test, refs_wformat_vbr_upgrade(b, sectors[i], 3, 0),
+				-EINVAL);
+		KUNIT_EXPECT_EQ(test, refs_wformat_vbr_upgrade(b, sectors[i], 5, 0),
+				-EINVAL);
+		unlink(path);
+	}
+}
+
+/*
+ * Spec 048 FR-015: the writer never takes the result of a step from 3.1 to
+ * 3.3 (every row runs in the shipped build since U-8 to U-10): VBR
+ * flags 0x0A on 3.4 and later (a 3.1 or 3.2 origin), and the 3.3 results'
+ * old allocator layout. Each refusal names its reason; the messages are
+ * printed for the implementation notes.
+ */
+static void old_results_writer_gate(struct kunit *test)
+{
+	static const char *const vers[] = { "3.1", "3.2", "3.3" };
+	static const u8 tos[] = { 4, 7, 14 };
+	char path[256], err[1024], msg[REFS_WGATE_MSG_LEN];
+	char want[REFS_WGATE_MSG_LEN];
+	enum refs_upg_state st;
+	u32 i, j;
+
+	refs_upg_testvals_enable();
+	for (i = 0; i < ARRAY_SIZE(vers); i++) {
+		for (j = 0; j < ARRAY_SIZE(tos); j++) {
+			struct refs_open_opts oo = {};
+			struct refs_volume *vol;
+			struct refs_dev *dev;
+			int ret;
+
+			mkimg(test, path, sizeof(path), vers[i], 4096, 512);
+			KUNIT_ASSERT_EQ(test, upgrade_path(path, tos[j], 0, false,
+							   &st, err, sizeof(err)), 0);
+			KUNIT_EXPECT_EQ(test, st, REFS_UPG_TARGET);
+			KUNIT_ASSERT_EQ(test, refs_filedev_open(path, &dev), 0);
+			KUNIT_ASSERT_EQ(test, refs_volume_open(dev, &oo, &vol), 0);
+			msg[0] = 0;
+			ret = refs_wgate_mount(vol, REFS_WGATE_RW, msg, sizeof(msg));
+			printf("        # %s to 3.%u: writer gate %d: %s\n", vers[i],
+			       tos[j], ret, msg);
+			KUNIT_EXPECT_EQ(test, ret, -EROFS);
+			/*
+			 * the reason the kernel and refs-fuse print after
+			 * "read-write refused: " (write-gate-itest.sh cstate):
+			 * 3.3's states are known (F-WR-130), the origin is not
+			 * writable yet
+			 */
+			if (i < 2)
+				snprintf(want, sizeof(want),
+					 "not supported yet: writing a 3.1 or 3.2 volume upgraded to 3.%u (boot sector flags 0xa)",
+					 tos[j]);
+			else
+				snprintf(want, sizeof(want),
+					 "not supported yet: writing a volume upgraded from 3.3 (container state 0x201)");
+			KUNIT_EXPECT_EQ(test, strcmp(msg, want), 0);
+			refs_volume_close(vol);
+			refs_dev_put(dev);
+			unlink(path);
+		}
+	}
+	refs_upg_testvals_disable();
 }
 
 /* ---- the steps (T031 to T035) ---- */
@@ -1166,6 +1271,25 @@ static void step_check(struct kunit *test, const struct refs_upg_step *s,
 		KUNIT_EXPECT_EQ(test, c7->c20[k], alloc);
 		KUNIT_EXPECT_EQ(test, c8->c20[k], alloc);
 	}
+	/*
+	 * U13 (G-10): the container table as U1 (Server 2022) left it, without
+	 * the 3.14 words (U-11: not required); its counters stay live
+	 * (F-WR-126 G-10) although the 3.7 rules the step runs with do not
+	 * update them: U13's own page moves stay inside their containers on
+	 * these volumes
+	 */
+	if (s->from == 7 && s->src_vbr_flags == 0x06) {
+		u32 stale = 0;
+
+		KUNIT_EXPECT_EQ(test, a7[1], 0ULL);
+		KUNIT_EXPECT_EQ(test, a7[2], 0ULL);
+		KUNIT_EXPECT_EQ(test, a7[3], 0ULL);
+		for (k = 0; k < al->ncont; k++)
+			stale += c7->c20[k] !=
+				 refs_alloc_cont_alloc(al, al->cont[k].start,
+						       al->cont[k].len);
+		KUNIT_EXPECT_EQ(test, stale, 0);
+	}
 	KUNIT_EXPECT_EQ(test, al->t[REFS_AT_MEDIUM].n,
 			s->cont_migrate ? al->ncont : al->t[REFS_AT_MEDIUM].n);
 	for (i = 0; i < al->t[REFS_AT_MEDIUM].n; i++)
@@ -1267,6 +1391,20 @@ static void step_content(struct kunit *test)
 		unlink(up);
 		unlink(src);
 	}
+	/* G-10: U13 on U1's result, at 4 and 64 KiB */
+	for (i = 0; i < 2; i++) {
+		mkimg(test, src, sizeof(src), "3.4", i ? 65536 : 4096, 512);
+		KUNIT_ASSERT_EQ(test, upgrade_path(src, 7, 0, false, &st, err,
+						   sizeof(err)), 0);
+		before_of(test, src, &bf);
+		copy_file(test, src, up, sizeof(up));
+		KUNIT_ASSERT_EQ(test, upgrade_path(up, 14, 0, false, &st, err,
+						   sizeof(err)), 0);
+		KUNIT_EXPECT_EQ(test, st, REFS_UPG_TARGET);
+		step_check(test, refs_upg_step_src(7, 14, 0x06), up, &bf);
+		unlink(up);
+		unlink(src);
+	}
 	/*
 	 * T024: the container table and table 0x21 of larger 3.4 volumes (160
 	 * and 640 containers; tables of several pages, two all-free long rows
@@ -1289,9 +1427,217 @@ static void step_content(struct kunit *test)
 	refs_upg_testvals_disable();
 }
 
+/* What spec 048 U-8 to U-10 read and change in a 3.1 to 3.3 volume */
+struct oldcont {
+	struct crow c7;
+	struct crow c8;
+	u64 w10[2];
+	u32 flags[2];
+	u8 sum[REFS_AAREA_MAX];
+	u32 sum_len;
+	u32 nres;
+	u64 res_start[8];
+	u64 res_len[8];
+	u64 cstart[CROW_MAX];
+	u64 clen[CROW_MAX];
+	u64 clusters;
+};
+
+/*
+ * @alloc: also the reserved rows and the container places through the
+ * allocator (the source; the 3.4 results keep 3.1's rows, which the 3.4
+ * allocator does not load)
+ */
+static void oldcont_read(struct kunit *test, const char *path,
+			 struct oldcont *o, bool alloc)
+{
+	static const unsigned int roots[2] = { REFS_ROOT_CONTAINER,
+					       REFS_ROOT_CONTAINER2 };
+	struct refs_alloc *al = calloc(1, sizeof(*al));
+	struct refs_open_opts oo = {};
+	struct refs_volume *vol;
+	struct refs_dev *dev;
+	u64 area[4];
+	u32 i, k;
+
+	KUNIT_ASSERT_NOT_NULL(test, al);
+	memset(o, 0, sizeof(*o));
+	KUNIT_ASSERT_EQ(test, refs_filedev_open(path, &dev), 0);
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, &oo, &vol), 0);
+	for (i = 0; i < 2; i++) {
+		struct refs_page *pg;
+
+		cont_rows(test, vol, roots[i], i ? &o->c8 : &o->c7, area);
+		o->flags[i] = (u32)area[0];
+		KUNIT_ASSERT_EQ(test, refs_page_read(&vol->pc, NULL,
+						     &vol->ck.roots[roots[i]],
+						     refs_global_roots[roots[i]].table_id,
+						     REFS_PAGE_ROOT, &pg), 0);
+		o->w10[i] = refs_le64(pg->data + 0x78 + 0x10);
+		refs_page_put(pg);
+	}
+	/* table 0x21's summary: its index root's table area (F-WR-096) */
+	{
+		const unsigned int r = REFS_ROOT_ALLOC_MEDIUM;
+		struct refs_iroot ir;
+		struct refs_page *pg;
+
+		KUNIT_ASSERT_EQ(test, refs_page_read(&vol->pc,
+						     refs_global_roots[r].real ?
+						     NULL : &vol->cmap,
+						     &vol->ck.roots[r],
+						     refs_global_roots[r].table_id,
+						     REFS_PAGE_ROOT, &pg), 0);
+		KUNIT_ASSERT_EQ(test, refs_iroot_parse(pg->data + REFS_HDR_SIZE,
+						       pg->size - REFS_HDR_SIZE,
+						       &ir), 0);
+		o->sum_len = ir.ihdr_off - ir.fixed;
+		KUNIT_ASSERT_TRUE(test, o->sum_len <= sizeof(o->sum));
+		memcpy(o->sum, pg->data + REFS_HDR_SIZE + ir.fixed, o->sum_len);
+		refs_page_put(pg);
+	}
+	o->clusters = vol->vbr.clusters;
+	if (!alloc)
+		goto out;
+	KUNIT_ASSERT_EQ(test, refs_alloc_open(vol, NULL, al), 0);
+	for (i = 0; i < al->t[REFS_AT_MEDIUM].n; i++) {
+		const struct refs_arow *r = &al->t[REFS_AT_MEDIUM].rows[i];
+
+		if (!(r->flags & (REFS_AF_RESERVE4 | REFS_AF_RESERVE8)) ||
+		    o->nres >= ARRAY_SIZE(o->res_start))
+			continue;
+		o->res_start[o->nres] = r->start;
+		o->res_len[o->nres++] = r->len;
+	}
+	for (k = 0; k < al->ncont && k < CROW_MAX; k++) {
+		for (i = 0; i < o->c7.n && o->c7.id[i] != al->cont[k].id; i++)
+			;
+		if (i < o->c7.n) {
+			o->cstart[i] = al->cont[k].start;
+			o->clen[i] = al->cont[k].len;
+		}
+	}
+	refs_alloc_release(al);
+out:
+	free(al);
+	refs_volume_close(vol);
+	refs_dev_put(dev);
+}
+
+static bool oldcont_reserved(const struct oldcont *o, u32 i)
+{
+	u32 r;
+
+	for (r = 0; r < o->nres; r++)
+		if (o->res_start[r] < o->cstart[i] + o->clen[i] &&
+		    o->cstart[i] < o->res_start[r] + o->res_len[r])
+			return true;
+	return false;
+}
+
+/*
+ * Spec 048 U-8, U-9, U-10 (F-WR-126 "Container table and table 0x21's
+ * summary from 3.1 to 3.3"), from the fact text: on every row from 3.1
+ * and 3.2 the reserved containers get 0x0040 in both copies and +0x10
+ * grows by the reserved rows' clusters, the flags word becomes 0x5 (3.4)
+ * or 0xD, Server 2019's 3.4 adds 0x0100 next to 0x0200; from 3.3 the
+ * container table changes only by bit 0x8 of the flags word (3.7, 3.14).
+ * Table 0x21's summary: word 2, from 3.1/3.2 the pair (0, P) as the zones
+ * [0, P) 0x011 and [P, T) 0x012, from 3.3 the zones kept.
+ */
+static void old_steps_cont_sum(struct kunit *test)
+{
+	static const char *const vers[] = { "3.1", "3.2", "3.3" };
+	static const u8 tos[] = { 4, 7, 14 };
+	struct oldcont *a = calloc(1, sizeof(*a)), *b = calloc(1, sizeof(*b));
+	char src[256], up[256], err[4096];
+	enum refs_upg_state st;
+	u32 v, j, i, cs;
+
+	KUNIT_ASSERT_TRUE(test, a && b);
+	refs_upg_testvals_enable();
+	/* 2 GiB at 4 KiB on both sector sizes (two reserved rows at 2 GiB) */
+	for (cs = 0; cs < 2; cs++) {
+		for (v = 0; v < ARRAY_SIZE(vers); v++) {
+			bool old12 = v < 2;
+
+			mkimg(test, src, sizeof(src), vers[v], 4096,
+			      cs ? 4096 : 512);
+			oldcont_read(test, src, a, true);
+			KUNIT_EXPECT_GT(test, a->nres, 0);
+			for (j = 0; j < ARRAY_SIZE(tos); j++) {
+				u64 add = 0, p;
+				u32 r;
+
+				copy_file(test, src, up, sizeof(up));
+				KUNIT_ASSERT_EQ(test, upgrade_path(up, tos[j], 0, false,
+								   &st, err, sizeof(err)), 0);
+				KUNIT_EXPECT_EQ(test, st, REFS_UPG_TARGET);
+				oldcont_read(test, up, b, false);
+				for (r = 0; r < a->nres; r++)
+					add += a->res_len[r];
+				for (i = 0; i < 2; i++) {
+					KUNIT_EXPECT_EQ(test, b->flags[i],
+							old12 ? (tos[j] == 4 ? 0x5U : 0xDU) :
+							(tos[j] == 4 ? 0x7U : 0xFU));
+					KUNIT_EXPECT_EQ(test, b->w10[i],
+							a->w10[i] + (old12 ? add : 0));
+				}
+				KUNIT_ASSERT_EQ(test, a->c7.n, b->c7.n);
+				for (i = 0; i < a->c7.n; i++) {
+					u32 want = a->c7.flags[i];
+
+					if (old12 && oldcont_reserved(a, i))
+						want |= 0x0040;
+					if (old12 && tos[j] == 4 && (want & 0x0200))
+						want |= 0x0100;
+					KUNIT_EXPECT_EQ(test, b->c7.flags[i] & ~0x6000u,
+							want);
+					KUNIT_EXPECT_EQ(test, b->c8.flags[i] & ~0x6000u,
+							want);
+				}
+				/* the summary (U-9) */
+				KUNIT_EXPECT_EQ(test, refs_le64(b->sum), 2ULL);
+				KUNIT_ASSERT_EQ(test, a->sum_len, b->sum_len);
+				if (old12) {
+					const u8 *z = b->sum + 0x38;
+
+					p = refs_le64(a->sum + 0x40);
+					KUNIT_EXPECT_EQ(test, refs_le64(a->sum + 0x38), 0ULL);
+					KUNIT_EXPECT_EQ(test, refs_le64(z), 0ULL);
+					KUNIT_EXPECT_EQ(test, refs_le64(z + 8), p);
+					KUNIT_EXPECT_EQ(test, refs_le16(z + 16), 0x011);
+					KUNIT_EXPECT_EQ(test, refs_le64(z + 18), p);
+					KUNIT_EXPECT_EQ(test, refs_le64(z + 26),
+							b->clusters - p);
+					KUNIT_EXPECT_EQ(test, refs_le16(z + 34), 0x012);
+					KUNIT_EXPECT_EQ(test, refs_le64(z + 36), 0ULL);
+				} else {
+					KUNIT_EXPECT_MEMEQ(test, a->sum + 0x38,
+							   b->sum + 0x38, 36);
+				}
+				/* +0x08, R5 (+0x28) and R6 (+0x30) stay */
+				KUNIT_EXPECT_EQ(test, refs_le64(b->sum + 0x08),
+						refs_le64(a->sum + 0x08));
+				KUNIT_EXPECT_EQ(test, refs_le64(b->sum + 0x28),
+						refs_le64(a->sum + 0x28));
+				KUNIT_EXPECT_EQ(test, refs_le64(b->sum + 0x30),
+						refs_le64(a->sum + 0x30));
+				unlink(up);
+			}
+			unlink(src);
+		}
+	}
+	refs_upg_testvals_disable();
+	free(a);
+	free(b);
+}
+
 static struct kunit_case refs_upgrade_run_test_cases[] = {
 	KUNIT_CASE(ckpt_convert),
 	KUNIT_CASE(vbr_minor),
+	KUNIT_CASE(vbr_upgrade_old),
+	KUNIT_CASE_SLOW(old_results_writer_gate),
 	KUNIT_CASE_SLOW(run_steps),
 	KUNIT_CASE_SLOW(run_failures),
 	KUNIT_CASE(refusals),
@@ -1300,6 +1646,7 @@ static struct kunit_case refs_upgrade_run_test_cases[] = {
 	KUNIT_CASE(change_list),
 	KUNIT_CASE(schema_rows),
 	KUNIT_CASE_SLOW(step_content),
+	KUNIT_CASE_SLOW(old_steps_cont_sum),
 	{}
 };
 

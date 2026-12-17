@@ -26,8 +26,9 @@ static void wpolicy_table(struct kunit *test)
 {
 	static const u32 with[] = { 0x120, 0x1A0, 0x200, 0xE010, 0xE080, 0xE0B0 };
 	static const u32 without[] = { 0x130, 0x180, 0x1E0, 0xE030, 0xE0C0, 0 };
-	static const u8 bad[] = { 0, 1, 2, 3, 5, 6, 8, 10, 13, 15, 16, 255 };
-	static const u8 good[] = { 4, 7, 14 };
+	static const u8 bad[] = { 0, 5, 6, 8, 10, 13, 15, 16, 255 };
+	/* 3.1 and 3.2: their system tables, for refs-upgrade (spec 048) */
+	static const u8 good[] = { 1, 2, 4, 7, 14 };
 	const struct refs_wpolicy *p;
 	unsigned int i, k;
 
@@ -53,6 +54,11 @@ static void wpolicy_table(struct kunit *test)
 	/* merge and the 50 % update split are 3.14 only */
 	KUNIT_ASSERT_EQ(test, refs_wpolicy_get(4, &p), 0);
 	KUNIT_EXPECT_FALSE(test, p->merge);
+	KUNIT_EXPECT_EQ(test, refs_wpolicy_grow_pct(p, true), 90);
+	/* 3.3: 3.4's shapes (spec 046, F-WR-087) */
+	KUNIT_ASSERT_EQ(test, refs_wpolicy_get(3, &p), 0);
+	KUNIT_EXPECT_FALSE(test, p->merge);
+	KUNIT_EXPECT_EQ(test, p->insert_split_pct, 90);
 	KUNIT_EXPECT_EQ(test, refs_wpolicy_grow_pct(p, true), 90);
 	KUNIT_ASSERT_EQ(test, refs_wpolicy_get(7, &p), 0);
 	KUNIT_EXPECT_FALSE(test, p->merge);

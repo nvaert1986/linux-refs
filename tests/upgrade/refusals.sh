@@ -139,10 +139,14 @@ upg_mkimg "$B" 3.7 "$SRC37"
 upg_mkimg "$B" 3.14 "$SRC314"
 
 # --- FR-006: refused targets -------------------------------------------------------------
-for t in 3.5 3.6 3.8 3.12 3.13 3.15 3.2 3.3 4.0; do
-	usage_refuse "FR-006 target $t" "no step to|takes 3.7 or 3.14" --to "$t"
+for t in 3.5 3.6 3.8 3.12 3.13 3.15 4.0; do
+	usage_refuse "FR-006 target $t" "no step to|takes 3.4, 3.7 or 3.14" --to "$t"
 done
-usage_refuse "FR-006 3.4 to 3.4 (the source's own version)" "no step to" --to 3.4
+# spec 048 FR-002: 3.2 and 3.3 are no targets, with the reason
+for t in 3.2 3.3; do
+	usage_refuse "048 FR-002 target $t" "3.2 and 3.3 are not targets.*F-WR-086" --to "$t"
+done
+refuse "FR-006 3.4 to 3.4 (the source's own version)" "$TEST" "$SRC34" "3.4 already" --to 3.4
 refuse "FR-006 3.14 to 3.14" "$TEST" "$SRC314" "no step from 3.14 to 3.14" --to 3.14
 refuse "FR-006 3.14 to 3.7 (a lower version)" "$TEST" "$SRC314" "no step from 3.14 to 3.7" --to 3.7
 refuse "FR-006 3.7 to 3.7" "$TEST" "$SRC37" "no step from 3.7 to 3.7" --to 3.7
@@ -198,8 +202,23 @@ mkpatched mark80-37 "$SRC37" 0x2c 0xa6
 refuse "FR-011 VBR flag 0x80 on 3.7" "$TEST" "$TMP/mark80-37.img" "marked this volume|0x80" --to 3.14
 mkpatched flags0a "$SRC34" 0x2c 0x0a
 refuse "FR-011 VBR flags 0x0A (3.1 or 3.2 origin)" "$TEST" "$TMP/flags0a.img" "0x0A" --to 3.14
-mkpatched flags06-37 "$SRC37" 0x2c 0x06
-refuse "FR-011 3.7 with VBR flags 0x06" "$TEST" "$TMP/flags06-37.img" "0x06|3.7" --to 3.14
+# G-10: a 3.7 volume with VBR flags 0x06 (U1's result: Server 2022's upgrade
+# of 3.4) is U13's source; the shipped build takes it since U-11 is a fact
+# (F-WR-126: the container root words are not required), a mark refuses
+SRC3437="$TMP/src3437.img"
+upg_copy "$SRC34" "$SRC3437"
+"$TEST" -y -q --to 3.7 "$SRC3437" </dev/null
+upg_copy "$SRC3437" "$TMP/case.img"
+run "$SHIPPED" --check --to 3.14 "$TMP/case.img"
+if [[ $RC == 0 ]] && upg_same "$SRC3437" "$TMP/case.img"; then
+	ok "G-10 the shipped build takes U13 (U-11 answered), --check writes nothing"
+else
+	bad "G-10 shipped U13: exit $RC: $(shown)"
+fi
+mkpatched mark80-3437 "$SRC3437" 0x2c 0x86
+refuse "G-10 VBR flag 0x80 on 3.7 of 3.4 origin" "$TEST" "$TMP/mark80-3437.img" "marked this volume|0x80" --to 3.14
+mkpatched flags46-37 "$SRC37" 0x2c 0x46
+refuse "FR-011 3.7 with VBR flags 0x46" "$TEST" "$TMP/flags46-37.img" "VBR flags 0x46" --to 3.14
 mkpatched flagsunk "$SRC34" 0x2d 0x01
 refuse "FR-011 an unknown VBR flag" "$TEST" "$TMP/flagsunk.img" "VBR flags 0x106" --to 3.14
 mkpatched cksum-type "$SRC34" 0x2a 0x02
@@ -225,6 +244,49 @@ if [[ $RC == 0 ]] && upg_same "$TMP/s4k.img" "$TMP/case.img"; then
 else
 	bad "FR-014 4096-byte sectors: exit $RC: $(shown)"
 fi
+
+# --- spec 048: the 3.1, 3.2 and 3.3 sources (FR-002, FR-004 to FR-007) -----------------------------
+SRC31="$TMP/src31.img"
+SRC32="$TMP/src32.img"
+SRC33="$TMP/src33.img"
+upg_mkimg "$B" 3.1 "$SRC31"
+upg_mkimg "$B" 3.2 "$SRC32"
+upg_mkimg "$B" 3.3 "$SRC33"
+# the shipped build takes every 3.1 to 3.3 row since U-8 to U-10 are facts
+# (F-WR-126 "Container table and table 0x21's summary from 3.1 to 3.3")
+for v in 3.1 3.2 3.3; do
+	img="$TMP/src${v/./}.img"
+	for to in 3.4 3.7 3.14; do
+		upg_copy "$img" "$TMP/case.img"
+		run "$SHIPPED" --check --to "$to" "$TMP/case.img"
+		if [[ $RC == 0 ]] && upg_same "$img" "$TMP/case.img"; then
+			ok "048 the shipped build takes $v to $to, --check writes nothing"
+		else
+			bad "048 shipped $v to $to: exit $RC: $(shown)"
+		fi
+	done
+done
+upg_mkimg "$B" 3.1 "$TMP/k64-31.img" -c 65536
+refuse "048 FR-006 3.1 with 64 KiB clusters (U-6)" "$TEST" "$TMP/k64-31.img" "U-6" --to 3.14
+upg_mkimg "$B" 3.3 "$TMP/k64-33.img" -c 65536
+refuse "048 FR-006 3.3 with 64 KiB clusters (U-6)" "$TEST" "$TMP/k64-33.img" "U-6" --to 3.7
+for v in 3.1 3.2 3.3; do
+	upg_copy "$TMP/src${v/./}.img" "$TMP/unclean$v.img"
+	python3 -I "$RAW" make-unclean --tools "$B" "$TMP/unclean$v.img" >/dev/null
+	# 043 FR-010: refs-upgrade never replays; it names linux-refs' own
+	# read-write replay (F-LOG-019 seventh pass; 3.1 and 3.2 are written
+	# since spec 046) and the source's Windows
+	want="not shut down cleanly: mount it read-write with linux-refs"
+	refuse "048 FR-005 not shut down cleanly ($v)" "$TEST" "$TMP/unclean$v.img" "$want" --to 3.14
+done
+mkpatched mark80-33 "$SRC33" 0x2c 0x86
+refuse "048 FR-004 VBR flag 0x80 on 3.3 (marked by Server 2025)" "$TEST" "$TMP/mark80-33.img" "marked this volume" --to 3.14
+mkpatched flags06-31 "$SRC31" 0x2c 0x06
+refuse "048 FR-004 3.1 with VBR flags 0x06" "$TEST" "$TMP/flags06-31.img" "VBR flags 0x6" --to 3.7
+mkpatched flags0a-37 "$SRC37" 0x2c 0x0a
+refuse "048 FR-004 3.7 with VBR flags 0x0A (a 3.1 or 3.2 volume Windows upgraded)" "$TEST" "$TMP/flags0a-37.img" "past this tool" --to 3.14
+mkpatched cont-33 "$SRC33" 0x43 0
+refuse "048 FR-004 3.3 without the container size" "$TEST" "$TMP/cont-33.img" "container size" --to 3.14
 
 # --- cases that need a Windows-made source (FR-011, FR-013, FR-015) ----------------------------------
 declare -A WANT=(
@@ -291,14 +353,21 @@ check_vs_run() { # NAME TOOL IMAGE STEPTO
 check_vs_run "check/run mkfs 3.4 to 3.7" "$TEST" "$SRC34" 3.7
 check_vs_run "check/run mkfs 3.4 to 3.14" "$TEST" "$SRC34" 3.14
 check_vs_run "check/run mkfs 3.7 to 3.14" "$TEST" "$SRC37" 3.14
+check_vs_run "check/run U1's result to 3.14 (U13, G-10)" "$TEST" "$SRC3437" 3.14
 check_vs_run "check/run mkfs 3.4 (4096-byte sectors) to 3.14" "$TEST" "$TMP/s4k.img" 3.14
 check_vs_run "check/run mkfs 3.4 (64 KiB) to 3.14" "$TEST" "$TMP/k64.img" 3.14
 check_vs_run "check/run mkfs 3.4 (64 KiB) to 3.7" "$TEST" "$TMP/k64.img" 3.7
 check_vs_run "check/run mkfs 3.14 to 3.14 (refused)" "$TEST" "$SRC314" 3.14
+for v in 3.1 3.2 3.3; do
+	for to in 3.4 3.7 3.14; do
+		check_vs_run "048 check/run mkfs $v to $to" "$TEST" "$TMP/src${v/./}.img" "$to"
+	done
+done
 for c in "${CORPUS[@]}"; do
 	[[ -f "$c" ]] || { bad "corpus: no such image $c"; continue; }
 	ver=$(upg_version "$c" "$B")
 	case "$ver" in
+	3.1 | 3.2 | 3.3) tos=(3.4 3.7 3.14) ;;
 	3.4) tos=(3.7 3.14) ;;
 	3.7) tos=(3.14) ;;
 	*) tos=() ;;

@@ -244,6 +244,40 @@ static void attr_key_shapes(struct kunit *test)
 }
 
 /*
+ * The header row of a stream set (F-FEAT-013, F-LOG-019): element (8, 8,
+ * 1) of the unnamed data stream (compact) and of a named stream's 0x200
+ * set (non-compact, 3.14); layers, other elements and other shapes are not
+ */
+static void attr_set_header(struct kunit *test)
+{
+	u8 k[KMAX];
+	u16 n;
+
+	n = key_elem(k, 8, 8, 1);
+	KUNIT_EXPECT_TRUE(test, refs_attr_set_header(k, n));
+	n = key_streamset(k, 0xF000, 8, 8, 1);
+	KUNIT_EXPECT_TRUE(test, refs_attr_set_header(k, n));
+	n = key_streamset(k, 0xF003, 8, 8, 1);
+	KUNIT_EXPECT_TRUE(test, refs_attr_set_header(k, n));
+	/* a layer row (element 0x1000, parent 8) of either form */
+	n = key_elem(k, 0x1000, 8, 0);
+	KUNIT_EXPECT_FALSE(test, refs_attr_set_header(k, n));
+	n = key_streamset(k, 0xF000, 0x1000, 8, 0);
+	KUNIT_EXPECT_FALSE(test, refs_attr_set_header(k, n));
+	n = key_streamset(k, 0xF000, 8, 8, 2);
+	KUNIT_EXPECT_FALSE(test, refs_attr_set_header(k, n));
+	/* a damaged non-compact key, a named stream's key, a short key */
+	n = key_streamset(k, 0xF000, 8, 8, 1);
+	k[0x22] = 1;
+	KUNIT_EXPECT_FALSE(test, refs_attr_set_header(k, n));
+	n = key_streamset(k, 0xF000, 8, 8, 1);
+	KUNIT_EXPECT_FALSE(test, refs_attr_set_header(k, n - 8));
+	n = key_named(k, false, REFS_ATTR_STREAM, "s");
+	KUNIT_EXPECT_FALSE(test, refs_attr_set_header(k, n));
+	KUNIT_EXPECT_FALSE(test, refs_attr_set_header(k, 4));
+}
+
+/*
  * Records with the attributes of every layout: data, a split resident
  * stream, a reparse point, on 3.14 resident data and a stream set
  */
@@ -551,6 +585,7 @@ static void attr_multilevel(struct kunit *test)
 
 static struct kunit_case refs_attr_test_cases[] = {
 	KUNIT_CASE(attr_key_shapes),
+	KUNIT_CASE(attr_set_header),
 	KUNIT_CASE(attr_records),
 	KUNIT_CASE(attr_split_refusals),
 	KUNIT_CASE(attr_value_rules),

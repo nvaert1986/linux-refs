@@ -76,6 +76,12 @@ enum refs_atab {
  * @REFS_AQ_NEXT_META: the first metadata container has no room and which
  *	container Windows names next is not known (Q-097 (1), H)
  *	needs a container row change that Windows makes and we do not
+ * @REFS_AQ_RUNS_FULL: 3.1 to 3.3: the runs of tables 0x20 and 0x22 are
+ *	full; where their pages go next is not known (W-7 of spec 046)
+ * @REFS_AQ_META_CONT0: 3.1 to 3.3: the format-time metadata container is
+ *	full (@meta_cont0 of &struct refs_alloc) and pages are not placed in
+ *	another container (F-WR-130 follow-up, container table +0x50 area
+ *	open); the take fails with -ENOSPC
  * @REFS_AQ_RESERVE: the reserve (Total Reserved) is not known at this
  *	cluster size (F-WR-096 measured 4 KiB and 64 KiB)
  * @REFS_AQ_FORMAT_CS: format mode at a cluster size the facts do not cover
@@ -90,6 +96,8 @@ enum refs_aq {
 	REFS_AQ_NEXT_META,
 	REFS_AQ_RESERVE,
 	REFS_AQ_FORMAT_CS,
+	REFS_AQ_RUNS_FULL,
+	REFS_AQ_META_CONT0,
 	REFS_AQ_COUNT
 };
 
@@ -116,6 +124,10 @@ enum refs_aq {
  *	(REFS_AROW_BM_MAX)
  * @pinned: never taken from and never changed: the reserve flags 0x5 and 0x9
  *	(H, F-WR-016)
+ * @stamp: a row a free made in a range without one (F-WR-131 W-10, Q-115
+ *	G-25): its +0x16 is the clock of the commit that writes it, set by
+ *	refs_alloc_settle() from the transaction and kept once the
+ *	allocator's transaction ends
  */
 struct refs_arow {
 	u64 start;
@@ -131,6 +143,7 @@ struct refs_arow {
 	u8 minor;
 	u32 bmax;
 	bool pinned;
+	bool stamp;
 };
 
 /**
@@ -173,6 +186,14 @@ struct refs_asum {
  *	are never checked
  * @id: container ID (F-CONT-003); the virtual start is @id * 2n (F-CONT-011)
  * @flags: the u32 at row +0x14 (F-WR-042): the container's state and class
+ * @slots: the row's area from +0x50 to the range array (F-CONT-010) is not
+ *	all zero: Windows keeps checksum slots for the container's metadata
+ *	pages there (F-CONT-010); no page is placed in such a container
+ *	(Q-116 (e))
+ * @cslot: 3.1 at 4 KiB (&struct refs_alloc @cslot): the writer recomputes
+ *	the slots of this run-time metadata container at every commit (it
+ *	placed or freed a page here, or the row held slots and a commit
+ *	changed its clusters); never the format-time container (real 0)
  */
 struct refs_acont {
 	u64 start;
@@ -182,6 +203,8 @@ struct refs_acont {
 	bool live;
 	u64 id;
 	u32 flags;
+	bool slots;
+	bool cslot;
 };
 
 /**
@@ -228,7 +251,15 @@ struct refs_hold {
  * @REFS_ACLS_TAIL: the volume's last container, with the backup superblocks
  *	and the last cluster; nothing
  * @REFS_ACLS_DATA: file data (state 0x0000, 0x2000, 0x4000)
- * @REFS_ACLS_RESERVED: bit 0x40 or 0x400 set; never used, also at ENOSPC
+ * @REFS_ACLS_RESERVED: bit 0x40 or 0x400 set, or (3.1 to 3.3) a flags 0x6
+ *	row of table 0x21 in its range; never used, also at ENOSPC
+ * @REFS_ACLS_BAND: 3.1 to 3.3: holds rows of table 0x20 or 0x22, the
+ *	metadata runs of F-WR-103 "Per-size layout"; pages of those tables
+ *	inside their rows, ordinary pages only in the free tail of container 0
+ *	(F-WR-130 "Metadata space")
+ * @REFS_ACLS_IDLE: 3.1 to 3.3: a container the writer leaves alone (state
+ *	0x0001 with a checkpoint or the control blocks, or a data container
+ *	below the data start of F-WR-103); never allocated from, frees allowed
  * @REFS_ACLS_COUNT: number of classes
  */
 enum refs_acls {
@@ -240,6 +271,8 @@ enum refs_acls {
 	REFS_ACLS_TAIL,
 	REFS_ACLS_DATA,
 	REFS_ACLS_RESERVED,
+	REFS_ACLS_BAND,
+	REFS_ACLS_IDLE,
 	REFS_ACLS_COUNT
 };
 
@@ -247,6 +280,8 @@ enum refs_acls {
 #define REFS_CF_DATA		0x0000
 #define REFS_CF_META		0x0001
 #define REFS_CF_OWN20		0x0200
+/* 3.1 to 3.3: a 0x20 run and more (F-WR-130) */
+#define REFS_CF_OWN20_MIXED	0x0201
 #define REFS_CF_RESERVE40	0x0040	/* reserved (H) */
 #define REFS_CF_RESERVE400	0x0400	/* second kind of reserve (H, any version) */
 #define REFS_CF_EMPTY		0x2000	/* 3.7, 3.14: empty now (F-WR-100) */
@@ -275,8 +310,9 @@ enum refs_cmode {
 /**
  * struct refs_ver_rules - what differs between the versions the allocator
  *	writes (spec 031 plan, "Per version")
- * @minor: 4, 7 or 14
- * @fmt: row format +0x15 per table (D, F-WR-016)
+ * @minor: 1, 2, 3, 4, 7 or 14
+ * @fmt: row format +0x15 per table (D, F-WR-016; 1 everywhere on 3.1 to 3.3,
+ *	F-WR-130, V)
  * @nc: the rule for +0x16
  * @whole_rows: table 0x21 has rows for the whole volume, ranges of other
  *	owners and full ranges as rows without bitmap (3.7, 3.14); false:
@@ -287,7 +323,15 @@ enum refs_cmode {
  * @roots: bit mask of the global roots every commit rewrites (F-WR-022):
  *	1 and 2 always, 7, 8 and 12 on 3.4
  * @start_run: clusters of the start-of-volume run of table 0x21 right after
- *	format (F-WR-068)
+ *	format (F-WR-068); 0 where the allocator does not format (3.1 to 3.3)
+ * @old: the allocator layout of 3.1 to 3.3 (spec 046): the metadata runs
+ *	of tables 0x22 and 0x20, container states that never change after
+ *	writes, flags 0x6 rows, the data start of the summary (F-WR-103,
+ *	F-WR-130)
+ * @meta_live: container row +0x28 follows the metadata pages (3.2 to 3.4,
+ *	F-WR-019, F-WR-130); 3.1 keeps it as found
+ * @data_states: the state word of a data container follows its bitmap
+ *	(0x2000, 0x4000; 3.7 and 3.14, F-WR-100)
  */
 struct refs_ver_rules {
 	u8 minor;
@@ -298,6 +342,9 @@ struct refs_ver_rules {
 	bool ones_2c;
 	u32 roots;
 	u32 start_run;
+	bool old;
+	bool meta_live;
+	bool data_states;
 };
 
 /**
@@ -484,8 +531,8 @@ struct refs_atxn {
 };
 
 /**
- * struct refs_aupg - what the one commit of a refs-upgrade step from 3.4
- *	asks of the settle (spec 043; F-WR-126 "Table 0x21", "Container
+ * struct refs_aupg - what the one commit of a refs-upgrade step from 3.1
+ *	to 3.4 asks of the settle (spec 043; F-WR-126 "Table 0x21", "Container
  *	table"); all zero for every other commit
  * @rows: table 0x21 becomes one row per container before the first round
  *	(refs_alloc_upg_rows()); cleared once done
@@ -496,14 +543,33 @@ struct refs_atxn {
  *	copy")
  * @cont_flags: the flags word of both container table roots (area +0x28,
  *	F-FEAT-051) becomes this; 0 keeps it
+ * @reserve: spec 048 U-8, U-10 (F-WR-126 "Container table and table
+ *	0x21's summary from 3.1 to 3.3", V+D; a 3.1 or 3.2 source): every
+ *	container a table 0x21 row with flags 0x4 or 0x8 overlaps gets state
+ *	|= 0x0040 (and 0x0400 for 0x8) in both copies, and both roots' area
+ *	+0x10 grows by those rows' clusters
+ * @stationary: spec 048 U-8 (the same fact, V for the rule; Server 2019
+ *	from 3.1 or 3.2): every container whose state has 0x0200 gets 0x0100
+ *	in both copies
+ * @zones: spec 048 U-9 (the same fact): table 0x21's summary word becomes
+ *	2, from 3.1 and 3.2 with the zone list built from the range pairs at
+ *	+0x38 (refs_alloc_upg_zones())
+ * @fill_nc: +0x16 of the all-used rows @rows adds (0xFFFF; 0 from 3.1,
+ *	F-WR-126)
  * @words314: the root area also gets Server 2025's words +0x58 = 1,
  *	+0x78 = 0x1400069780 and +0x80 = 0x258 (as a native 3.14 format)
+ * @w10_add: the clusters @reserve adds to +0x10 (set by the settle)
  */
 struct refs_aupg {
 	bool rows;
 	bool status;
 	u32 cont_flags;
+	bool reserve;
+	bool stationary;
+	bool zones;
+	u16 fill_nc;
 	bool words314;
+	u64 w10_add;
 };
 
 /**
@@ -517,6 +583,11 @@ struct refs_aupg {
  * @cont: the container counters (@ncont entries, owned)
  * @ncont: entries in @cont
  * @hold: the hold list
+ * @held_used: clusters on @hold whose bit is set: the log replay holds
+ *	every run a 0x06 or a 0x07 of the window names (spec 041 FR-024),
+ *	allocated ones included; not free space, so the budget does not take
+ *	them off the free count (its caller keeps the figure, refs_rapply.c);
+ *	0 once a durable checkpoint released those runs
  * @seq: commit sequence, not the checkpoint clock: the checkpoints this
  *	session has written (refs_alloc_checkpointed(), or refs_alloc_durable()
  *	when none was reported); the open transaction becomes @seq + 1, the
@@ -537,9 +608,10 @@ struct refs_aupg {
  * @no_log: opened without Logfile Information (REFS_AOPEN_NO_LOG): the
  *	fixed set is incomplete, so take and free refuse with -EROFS
  * @next_meta: pages go on into the next table 0x21 row with room in key
- *	order, data containers included (F-WR-117; set by refs_alloc_open());
- *	false: a full first metadata container ends the search with
- *	-EOPNOTSUPP
+ *	order, data containers included (F-WR-117; set by refs_alloc_open()
+ *	on 3.4 and later); false: a full first metadata container ends the
+ *	search with -EOPNOTSUPP, on 3.1 to 3.3 with -ENOSPC
+ *	(REFS_AQ_META_CONT0)
  * @format: made by refs_alloc_format(): refs_alloc_emit() computes table
  *	0x22's summary from its rows (F-WR-018)
  * @settle_rounds: rounds refs_alloc_settle() may run before it gives up
@@ -552,6 +624,16 @@ struct refs_aupg {
  * @clock: the clock of the checkpoint the state was loaded from
  *	(refs_alloc_open(); 0 otherwise): a table 0x21 row made on 3.4 gets
  *	the low bits of @clock + @seq + 1 at +0x16 (H, F-WR-016)
+ * @data_start: 3.1 to 3.3: the first cluster file data may take (the
+ *	summary's u64 +0x40 on 3.1 and 3.2, the start of the class 2 zone on
+ *	3.3, F-WR-103); 0 on the other versions
+ * @meta_cont0: 3.1 to 3.3 (refs_alloc_open()): ordinary pages go only into
+ *	the format-time metadata container (real cluster 0); metadata outside
+ *	it crashes Server 2016 (cause open, RE 2026-12-16), also at 4 KiB
+ * @cslot: 3.1 at 4 KiB (refs_alloc_open()): the commit keeps the checksum
+ *	slots (F-CONT-010) of a run-time container that holds slots (Windows-made)
+ *	and where it frees or rewrites clusters (&struct refs_acont @cslot,
+ *	refs_alloc_cslot_seal()); it places no new metadata there
  */
 struct refs_alloc {
 	u32 minor;
@@ -562,6 +644,7 @@ struct refs_alloc {
 	struct refs_acont *cont;
 	u32 ncont;
 	struct refs_hold hold;
+	u64 held_used;
 	u64 seq;
 	u64 dseq;
 	bool poisoned;
@@ -579,6 +662,9 @@ struct refs_alloc {
 	bool margin_open;
 	struct refs_aupg upg;
 	u64 clock;
+	u64 data_start;
+	bool meta_cont0;
+	bool cslot;
 };
 
 /*
@@ -697,6 +783,8 @@ int refs_alloc_set_conts(struct refs_alloc *al, const struct refs_acont *c,
 void refs_alloc_cont_refresh(struct refs_alloc *al, u64 lcn, u64 n);
 u64 refs_alloc_cont_alloc(const struct refs_alloc *al, u64 start, u64 len);
 u64 refs_alloc_free_in(const struct refs_alloc *al, u64 start, u64 len);
+int refs_alloc_cslot(const struct refs_alloc *al, struct refs_dev *dev,
+		     const struct refs_vbr *v, u32 k, u32 *p);
 int refs_atable_lookup(const struct refs_atable *t, u64 lcn);
 u32 refs_atable_lower(const struct refs_atable *t, u64 lcn);
 int refs_atable_insert(struct refs_alloc *al, enum refs_atab tbl,
@@ -708,6 +796,7 @@ int refs_atable_set(struct refs_alloc *al, enum refs_atab tbl, u64 lcn, u32 n,
 int refs_atable_clear(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 		      u32 n, bool meta);
 int refs_alloc_upg_rows(struct refs_alloc *al);
+int refs_alloc_upg_zones(struct refs_alloc *al);
 int refs_alloc_sum_row(struct refs_alloc *al, enum refs_atab tbl,
 		       const struct refs_arow *r, bool add);
 
@@ -755,6 +844,7 @@ u64 refs_alloc_free_data(const struct refs_alloc *al);
 int refs_alloc_reserve(const struct refs_alloc *al, u64 *reserve);
 u64 refs_alloc_budget(const struct refs_alloc *al);
 u64 refs_alloc_meta_room(struct refs_alloc *al, u32 n, u64 want);
+void refs_alloc_stamp(struct refs_alloc *al, u64 clock);
 u64 refs_wmargin_pages(const u8 *depth, u32 n);
 void refs_alloc_set_margin(struct refs_alloc *al, u64 clusters);
 void refs_alloc_margin_use(struct refs_alloc *al, bool open);
@@ -905,5 +995,6 @@ void refs_alloc_emit_release(struct refs_aemit *out);
 
 /* refs_alloc_settle.c: the allocator's own pages (spec 031 Part H) */
 int refs_alloc_settle(struct refs_alloc *al, struct refs_wtx *tx);
+int refs_alloc_cslot_seal(struct refs_alloc *al, struct refs_wtx *tx);
 
 #endif /* REFS_ALLOC_H */

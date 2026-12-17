@@ -4,11 +4,15 @@
  * T001, T003, T005 (values), T006 to T008, T010 to T015 (memory sink),
  * T024): the null object, the reason values, the record encoder, page
  * skips and wraps, coalescing per handle, the per-version record sets
- * and a commit into an in-memory stream. Invented names only.
+ * and a commit into an in-memory stream; the 3.1/3.2 journal stream's
+ * written front (F-WR-132 W-13). Invented names only.
  */
 #include <kunit/test.h>
 
+#include "../refs_format.h"
 #include "../refs_le.h"
+#include "../refs_vbr.h"
+#include "../refs_wext.h"
 #include "../refs_wusn.h"
 
 static u16 asc(const char *s, u8 *out)
@@ -675,6 +679,136 @@ static void wusn_rollback(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, j.next, 0ull);
 }
 
+/* 3.1/3.2: the written clusters a journal needs (F-WR-132 W-13) */
+static void wusn_need31(struct kunit *test)
+{
+	struct refs_wusn j = {};
+	bool wr;
+	u64 usn, off;
+
+	KUNIT_EXPECT_EQ(test, refs_wusn_written_need(NULL), 0ull);
+	KUNIT_ASSERT_EQ(test, refs_wusn_init(&j, 1, 9, 0x8000, 0x8000,
+					     zero4), 0);
+	KUNIT_EXPECT_EQ(test, refs_wusn_written_need(&j), 0ull);
+	j.unw = true;
+	j.cluster_size = 4096;
+	j.clusters = 8;
+	KUNIT_EXPECT_EQ(test, refs_wusn_written_need(&j), 0ull);
+	j.next = 1;
+	KUNIT_EXPECT_EQ(test, refs_wusn_written_need(&j), 1ull);
+	j.next = 0xF13C0;	/* the example Next USN of F-WR-132 */
+	KUNIT_EXPECT_EQ(test, refs_wusn_written_need(&j), 0xF2ull);
+	j.next = 0x2000;
+	KUNIT_EXPECT_EQ(test, refs_wusn_written_need(&j), 2ull);
+	j.cluster_size = 65536;
+	KUNIT_EXPECT_EQ(test, refs_wusn_written_need(&j), 1ull);
+	/* a wrap of a 3.1/3.2 journal is not stated: refused */
+	j.next = 0x8000 - 0x10;
+	KUNIT_EXPECT_EQ(test, refs_wusn_place(&j, 0x60, &usn, &off, &wr),
+			-EOPNOTSUPP);
+	j.unw = false;
+	KUNIT_EXPECT_EQ(test, refs_wusn_place(&j, 0x60, &usn, &off, &wr), 0);
+	KUNIT_EXPECT_TRUE(test, wr);
+}
+
+static void map31(struct kunit *test, struct refs_wext_map *m,
+		  const struct refs_wext *r, u32 n)
+{
+	struct refs_wext_geom g;
+	struct refs_vbr v = {};
+	u32 i;
+
+	v.major = 3;
+	v.minor = 1;
+	v.cluster_size = 4096;
+	v.csum_type = REFS_CSUM_TYPE_DEFAULT;
+	KUNIT_ASSERT_EQ(test, refs_wext_geom_get(&v, &g), 0);
+	refs_wext_init(m, &g);
+	for (i = 0; i < n; i++)
+		KUNIT_ASSERT_EQ(test, refs_wext_add(m, &r[i]), 0);
+}
+
+static void expect_run(struct kunit *test, const struct refs_wext *e,
+		       u64 vcn, u64 vlcn, u32 n, u16 flags)
+{
+	KUNIT_EXPECT_EQ(test, e->vcn, vcn);
+	KUNIT_EXPECT_EQ(test, e->vlcn, vlcn);
+	KUNIT_EXPECT_EQ(test, e->n, n);
+	KUNIT_EXPECT_EQ(test, e->flags, flags);
+}
+
+/*
+ * The split (F-WR-132 W-13): the written row takes the front's LCN, the
+ * unwritten row moves up by the same count; the written rows become one
+ */
+static void wusn_split31(struct kunit *test)
+{
+	static const struct refs_wext fresh[] = {
+		{ .vcn = 0, .vlcn = 0x18000, .n = 8192,
+		  .flags = REFS_WEXT_UNWRITTEN },
+	};
+	/* one written row per commit, contiguous (Windows' other form) */
+	static const struct refs_wext rows[] = {
+		{ .vcn = 0, .vlcn = 0x100, .n = 1, .flags = REFS_WEXT_WRITTEN },
+		{ .vcn = 1, .vlcn = 0x101, .n = 25, .flags = REFS_WEXT_WRITTEN },
+		{ .vcn = 26, .vlcn = 0x11A, .n = 230,
+		  .flags = REFS_WEXT_UNWRITTEN },
+	};
+	/* the unwritten part in two runs (the a-3.1 shape): refused */
+	static const struct refs_wext two[] = {
+		{ .vcn = 0, .vlcn = 0x200, .n = 2, .flags = REFS_WEXT_WRITTEN },
+		{ .vcn = 2, .vlcn = 0x202, .n = 238,
+		  .flags = REFS_WEXT_UNWRITTEN },
+		{ .vcn = 240, .vlcn = 0x300, .n = 240,
+		  .flags = REFS_WEXT_UNWRITTEN },
+	};
+	/* one LCN gap between the written and the unwritten run: refused */
+	static const struct refs_wext gap[] = {
+		{ .vcn = 0, .vlcn = 0x200, .n = 2, .flags = REFS_WEXT_WRITTEN },
+		{ .vcn = 2, .vlcn = 0x210, .n = 30,
+		  .flags = REFS_WEXT_UNWRITTEN },
+	};
+	struct refs_wext_map m;
+
+	map31(test, &m, fresh, ARRAY_SIZE(fresh));
+	KUNIT_EXPECT_EQ(test, refs_wusn_split31(&m, 0), 0);
+	KUNIT_EXPECT_EQ(test, m.n, 1u);
+	KUNIT_EXPECT_EQ(test, refs_wusn_split31(&m, 1), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 2u);
+	expect_run(test, &m.r[0], 0, 0x18000, 1, REFS_WEXT_WRITTEN);
+	expect_run(test, &m.r[1], 1, 0x18001, 8191, REFS_WEXT_UNWRITTEN);
+	KUNIT_EXPECT_EQ(test, refs_wusn_split31(&m, 12), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 2u);
+	expect_run(test, &m.r[0], 0, 0x18000, 12, REFS_WEXT_WRITTEN);
+	expect_run(test, &m.r[1], 12, 0x1800C, 8180, REFS_WEXT_UNWRITTEN);
+	/* below the written part, past the stream: refused, unchanged */
+	KUNIT_EXPECT_EQ(test, refs_wusn_split31(&m, 11), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, refs_wusn_split31(&m, 8193), -EOPNOTSUPP);
+	expect_run(test, &m.r[0], 0, 0x18000, 12, REFS_WEXT_WRITTEN);
+	/* the whole stream written: one row */
+	KUNIT_EXPECT_EQ(test, refs_wusn_split31(&m, 8192), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 1u);
+	expect_run(test, &m.r[0], 0, 0x18000, 8192, REFS_WEXT_WRITTEN);
+	refs_wext_free(&m);
+
+	map31(test, &m, rows, ARRAY_SIZE(rows));
+	KUNIT_EXPECT_EQ(test, refs_wusn_split31(&m, 26), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 2u);
+	expect_run(test, &m.r[0], 0, 0x100, 26, REFS_WEXT_WRITTEN);
+	expect_run(test, &m.r[1], 26, 0x11A, 230, REFS_WEXT_UNWRITTEN);
+	refs_wext_free(&m);
+
+	map31(test, &m, two, ARRAY_SIZE(two));
+	KUNIT_EXPECT_EQ(test, refs_wusn_split31(&m, 3), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, m.n, 3u);
+	refs_wext_free(&m);
+
+	map31(test, &m, gap, ARRAY_SIZE(gap));
+	KUNIT_EXPECT_EQ(test, refs_wusn_split31(&m, 3), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, m.n, 2u);
+	refs_wext_free(&m);
+}
+
 static struct kunit_case refs_wusn_test_cases[] = {
 	KUNIT_CASE(wusn_null),
 	KUNIT_CASE(wusn_reasons),
@@ -690,6 +824,8 @@ static struct kunit_case refs_wusn_test_cases[] = {
 	KUNIT_CASE(wusn_want_commit),
 	KUNIT_CASE(wusn_commit),
 	KUNIT_CASE(wusn_rollback),
+	KUNIT_CASE(wusn_need31),
+	KUNIT_CASE(wusn_split31),
 	{}
 };
 

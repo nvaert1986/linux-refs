@@ -29,6 +29,7 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_wpage.h"
+#include "refs_wver.h"
 
 /* Index root: root selector and root flags (F-BTREE-018, F-BTREE-019) */
 #define REFS_IROOT_SELECTOR_OFF		0x06
@@ -172,7 +173,13 @@ u32 refs_wpage_keyed_row_size(u32 val_len)
  * Release with refs_wpage_free().
  *
  * Return: 0, -EINVAL for a bad argument, -EOPNOTSUPP for a volume that is
- * not 3.4, 3.7 or 3.14 with CRC-64 metadata checksums, or -ENOMEM.
+ * not 3.1 to 3.4, 3.7 or 3.14 with CRC-64 metadata checksums, or -ENOMEM.
+ */
+/*
+ * 3.1 and 3.2 write 3.4's page headers, node flags and row flags: the
+ * global and volume information tables (F-V31-002, F-V32-001, V; spec 048)
+ * and the directory tables and the records' leaf pages alike (F-WR-087
+ * byte map of the leaf page, V; spec 046).
  */
 int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 {
@@ -188,7 +195,7 @@ int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 	if (!a || !a->v || !a->lcns)
 		return -EINVAL;
 	v = a->v;
-	if (v->v1x || (v->minor != 4 && v->minor != 7 && v->minor != 14))
+	if (v->v1x || !refs_wver_rf_built(v->minor))
 		return -EOPNOTSUPP;
 	ret = refs_wr_vbr_csum_check(v);
 	if (ret)
@@ -224,9 +231,13 @@ int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 	pg->root = a->root;
 	pg->minor = v->minor;
 	pg->keyed = !a->level && refs_wpage_schema_keyed(a->schema);
-	/* compact rows: leaves of stream tables only (F-BTREE-054, F-REC-005) */
+	/*
+	 * compact rows: leaves of stream tables only (F-BTREE-054, F-REC-005;
+	 * 0x120 on 3.1 and 3.2, F-V31-012, F-WR-087)
+	 */
 	pg->compact_ok = !a->level &&
-			 (a->schema == 0x1A0 || a->schema == 0x200);
+			 (a->schema == 0x1A0 || a->schema == 0x200 ||
+			  a->schema == 0x120);
 	pg->clock = a->clock;
 	pg->cmp = a->cmp;
 	pg->cmp_ctx = a->cmp_ctx;
@@ -403,7 +414,8 @@ static int add_row(struct refs_wpage *pg, const struct refs_row *row,
 			return -EINVAL;
 	} else {
 		if ((row->flags & ~REFS_ROW_FLAG_EMBEDDED) ||
-		    ((row->flags & REFS_ROW_FLAG_EMBEDDED) && pg->minor == 4))
+		    ((row->flags & REFS_ROW_FLAG_EMBEDDED) &&
+		     refs_wver_rf34(pg->minor)))
 			return -EINVAL;
 		/* an embedded root: a multiple of 8, at least 0x28 (F-BTREE-062) */
 		if ((row->flags & REFS_ROW_FLAG_EMBEDDED) &&

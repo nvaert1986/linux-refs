@@ -136,7 +136,51 @@ class CompareTest(unittest.TestCase):
 
     def test_unknown_step(self):
         with self.assertRaises(ValueError):
-            compare.compare_dumps(dump(), dump(), "U9")
+            compare.compare_dumps(dump(), dump(), "U14")
+
+    def test_g10_backup_mark_and_words314(self):
+        # G-10: Windows leaves 0x86 in the backup VBR of U13's source; the
+        # container root words Server 2025 fills at its mount are allowed
+        # on U3 and U13 when ours are 0 (F-WR-126 U-11)
+        w = dump()
+        w["vbr"]["backup"]["flags"] = 0x86
+        w["vbr"]["backup"]["checksum"] = 77
+        o = dump()
+        o["vbr"]["backup"]["flags"] = 0x06
+        self.assertTrue(compare.verdict(compare.compare_dumps(o, w, "U13")))
+        self.assertFalse(compare.verdict(compare.compare_dumps(o, w, "U3")))
+        a, w = dump(), dump()
+        a["struct"] = {"cont7": {"w58": 0}}
+        w["struct"] = {"cont7": {"w58": 1}}
+        self.assertTrue(compare.verdict(compare.compare_dumps(a, w, "U13")))
+        self.assertTrue(compare.verdict(compare.compare_dumps(a, w, "U3")))
+        # a value of ours that is not 0 is no Windows mount fill
+        a["struct"] = {"cont7": {"w58": 2}}
+        self.assertFalse(compare.verdict(compare.compare_dumps(a, w, "U13")))
+        # on the 3.4 steps the words are the tool's own: a plain failure
+        a["struct"] = {"cont7": {"w58": 0}}
+        self.assertFalse(compare.verdict(compare.compare_dumps(a, w, "U2")))
+
+    def test_no_open_gaps(self):
+        # spec 048: U-8 to U-11 are facts; a summary difference on a 3.1 to
+        # 3.3 step is a plain failure now
+        self.assertEqual(compare.OPEN_GAPS, [])
+        a, w = dump(), dump()
+        a["struct"] = {"alloc21": {"word": 0, "zones": [], "rows": []}}
+        w["struct"] = {"alloc21": {"word": 2, "zones": [], "rows": []}}
+        d = compare.compare_dumps(a, w, "U7")
+        self.assertFalse(compare.verdict(d))
+        self.assertFalse(compare.only_gaps(d))
+
+    def test_status_bits_allowed_state_not(self):
+        a, w = dump(), dump()
+        a["struct"] = {"cont7": {"status": {"9": 0}, "state": {"9": 0}}}
+        w["struct"] = {"cont7": {"status": {"9": 0x2000}, "state": {"9": 0}}}
+        self.assertTrue(compare.verdict(compare.compare_dumps(a, w, "U9")))
+        w["struct"]["cont7"]["state"]["9"] = 0x40
+        d = compare.compare_dumps(a, w, "U9")
+        self.assertFalse(compare.verdict(d))
+        self.assertFalse(compare.only_gaps(d))
 
     def test_cli_on_dump_files_and_exit_codes(self):
         with tempfile.TemporaryDirectory() as t:

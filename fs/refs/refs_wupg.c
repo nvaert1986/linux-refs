@@ -40,6 +40,7 @@
 #define WUPG_VI_KEY_LEN	8
 #define WUPG_VI_LEN	448
 #define WUPG_VI_VERSION	0x80	/* u8 3, minor, 3, minor */
+#define WUPG_VI_TIME	0xA0	/* FILETIME of the upgrading mount (F-WR-126) */
 #define WUPG_VI_B0	0xB0	/* u64 2 after Server 2025 (F-WR-126, H) */
 /* The "Change Journal" row of object 0x520 (F-USN-001, F-NS-003) */
 #define WUPG_SYSDIR	0x520
@@ -204,7 +205,8 @@ struct wupg_obj {
 };
 
 static int volinfo_one(struct refs_wtx *tx, u64 obj,
-		       const struct refs_pageref *root, u8 from, u8 to, bool b0)
+		       const struct refs_pageref *root, u8 from, u8 to, bool b0,
+		       u64 time)
 {
 	const struct refs_wpolicy *pol;
 	struct wupg_obj *o;
@@ -243,6 +245,8 @@ static int volinfo_one(struct refs_wtx *tx, u64 obj,
 		o->val[WUPG_VI_VERSION + 3] = to;
 		if (b0)
 			refs_put_le64(o->val + WUPG_VI_B0, 2);
+		if (time)
+			refs_put_le64(o->val + WUPG_VI_TIME, time);
 		ret = refs_wtree_update(&o->wt, key, sizeof(key), o->val, w.len,
 					w.flags);
 	}
@@ -262,25 +266,28 @@ out:
  * @from: the source's minor version
  * @to: the target's
  * @b0: also +0xB0 = u64 2 (Server 2025, F-WR-126; meaning H)
+ * @time: 0, or the FILETIME +0xA0 gets (the upgrade's: F-WR-126 "From 3.1,
+ *	3.2 and 3.3 sources", the upgrading mount's time on every target)
  *
  * F-WR-126 "Other tables": the version pair at +0x80 to +0x83 becomes the
- * target's (`03 07 03 07`, `03 0e 03 0e`; F-WR-108's layout); everything
- * else of the 448 bytes stays. Both copies get the same bytes.
+ * target's (`03 04 03 04`, `03 07 03 07`, `03 0e 03 0e`; F-WR-108's
+ * layout); everything else of the 448 bytes stays but @time. Both copies
+ * get the same bytes.
  *
  * Return: 0; -EOPNOTSUPP when the row is missing or not the source's form;
  * -ENOMEM; the reader's and the tree writer's errors.
  */
 int refs_wupg_volinfo(struct refs_wtx *tx, const struct refs_pageref *root500,
 		      const struct refs_pageref *root501, u8 from, u8 to,
-		      bool b0)
+		      bool b0, u64 time)
 {
 	int ret;
 
 	if (!tx || tx->state != REFS_WTX_OPEN || !root500 || !root501)
 		return -EINVAL;
-	ret = volinfo_one(tx, 0x500, root500, from, to, b0);
+	ret = volinfo_one(tx, 0x500, root500, from, to, b0, time);
 	if (!ret)
-		ret = volinfo_one(tx, 0x501, root501, from, to, b0);
+		ret = volinfo_one(tx, 0x501, root501, from, to, b0, time);
 	return ret;
 }
 

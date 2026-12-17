@@ -98,9 +98,10 @@ static void opts_every_flag(struct kunit *test)
 static void opts_refused(struct kunit *test)
 {
 	static const char *const bad[] = {
-		"3.2", "3.3", "3.5", "3.6", "3.8", "3.9", "3.10", "3.11",
-		"3.12", "3.13", "3.15", "3.14.0", "14", "3.4", "3.1", "", "3.07",
+		"3.5", "3.6", "3.8", "3.9", "3.10", "3.11", "3.12", "3.13",
+		"3.15", "3.14.0", "14", "3.1", "", "3.07", "3.04",
 	};
+	static const char *const notarget[] = { "3.2", "3.3" };
 	struct refs_upg_opts o;
 	char err[1024];
 	size_t i;
@@ -111,7 +112,18 @@ static void opts_refused(struct kunit *test)
 		KUNIT_EXPECT_NOT_NULL(test, strstr(err, "U1 3.4 to 3.7 (Server 2022)"));
 		KUNIT_EXPECT_NOT_NULL(test, strstr(err, "U2 3.4 to 3.14 (Server 2025)"));
 		KUNIT_EXPECT_NOT_NULL(test, strstr(err, "U3 3.7 to 3.14 (Server 2025)"));
+		KUNIT_EXPECT_NOT_NULL(test, strstr(err, "U4 3.1 to 3.4 (Server 2019)"));
+		KUNIT_EXPECT_NOT_NULL(test, strstr(err, "U12 3.3 to 3.14 (Server 2025)"));
 	}
+	/* spec 048 FR-002: 3.2 and 3.3 say why they are no targets */
+	for (i = 0; i < ARRAY_SIZE(notarget); i++) {
+		KUNIT_EXPECT_EQ(test, PARSE(o, err, "--to", notarget[i], "x"),
+				REFS_UPG_EXIT_USAGE);
+		KUNIT_EXPECT_NOT_NULL(test, strstr(err, "3.2 and 3.3 are not targets"));
+		KUNIT_EXPECT_NOT_NULL(test, strstr(err, "F-WR-086"));
+	}
+	KUNIT_ASSERT_EQ(test, PARSE(o, err, "--to", "3.4", "x"), 0);
+	KUNIT_EXPECT_EQ(test, o.to, 4);
 	/* no --to: the steps are listed, no default */
 	KUNIT_EXPECT_EQ(test, PARSE(o, err, "x"), REFS_UPG_EXIT_USAGE);
 	KUNIT_EXPECT_NOT_NULL(test, strstr(err, "--to is required"));
@@ -181,7 +193,7 @@ static void step_table(struct kunit *test)
 	size_t n, i;
 
 	t = refs_upg_steps(&n);
-	KUNIT_ASSERT_EQ(test, n, 3);
+	KUNIT_ASSERT_EQ(test, n, 13);
 	s = refs_upg_step_find(4, 7);
 	KUNIT_ASSERT_TRUE(test, s == &t[0]);
 	KUNIT_EXPECT_TRUE(test, !strcmp(s->id, "U1"));
@@ -251,12 +263,46 @@ static void step_table(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->journal, REFS_UPG_JNL_KEEP);
 	KUNIT_EXPECT_EQ(test, s->ngaps, 0);
 
-	/* no chaining, no other step (FR-005, FR-006) */
+	/*
+	 * G-10: U13, 3.7 to 3.14 from a 3.4 volume Server 2022 upgraded (VBR
+	 * flags 0x06): U3's row with the source's flags; U-11 is a fact
+	 * (F-WR-126: the container root words are not required)
+	 */
+	s = refs_upg_step_src(7, 14, 0x06);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_EXPECT_TRUE(test, !strcmp(s->id, "U13"));
+	KUNIT_EXPECT_EQ(test, s->src_vbr_flags, 0x06);
+	KUNIT_EXPECT_EQ(test, s->src_ck_flags, 0x2);
+	KUNIT_EXPECT_EQ(test, s->src_cont_flags, 0xF);
+	KUNIT_EXPECT_FALSE(test, s->vbr_both);
+	KUNIT_EXPECT_EQ(test, s->ck_form, REFS_WCKPT_FORM_314);
+	KUNIT_EXPECT_EQ(test, s->ck_flags, 0x2602);
+	KUNIT_ASSERT_EQ(test, s->nschema, ARRAY_SIZE(u3_add));
+	for (i = 0; i < ARRAY_SIZE(u3_add); i++)
+		KUNIT_EXPECT_EQ(test, s->schema_add[i], u3_add[i]);
+	KUNIT_EXPECT_FALSE(test, s->cont_migrate);
+	KUNIT_EXPECT_FALSE(test, s->cont_words314);
+	KUNIT_EXPECT_FALSE(test, s->objroot);
+	KUNIT_EXPECT_TRUE(test, s->vi_b0);
+	KUNIT_EXPECT_FALSE(test, s->vi_time);
+	KUNIT_EXPECT_EQ(test, s->log, REFS_UPG_LOG_NEW);
+	KUNIT_EXPECT_TRUE(test, s->log_gen_one);
+	KUNIT_EXPECT_EQ(test, s->journal, REFS_UPG_JNL_KEEP);
+	KUNIT_EXPECT_EQ(test, s->ngaps, 0);
+	KUNIT_EXPECT_TRUE(test, refs_upg_step_src(7, 14, 0x26) == &t[2]);
+	KUNIT_EXPECT_TRUE(test, refs_upg_step_src(7, 14, 0x46) == &t[2]);
+	KUNIT_EXPECT_TRUE(test, refs_upg_step_src(4, 14, 0x06) == &t[1]);
+	KUNIT_EXPECT_NULL(test, refs_upg_step_src(7, 7, 0x06));
+
+	/* no chaining, no other step (FR-005, FR-006; spec 048 FR-002) */
 	KUNIT_EXPECT_NULL(test, refs_upg_step_find(7, 7));
 	KUNIT_EXPECT_NULL(test, refs_upg_step_find(14, 14));
-	KUNIT_EXPECT_NULL(test, refs_upg_step_find(3, 14));
+	KUNIT_EXPECT_NULL(test, refs_upg_step_find(1, 2));
+	KUNIT_EXPECT_NULL(test, refs_upg_step_find(1, 3));
+	KUNIT_EXPECT_NULL(test, refs_upg_step_find(2, 3));
 	KUNIT_EXPECT_NULL(test, refs_upg_step_find(4, 5));
 	KUNIT_EXPECT_NULL(test, refs_upg_step_find(14, 7));
+	KUNIT_EXPECT_TRUE(test, refs_upg_target_known(4));
 	KUNIT_EXPECT_TRUE(test, refs_upg_target_known(7));
 	KUNIT_EXPECT_TRUE(test, refs_upg_target_known(14));
 	KUNIT_EXPECT_FALSE(test, refs_upg_target_known(13));
@@ -266,6 +312,90 @@ static void step_table(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, !strcmp(list, "3.14 (Server 2025)"));
 	refs_upg_steps_from(14, list, sizeof(list));
 	KUNIT_EXPECT_TRUE(test, !strcmp(list, "none"));
+	refs_upg_steps_from(1, list, sizeof(list));
+	KUNIT_EXPECT_NOT_NULL(test, strstr(list, "3.4 (Server 2019), 3.7 (Server 2022)"));
+	KUNIT_EXPECT_NOT_NULL(test, strstr(list, "2022), 3.14 (Server 2025)"));
+}
+
+/*
+ * Spec 048 T002 (SC-005): rows U4 to U12 against the spec's table and
+ * F-WR-126 "From 3.1, 3.2 and 3.3 sources", written from the fact text:
+ * the VBR copies (backup from every source but 3.3 on Server 2025), the
+ * container size from 3.1 and 3.2, the checkpoint form and flags, the
+ * schema rows (3, 6 or 12 from 24; 0, 3 or 9 from 3.3's 27), the table
+ * 0x21 and container migration on Server 2022 and 2025 only (flags word 0
+ * to 0xD from 3.1/3.2, 0x7 to 0xF from 3.3; +0x16 0 from 3.1), the log
+ * kept on 2019 and 2022 and new with generation 1 on 2025, row 0x520's
+ * time on every row, +0xB0 on 2025, the object roots on 2022 and 2025
+ */
+static void step_table_old(struct kunit *test)
+{
+	static const struct {
+		const char *id;
+		u8 from, to, nschema, ck_minor_flags;
+		const char *windows, *src_windows;
+	} rows[] = {
+		{ "U4", 1, 4, 3, 0x0, "Server 2019", "Server 2016" },
+		{ "U5", 2, 4, 3, 0x2, "Server 2019", "Windows 10 1703" },
+		{ "U6", 3, 4, 0, 0x2, "Server 2019", "Windows 10 1709" },
+		{ "U7", 1, 7, 6, 0x0, "Server 2022", "Server 2016" },
+		{ "U8", 2, 7, 6, 0x2, "Server 2022", "Windows 10 1703" },
+		{ "U9", 3, 7, 3, 0x2, "Server 2022", "Windows 10 1709" },
+		{ "U10", 1, 14, 12, 0x0, "Server 2025", "Server 2016" },
+		{ "U11", 2, 14, 12, 0x2, "Server 2025", "Windows 10 1703" },
+		{ "U12", 3, 14, 9, 0x2, "Server 2025", "Windows 10 1709" },
+	};
+	const struct refs_upg_step *s;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		bool old12 = rows[i].from < 3, to34 = rows[i].to == 4;
+		bool to314 = rows[i].to == 14;
+
+		s = refs_upg_step_find(rows[i].from, rows[i].to);
+		KUNIT_ASSERT_NOT_NULL(test, s);
+		KUNIT_EXPECT_TRUE(test, !strcmp(s->id, rows[i].id));
+		KUNIT_EXPECT_TRUE(test, !strcmp(s->windows, rows[i].windows));
+		KUNIT_EXPECT_TRUE(test, !strcmp(s->src_windows, rows[i].src_windows));
+		KUNIT_EXPECT_EQ(test, s->src_vbr_flags, old12 ? 0x0A : 0x06);
+		KUNIT_EXPECT_EQ(test, s->src_ck_flags, rows[i].ck_minor_flags);
+		KUNIT_EXPECT_EQ(test, s->src_cont_flags, old12 ? 0x0 : 0x7);
+		KUNIT_EXPECT_EQ(test, s->vbr_cont_size, old12);
+		KUNIT_EXPECT_EQ(test, s->vbr_both, !(to314 && !old12));
+		KUNIT_EXPECT_EQ(test, s->ck_form, to314 ? REFS_WCKPT_FORM_314 :
+				REFS_WCKPT_FORM_KEEP);
+		KUNIT_EXPECT_EQ(test, s->ck_flags, to314 ? 0x2602 : 0x2);
+		KUNIT_EXPECT_EQ(test, s->nschema, rows[i].nschema);
+		if (s->nschema)
+			KUNIT_EXPECT_EQ(test, s->schema_add[0],
+					old12 ? 0x180 : 0x1B0);
+		KUNIT_EXPECT_FALSE(test, s->obj40);
+		KUNIT_EXPECT_EQ(test, s->cont_migrate, !to34);
+		/*
+		 * U-8, U-10: the reserved containers from 3.1 and 3.2 on every
+		 * target, the flags word 0 to 0x5 (3.4) or 0xD; 0x0100 on
+		 * Server 2019's 3.4 only
+		 */
+		KUNIT_EXPECT_EQ(test, s->cont_reserve, old12);
+		KUNIT_EXPECT_EQ(test, s->cont_stationary, old12 && to34);
+		KUNIT_EXPECT_EQ(test, s->cont_flags_to,
+				to34 ? (old12 ? 0x5 : 0) : (old12 ? 0xD : 0xF));
+		if (!to34)
+			KUNIT_EXPECT_EQ(test, s->fill_nc,
+					rows[i].from == 1 ? 0 : 0xFFFF);
+		KUNIT_EXPECT_EQ(test, s->cont_words314, to314);
+		KUNIT_EXPECT_EQ(test, s->objroot, !to34);
+		KUNIT_EXPECT_EQ(test, s->vi_b0, to314);
+		KUNIT_EXPECT_TRUE(test, s->vi_time);
+		KUNIT_EXPECT_EQ(test, s->log, to314 ? REFS_UPG_LOG_NEW :
+				REFS_UPG_LOG_KEEP);
+		if (to314)
+			KUNIT_EXPECT_TRUE(test, s->log_gen_one);
+		/* U-4: an active journal is refused on every old source */
+		KUNIT_EXPECT_EQ(test, s->journal, REFS_UPG_JNL_REFUSE);
+		/* the oracle's questions U-8 to U-10 are facts (F-WR-126) */
+		KUNIT_EXPECT_EQ(test, s->ngaps, 0);
+	}
 }
 
 /*
@@ -285,6 +415,11 @@ static void ready_gate(struct kunit *test)
 
 	refs_upg_testvals_disable();
 	t = refs_upg_steps(&n);
+	/*
+	 * every row runs: U-8 to U-11 of spec 048 and G-10 are facts
+	 * (F-WR-126 "Container table and table 0x21's summary from 3.1 to
+	 * 3.3")
+	 */
 	for (i = 0; i < n; i++)
 		KUNIT_EXPECT_EQ(test, refs_upg_ready(&t[i], NULL, err, sizeof(err)),
 				0);
@@ -306,18 +441,23 @@ static void fill_source(struct refs_upg_class *c, u8 minor)
 {
 	memset(c, 0, sizeof(*c));
 	c->vbr_minor = minor;
-	c->vbr_flags = minor == 4 ? 0x06 : 0x26;
+	c->vbr_flags = minor < 3 ? 0x0A : minor <= 4 ? 0x06 : 0x26;
+	c->vbr_cont_default = minor < 3;
 	c->bak_minor = minor;
 	c->bak_flags = c->vbr_flags;
 	c->newest = 0;
 	c->ck[0] = (struct refs_upg_ckinfo){ .valid = true, .lcn = 0x40,
 		.clock = 2, .minor = minor, .self_off = 0xD0, .ref_size = 0x68,
-		.flags = 0x2, .pl_off = 0x680, .pl_len = 0x20 };
+		.flags = minor == 1 ? 0 : 0x2, .pl_off = 0x680, .pl_len = 0x20 };
 	c->ck[1] = c->ck[0];
 	c->ck[1].lcn = 0x80;
 	c->ck[1].clock = 1;
 	c->have_cont = true;
-	c->cont_flags = minor == 4 ? 0x7 : 0xF;
+	c->cont_flags = minor < 3 ? 0 : minor <= 4 ? 0x7 : 0xF;
+	c->have_w10 = true;
+	c->cont_w10 = minor < 3 ? 0x8000 : 0x4000;
+	c->cluster_size = 4096;
+	c->rows06 = minor < 4;
 	c->log_poff = 0x38;
 }
 
@@ -374,10 +514,29 @@ static void decide_refusals(struct kunit *test)
 	fill_source(&c, 4);
 	c.vbr_flags = 0x0A;
 	decide_source(&c, test, 4, 14, REFS_UPG_WHY_FROM31);
+	/* G-10: 3.4 that Server 2022 upgraded is U13's source */
 	fill_source(&c, 7);
 	c.vbr_flags = 0x06;
-	decide_source(&c, test, 7, 14, REFS_UPG_WHY_UP34);
-	KUNIT_EXPECT_NOT_NULL(test, strstr(c.text, "G-10"));
+	c.bak_flags = 0x06;
+	decide_source(&c, test, 7, 14, REFS_UPG_WHY_NONE);
+	KUNIT_EXPECT_TRUE(test, c.step && !strcmp(c.step->id, "U13"));
+	KUNIT_EXPECT_NOT_NULL(test, strstr(c.text, "Server 2022 upgraded"));
+	/* ... in Server 2022's form only: its container table and log */
+	fill_source(&c, 7);
+	c.vbr_flags = 0x06;
+	c.cont_flags = 0x7;
+	decide_source(&c, test, 7, 14, REFS_UPG_WHY_VALUE);
+	fill_source(&c, 7);
+	c.vbr_flags = 0x06;
+	c.log_poff = 0x40;
+	decide_source(&c, test, 7, 14, REFS_UPG_WHY_VALUE);
+	fill_source(&c, 7);
+	c.vbr_flags = 0x86;
+	decide_source(&c, test, 7, 14, REFS_UPG_WHY_MARKED);
+	fill_source(&c, 7);
+	c.vbr_flags = 0x06;
+	c.obj30 = true;
+	decide_source(&c, test, 7, 14, REFS_UPG_WHY_DRIVER314);
 	/* values the allow-list does not know */
 	fill_source(&c, 4);
 	c.vbr_flags = 0x46;
@@ -397,9 +556,54 @@ static void decide_refusals(struct kunit *test)
 	fill_source(&c, 7);
 	c.ck[0].pl_off = 0x700;
 	decide_source(&c, test, 7, 14, REFS_UPG_WHY_VALUE);
-	/* versions with no step: 3.1 to 3.3, 3.5 to 3.13, 3.14 down */
-	for (m = 1; m <= 13; m++) {
-		if (m == 4 || m == 7)
+	/* spec 048: the 3.1 to 3.3 sources and their refusals */
+	for (m = 1; m <= 3; m++) {
+		fill_source(&c, m);
+		decide_source(&c, test, m, 4, REFS_UPG_WHY_NONE);
+		fill_source(&c, m);
+		decide_source(&c, test, m, 7, REFS_UPG_WHY_NONE);
+		fill_source(&c, m);
+		decide_source(&c, test, m, 14, REFS_UPG_WHY_NONE);
+	}
+	fill_source(&c, 3);
+	c.vbr_flags = 0x86;
+	decide_source(&c, test, 3, 14, REFS_UPG_WHY_MARKED);
+	fill_source(&c, 3);
+	c.obj30 = true;
+	decide_source(&c, test, 3, 14, REFS_UPG_WHY_CAPPED);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(c.text, "upgrade cap"));
+	fill_source(&c, 3);
+	c.ck[0].self_off = 0xE8;
+	decide_source(&c, test, 3, 4, REFS_UPG_WHY_CAPPED);
+	fill_source(&c, 1);
+	c.ck[1].flags = 0x2;
+	decide_source(&c, test, 1, 7, REFS_UPG_WHY_VALUE);
+	fill_source(&c, 2);
+	c.vbr_cont_default = false;
+	decide_source(&c, test, 2, 7, REFS_UPG_WHY_VALUE);
+	fill_source(&c, 3);
+	c.vbr_cont_default = true;
+	decide_source(&c, test, 3, 7, REFS_UPG_WHY_VALUE);
+	fill_source(&c, 1);
+	c.cont_flags = 0x7;
+	decide_source(&c, test, 1, 14, REFS_UPG_WHY_VALUE);
+	/*
+	 * +0x10 other than 0x8000: a source too since U-8 and U-10 (it grows
+	 * by the reserved rows' clusters at every size)
+	 */
+	fill_source(&c, 2);
+	c.cont_w10 = 0xC000;
+	decide_source(&c, test, 2, 14, REFS_UPG_WHY_NONE);
+	fill_source(&c, 2);
+	c.cont_w10 = 0xC000;
+	decide_source(&c, test, 2, 4, REFS_UPG_WHY_NONE);
+	/* 0x0A on 3.1 and 3.2 is the source form, on 3.4 and later a refusal */
+	fill_source(&c, 7);
+	c.vbr_flags = 0x0A;
+	decide_source(&c, test, 7, 14, REFS_UPG_WHY_FROM31);
+	/* versions with no step: 3.5, 3.6, 3.8 to 3.13 */
+	for (m = 5; m <= 13; m++) {
+		if (m == 7)
 			continue;
 		fill_source(&c, m);
 		decide_source(&c, test, m, 14, REFS_UPG_WHY_NOSTEP);
@@ -414,6 +618,14 @@ static void decide_refusals(struct kunit *test)
 }
 
 /* T009: the half-done states and the result, only with the step's marks */
+/* The source of step @s: U13's has 3.7 with the flags 0x06 (G-10) */
+static void fill_step(struct refs_upg_class *c, const struct refs_upg_step *s)
+{
+	fill_source(c, s->from);
+	c->vbr_flags = s->src_vbr_flags;
+	c->bak_flags = s->src_vbr_flags;
+}
+
 static void decide_states(struct kunit *test)
 {
 	const struct refs_upg_step *t;
@@ -426,14 +638,14 @@ static void decide_states(struct kunit *test)
 		u8 bak = s->vbr_both ? s->to : s->from;
 
 		/* after line 3 */
-		fill_source(&c, s->from);
+		fill_step(&c, s);
 		c.vbr_minor = s->to;
 		c.bak_minor = bak;
 		refs_upg_decide(&c, s->to);
 		KUNIT_EXPECT_EQ(test, c.state, REFS_UPG_HALF_VBR);
 		KUNIT_EXPECT_TRUE(test, c.step == s);
 		/* after line 4: the newest is the target's */
-		fill_source(&c, s->from);
+		fill_step(&c, s);
 		c.vbr_minor = s->to;
 		c.bak_minor = bak;
 		set_target(&c.ck[0], s);
@@ -445,15 +657,15 @@ static void decide_states(struct kunit *test)
 		refs_upg_decide(&c, s->to);
 		KUNIT_EXPECT_EQ(test, c.state, REFS_UPG_HALF_CK);
 		/* the result: the new log, the migrated container table */
-		fill_source(&c, s->from);
+		fill_step(&c, s);
 		c.vbr_minor = s->to;
 		c.bak_minor = bak;
 		set_target(&c.ck[0], s);
 		set_target(&c.ck[1], s);
 		if (s->log == REFS_UPG_LOG_NEW)
 			c.log_poff = 0x40;
-		if (s->cont_migrate)
-			c.cont_flags = 0xF;
+		if (s->cont_flags_to)
+			c.cont_flags = s->cont_flags_to;
 		refs_upg_decide(&c, s->to);
 		KUNIT_EXPECT_EQ(test, c.state, REFS_UPG_TARGET);
 		/* not the result without them */
@@ -463,18 +675,34 @@ static void decide_states(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, c.state, REFS_UPG_OTHER);
 			c.log_poff = 0x40;
 		}
-		if (s->cont_migrate) {
-			c.cont_flags = 0x7;
+		if (s->cont_flags_to) {
+			c.cont_flags = s->src_cont_flags;
 			refs_upg_decide(&c, s->to);
 			KUNIT_EXPECT_EQ(test, c.state, REFS_UPG_OTHER);
-			c.cont_flags = 0xF;
+			c.cont_flags = s->cont_flags_to;
 		}
 		refs_upg_decide(&c, s->to);
 		KUNIT_EXPECT_EQ(test, c.state, REFS_UPG_TARGET);
-		/* a backup VBR no run of ours leaves */
+		/*
+		 * the backup VBR still the source's on a step of both copies:
+		 * Windows' cut before its backup write (U-1 (7)), finished by
+		 * writing it; on the other steps no run of ours leaves it
+		 */
 		c.bak_minor = s->vbr_both ? s->from : s->to;
 		refs_upg_decide(&c, s->to);
-		KUNIT_EXPECT_EQ(test, c.state, REFS_UPG_OTHER);
+		KUNIT_EXPECT_EQ(test, c.state, s->vbr_both ? REFS_UPG_HALF_BAK :
+				REFS_UPG_OTHER);
+		if (s->vbr_both) {
+			KUNIT_EXPECT_TRUE(test, c.step == s);
+			/* cut in the middle of Windows' mount: no payload yet */
+			c.ck[0].pl_len = 0;
+			c.ck[1].pl_len = 0;
+			refs_upg_decide(&c, s->to);
+			KUNIT_EXPECT_EQ(test, c.state, REFS_UPG_OTHER);
+			KUNIT_EXPECT_EQ(test, c.why, REFS_UPG_WHY_MIXED);
+			KUNIT_EXPECT_NOT_NULL(test, strstr(c.text,
+							   "cut during its mount"));
+		}
 	}
 	/* U1 before line 3's flush: either backup */
 	fill_source(&c, 4);
@@ -532,6 +760,7 @@ static struct kunit_case refs_upgrade_opts_test_cases[] = {
 	KUNIT_CASE(opts_refused),
 	KUNIT_CASE(opts_hidden),
 	KUNIT_CASE(step_table),
+	KUNIT_CASE(step_table_old),
 	KUNIT_CASE(ready_gate),
 	KUNIT_CASE(decide_refusals),
 	KUNIT_CASE(decide_states),

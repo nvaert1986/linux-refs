@@ -25,6 +25,17 @@
  *    build (refs_mkfs_testvals), so no Windows run accepts such a volume;
  *  - one format time for every time field: row 0x520 +0x90 and +0xA0 and
  *    the four times of the records (F-WR-108 allows the same time).
+ *
+ * 3.1, 3.2 and 3.3 (spec 047): the pages and rows are written in their 3.4
+ * form (F-WR-093, F-WR-127: the same row forms; F-V32-005), so the trees
+ * are built with a 3.4 geometry; what differs per version is set apart:
+ * the VBR (version, flags 0x0A or 0x06, container size 0 on 3.1/3.2,
+ * F-V31-003, F-V31-004, F-V32-003), the checkpoint's version and flags
+ * (F-V31-009, F-V32-004), the clocks and the log position (F-WR-089,
+ * F-WR-130), the schema table (F-WR-127), the root's descriptor (F-WR-127),
+ * the 400-byte records with leaf pages of 3.1/3.2 (F-WR-127), the allocator
+ * tables and the container table (refs_mkfs_old.c, F-WR-103, F-WR-130). No
+ * mount record at cluster 0x23 (stated for 3.4 only).
  */
 #include <errno.h>
 #include <stdio.h>
@@ -64,6 +75,7 @@ struct build {
 	struct refs_mkfs_q aq[REFS_AT_COUNT];
 	struct refs_mkfs_q cq;
 	bool changed;
+	u64 clock[2];
 	u64 aclock[2];
 	u8 *ck[2];
 	u8 *mount;
@@ -72,6 +84,10 @@ struct build {
 	u8 ctl_blk[2][LOG_BLOCK];
 	char *err;
 	size_t errlen;
+	bool old;			/* 3.1 to 3.3 */
+	struct refs_mkfs_oalloc oa;
+	struct refs_walloc_place leaf[3];	/* the 3.1/3.2 record pages */
+	u32 nleaf;
 };
 
 /*
@@ -187,6 +203,27 @@ static int step_wipe(struct build *b)
 	return ret;
 }
 
+/*
+ * A 3.1 to 3.3 format with integrity streams on (-I) writes one checkpoint
+ * more (F-WR-130 "Integrity-on format", M-10, V for the values): clock and
+ * allocator clock per slot 3.1 15/11 and 16/12, 3.2 16/12 and 15/11, 3.3
+ * 16/12 and 17/13 with a label, 16/12 and 15/11 without (M-10 "Each option
+ * alone": the label alone changes no clock, integrity alone equals both on
+ * 3.1 and 3.2, the extra checkpoint on 3.3 needs label and integrity)
+ */
+static void old_integrity_clocks(struct build *b)
+{
+	static const u64 ck[3][2] = { { 15, 16 }, { 16, 15 }, { 16, 17 } };
+	u32 v = b->o->minor - 1;
+
+	b->clock[0] = ck[v][0];
+	b->clock[1] = ck[v][1];
+	if (v == 2 && !b->o->label_len)
+		b->clock[1] = 15;
+	b->aclock[0] = b->clock[0] - 4;
+	b->aclock[1] = b->clock[1] - 4;
+}
+
 /* Steps 2 to 3: ids, geometry, the VBR as the parser sees it, the allocator */
 static int step_prepare(struct build *b)
 {
@@ -202,17 +239,22 @@ static int step_prepare(struct build *b)
 	/* 3.4: bits 16 to 31 of the low word repeat bits 8 to 23 of the high
 	 * word (F-WR-089); no fact covers the form on 3.7 and 3.14
 	 */
-	if (b->o->minor == 4) {
+	if (b->o->minor <= 4) {	/* 3.1 to 3.3 too (F-WR-089) */
 		u32 lo = (u32)b->ids.f.serial, hi = (u32)(b->ids.f.serial >> 32);
 
 		lo = (lo & 0xFFFF) | (((hi >> 8) & 0xFFFF) << 16);
 		b->ids.f.serial = ((u64)hi << 32) | lo;
 	}
 	/* F-WR-105 */
+	b->clock[0] = b->c->clock[0];
+	b->clock[1] = b->c->clock[1];
 	b->aclock[0] = b->c->aclock[0];
 	b->aclock[1] = b->c->aclock[1];
+	if (b->old && b->o->integrity)
+		old_integrity_clocks(b);
 	b->filetime = refs_mkfs_filetime(b->o);
-	b->g.minor = b->o->minor;
+	/* the pages of 3.1 to 3.3 are built in the 3.4 form (see the head) */
+	b->g.minor = b->old ? 4 : b->o->minor;
 	b->g.sector_size = b->t->sector_size;
 	b->g.cluster_size = b->o->cluster_size;
 	b->g.clusters = b->l->al.clusters;
@@ -232,8 +274,8 @@ static int step_prepare(struct build *b)
 		return ret;
 	b->f.dev = b->dev;
 	b->f.volsig = refs_wformat_page_value(b->ids.f.sb_guid);
-	b->f.page_clock = (b->c->clock[0] < b->c->clock[1] ? b->c->clock[0] :
-			   b->c->clock[1]) - 1;
+	b->f.page_clock = (b->clock[0] < b->clock[1] ? b->clock[0] :
+			   b->clock[1]) - 1;
 	b->label_len = b->o->label_len;
 	memcpy(b->label, b->o->label, sizeof(b->label));
 	if (!b->label_len && refs_mkfs_testvals && refs_mkfs_testvals->marker) {
@@ -247,6 +289,12 @@ static int step_prepare(struct build *b)
 	if (!b->f.upcase)
 		return -ENOMEM;
 	refs_mkfs_upcase_map(b->f.upcase);	/* F-NS-041 */
+	if (b->old) {
+		ret = refs_mkfs_oalloc_init(&b->oa, b->l);
+		if (!ret)
+			b->f.oa = &b->oa;
+		return ret;
+	}
 	return refs_alloc_format(&b->l->al, &b->f.al);
 }
 
@@ -313,8 +361,8 @@ static int step_tables(struct build *b)
 		ret = obj_table(b, 0x501, 0x150, refs_mkfs_cmp_words, NULL, rows, 3);
 	if (ret)
 		return ret;
-	/* security 0x530 */
-	ret = refs_mkfs_rows_security(buf, sizeof(buf), mrows);
+	/* security 0x530: the root's row by the Windows edition (F-WR-127) */
+	ret = refs_mkfs_rows_security_ver(b->o->minor, buf, sizeof(buf), mrows);
 	if (ret)
 		return ret;
 	for (i = 0; i < 2; i++)
@@ -322,13 +370,37 @@ static int step_tables(struct build *b)
 	return obj_table(b, 0x530, 0x140, refs_mkfs_cmp_words, NULL, rows, 2);
 }
 
+/* A leaf page of a 3.1/3.2 record, at the next of the places taken */
+static int leaf_page(void *ctx, u64 table_id, const struct refs_row *rows,
+		     u32 n, struct refs_pageref *ref)
+{
+	struct build *b = ctx;
+
+	if (b->nleaf >= ARRAY_SIZE(b->leaf))
+		return -ENOSPC;
+	return refs_mkfs_fmt_leaf(&b->f, &b->leaf[b->nleaf++], table_id,
+				  REFS_SCHEMA_DIRREC_31, rows, n, ref);
+}
+
 /* The directories 0x600 and 0x520 with their records */
 static int step_dirs(struct build *b)
 {
 	struct refs_mkfs_rec_in in = { .v = &b->f.v, .filetime = b->filetime,
-				       .integrity = b->o->integrity };
+				       .integrity = b->o->integrity,
+				       .root_sd = refs_mkfs_root_sd_hash(b->o->minor),
+				       .rec31 = b->o->minor == 1 || b->o->minor == 2,
+				       .leaf = leaf_page, .leaf_ctx = b };
 	static const u64 ids[2] = { 0x600, 0x520 };
 	int i, ret = 0;
+
+	/* the three leaf pages 8 clusters apart, 2 at 64 KiB (F-WR-127) */
+	if (in.rec31) {
+		ret = refs_mkfs_oalloc_take_spaced(&b->oa, ARRAY_SIZE(b->leaf),
+						   b->o->cluster_size == 4096 ?
+						   8 : 2, b->leaf);
+		if (ret)
+			return ret;
+	}
 
 	for (i = 0; i < 2 && !ret; i++) {
 		struct refs_mkfs_recrows rr;
@@ -535,6 +607,115 @@ static int build_alloc_tbl(struct build *b, enum refs_atab tbl, u64 tid, int idx
 	return ret;
 }
 
+/* 3.1 to 3.3: the rows from the old allocator (refs_mkfs_old.c) */
+static const struct {
+	u64 tid;
+	int idx;
+	enum refs_walloc_kind kind;
+} old_tbl[3] = {
+	{ 0x20, REFS_ROOT_ALLOC_CONTAINER, REFS_WA_PAGE_ALLOC },
+	{ 0x21, REFS_ROOT_ALLOC_MEDIUM, REFS_WA_PAGE_ALLOC },
+	{ 0x22, REFS_ROOT_ALLOC_SMALL, REFS_WA_PAGE_CONT },
+};
+
+static u32 cont_vlen(const struct build *b)
+{
+	return b->o->cluster_size == 4096 ? 0xA0 : 0xE0;	/* F-CONT-010 */
+}
+
+/* Build table @i of old_tbl into its queue, or count its pages */
+static int old_alloc_tbl(struct build *b, int i, bool count)
+{
+	struct refs_aemit em;
+	struct refs_row *rows;
+	u32 k;
+	int ret;
+
+	ret = refs_mkfs_oalloc_emit(&b->oa, old_tbl[i].tid, &em);
+	if (ret)
+		return ret;
+	rows = calloc(em.n ? em.n : 1, sizeof(*rows));
+	if (!rows) {
+		refs_alloc_emit_release(&em);
+		return -ENOMEM;
+	}
+	for (k = 0; k < em.n; k++) {
+		rows[k].key = em.row[k].key;
+		rows[k].key_len = REFS_AROW_KEY_LEN;
+		rows[k].val = em.row[k].val;
+		rows[k].val_len = em.row[k].vlen;
+	}
+	b->f.count_only = count;
+	b->f.counted = 0;
+	b->f.cur = count ? NULL : &b->aq[i];
+	ret = refs_mkfs_fmt_table(&b->f, old_tbl[i].tid, 0xE010,
+				  refs_cmp_u64_pair, NULL, rows, em.n, em.area,
+				  em.area_len, 0, &b->root[old_tbl[i].idx]);
+	b->f.count_only = false;
+	b->f.cur = NULL;
+	if (!ret && !count && b->aq[i].next != b->aq[i].n)
+		ret = -EDOM;
+	free(rows);
+	refs_alloc_emit_release(&em);
+	return ret;
+}
+
+static int step_alloc_old(struct build *b)
+{
+	u8 area[REFS_MKFS_CONT_AREA_LEN];
+	struct refs_pageref root;
+	struct refs_row *rows;
+	u8 *blob;
+	int ret, i;
+
+	/* the places of the container table pages, both copies */
+	ret = refs_mkfs_oalloc_cont_rows(&b->oa, cont_vlen(b), &rows, &blob);
+	if (ret)
+		return ret;
+	b->f.count_only = true;
+	b->f.counted = 0;
+	ret = refs_mkfs_fmt_table(&b->f, REFS_TID_CONTAINER, 0xE0C0,
+				  refs_cmp_u64_pair, NULL, rows, b->l->al.ncont,
+				  NULL, 0, 0, &root);
+	b->f.count_only = false;
+	free(rows);
+	free(blob);
+	if (!ret)
+		ret = refs_mkfs_fmt_reserve(&b->f, &b->cq, REFS_WA_PAGE_CONT,
+					    2 * b->f.counted);
+	/* the places of the allocator tables: their pages lie in the runs */
+	for (i = 0; !ret && i < 3; i++) {
+		ret = old_alloc_tbl(b, i, true);
+		if (!ret)
+			ret = refs_mkfs_fmt_reserve(&b->f, &b->aq[i],
+						    old_tbl[i].kind,
+						    b->f.counted);
+	}
+	if (ret)
+		return ret;
+	/* every page has its place: the final rows */
+	ret = refs_mkfs_oalloc_cont_rows(&b->oa, cont_vlen(b), &rows, &blob);
+	if (ret)
+		return ret;
+	refs_mkfs_oalloc_cont_area(&b->oa, area, sizeof(area));
+	b->f.cur = &b->cq;
+	for (i = 0; i < 2 && !ret; i++)
+		ret = refs_mkfs_fmt_table(&b->f, i ? REFS_TID_CONTAINER2 :
+					  REFS_TID_CONTAINER, 0xE0C0,
+					  refs_cmp_u64_pair, NULL, rows,
+					  b->l->al.ncont, area, sizeof(area), 0,
+					  &b->root[i ? REFS_ROOT_CONTAINER2 :
+						   REFS_ROOT_CONTAINER]);
+	b->f.cur = NULL;
+	free(rows);
+	free(blob);
+	if (!ret && b->cq.next != b->cq.n)
+		ret = -EDOM;
+	for (i = 0; !ret && i < 3; i++)
+		ret = old_alloc_tbl(b, i, false);
+	return ret;
+}
+
 /* Step 6: container table pages, then the allocator tables */
 static int step_alloc(struct build *b)
 {
@@ -543,6 +724,8 @@ static int step_alloc(struct build *b)
 	u8 area[REFS_MKFS_CONT_AREA_LEN];
 	int ret, i;
 
+	if (b->old)
+		return step_alloc_old(b);
 	ret = reserve_cont(b);
 	if (!ret)
 		ret = reserve_alloc(b);
@@ -583,11 +766,19 @@ static int prep_log(struct build *b)
 {
 	int i, ret;
 
-	/* +0x04 of every log block: the volume signature (F-LOG-003) */
-	ret = refs_mkfs_ctl_fill(b->o->minor, &b->l->al, b->ids.log_guid,
+	/*
+	 * +0x04 of every log block: the volume signature (F-LOG-003); 3.1 to
+	 * 3.3 write the blocks exactly as 3.4 (F-WR-089), naming their own
+	 * log position
+	 */
+	u32 form = b->old ? 4 : b->o->minor;
+
+	ret = refs_mkfs_ctl_fill(form, &b->l->al, b->ids.log_guid,
 				 b->f.volsig, b->ctl);
-	for (i = 0; i < 2 && !ret; i++)
-		ret = refs_mkfs_ctl_build(b->o->minor, &b->ctl[i], b->ctl_blk[i]);
+	for (i = 0; i < 2 && !ret; i++) {
+		b->ctl[i].lsn = b->c->log_pos;
+		ret = refs_mkfs_ctl_build(form, &b->ctl[i], b->ctl_blk[i]);
+	}
 	return ret;
 }
 
@@ -609,6 +800,8 @@ static int prep_fixed(struct build *b)
 	b->mount = calloc(1, b->g.cluster_size);
 	if (!b->mount)
 		return -ENOMEM;
+	if (b->old)
+		return 0;	/* no mount record stated for 3.1 to 3.3 */
 	ret = refs_wformat_mount_build(&b->g, b->filetime, b->mount);
 	if (!ret && refs_wformat_ver_get(b->o->minor)->attest) {
 		b->attest = calloc(1, b->g.cluster_size);
@@ -621,8 +814,12 @@ static int prep_fixed(struct build *b)
 
 static int write_fixed(struct build *b)
 {
-	int ret = refs_dev_write_clusters(b->dev, &b->f.v, REFS_WFORMAT_MOUNT_LCN,
-					  b->mount, 1);
+	int ret;
+
+	if (b->old)
+		return 0;
+	ret = refs_dev_write_clusters(b->dev, &b->f.v, REFS_WFORMAT_MOUNT_LCN,
+				      b->mount, 1);
 
 	if (!ret && b->attest)
 		ret = refs_dev_write_clusters(b->dev, &b->f.v,
@@ -637,15 +834,18 @@ static int write_fixed(struct build *b)
 static int prep_ckpt(struct build *b)
 {
 	u32 flags = refs_mkfs_ckpt_flags(b->o->minor, b->o->oracle, b->o->dev_drive);
+	/* 3.1 to 3.3: built in the 3.4 form, version and flags set after */
+	u32 form_flags = b->old ? refs_mkfs_ckpt_flags(4, b->o->oracle, false) :
+			 flags;
 	int i, ret = 0;
 
 	for (i = 0; i < 2 && !ret; i++) {
 		struct refs_wckpt_fmt in = {
 			.lcn = b->g.ckpt[i],
-			.clock = b->c->clock[i],
+			.clock = b->clock[i],
 			.alloc_clock = b->aclock[i],
 			.log_lsn = b->c->log_pos,
-			.flags = flags,
+			.flags = form_flags,
 			.volsig = b->f.volsig,
 			.fmt_major = b->c->fmt_major,
 			.fmt_minor = b->c->fmt_minor,
@@ -656,6 +856,20 @@ static int prep_ckpt(struct build *b)
 		if (!b->ck[i])
 			return -ENOMEM;
 		ret = refs_wckpt_format(&b->f.v, &in, b->ck[i]);
+		/* 3.1 to 3.3: the 3.4 form with the volume's version (F-V32-004) */
+		if (!ret && b->old) {
+			int type = refs_wr_self_csum_type(b->f.v.cluster_size);
+
+			refs_put_le16(b->ck[i] + REFS_CKPT_MINOR_OFF, b->o->minor);
+			refs_put_le32(b->ck[i] + REFS_CKPT_FLAGS_OFF, flags);
+			ret = type < 0 ? type :
+			      refs_self_csum_seal(b->ck[i], b->f.v.cluster_size,
+						  refs_le32(b->ck[i] +
+							    REFS_CKPT_SELF_REF_OFF),
+						  refs_le32(b->ck[i] +
+							    REFS_CKPT_REF_SIZE_OFF),
+						  b->g.ckpt[i], (u8)type);
+		}
 	}
 	return ret;
 }
@@ -670,6 +884,38 @@ static int write_ckpt(struct build *b)
 	return ret;
 }
 
+/*
+ * The VBR of 3.1 to 3.3: the 3.4 sector with the version, the flags and
+ * the container size of the version (F-V31-003, F-V31-004, F-V32-003),
+ * checksum again; the copy in the volume's last sector (F-VBR-026)
+ */
+static int write_vbr_old(struct build *b)
+{
+	u8 *sector = calloc(1, b->g.sector_size);
+	int ret;
+
+	if (!sector)
+		return -ENOMEM;
+	ret = refs_wformat_vbr_build(&b->g, &b->ids.f, sector);
+	if (!ret) {
+		sector[REFS_VBR_MINOR_OFF] = (u8)b->o->minor;
+		refs_put_le32(sector + REFS_VBR_FLAGS_OFF,
+			      b->o->minor == 3 ? 0x06 : 0x0A);
+		refs_put_le64(sector + REFS_VBR_CONT_SIZE_OFF,
+			      b->o->minor == 3 ? REFS_MKFS_CONT_BYTES : 0);
+		refs_put_le16(sector + REFS_VBR_CSUM_OFF,
+			      refs_vbr_checksum(sector,
+						refs_le16(sector +
+							  REFS_VBR_LEN_OFF)));
+		ret = refs_dev_write(b->dev, b->g.clusters * b->g.cluster_size -
+				     b->g.sector_size, sector, b->g.sector_size);
+	}
+	if (!ret)
+		ret = refs_dev_write(b->dev, 0, sector, b->g.sector_size);
+	free(sector);
+	return ret;
+}
+
 static void build_free(struct build *b)
 {
 	int i;
@@ -678,6 +924,7 @@ static void build_free(struct build *b)
 		refs_mkfs_fmt_q_free(&b->aq[i]);
 	refs_mkfs_fmt_q_free(&b->cq);
 	refs_alloc_release(&b->f.al);
+	refs_mkfs_oalloc_free(&b->oa);
 	refs_mkfs_fmt_free(&b->f);
 	free(b->ck[0]);
 	free(b->ck[1]);
@@ -720,7 +967,14 @@ int refs_mkfs_build_dev(const struct refs_mkfs_opts *o,
 	b->err = err;
 	b->errlen = errlen;
 	b->c = refs_mkfs_content_get(o->minor);
+	b->old = refs_mkfs_is_old(o->minor);
+	if (b->old != l->is_old) {
+		free(b);
+		return REFS_MKFS_EXIT_IO;
+	}
 	ret = refs_mkfs_ready(o, err, errlen);
+	if (!ret)
+		ret = refs_mkfs_ready_layout(l, err, errlen);
 	if (ret) {
 		free(b);
 		return REFS_MKFS_EXIT_REFUSED;
@@ -773,7 +1027,8 @@ int refs_mkfs_build_dev(const struct refs_mkfs_opts *o,
 	if (!ret)
 		ret = refs_dev_flush(dev);
 	if (!ret)
-		ret = refs_wformat_vbr_write(dev, &b->g, &b->ids.f);
+		ret = b->old ? write_vbr_old(b) :
+		      refs_wformat_vbr_write(dev, &b->g, &b->ids.f);
 	if (!ret)
 		ret = refs_dev_flush(dev);
 	if (ret)
@@ -850,6 +1105,8 @@ int refs_mkfs_build(const struct refs_mkfs_opts *o,
 	int ret;
 
 	ret = refs_mkfs_ready(o, err, errlen);
+	if (!ret)
+		ret = refs_mkfs_ready_layout(l, err, errlen);
 	if (ret)
 		return REFS_MKFS_EXIT_REFUSED;
 	ret = refs_mkfs_dev_open(t, &dev, err, errlen);

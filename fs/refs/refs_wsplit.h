@@ -37,6 +37,9 @@ enum refs_wsep_table {
 
 int refs_wsplit_point(const struct refs_wnode *n, u32 new_pos, u32 new_size,
 		      u8 pct, u32 *left_rows);
+int refs_wsplit_half_old(const struct refs_wnode *n, u32 new_pos,
+			 u32 new_size, u32 *left_rows);
+int refs_wsplit_half_index(const struct refs_wnode *n, u32 *left_rows);
 int refs_wsep_name(const u16 *upcase, refs_key_cmp cmp, const void *cmp_ctx,
 		   const u8 *left, u16 llen, const u8 *right, u16 rlen,
 		   u8 *out, u16 *outlen);

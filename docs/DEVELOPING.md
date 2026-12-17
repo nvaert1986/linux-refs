@@ -22,7 +22,7 @@ Building, testing and fuzzing from the source tree. For installing, see
 | `tests/kernel/build-kernel.sh VER [builtin\|module\|kasan\|fuzz\|perf]` | A minimal test kernel (tinyconfig plus `tests/kernel/config/`, SMP through ACPI so the 4 vCPUs are really used) from a signature-checked kernel.org tarball, with `fs/refs` integrated, in `/mnt/vm/linux-refs-kernels/`; `fuzz` is the KASAN kernel with `CONFIG_REFS_FS_FUZZ` (checksum mismatches of metadata pages accepted, testing only); a requested option missing from the final configuration is an error |
 | `tests/kernel/lab-pass.sh BZIMAGE [a b c d e f]` | Every lab image through that kernel in QEMU (static init, no busybox): every file's SHA-256, holes, link targets, inode numbers and times against the manifests, the refusals, the damaged copies, 48 fault-injected volumes; `REFS_MODULE=` for the module variant, `REFS_APPEND=panic_on_warn=1` for KASAN. Holds `/run/user/$UID/linux-refs-vm.lock` per VM (never beside a VirtualBox lab VM) |
 | `tests/kernel/campaign.sh [--corpus] [--count N] [--seed S] [--chunks A-B] [--vms N] BZIMAGE DIR` | Damaged volumes through the kernel driver: the `fuzz_open` corpus as disk images (`userspace/build/fuzz-image`) and seeded mutations of builder and lab volumes (`fuzz/mutate.py BASE SEED OUT`: VBR, page headers and bodies; the same seed gives the same image), 24 per VM boot, mounted, walked and read in full; only an oops, a sanitizer report, a hang or a write counts. A chunk with a finding keeps its images, seeds and logs; resumable |
-| `scripts/release-gate.sh [options] checks\|segment N\|all\|status` | The release gate (spec 010; `--utime SEC` and `--count N` set the fuzzing budget, for 1.1 900 and 20000): `checks` (quality, tests, the facts check, every test kernel built, lab passes on every kernel, the modules and KASAN), `segment 1` to `4` (a quarter of the kernel campaign on the KASAN and the fuzz kernel beside the userspace harnesses), `all` back to back, `rerun` and `carry` the step-level reruns (below); reports in `/mnt/vm/linux-refs-gate/<commit>/`, valid only on a clean, committed tree |
+| `scripts/release-gate.sh [options] write\|checks\|spaces\|upgrade\|segment N\|all\|status` | The release gate (spec 010; `--utime SEC` and `--count N` set the fuzzing budget, for 1.1 900 and 20000), in this order from 2.3: `write` (the writer, spec 039; it builds the kernels it uses itself), `checks` (quality, tests, the facts check, every test kernel built, lab passes on every kernel, the modules and KASAN), `spaces`, `upgrade`, `segment 1` to `4` (a quarter of the kernel campaign on the KASAN and the fuzz kernel beside the userspace harnesses and the writer fuzzer), `all` back to back in that order, `rerun` and `carry` the step-level reruns and `trial` the runs before the gate (below); reports in `/mnt/vm/linux-refs-gate/<commit>/`, valid only on a clean, committed tree |
 | `tests/perf/bench.sh [--cpus LIST] BZIMAGE DIR VOLUME[:NTFS_TWIN]...` | The benchmark (spec 012): the kernel driver in a test VM on each volume, cold and warm, three runs: mount, a tree walk, listing the largest directory, reading every file, random reads, stat of every file, memory; records in `DIR/records.jsonl`. The volumes are listed in `tests/perf/pairs.txt`. Run it only on an otherwise idle machine |
 | `tests/perf/compare.py [--baseline FILE] [--out FILE] RECORDS...` | Medians per volume and the change against a stored baseline; exit 1 when a metric is more than 10 % and more than 5 ms slower |
 | `tests/perf/save-baseline.sh VERSION BENCH_DIR BZIMAGE` | Stores a release's numbers once in `tests/perf/baseline/` with the machine they were measured on (`machine.sh`); the gate's speed step compares the next release with the newest one and skips a baseline from another machine |
@@ -38,6 +38,33 @@ separate volume they refuse to start until it is mounted, so nothing is
 written to the bare mountpoint; where it is meant to be a plain directory,
 `touch /mnt/vm/.linux-refs-workvol` once (`tests/kernel/workvol.sh`).
 
+Gate order (owner lesson, 2026-12-12): `write` runs first, before
+`checks`: new product code is tested mostly in `write`, so a failure
+there costs least. The parts are still started one at a time by name;
+`all` and `status` use this order. `write` stores the write-speed
+baseline (`tests/perf/baseline/2.1-write.*`) only when every other step
+of the part passed on a clean, full run, so a failed `write` leaves the
+tree as it was; the stored files are the part's output (committed with
+the release) and do not count as uncommitted changes for the parts
+after it.
+
+A segment runs every harness and the writer fuzzer even after a
+finding (2026-12-13 lesson: the beta3 gate stopped at the first
+finding and lost about 4.5 h to reruns of the harnesses after it). The
+report has one line per harness and one for the writer fuzzer (`ok` or
+`FAIL` with its output folder) and, when any failed, a last line naming
+every finding and the `rerun` that covers them.
+
+Trial runs (owner rule): before the real gate, every new or changed
+harness, judge or gate step runs once at its full gate length.
+`scripts/release-gate.sh trial write|checks|spaces|upgrade|segment N`
+runs a part as the gate does; `scripts/release-gate.sh trial
+HARNESS|wfuzz[:N] ...` runs userspace harnesses for `--utime` (or
+`--wtime`) and the writer fuzzer of segment N (default 1) for `--qtime`.
+Results go to the gate folder's `trial/`; a trial never marks a part
+passed and never stores a baseline. `--quick` with `trial` gives a short
+check of the trial itself.
+
 Rerunning gate steps (owner rule, 2026-12-13): a fault in a test, a
 checker, a harness or the gate script reruns only the failed steps; the
 steps that passed are kept and recorded with the commit they passed on.
@@ -48,6 +75,9 @@ lines and passed userspace lines as "carried from REV". It refuses (exit
 2) when REV's kernel campaigns of that segment did not both pass, when a
 harness is not one of the segment's, or when a harness (or the writer
 fuzzer) left out did not pass on REV, so nothing is skipped silently.
+Since every harness of a segment runs, only the harnesses with a finding
+need naming. A rerun, too, runs every named harness and the writer
+fuzzer even after a finding.
 `scripts/release-gate.sh carry checks|spaces|write|upgrade --from REV
 --reason TEXT` counts a part that passed on REV (`PART.passed`; for
 `write` also a note given with `--note FILE`) for the current commit.

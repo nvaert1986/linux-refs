@@ -19,6 +19,7 @@
 #include "refs_user.h"
 #include "refs_crc.h"
 #include "refs_vbr.h"
+#include "refs_wver.h"
 #ifdef REFS_TEST_WRITE_LOG
 #include <pthread.h>
 #include "refs_wlog.h"
@@ -44,6 +45,9 @@ __attribute__((constructor)) static void refs_user_test_env(void)
 {
 	if (getenv("REFS_TEST_ANY_CONTAINER_SIZE"))
 		refs_vbr_any_container_size = true;
+	/* spec 046 FR-042: write the versions whose switch is off (3.3) */
+	if (getenv("REFS_TEST_WRITE_OLD"))
+		refs_wver_test_old = true;
 }
 #endif
 

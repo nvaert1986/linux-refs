@@ -16,9 +16,11 @@
  *    with the counters it checks, and bounds the walk by the depth limit of
  *    the reader and by the number of pages the volume holds.
  */
+#include "refs_format.h"
 #include "refs_util.h"
 #include "refs_wbulk.h"
 #include "refs_wtree.h"
+#include "refs_wver.h"
 
 /* Stream tables and table 0x0F can hold a count above their rows */
 #define REFS_WTREE_SCHEMA_STREAM1	0x1A0
@@ -44,6 +46,21 @@ static u32 emb_cap(u8 minor, u32 schema)
 		return refs_wbulk_emb_size(minor, schema, 0, &size) ? 0 :
 		       REFS_WTREE_EMB_314_MAX;
 	return refs_wbulk_emb_size(minor, schema, 0, &size) ? 0 : size;
+}
+
+/*
+ * 3.1 and 3.2 (F-WR-087, F-WR-131): a 0x110/0x170 record keeps its rows
+ * in leaf pages (REFS_WTREE_EMB_LEAF); a 0x120 stream table's root has the
+ * forms of REFS_WTREE_EMB_S31
+ */
+static void rf31_rules(struct refs_wtree *wt, u32 schema)
+{
+	if (!wt->t->emb || !refs_wver_rf31(wt->t->pc->v->minor))
+		return;
+	if (schema == REFS_SCHEMA_FILE_31 || schema == REFS_SCHEMA_DIRREC_31)
+		wt->flags |= REFS_WTREE_EMB_LEAF;
+	else if (schema == REFS_SCHEMA_STREAM_120)
+		wt->flags |= REFS_WTREE_EMB_S31;
 }
 
 /* 3.14 roots fit to size (schema flag 0x1000, F-WR-114 part 2) */
@@ -134,10 +151,12 @@ int refs_wtree_open(struct refs_wtree *wt, const struct refs_tree *t,
 		wt->root = *t->root;
 	else
 		wt->emb_cap = emb_cap(t->pc->v->minor, pg->schema);
+	rf31_rules(wt, pg->schema);
 	wt->pages_below = pg->pages_below;
 	wt->tree_rows = pg->tree_rows;
 	if (pg->schema == REFS_WTREE_SCHEMA_STREAM1 ||
 	    pg->schema == REFS_WTREE_SCHEMA_STREAM2 ||
+	    pg->schema == REFS_SCHEMA_STREAM_120 ||
 	    t->table_id == REFS_WTREE_TID_GLOBAL11)
 		ret = refs_wtree_recount(t, &wt->pages_below, &wt->tree_rows);
 	refs_page_put(pg);
@@ -178,6 +197,7 @@ int refs_wtree_open_counted(struct refs_wtree *wt, const struct refs_tree *t,
 		wt->root = *t->root;
 	else
 		wt->emb_cap = emb_cap(t->pc->v->minor, pg->schema);
+	rf31_rules(wt, pg->schema);
 	wt->pages_below = pages_below;
 	wt->tree_rows = tree_rows;
 	refs_page_put(pg);

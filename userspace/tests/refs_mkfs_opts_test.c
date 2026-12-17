@@ -47,10 +47,18 @@ static void ver_table(struct kunit *test)
 	size_t n;
 	const struct refs_mkfs_ver *t = refs_mkfs_ver_table(&n);
 
-	KUNIT_ASSERT_EQ(test, n, 3);
-	KUNIT_EXPECT_EQ(test, t[0].minor, 4);
-	KUNIT_EXPECT_EQ(test, t[1].minor, 7);
-	KUNIT_EXPECT_EQ(test, t[2].minor, 14);
+	/* 3.1, 3.2, 3.3 since spec 047 (FR-001), then 040's three */
+	KUNIT_ASSERT_EQ(test, n, 6);
+	KUNIT_EXPECT_EQ(test, t[0].minor, 1);
+	KUNIT_EXPECT_EQ(test, t[1].minor, 2);
+	KUNIT_EXPECT_EQ(test, t[2].minor, 3);
+	KUNIT_EXPECT_EQ(test, t[3].minor, 4);
+	KUNIT_EXPECT_EQ(test, t[4].minor, 7);
+	KUNIT_EXPECT_EQ(test, t[5].minor, 14);
+	KUNIT_EXPECT_TRUE(test, !strcmp(refs_mkfs_ver_by_minor(1)->oracle,
+					"Server 2016"));
+	KUNIT_EXPECT_TRUE(test, !strcmp(refs_mkfs_ver_by_minor(3)->oracle,
+					"Windows 10 1709"));
 	KUNIT_EXPECT_EQ(test, refs_mkfs_ver_find("3.14")->minor, 14);
 	KUNIT_EXPECT_NULL(test, refs_mkfs_ver_find("3.5"));
 	KUNIT_EXPECT_NULL(test, refs_mkfs_ver_find("3.7.0"));

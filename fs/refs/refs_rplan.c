@@ -28,9 +28,15 @@
 #define RP_EST_PAGES_FIXED	64
 /* Operation codes of F-LOG-006 */
 #define RP_OP_OPEN		0x00
+#define RP_OP_UPDATE		0x03
 #define RP_OP_SELECT		0x12
 #define RP_OP_BAD		0x17
 #define RP_OP_LAST		0x2B
+
+/* the 0x2000 transaction of 3.1 to 3.4 (F-LOG-019 "Other answers") */
+#define RP_PAIR_FLAGS		0x2001
+#define RP_PAIR_OBJ		0x500
+#define RP_PAIR_KEY		0x510
 
 /*
  * The ledger (FR-007): every fact the replay relies on, with its
@@ -92,6 +98,9 @@ const struct refs_rledger refs_rledger[REFS_RLED_COUNT] = {
 	[REFS_RLED_ATTRLEN] = { "F-REC-027",
 				"an attribute row's prefix total follows its value's length",
 				REFS_RCONF_V },
+	[REFS_RLED_UPGRADED] = { "F-LOG-019",
+				 "a 3.4 volume upgraded to 3.14: the window writes the new forms, converts nothing",
+				 REFS_RCONF_V },
 };
 
 /*
@@ -462,6 +471,8 @@ struct rp_ctx {
 	/* the object of the record before's path, when it names one */
 	u64 last_obj;
 	bool have_last_obj;
+	/* the record before was the first of the 0x2000 pair (W-9) */
+	bool pair;
 };
 
 static void note(struct refs_rplan *p, enum refs_rwhy why, u64 detail)
@@ -742,6 +753,49 @@ refused:
 		p->skipped++;
 }
 
+/*
+ * The table forms a record of an upgraded volume may name (F-LOG-019
+ * third pass: the g16u314 window names only these): the directory tree,
+ * the 3.14 file and directory records and the 3.14 stream table. An older
+ * record or stream table (0x180, 0x190, 0x1A0, 0x1C0, 0x1D0) is a form no
+ * Windows replay was seen to change there.
+ */
+static bool upg_form(u32 schema)
+{
+	return schema == REFS_SCHEMA_DIRECTORY ||
+	       schema == REFS_SCHEMA_FILE_314 ||
+	       schema == REFS_SCHEMA_DIRREC_314 ||
+	       schema == REFS_SCHEMA_STREAM_200;
+}
+
+/*
+ * The first table form outside upg_form() that @r names: in its path, and
+ * in the embedded path of value 0 of 0x05 (the new parent) and 0x0A (the
+ * source stream); 0 when none
+ */
+static u32 upg_bad_form(const struct refs_mlog_rec *r)
+{
+	u32 holder, schema, klen, i;
+	const u8 *key, *v;
+	u32 len;
+	int n;
+
+	for (i = 0; i < r->npath; i++)
+		if (!refs_mlog_path(r, i, &holder, &schema, &key, &klen) &&
+		    !upg_form(schema))
+			return schema;
+	if ((r->op != 0x05 && r->op != 0x0A) ||
+	    refs_mlog_value(r, 0, &v, &len))
+		return 0;
+	n = refs_rplan_embedded_path(v, len, 0, &holder, &schema, &key, &klen);
+	for (i = 0; n > 0 && i < (u32)n; i++)
+		if (refs_rplan_embedded_path(v, len, i, &holder, &schema, &key,
+					     &klen) == n &&
+		    !upg_form(schema))
+			return schema;
+	return 0;
+}
+
 /* The checks of one record of an open transaction (FR-019, FR-020) */
 static void rec_checks(struct rp_ctx *c, struct refs_rtx *t,
 		       const struct refs_mlog_rec *r)
@@ -764,6 +818,13 @@ static void rec_checks(struct rp_ctx *c, struct refs_rtx *t,
 		/* never in a lab log (F-LOG-016): refused */
 		if (id == RP_OBJ_100)
 			tx_note(c, REFS_RWHY_OBJ_100, r->lsn);
+	}
+	/* FR-021: an upgraded volume's records name the new forms only */
+	if (c->p->upgraded) {
+		u32 bad = upg_bad_form(r);
+
+		if (bad)
+			tx_note(c, REFS_RWHY_UPG_FORM, bad);
 	}
 	if (r->op == RP_OP_BAD || r->op > RP_OP_LAST) {
 		tx_note(c, REFS_RWHY_OP_ERROR, r->op);
@@ -801,15 +862,43 @@ static void rec_checks(struct rp_ctx *c, struct refs_rtx *t,
 		tx_note(c, REFS_RWHY_VALUES, r->op);
 }
 
-/* Record flags besides start and commit, on a first record only (F-LOG-019) */
+/*
+ * Record flags besides start and commit, on a first record only (F-LOG-019
+ * "Other answers"): 0x4 and 0x1000 (3.1 to 3.4) or 0x2000 (3.7, 3.14). The
+ * one 0x2000 on 3.1 to 3.4 is the pair taken by pair_rec()
+ */
 static bool flags_ok(const struct refs_volume *vol, u32 flags)
 {
 	u32 extra = flags & ~(u32)(REFS_MLOG_RF_START | REFS_MLOG_RF_COMMIT);
-	u32 ver = vol->vbr.minor == 4 ? 0x1000 : 0x2000;
+	u32 ver = vol->vbr.minor <= 4 ? 0x1000 : 0x2000;
 
 	if (!extra)
 		return true;
 	return (flags & REFS_MLOG_RF_START) && !(extra & ~(0x4 | ver));
+}
+
+/*
+ * F-LOG-019 "Other answers" (W-9, V): every log of 3.1 to 3.4 holds
+ * exactly one transaction with 0x2000, an UpdateRow (0x03) on object
+ * 0x500 with flags 0x2001 and one on object 0x501 with flags 0x2, each
+ * with two values: the 8-byte key of row 0x510 and an empty new value (a
+ * no-op; RE 65c1d0c). Normally before the newest checkpoint; inside the
+ * window the replay takes 0x2000 on exactly that pair and nowhere else.
+ * Returns 1 for the pair's first record, 2 for its second, 0 otherwise.
+ */
+static int pair_rec(const struct refs_mlog_rec *r, u32 flags, u64 obj)
+{
+	const u8 *v;
+	u32 len;
+	u64 id;
+
+	/* key (value 0) is row 0x510, the new value (value 1) is empty */
+	if (r->flags != flags || r->op != RP_OP_UPDATE || elt_obj(r, 0, &id) ||
+	    id != obj || r->nval != 2 || refs_mlog_value(r, 0, &v, &len) ||
+	    len != 8 || refs_le64(v) != RP_PAIR_KEY ||
+	    refs_mlog_value(r, 1, &v, &len) || len)
+		return 0;
+	return obj == RP_PAIR_OBJ ? 1 : 2;
 }
 
 static int rec_cb(void *ctx, const struct refs_mlog_rec *r)
@@ -820,8 +909,18 @@ static int rec_cb(void *ctx, const struct refs_mlog_rec *r)
 	u32 idx = p->nrec++;
 	int ret;
 
-	if (!flags_ok(c->vol, r->flags))
+	if (c->pair) {
+		/* the pair's second record, or the first was not the pair */
+		c->pair = false;
+		if (pair_rec(r, REFS_MLOG_RF_COMMIT, RP_PAIR_OBJ + 1) != 2)
+			note(p, REFS_RWHY_FLAGS, RP_PAIR_FLAGS);
+	} else if (c->vol->vbr.minor <= 4 && r->flags == RP_PAIR_FLAGS) {
+		c->pair = true;
+		if (pair_rec(r, RP_PAIR_FLAGS, RP_PAIR_OBJ) != 1)
+			note(p, REFS_RWHY_FLAGS, r->flags);
+	} else if (!flags_ok(c->vol, r->flags)) {
 		note(p, REFS_RWHY_FLAGS, r->flags);
+	}
 	if (r->flags & REFS_MLOG_RF_START) {
 		if (c->in_tx) {
 			note(p, REFS_RWHY_NESTED, r->lsn);
@@ -933,21 +1032,48 @@ static int sel_cb(void *ctx, const struct refs_mlog_rec *r)
 }
 
 /*
- * FR-021: the versions and forms replayed: 3.4 and 3.7 at 4 KiB clusters,
- * 3.14 at 4 and 64 KiB, in the form the version's own Windows writes
- * (boot sector and checkpoint flags of F-WR-010, F-WR-022, F-WR-072), not
- * upgraded and no upgrade pending (F-WR-012)
+ * FR-021: the versions and forms replayed: 3.1 to 3.4 and 3.7 at 4 KiB
+ * clusters, 3.14 at 4 and 64 KiB, in the form the version's own Windows
+ * writes (boot sector and checkpoint flags of F-WR-010, F-WR-022,
+ * F-WR-072; 3.1 to 3.3: F-V31-003, F-V31-009, F-V32-003, F-V32-004), not
+ * upgraded and no upgrade pending (F-WR-012). 3.1, 3.2 and 3.3: F-LOG-019
+ * "Seventh pass" (W-9, V on 4 KiB clusters with the change journal off;
+ * the journal's own refusal, FR-040, stays)
  */
 static const struct {
 	u8 minor;
 	u32 vbr;
 	u32 ck;
 } rp_native[] = {
+	{ 1, 0x0A, 0x0 },
+	{ 2, 0x0A, 0x2 },
+	{ 3, 0x06, 0x2 },
 	{ 4, 0x06, 0x2 },
 	{ 7, 0x26, 0x2 },
 	{ 14, 0x66, 0x2682 },
 	{ 14, 0x66, 0x26C2 },
 };
+
+/*
+ * FR-021, G-16: the one upgraded form replayed: a 3.4 volume Server 2025
+ * upgraded to 3.14 (boot sector flags 0x06, checkpoint flags 0x2602,
+ * F-WR-126; the 3.14 log form, checked with the log), at 4 KiB clusters.
+ * Its window writes the new forms and converts nothing (F-LOG-019 third
+ * pass, g16u314; F-WR-126 G-9: new records in an old folder take the
+ * current form, the old ones are left). Not covered, so refused: 3.4
+ * upgraded to 3.7, 3.7 upgraded to 3.14 (flags 0x26), 64 KiB clusters.
+ */
+#define RP_UP314_VBR		0x06
+#define RP_UP314_CK		0x2602
+
+/*
+ * Q-119 (a): a 3.14 volume Windows 11 formatted: the boot sector of
+ * Server 2025's (flags 0x66, F-VBR-034), checkpoint flags 0x682 (no
+ * 0x2000, F-CKPT-028). Not an upgrade: its log is in the 0x38 form
+ * (F-LOG-004), which the log check decides on (log_form()).
+ */
+#define RP_314_VBR		0x66
+#define RP_W11_CK		0x682
 
 static void version_check(struct refs_rplan *p, const struct refs_volume *vol)
 {
@@ -955,7 +1081,8 @@ static void version_check(struct refs_rplan *p, const struct refs_volume *vol)
 	size_t i;
 
 	if (v->v1x || v->major != 3 ||
-	    (v->minor != 4 && v->minor != 7 && v->minor != 14) ||
+	    (v->minor < 1 || (v->minor > 4 && v->minor != 7 &&
+			      v->minor != 14)) ||
 	    (v->cluster_size != 4096 &&
 	     (v->minor != 14 || v->cluster_size != 65536))) {
 		note(p, REFS_RWHY_VERSION, v->minor);
@@ -969,7 +1096,50 @@ static void version_check(struct refs_rplan *p, const struct refs_volume *vol)
 		if (rp_native[i].minor == v->minor &&
 		    rp_native[i].vbr == v->flags && rp_native[i].ck == vol->ck.flags)
 			return;
+	if (v->minor == 14 && v->flags == RP_UP314_VBR &&
+	    vol->ck.flags == RP_UP314_CK && v->cluster_size == 4096) {
+		p->upgraded = true;
+		return;
+	}
+	if (v->minor == 14 && v->flags == RP_314_VBR) {
+		/* 3.14's own boot sector: no upgrade, another checkpoint form */
+		if (vol->ck.flags == RP_W11_CK)
+			p->w11 = true;
+		else
+			note(p, REFS_RWHY_CK_FORM, vol->ck.flags);
+		return;
+	}
 	note(p, REFS_RWHY_UPGRADED, v->flags);
+}
+
+/*
+ * FR-021, F-LOG-015: the log form a version's own Windows writes, 0x38 on
+ * 3.4 and 3.7, 0x40 on 3.14 (F-LOG-004). Windows 11 writes 0x38 on 3.14
+ * and replays such a log; Server 2025 ignores it (redolog.md "Replay of a
+ * 0x38 log on 3.14", Q-119 (a), V on Windows 11's own 4 KiB volumes only).
+ * The record layout is the same in both forms (F-LOG-004, 3.2 to 3.14), and
+ * the replay agrees with F-LOG-011, F-LOG-012 and F-LOG-019 there. So a
+ * 0x38 log on 3.14 is replayed as Windows 11 does on a volume Windows 11
+ * formatted at 4 KiB clusters and refused, naming Q-119, everywhere else
+ * (a volume Windows 11 mounted after another writer, 64 KiB clusters);
+ * a Windows 11 volume with a 0x40 log was not seen.
+ */
+static void log_form(struct refs_rplan *p, const struct refs_volume *vol)
+{
+	u32 poff = p->log.poff;
+
+	if (vol->vbr.minor != 14) {
+		if (poff != REFS_MLOG_POFF_34)
+			note(p, REFS_RWHY_LOG_FORM, poff);
+		return;
+	}
+	if (poff == REFS_MLOG_POFF_34) {
+		if (!p->w11 || vol->vbr.cluster_size != 4096)
+			note(p, REFS_RWHY_LOG_W11, poff);
+		return;
+	}
+	if (poff != REFS_MLOG_POFF_314 || p->w11)
+		note(p, REFS_RWHY_LOG_FORM, poff);
 }
 
 /* The window's records in order through @fn */
@@ -1086,6 +1256,7 @@ void refs_rwhy_format(enum refs_rwhy why, u64 detail, char *buf, size_t len)
 		snprintf(buf, len, "%s: 0x%02llx", refs_rwhy_text(why), d);
 		return;
 	case REFS_RWHY_FLAGS:
+	case REFS_RWHY_CK_FORM:
 		snprintf(buf, len, "%s: flags 0x%llx", refs_rwhy_text(why), d);
 		return;
 	case REFS_RWHY_FORM_GAP:
@@ -1102,6 +1273,7 @@ void refs_rwhy_format(enum refs_rwhy why, u64 detail, char *buf, size_t len)
 	case REFS_RWHY_REMOUNT:
 	case REFS_RWHY_NOWRITER:
 	case REFS_RWHY_NOMEM:
+	case REFS_RWHY_LOG_W11:
 		snprintf(buf, len, "%s", refs_rwhy_text(why));
 		return;
 	default:
@@ -1171,12 +1343,10 @@ int refs_rplan_build(struct refs_volume *vol, unsigned int flags,
 		return ret;
 	if (ret)
 		goto out;
-	/* the native log form of the version (FR-021, F-LOG-015) */
-	if (p->log.poff != (vol->vbr.minor == 14 ? REFS_MLOG_POFF_314 :
-			    REFS_MLOG_POFF_34)) {
-		note(p, REFS_RWHY_LOG_FORM, p->log.poff);
+	/* the log form of the version, or Windows 11's (FR-021, F-LOG-015) */
+	log_form(p, vol);
+	if (p->why != REFS_RWHY_OK)
 		goto out;
-	}
 	if (refs_mlog_discard_pos(p->log.start_lsn, &p->discard)) {
 		note(p, REFS_RWHY_WRAP, p->log.start_lsn);
 		goto out;

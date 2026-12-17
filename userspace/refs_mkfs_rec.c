@@ -37,6 +37,7 @@
 #include "refs_util.h"
 #include "refs_wbulk.h"
 #include "refs_wobj.h"
+#include "refs_wpage.h"
 #include "refs_wrec.h"
 
 #define ARENA_SIZE	32768
@@ -46,6 +47,14 @@
 
 #define ATTR_DATA	0x80
 #define ATTR_STREAM	0xB0
+
+/* 3.1 and 3.2 (F-WR-127): schemas and the empty stream table's length */
+#define SCHEMA_FILE31	0x110
+#define SCHEMA_DIR31	0x170
+#define SCHEMA_STREAM31	0x120
+#define STREAM31_LEN	352
+#define IROOT16_OFF	0x16
+#define IHDR_FREE_OFF	0x08
 
 /* Key types of a directory table (F-NS-002 to F-NS-005) */
 #define KEY_OWN		0x10
@@ -230,12 +239,128 @@ static int emb_build(struct arena *a, const struct refs_vbr *v, u64 table_id,
 }
 
 /*
+ * A root node of 3.1/3.2 at a fixed size (the 400-byte records and the
+ * 352-byte stream table of F-WR-127): the page builder's node without the
+ * page header, the key index moved to the end of the value (the form of
+ * refs_wbulk_embedded(), F-WR-095)
+ */
+struct emb31 {
+	u64 table_id;
+	u32 schema;
+	u8 level;
+	u16 root16;
+	const u8 *tsa;
+	u32 tsa_len;
+	u64 pages_below;
+	u64 tree_rows;
+	u32 size;
+};
+
+static int emb31_build(struct arena *a, const struct refs_vbr *v,
+		       const struct emb31 *e, const struct refs_row *rows,
+		       u32 n, const u8 **val, u32 *len)
+{
+	struct refs_wpage_args pa = {};
+	u64 lcns[REFS_REF_LCNS] = {};
+	u32 ptr = REFS_IROOT_MIN_FIXED + e->tsa_len, head, ks, i;
+	struct refs_wpage pg;
+	u8 *out, *h;
+	int ret;
+
+	pa.v = v;
+	pa.table_id = e->table_id;
+	pa.schema = e->schema;
+	pa.root = true;
+	pa.level = e->level;
+	pa.lcns = lcns;
+	pa.pages_below = e->pages_below;
+	pa.tree_rows = e->tree_rows;
+	pa.tsa = e->tsa;
+	pa.tsa_len = e->tsa_len;
+	ret = refs_wpage_init(&pg, &pa);
+	for (i = 0; !ret && i < n; i++)
+		ret = refs_wpage_add_row(&pg, &rows[i]);
+	if (!ret)
+		ret = refs_wpage_seal(&pg);
+	if (ret)
+		goto out;
+	head = ptr + pg.rows_end;
+	out = ar_get(a, e->size);
+	if (!out || head + REFS_KIDX_ENTRY_SIZE * n > e->size) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	memcpy(out, pg.data + REFS_HDR_SIZE, head);
+	ks = e->size - ptr - REFS_KIDX_ENTRY_SIZE * n;
+	memcpy(out + ptr + ks, pg.data + pg.size - REFS_KIDX_ENTRY_SIZE * n,
+	       REFS_KIDX_ENTRY_SIZE * n);
+	refs_put_le16(out + IROOT16_OFF, e->root16);
+	h = out + ptr;
+	refs_put_le32(h + IHDR_FREE_OFF, ks - pg.rows_end);
+	refs_put_le32(h + REFS_IHDR_KIDX_START_OFF, ks);
+	refs_put_le32(h + REFS_IHDR_KIDX_END_OFF, e->size - ptr);
+	*val = out;
+	*len = e->size;
+out:
+	refs_wpage_free(&pg);
+	return ret;
+}
+
+/* As emb_build(), level 0 at a fixed size */
+static int emb_build_sized(struct arena *a, const struct refs_vbr *v,
+			   u64 table_id, u32 schema, u16 root16, const u8 *std,
+			   u32 std_len, const struct refs_row *rows, u32 n,
+			   u32 size, const u8 **val, u32 *len)
+{
+	const struct emb31 e = { .table_id = table_id, .schema = schema,
+				 .root16 = root16, .tsa = std,
+				 .tsa_len = std_len, .tree_rows = n,
+				 .size = size };
+
+	return emb31_build(a, v, &e, rows, n, val, len);
+}
+
+/*
+ * A 3.1/3.2 record whose rows live in a leaf page (F-WR-127): the rows go
+ * to the page (@in->leaf), the record is a level 1 root of 400 bytes with
+ * one index row naming it (key length 0, flag 0x0002, the 0x30-byte page
+ * reference), +0x18 pages below 1, +0x20 the rows of the tree
+ */
+static int rec31_leaf(struct arena *a, const struct refs_mkfs_rec_in *in,
+		      u64 table_id, u32 schema, u16 root16, const u8 *std,
+		      const struct refs_row *rows, u32 n, const u8 **val,
+		      u32 *len)
+{
+	const struct emb31 e = { .table_id = table_id, .schema = schema,
+				 .level = 1, .root16 = root16, .tsa = std,
+				 .tsa_len = STD_LEN, .pages_below = 1,
+				 .tree_rows = n, .size = REFS_MKFS_REC31_LEN };
+	struct refs_pageref ref;
+	struct refs_row ir = {};
+	u8 *refb = ar_get(a, REFS_REF_ROW_SIZE);
+	int ret;
+
+	if (!in->leaf || !refb)
+		return -EINVAL;
+	ret = in->leaf(in->leaf_ctx, table_id, rows, n, &ref);
+	if (!ret)
+		ret = refs_pageref_put(refb, REFS_REF_ROW_SIZE, &ref);
+	if (ret)
+		return ret;
+	ir.val = refb;
+	ir.val_len = REFS_REF_ROW_SIZE;
+	ir.flags = REFS_ROW_FLAG_LAST;
+	return emb31_build(a, in->v, &e, &ir, 1, val, len);
+}
+
+/*
  * The empty data stream table of `Security Descriptor Stream` (F-WR-095,
  * F-WR-110, F-REC-057): +0x16 as the record's
  */
-static int stream_table(struct arena *a, const struct refs_vbr *v, u64 obj,
-			const u8 **val, u32 *len)
+static int stream_table(struct arena *a, const struct refs_mkfs_rec_in *in,
+			u64 obj, const u8 **val, u32 *len)
 {
+	const struct refs_vbr *v = in->v;
 	u8 sum[STREAM_SUM_LEN] = {};
 
 	if (v->minor == 4) {
@@ -244,6 +369,11 @@ static int stream_table(struct arena *a, const struct refs_vbr *v, u64 obj,
 		refs_put_le32(sum + 4, 0x28);
 		refs_put_le32(sum + 0x28, 1);
 	}
+	/* 3.1, 3.2: schema 0x120, 352 bytes, the 3.4 summary (F-WR-127) */
+	if (in->rec31)
+		return emb_build_sized(a, v, obj, SCHEMA_STREAM31, sys_root16(v),
+				       sum, sizeof(sum), NULL, 0, STREAM31_LEN,
+				       val, len);
 	return emb_build(a, v, obj, 0x1A0, sys_root16(v), sum, sizeof(sum), NULL,
 			 0, val, len);
 }
@@ -309,7 +439,8 @@ static int dir_record(struct arena *a, const struct refs_mkfs_rec_in *in,
 	/* the root names row B, the 0x520 directory row A (F-WR-106) */
 	if (obj == REFS_WFMT_ROOTDIR)
 		std_fill(std, in->filetime, refs_mkfs_rootdir_attr(in->integrity),
-			 REFS_MKFS_SD_HASH_B, counter);
+			 in->root_sd ? in->root_sd : REFS_MKFS_SD_HASH_B,
+			 counter);
 	else
 		std_fill(std, in->filetime, 0, REFS_MKFS_SD_HASH_A, counter);
 	schema = v->minor == 4 ? 0x190 : v->minor == 7 ? 0x1D0 : 0x1F0;
@@ -317,6 +448,9 @@ static int dir_record(struct arena *a, const struct refs_mkfs_rec_in *in,
 	ret = name_attr_row(a, v, obj == REFS_WFMT_ROOTDIR ? 0 : 1, &rows[0]);
 	if (!ret)
 		ret = i30_row(a, v, &rows[1]);
+	if (!ret && in->rec31)
+		return rec31_leaf(a, in, obj, SCHEMA_DIR31, 0, std, rows, 2, val,
+				  len);
 	if (!ret)
 		ret = emb_build(a, v, obj, schema, 0, std, sizeof(std), rows, 2,
 				val, len);
@@ -338,7 +472,8 @@ static int sysfile_record(struct arena *a, const struct refs_mkfs_rec_in *in,
 	struct refs_row rows[2];
 	u8 std[STD_LEN] = {};
 	u8 lk[32] = {};
-	u32 n = 0, schema = v->minor == 4 ? 0x180 : 0x1C0;
+	u32 n = 0, schema = in->rec31 ? SCHEMA_FILE31 :
+			    v->minor == 4 ? 0x180 : 0x1C0;
 	/* +0x16: `Security Descriptor Stream` (3.4, 3.7), the others on 3.7 */
 	u16 r16 = sysfiles[idx].kind == SYS_DATA || v->minor == 7 ?
 		  sys_root16(v) : 0;
@@ -349,13 +484,18 @@ static int sysfile_record(struct arena *a, const struct refs_mkfs_rec_in *in,
 	if (sysfiles[idx].kind == SYS_DATA) {
 		const u8 *st;
 		u32 stlen;
-		int ret = stream_table(a, v, REFS_WFMT_SYSDIR, &st, &stlen);
+		int ret = stream_table(a, in, REFS_WFMT_SYSDIR, &st, &stlen);
 
 		if (ret)
 			return ret;
 		if (v->minor == 4) {
 			refs_put_le16(lk, ATTR_DATA);
 			ret = attr_row(a, &rows[n++], lk, 6, st, stlen, 0);
+			/* 3.1/3.2: the row in a leaf page (F-WR-127) */
+			if (!ret && in->rec31)
+				return rec31_leaf(a, in, REFS_WFMT_SYSDIR,
+						  schema, r16, std, rows, n,
+						  val, len);
 		} else {
 			u8 *el = ar_get(a, 40);
 
@@ -406,6 +546,10 @@ static int sysfile_record(struct arena *a, const struct refs_mkfs_rec_in *in,
 		if (ret)
 			return ret;
 	}
+	if (in->rec31)
+		return emb_build_sized(a, v, REFS_WFMT_SYSDIR, schema, r16, std,
+				       sizeof(std), rows, n, REFS_MKFS_REC31_LEN,
+				       val, len);
 	return emb_build(a, v, REFS_WFMT_SYSDIR, schema, r16, std, sizeof(std),
 			 rows, n, val, len);
 }

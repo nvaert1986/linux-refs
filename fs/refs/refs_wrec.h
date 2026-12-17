@@ -162,5 +162,7 @@ int refs_wrec_new_file(const struct refs_vbr *v, const struct refs_wrec_new *in,
 		       u8 *out, u32 max, u32 *len);
 int refs_wrec_new_dir(const struct refs_vbr *v, const struct refs_wrec_new *in,
 		      u8 *out, u32 max, u32 *len);
+int refs_wrec_dir_rows(const struct refs_vbr *v, const struct refs_wrec_new *in,
+		       struct refs_row *rows, u8 *buf);
 
 #endif /* REFS_WREC_H */

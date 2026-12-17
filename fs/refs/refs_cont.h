@@ -84,4 +84,18 @@ int refs_vlcn_to_lcn(const struct refs_cmap *m, u64 vlcn, u64 *lcn);
 int refs_vlcn_map(const struct refs_cmap *m, u64 vlcn, u64 n, u64 *lcn,
 		  u64 *count, u32 *ci);
 
+/*
+ * The checksum slots of a container row on 3.1 at 4 KiB (F-CONT-010, V):
+ * 16 little-endian u32 parity words at +0x50 over the CRC32C of every
+ * allocated cluster of the container
+ */
+#define REFS_CSLOT_OFF		REFS_CONT_FIXED_SIZE
+#define REFS_CSLOT_WORDS	16
+#define REFS_CSLOT_BYTES	(REFS_CSLOT_WORDS * 4)
+
+u32 refs_gf32_mul(u32 a, u32 b);
+void refs_cslot_add(u32 *p, u32 crc, u32 idx);
+void refs_cslot_put(u8 *area, const u32 *p);
+void refs_cslot_get(const u8 *area, u32 *p);
+
 #endif /* REFS_CONT_H */

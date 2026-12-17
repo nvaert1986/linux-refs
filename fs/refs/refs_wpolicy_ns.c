@@ -8,8 +8,63 @@
 #include "refs_util.h"
 #include "refs_vbr.h"
 #include "refs_wns.h"
+#include "refs_wver.h"
 
 static const struct refs_wns_policy wns_pol[] = {
+	{
+		.minor = 1,		/* 3.1: 3.4's rows, F-WR-087, V */
+		.file_schema = 0x110,		/* F-V31-006, F-WR-087, V */
+		.dir_schema = 0x170,		/* F-V31-006, F-WR-087, V */
+		.stream_schema = 0x120,		/* F-V31-007, F-WR-127, V */
+		.file_rec_len = 400,		/* F-WR-087 byte map, V */
+		.dir_rec_len = 400,		/* F-WR-087 W-2 part, V */
+		.ref_row_len = 72,		/* F-WR-087 (rows as 3.4), V */
+		.i30_len = 148,			/* F-WR-087 (rows as 3.4), V */
+		.name_attr = 0x38,		/* F-WR-087 (rows as 3.4), V */
+		.hard_links = false,		/* F-WR-087 (q06x link step), V */
+		.move_form = REFS_WNS_MOVE_RECORD,	/* F-WR-087 W-4, V */
+		.rmdir_keep = REFS_WNS_KEEP_OBJ_PC,	/* F-WR-131 W-4b, V */
+		.rec_counter = true,		/* F-WR-087 (as 3.4), V */
+		.first_file = 1,		/* F-WR-087 (as 3.4), V */
+		.resident_empty = false,	/* F-WR-087 byte map, V */
+		.case_sensitive = false,	/* F-WR-087 (as 3.4), V */
+	},
+	{
+		.minor = 2,		/* 3.2: as 3.1, F-WR-087, V */
+		.file_schema = 0x110,		/* F-V31-006, F-WR-087, V */
+		.dir_schema = 0x170,		/* F-V31-006, F-WR-087, V */
+		.stream_schema = 0x120,		/* F-V31-007, F-WR-127, V */
+		.file_rec_len = 400,		/* F-WR-087 byte map, V */
+		.dir_rec_len = 400,		/* F-WR-087 W-2 part, V */
+		.ref_row_len = 72,		/* F-WR-087 (rows as 3.4), V */
+		.i30_len = 148,			/* F-WR-087 (rows as 3.4), V */
+		.name_attr = 0x38,		/* F-WR-087 (rows as 3.4), V */
+		.hard_links = false,		/* F-WR-087 (q06x link step), V */
+		.move_form = REFS_WNS_MOVE_RECORD,	/* F-WR-087 W-4, V */
+		.rmdir_keep = REFS_WNS_KEEP_OBJ_PC,	/* F-WR-131 W-4b, V */
+		.rec_counter = true,		/* F-WR-087 (as 3.4), V */
+		.first_file = 1,		/* F-WR-087 (as 3.4), V */
+		.resident_empty = false,	/* F-WR-087 byte map, V */
+		.case_sensitive = false,	/* F-WR-087 (as 3.4), V */
+	},
+	{
+		.minor = 3,		/* 3.4's: F-WR-127, F-WR-087, V */
+		.file_schema = 0x180,		/* F-REC-003, V */
+		.dir_schema = 0x190,		/* F-REC-004, V */
+		.stream_schema = 0x1A0,		/* F-REC-005, V */
+		.file_rec_len = 640,		/* F-WR-095, V */
+		.dir_rec_len = 640,		/* F-WR-095, V */
+		.ref_row_len = 72,		/* F-NS-017, V */
+		.i30_len = 148,			/* F-WR-043, V */
+		.name_attr = 0x38,		/* F-WR-043, V */
+		.hard_links = false,		/* F-WR-055, V */
+		.move_form = REFS_WNS_MOVE_RECORD,	/* F-WR-026, V */
+		.rmdir_keep = REFS_WNS_KEEP_OBJ_PC,	/* F-WR-114, V */
+		.rec_counter = true,		/* F-WR-026, V */
+		.first_file = 1,		/* F-WR-026, V */
+		.resident_empty = false,	/* F-WR-095, V */
+		.case_sensitive = false,	/* F-NS-024, V */
+	},
 	{
 		.minor = 4,
 		.file_schema = 0x180,		/* F-REC-003, V */
@@ -71,8 +126,8 @@ static const struct refs_wns_policy wns_pol[] = {
  * @minor: minor version of the volume
  * @out: set to the entry
  *
- * Return: 0, or -EOPNOTSUPP for any version but 3.4, 3.7 and 3.14 (034
- * FR-002).
+ * Return: 0, or -EOPNOTSUPP for any version but 3.1, 3.2, 3.3, 3.4, 3.7 and
+ * 3.14 (034 FR-002, spec 046).
  */
 int refs_wns_policy_get(u8 minor, const struct refs_wns_policy **out)
 {
@@ -145,7 +200,7 @@ static const struct refs_wns_policy wns_pol_up34[] = {
  */
 bool refs_wns_rules34(const struct refs_vbr *v)
 {
-	return v->minor == 4 || !(v->flags & REFS_VBR_FLAG_LINKS);
+	return refs_wver_rf34(v->minor) || !(v->flags & REFS_VBR_FLAG_LINKS);
 }
 
 /* The flags word a 3.7 volume keeps when upgraded to 3.14 (F-WR-126) */
@@ -182,7 +237,8 @@ bool refs_wns_up37(const struct refs_vbr *v)
  */
 bool refs_wns_old_forms(const struct refs_vbr *v)
 {
-	return (v->minor != 4 && refs_wns_rules34(v)) || refs_wns_up37(v);
+	return ((v->minor == 7 || v->minor == 14) && refs_wns_rules34(v)) ||
+	       refs_wns_up37(v);
 }
 
 /**
@@ -201,7 +257,7 @@ int refs_wns_policy_vbr(const struct refs_vbr *v,
 {
 	u32 i;
 
-	if (v->minor == 4 || !refs_wns_rules34(v))
+	if (refs_wver_rf34(v->minor) || !refs_wns_rules34(v))
 		return refs_wns_policy_get(v->minor, out);
 	for (i = 0; i < ARRAY_SIZE(wns_pol_up34); i++) {
 		if (wns_pol_up34[i].minor == v->minor) {

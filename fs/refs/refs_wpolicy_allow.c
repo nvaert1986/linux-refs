@@ -28,6 +28,7 @@
 #include "refs_obj.h"
 #include "refs_util.h"
 #include "refs_wgate.h"
+#include "refs_wver.h"
 
 /* The schema IDs of the schema table at format, per version (F-WR-109, V) */
 static const u16 schemas_34[] = {
@@ -35,6 +36,16 @@ static const u16 schemas_34[] = {
 	0x0170, 0x0180, 0x0190, 0x01A0, 0xE010, 0xE030, 0xE040, 0xE050,
 	0xE060, 0xE070, 0xE080, 0xE090, 0xE0B0, 0xE0C0, 0xE0D0, 0xE0E0,
 	0xE0F0, 0xE100, 0xE110,
+};
+
+/*
+ * 3.1 and 3.2: 3.4's without 0x180, 0x190 and 0x1A0 (F-V31-008, F-V32-005,
+ * F-WR-127, V)
+ */
+static const u16 schemas_31[] = {
+	0x0004, 0x0006, 0x0110, 0x0120, 0x0130, 0x0140, 0x0150, 0x0160,
+	0x0170, 0xE010, 0xE030, 0xE040, 0xE050, 0xE060, 0xE070, 0xE080,
+	0xE090, 0xE0B0, 0xE0C0, 0xE0D0, 0xE0E0, 0xE0F0, 0xE100, 0xE110,
 };
 
 static const u16 schemas_37[] = {
@@ -68,6 +79,13 @@ static const u16 cont_34[] = { 0x0000, 0x0001, 0x0200, 0x0040, 0x0440 };
 static const u16 cont_37[] = {
 	0x2000, 0x0000, 0x4000, 0x0001, 0x4001, 0x4200, 0x0200, 0x2040, 0x2440,
 };
+
+/*
+ * 3.1 to 3.3 (F-WR-130, V on 74 formats and 54 step images; never changed
+ * by writes): 0x0040 is a reserved container of 3.3 only
+ */
+static const u16 cont_31[] = { 0x0000, 0x0001, 0x0200, 0x0201 };
+static const u16 cont_33[] = { 0x0000, 0x0001, 0x0200, 0x0201, 0x0040 };
 
 /* Root 6 rows (F-WR-046, V) */
 #define WAL_R6_VAL_LEN		2080
@@ -124,13 +142,19 @@ static bool in_list(const u16 *l, u32 n, u32 v)
  * 0x6 on 3.7 and 3.14 too: a 3.4 volume Server 2022 upgraded to 3.7 or
  * Server 2025 upgraded to 3.14 keeps 3.4's flags word, flag 0x20 clear
  * (F-WR-125 Q-107 (2), F-VBR-022). 0x26 on 3.14: a 3.7 volume upgraded
- * to 3.14 keeps 3.7's (F-WR-126; refs_wns_up37()).
+ * to 3.14 keeps 3.7's (F-WR-126; refs_wns_up37()). 0x0A on 3.1 and 3.2,
+ * 0x06 on 3.3 (spec 046 FR-002).
  *
  * Return: true when on the list.
  */
 bool refs_wallow_vbr_flags(u8 minor, u32 flags)
 {
 	switch (minor) {
+	case 1:
+	case 2:
+		return flags == 0x0A;	/* F-V31-003, F-V32-003, V */
+	case 3:
+		return flags == 0x06;	/* F-V32-003, V */
 	case 4:
 		return flags == 0x6;
 	case 7:
@@ -150,14 +174,17 @@ bool refs_wallow_vbr_flags(u8 minor, u32 flags)
  * Dev Drive bit 0x40 (F-WR-072, V: a writer keeps it as found), and
  * 0x2602, which every Server 2025 upgrade to 3.14 leaves and a writer
  * keeps as found (F-CKPT-054, F-CKPT-025: bit 0x80 only picks the run
- * flag of new checksummed extent rows, refs_wext_geom_ck()). Which flags
- * go with which boot sector flags: refs_wgate_path().
+ * flag of new checksummed extent rows, refs_wext_geom_ck()). 0 on 3.1, 0x2
+ * on 3.2 and 3.3 (F-V31-009, F-V32-004). Which flags go with which boot
+ * sector flags: refs_wgate_path().
  *
  * Return: true when on the list.
  */
 bool refs_wallow_ckpt_flags(u8 minor, u32 flags)
 {
-	if (minor == 4 || minor == 7)
+	if (minor == 1)
+		return flags == 0x0;	/* F-V31-009, V */
+	if (minor == 2 || minor == 3 || minor == 4 || minor == 7)
 		return flags == 0x2;
 	if (minor == 14)
 		return flags == 0x2682 || flags == (0x2682 | 0x40) ||
@@ -171,7 +198,8 @@ bool refs_wallow_ckpt_flags(u8 minor, u32 flags)
  * @flags: the u32 at container row +0x14 (F-CONT-005)
  *
  * The values of F-WR-042 (and the tiered reserves of Q-093): no compressed
- * or compacted container (bits 0x2, 0x8, F-FEAT-027) is on the list.
+ * or compacted container (bits 0x2, 0x8, F-FEAT-027) is on the list. 3.1
+ * to 3.3: the values of F-WR-130 (spec 046 FR-007).
  *
  * Return: true when on the list.
  */
@@ -179,6 +207,10 @@ bool refs_wallow_cont_flags(u8 minor, u32 flags)
 {
 	if (flags > 0xFFFF)
 		return false;
+	if (minor == 1 || minor == 2)
+		return in_list(cont_31, ARRAY_SIZE(cont_31), flags);
+	if (minor == 3)
+		return in_list(cont_33, ARRAY_SIZE(cont_33), flags);
 	if (minor == 4)
 		return in_list(cont_34, ARRAY_SIZE(cont_34), flags);
 	if (minor == 7 || minor == 14)
@@ -191,6 +223,7 @@ bool refs_wallow_cont_flags(u8 minor, u32 flags)
  * @minor: minor version
  * @flags: the u32 at +0x28 of the container table root's area (F-FEAT-051)
  *
+ * 0 on 3.1 and 3.2, 0x7 on 3.3 (F-WR-130, spec 046 FR-007);
  * 0x7 on 3.4 (Server 2019's format); 0xF on 3.7 and 3.14, where bit 0x8
  * (the allocation-status migration done) must be set: clear means the
  * migration is pending and refuses writing (F-WR-078 writer rule, owner
@@ -200,7 +233,9 @@ bool refs_wallow_cont_flags(u8 minor, u32 flags)
  */
 bool refs_wallow_cont_root(u8 minor, u32 flags)
 {
-	if (minor == 4)
+	if (minor == 1 || minor == 2)
+		return flags == 0x0;	/* F-WR-130 (C-2), V */
+	if (minor == 3 || minor == 4)
 		return flags == 0x7;
 	if (minor == 7 || minor == 14)
 		return flags == 0xF;
@@ -212,13 +247,18 @@ bool refs_wallow_cont_root(u8 minor, u32 flags)
  * @minor: minor version
  * @schema: schema ID (F-BTREE-020)
  *
- * The rows of the schema table at format (F-WR-109, V).
+ * The rows of the schema table at format (F-WR-109, V); 3.3 has 3.4's,
+ * 3.1 and 3.2 those without 0x180, 0x190 and 0x1A0 (spec 046 FR-003).
  *
  * Return: true when on the list.
  */
 bool refs_wallow_schema(u8 minor, u32 schema)
 {
 	switch (minor) {
+	case 1:
+	case 2:
+		return in_list(schemas_31, ARRAY_SIZE(schemas_31), schema);
+	case 3:
 	case 4:
 		return in_list(schemas_34, ARRAY_SIZE(schemas_34), schema);
 	case 7:
@@ -265,14 +305,15 @@ bool refs_wallow_schema_row(u8 minor, u32 vbr, u32 ck, u32 schema)
  * @minor: minor version
  * @id: object ID (F-OBJ-002)
  *
- * The system objects of format (F-WR-068; 0x30 and 0x40 on 3.14 only) and
- * the user directories from 0x701 (F-WR-025).
+ * The system objects of format (F-WR-068; 0x30 and 0x40 on 3.14 only; the
+ * same twelve on 3.1 to 3.3, F-WR-089) and the user directories from 0x701
+ * (F-WR-025).
  *
  * Return: true when on the list.
  */
 bool refs_wallow_object(u8 minor, u64 id)
 {
-	if (minor != 4 && minor != 7 && minor != 14)
+	if (!refs_wver_known(minor))
 		return false;
 	if (id >= WAL_FIRST_DIR)
 		return true;
@@ -316,8 +357,8 @@ static bool name_is(const u8 *name, u16 units, const char *s)
  * @name: its name, UTF-16LE
  * @units: its length in code units
  *
- * On 3.4 and 3.7 the three files of format (F-WR-037); on every version
- * the change journal's file (F-USN-001).
+ * On 3.1 to 3.4 and 3.7 the three files of format (F-WR-037, F-WR-127);
+ * on every version the change journal's file (F-USN-001).
  *
  * Return: true when on the list.
  */
@@ -326,8 +367,8 @@ bool refs_wallow_sysfile(u8 minor, const u8 *name, u16 units)
 	u32 i;
 
 	if (name_is(name, units, sysfile_journal))
-		return minor == 4 || minor == 7 || minor == 14;
-	if (minor != 4 && minor != 7)
+		return refs_wver_known(minor);
+	if (minor == 14 || !refs_wver_known(minor))
 		return false;
 	for (i = 0; i < ARRAY_SIZE(sysfiles_old); i++)
 		if (name_is(name, units, sysfiles_old[i]))
@@ -399,6 +440,40 @@ int refs_wallow_cont_root_flags(struct refs_volume *vol, u32 *flags)
 	return 0;
 }
 
+/**
+ * refs_wallow_cont_root_u64() - read a u64 of the container table's root area
+ * @vol: the open volume
+ * @off: its offset in the area of root 7's root page (F-FEAT-051, F-WR-130:
+ *	+0x10 the reservations times the container size)
+ * @val: gets the value
+ *
+ * Return: 0, -REFS_EFSCORRUPTED for an area outside the root's header, or
+ * the reader's error.
+ */
+int refs_wallow_cont_root_u64(struct refs_volume *vol, u32 off, u64 *val)
+{
+	struct refs_page *pg = NULL;
+	const u8 *ir;
+	u32 area;
+	int ret;
+
+	ret = refs_page_read(&vol->pc, NULL, &vol->ck.roots[REFS_ROOT_CONTAINER],
+			     refs_global_roots[REFS_ROOT_CONTAINER].table_id,
+			     REFS_PAGE_ROOT, &pg);
+	if (ret)
+		return ret;
+	ir = pg->data + REFS_HDR_SIZE;
+	area = refs_le16(ir + WAL_CONT_AREA_PTR_OFF);
+	if (pg->ihdr < REFS_HDR_SIZE ||
+	    (u64)area + off + 8 > pg->ihdr - REFS_HDR_SIZE) {
+		refs_page_put(pg);
+		return -REFS_EFSCORRUPTED;
+	}
+	*val = refs_le64(ir + area + off);
+	refs_page_put(pg);
+	return 0;
+}
+
 static int walk_flags(struct wal_ctx *c)
 {
 	struct refs_volume *vol = c->vol;
@@ -409,10 +484,25 @@ static int walk_flags(struct wal_ctx *c)
 		return refuse(c, "VBR flags", vol->vbr.flags);
 	if (!refs_wallow_ckpt_flags(c->minor, vol->ck.flags))
 		return refuse(c, "checkpoint flags", vol->ck.flags);
-	for (i = 0; i < vol->cmap.count; i++)
-		if (!refs_wallow_cont_flags(c->minor, vol->cmap.e[i].flags))
-			return refuse(c, "container state",
-				      vol->cmap.e[i].flags);
+	for (i = 0; i < vol->cmap.count; i++) {
+		u32 st = vol->cmap.e[i].flags;
+
+		if (refs_wallow_cont_flags(c->minor, st))
+			continue;
+		/*
+		 * spec 048 FR-015: a 3.4 or later volume with the states of
+		 * the 3.3 layout (F-WR-130), as an upgrade from 3.3 leaves it
+		 */
+		if (c->minor >= 4 && refs_wallow_cont_flags(3, st)) {
+			if (c->msg && c->len)
+				snprintf(c->msg, c->len,
+					 "not supported yet: writing a volume upgraded from 3.3 (container state 0x%x)",
+					 st);
+			c->ret = -EROFS;
+			return -EROFS;
+		}
+		return refuse(c, "container state", st);
+	}
 	ret = refs_wallow_cont_root_flags(vol, &flags);
 	if (ret == -REFS_EFSCORRUPTED)
 		return refuse(c, "container table area", 0);
@@ -480,6 +570,14 @@ static int object_one(void *ctx, const struct refs_object *o)
 	u32 schema;
 	int ret;
 
+	/* spec 046 FR-006: what a newer driver adds to 3.3 (F-WR-087) */
+	if (c->minor == 3 && (o->id == 0x30 || o->id == 0x40)) {
+		if (c->msg && c->len)
+			snprintf(c->msg, c->len,
+				 "not supported yet: a 3.3 volume a newer Windows wrote under an upgrade cap");
+		c->ret = -EROFS;
+		return -EROFS;
+	}
 	if (!refs_wallow_object(c->minor, o->id))
 		return refuse(c, "object", o->id);
 	ret = refs_obj_schema(c->vol, o, &schema);
@@ -556,7 +654,7 @@ int refs_wallow_volume(struct refs_volume *vol, char *msg, size_t len)
 	if (!vol || vol->vbr.v1x || vol->vbr.major != 3)
 		return -EOPNOTSUPP;
 	c.minor = vol->vbr.minor;
-	if (c.minor != 4 && c.minor != 7 && c.minor != 14)
+	if (!refs_wver_known(c.minor))
 		return -EOPNOTSUPP;
 	ret = walk_flags(&c);
 	if (!ret)

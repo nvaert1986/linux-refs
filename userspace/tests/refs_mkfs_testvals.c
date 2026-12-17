@@ -16,6 +16,12 @@
 
 #define MARKER		"MKFSTEST"
 
+const struct refs_mkfs_testval refs_mkfs_testvals_table[] = {
+	{ "040-T045", "TESTVAL-MARKER", MARKER },
+	{ "040-T050", "TESTVAL-SEED-TIME", NULL },
+	{ "F-WR-066", "TESTVAL-MIN-CONTAINERS", NULL },
+};
+
 static const struct refs_mkfs_testvals refs_mkfs_testvals_data = {
 	.marker = MARKER,
 };

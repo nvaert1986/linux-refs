@@ -210,6 +210,65 @@ enum refs_mkfs_why {
 	REFS_MKFS_WHY_MAX,		/* above 3.75 TiB (Q-094 (3)) */
 	REFS_MKFS_WHY_ROOM,		/* the special containers do not fit */
 	REFS_MKFS_WHY_INTERNAL,		/* 031's layout check refused ours */
+	REFS_MKFS_WHY_MAX_OLD,		/* 3.1 to 3.3 above 100 GiB (M-6) */
+};
+
+/* ---- 3.1, 3.2 and 3.3 (spec 047) ---- */
+
+/* The smallest volume Windows formats: 10 containers on 3.1/3.2, 14 on 3.3 (F-WR-089) */
+#define REFS_MKFS_MIN_CONT_31	10
+#define REFS_MKFS_MIN_CONT_33	14
+/*
+ * The largest 3.1 to 3.3 volume the rules are V for: the 100 GiB captures
+ * (1,597 containers, F-WR-103 "Per-size layout": table 0x22's length is
+ * known up to there; M-6 above)
+ */
+#define REFS_MKFS_MAX_CONT_OLD	1597
+/* Rows of table 0x20 or 0x22 a layout may have (1 TiB needs about 90) */
+#define REFS_MKFS_OLD_RUNS	128
+
+/**
+ * struct refs_mkfs_run - one row of table 0x20 or 0x22
+ * @start: first cluster
+ * @len: clusters
+ */
+struct refs_mkfs_run {
+	u64 start;
+	u64 len;
+};
+
+/* The items of spec 047 FR-008 that may be H at a size (refs_mkfs_old.h) */
+#define REFS_MKFS_H_LOG		0x1	/* log length */
+#define REFS_MKFS_H_CTL		0x2	/* control block place */
+#define REFS_MKFS_H_RESV	0x4	/* the reserved containers (uncaptured size) */
+#define REFS_MKFS_H_SIZE	0x8	/* table 0x22's length above 100 GiB */
+
+/**
+ * struct refs_mkfs_old - what the layout of 3.1 to 3.3 adds (F-WR-103
+ *	"Per-size layout", F-WR-130 "Reserved containers")
+ * @r22: the rows of table 0x22, in cluster order
+ * @n22: their number
+ * @r20: the rows of table 0x20
+ * @n20: their number
+ * @band_end: E, the cluster after the last row of table 0x20
+ * @zone: table 0x21's data start: P (3.1, 3.2) or M (3.3)
+ * @resv: the first cluster of each reserved container
+ * @nresv: their number, 1 or 2
+ * @resv0_two: the first is written as a flags 0x2 row, still counted by the
+ *	container table root (F-WR-130's exception, copied from the capture)
+ * @h: REFS_MKFS_H_* of the items that are H at this size
+ */
+struct refs_mkfs_old {
+	struct refs_mkfs_run r22[REFS_MKFS_OLD_RUNS];
+	u32 n22;
+	struct refs_mkfs_run r20[REFS_MKFS_OLD_RUNS];
+	u32 n20;
+	u64 band_end;
+	u64 zone;
+	u64 resv[2];
+	u32 nresv;
+	bool resv0_two;
+	u32 h;
 };
 
 /**
@@ -241,6 +300,9 @@ struct refs_mkfs_in {
  *	of F-WR-066 (a size Windows was observed to format); else from our rule
  * @why: why the computation refused
  * @mem: the arrays behind @al.cid and @al.cls
+ * @is_old: 3.1, 3.2 or 3.3: @old holds the allocator runs, @al.nr20 and
+ *	@al.r22 are unused, and 031's layout check does not apply
+ * @old: the layout of 3.1 to 3.3
  */
 struct refs_mkfs_layout {
 	struct refs_alloc_layout al;
@@ -251,6 +313,8 @@ struct refs_mkfs_layout {
 	bool from_table;
 	enum refs_mkfs_why why;
 	void *mem;
+	bool is_old;
+	struct refs_mkfs_old old;
 };
 
 int refs_mkfs_layout_compute(const struct refs_mkfs_in *in,
@@ -262,6 +326,49 @@ void refs_mkfs_ckpt_places(u32 cluster_size, u64 clusters, u64 *first,
 u64 refs_mkfs_log_bytes(u32 minor, u64 volume_bytes);
 int refs_mkfs_layout_text(const struct refs_mkfs_layout *l, char *out,
 			  size_t len);
+u32 refs_mkfs_min_cont(u32 minor);
+bool refs_mkfs_is_old(u32 minor);
+int refs_mkfs_layout_old(const struct refs_mkfs_in *in,
+			 struct refs_mkfs_layout *out);
+int refs_mkfs_layout_old_text(const struct refs_mkfs_layout *l, char *out,
+			      size_t len);
+const char *refs_mkfs_old_gaps(u32 minor);
+void refs_mkfs_old_sizes(u32 minor, u32 cluster_size, char *out, size_t len);
+
+/**
+ * struct refs_mkfs_oalloc - the allocator of a 3.1 to 3.3 format
+ *	(refs_mkfs_old.c)
+ * @l: the layout
+ * @t: the volume's clusters
+ * @c: clusters per container
+ * @cpp: clusters per page
+ * @used: table 0x21's bit of every cluster
+ * @pg: the clusters of the pages format wrote
+ * @pages_out: page clusters outside the runs of tables 0x20 and 0x22
+ */
+struct refs_mkfs_oalloc {
+	const struct refs_mkfs_layout *l;
+	u64 t;
+	u64 c;
+	u32 cpp;
+	u8 *used;
+	u8 *pg;
+	u64 pages_out;
+};
+
+int refs_mkfs_oalloc_init(struct refs_mkfs_oalloc *oa,
+			  const struct refs_mkfs_layout *l);
+void refs_mkfs_oalloc_free(struct refs_mkfs_oalloc *oa);
+int refs_mkfs_oalloc_take(struct refs_mkfs_oalloc *oa, enum refs_walloc_kind k,
+			  struct refs_walloc_place *pl);
+int refs_mkfs_oalloc_take_spaced(struct refs_mkfs_oalloc *oa, u32 n,
+				 u32 stride, struct refs_walloc_place *pl);
+int refs_mkfs_oalloc_emit(struct refs_mkfs_oalloc *oa, u64 table,
+			  struct refs_aemit *out);
+int refs_mkfs_oalloc_cont_rows(struct refs_mkfs_oalloc *oa, u32 vlen,
+			       struct refs_row **rows, u8 **blob);
+void refs_mkfs_oalloc_cont_area(const struct refs_mkfs_oalloc *oa, u8 *area,
+				u32 len);
 
 /* ---- the content description (part D) ---- */
 
@@ -304,6 +411,8 @@ u32 refs_mkfs_obj_rows(u32 minor, u32 cluster_size, u64 id);
 u32 refs_mkfs_ckpt_flags(u32 minor, enum refs_mkfs_oracle oracle,
 			 bool dev_drive);
 int refs_mkfs_ready(const struct refs_mkfs_opts *o, char *err, size_t errlen);
+int refs_mkfs_ready_layout(const struct refs_mkfs_layout *l, char *err,
+			   size_t errlen);
 
 /**
  * struct refs_mkfs_row - a row of a small table, in table order
@@ -330,6 +439,9 @@ int refs_mkfs_rows_upcase(u32 cluster_size, u8 *buf, size_t buflen,
 			  struct refs_mkfs_row *rows, u32 *n);
 int refs_mkfs_rows_security(u8 *buf, size_t buflen,
 			    struct refs_mkfs_row *rows);
+int refs_mkfs_rows_security_ver(u32 minor, u8 *buf, size_t buflen,
+				struct refs_mkfs_row *rows);
+u32 refs_mkfs_root_sd_hash(u32 minor);
 int refs_mkfs_rows_schema(u32 minor, u32 cluster_size, u8 *buf, size_t buflen,
 			  struct refs_mkfs_row *rows, u32 *n);
 u32 refs_mkfs_sd_hash(const u8 *sd, u32 len);
@@ -401,6 +513,22 @@ struct refs_mkfs_testvals {
 	const char *marker;
 };
 
+/**
+ * struct refs_mkfs_testval - one entry of the test values file
+ * @gap: the gap ID it stands for (spec 040 task or F-WR fact it was made for)
+ * @id: its name; the string exists only in a test build
+ * @value: what the test build adds (NULL when the entry is a switch)
+ *
+ * tests/mkfs/testvals-gate.sh reads this table: every entry has a gap ID,
+ * and neither id nor value is in any shipped build (spec 047 T026).
+ */
+struct refs_mkfs_testval {
+	const char *gap;
+	const char *id;
+	const char *value;
+};
+
+extern const struct refs_mkfs_testval refs_mkfs_testvals_table[];
 extern const struct refs_mkfs_testvals *refs_mkfs_testvals;
 void refs_mkfs_testvals_enable(void);
 void refs_mkfs_testvals_disable(void);

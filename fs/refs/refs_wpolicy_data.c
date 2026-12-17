@@ -9,6 +9,50 @@
 
 static const struct refs_wdata_policy wdata_pol[] = {
 	{
+		.minor = 1,		/* 3.1: F-WR-087, V */
+		.resident_ok = false,		/* F-WR-087, F-REC-055, V */
+		.resident_max = 0,
+		.table_schema = 0x120,		/* F-V31-007, F-WR-127, V */
+		.summary_form = REFS_WDATA_FORM_34,	/* F-WR-127, V */
+		.element_row = false,		/* F-WR-087 (rows as 3.4), V */
+		.csum_flag_4k = 0xD0,		/* F-V31-012, F-WR-087, V */
+		.csum_flag_64k = 0x150,		/* F-V31-012, F-WR-087, V */
+		.stream_nonres = false,		/* F-V31-010, F-V32-007, V */
+		.stream_max = 131072,		/* F-V31-010, F-STRM-015, V */
+		.bytes_alloc_eq_alloc = false,	/* F-WR-087 (as 3.4), V */
+		.last_access_on_write = false,	/* F-WR-087 (as 3.4), V */
+		.attr_refused = 0x180000,	/* F-WR-087 "3.1 only", V */
+	},
+	{
+		.minor = 2,		/* 3.2: F-WR-087, F-V32-007, V */
+		.resident_ok = false,		/* F-WR-087, F-REC-055, V */
+		.resident_max = 0,
+		.table_schema = 0x120,		/* F-V31-007, F-WR-127, V */
+		.summary_form = REFS_WDATA_FORM_34,	/* F-WR-127, V */
+		.element_row = false,		/* F-WR-087 (rows as 3.4), V */
+		.csum_flag_4k = 0xD0,		/* F-V31-012, F-WR-087, V */
+		.csum_flag_64k = 0x150,		/* F-V31-012, F-WR-087, V */
+		.stream_nonres = false,		/* F-V31-010, F-V32-007, V */
+		.stream_max = 131072,		/* F-V31-010, F-STRM-015, V */
+		.bytes_alloc_eq_alloc = false,	/* F-WR-087 (as 3.4), V */
+		.last_access_on_write = false,	/* F-WR-087 (as 3.4), V */
+		.attr_refused = 0,	/* kept as on 3.4, V */
+	},
+	{
+		.minor = 3,		/* 3.4's: F-WR-087, F-V32-007, V */
+		.resident_ok = false,		/* F-REC-055, F-WR-057, V */
+		.resident_max = 0,
+		.table_schema = 0x1A0,		/* F-REC-005, V */
+		.summary_form = REFS_WDATA_FORM_34,	/* F-REC-080, V */
+		.element_row = false,		/* F-REC-056, V */
+		.csum_flag_4k = 0xD0,		/* F-FEAT-003, V */
+		.csum_flag_64k = 0x150,		/* F-FEAT-003, V */
+		.stream_nonres = false,		/* F-WR-059, V */
+		.stream_max = 131072,		/* F-STRM-015, F-WR-064, V */
+		.bytes_alloc_eq_alloc = false,	/* F-REC-062, V */
+		.last_access_on_write = false,	/* F-WR-028, V */
+	},
+	{
 		.minor = 4,
 		.resident_ok = false,		/* F-REC-055, F-WR-057, V */
 		.resident_max = 0,
@@ -57,8 +101,8 @@ static const struct refs_wdata_policy wdata_pol[] = {
  * @minor: minor version of the volume
  * @out: set to the entry
  *
- * Return: 0, or -EOPNOTSUPP for any version but 3.4, 3.7 and 3.14 (035
- * FR-002).
+ * Return: 0, or -EOPNOTSUPP for any version but 3.1, 3.2, 3.3, 3.4, 3.7 and
+ * 3.14 (035 FR-002, spec 046).
  */
 int refs_wdata_policy_get(u8 minor, const struct refs_wdata_policy **out)
 {

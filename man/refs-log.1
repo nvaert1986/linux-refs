@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-LOG 1 2026-12-09 "linux-refs 2.0.0-beta2" "User Commands"
+.TH REFS-LOG 1 2026-12-09 "linux-refs 2.0.0-beta4" "User Commands"
 .nh
 .SH NAME
 refs-log \- list the redo log of a ReFS volume as a timeline
@@ -60,6 +60,8 @@ codes and
 object row) or the reason it refuses the replay; then the reason of the
 first refusal.
 Exit status 1 when the replay would be refused.
+From 2.0.0-beta4 also on ReFS 3.1, 3.2 and 3.3, whose logs the replay
+takes as 3.4's (the listing itself stays 3.4, 3.7 and 3.14 only).
 .TP
 .BR \-\-offset ", " \-\-partition ", " \-\-partitions ", " \-\-raw ", " \-\-parent ", " \-\-checkpoint ", " \-\-replay ", " \-\-unverified
 As in

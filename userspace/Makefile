@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 2.0.0-beta2
+VERSION ?= 2.0.0-beta4
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -47,6 +47,8 @@ CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_crc.c $(CORE)/refs_ref.c \
 CORE_SRC += $(CORE)/refs_wpolicy.c $(CORE)/refs_wnode.c $(CORE)/refs_wsplit.c \
 	    $(CORE)/refs_wtree.c $(CORE)/refs_wedit.c
 CORE_SRC += $(CORE)/refs_wbulk.c
+# the version profile of the writer (spec 046)
+CORE_SRC += $(CORE)/refs_wver.c
 # after refs_wtx.c: the edits on the transaction (spec 032 part E)
 CORE_SRC += $(CORE)/refs_wtree_tx.c
 CORE_SRC += $(CORE)/refs_alloc_cls.c $(CORE)/refs_alloc_hold.c \
@@ -79,7 +81,7 @@ CORE_SRC += $(CORE)/refs_wformat.c
 CORE_SRC += $(CORE)/refs_wupg.c
 LIB_EXTRA_W += refs_mkfs_opt.c refs_mkfs_dev.c refs_mkfs_layout.c \
 	       refs_mkfs_content.c refs_mkfs_rand.c refs_mkfs_build.c \
-	       refs_mkfs_rec.c refs_mkfs_tbl.c refs_dev_inuse.c
+	       refs_mkfs_rec.c refs_mkfs_tbl.c refs_mkfs_old.c refs_dev_inuse.c
 # refs-upgrade (spec 043): options, step table, classification, checks, run
 LIB_EXTRA_W += refs_upgrade_opt.c refs_upgrade_step.c refs_upgrade_class.c \
 	       refs_upgrade_check.c refs_upgrade_run.c refs_upgrade_log.c
@@ -88,7 +90,7 @@ LIB_EXTRA_W += refs_upgrade_opt.c refs_upgrade_step.c refs_upgrade_class.c \
 # has the writer
 LIB_EXTRA_W += $(if $(findstring REFS_TEST_WRITE_LOG,$(CFLAGS)),refs_wlog.c)
 LIB_SRC  := $(CORE_SRC) refs_user.c refs_pcache.c refs_codec.c refs_sha256.c refs_part.c refs_tool.c \
-	    refs_img.c refs_vhdx.c refs_vhd.c refs_qcow2.c refs_recover.c refs_log.c refs_usn.c refs_strict.c $(LIB_EXTRA_W) \
+	    refs_img.c refs_vhdx.c refs_vhd.c refs_qcow2.c refs_recover.c refs_log.c refs_usn.c refs_strict.c refs_strict_ver.c $(LIB_EXTRA_W) \
 	    $(if $(EFS_OK),efs/refs_efs_key.c)
 TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_util_test.c $(CORE)/tests/refs_crc_test.c \
@@ -108,6 +110,7 @@ TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_alloc_map_test.c $(CORE)/tests/refs_alloc_tx_test.c \
 	    tests/refs_user_test.c tests/refs_part_test.c tests/refs_img_test.c tests/refs_lab_test.c \
 	    tests/refs_recover_test.c tests/refs_usn_test.c tests/refs_strict_test.c \
+	    tests/refs_strict_old_test.c \
 	    tests/refs_wdev_test.c tests/refs_wcommit_test.c tests/refs_wckpt_lab_test.c \
 	    tests/refs_alloc_grid_test.c tests/refs_alloc_fmt_grid_test.c \
 	    tests/refs_alloc_settle_lab_test.c \
@@ -125,6 +128,8 @@ TEST_SRC += $(CORE)/tests/refs_wids_test.c $(CORE)/tests/refs_wobj_test.c \
 	    $(CORE)/tests/refs_wpc_test.c $(CORE)/tests/refs_wfmt_test.c \
 	    tests/refs_wobj_grid_test.c tests/refs_wobj_model_test.c
 TEST_SRC += $(CORE)/tests/refs_wgate_test.c tests/refs_wgate_grid_test.c
+# the version profile (spec 046)
+TEST_SRC += $(CORE)/tests/refs_wver_test.c
 TEST_SRC += $(CORE)/tests/refs_wname_test.c $(CORE)/tests/refs_wrec_test.c \
 	    $(CORE)/tests/refs_wpend_test.c $(CORE)/tests/refs_wsd_test.c \
 	    tests/refs_wns_grid_test.c
@@ -140,6 +145,7 @@ TEST_SRC += $(CORE)/tests/refs_alloc_cls_test.c $(CORE)/tests/refs_alloc_hold_te
 # never in LIB_SRC, so no shipped binary has the test options or the marker
 TEST_SRC += tests/refs_mkfs_testvals.c tests/refs_mkfs_opts_test.c \
 	    tests/refs_mkfs_dev_test.c tests/refs_mkfs_layout_test.c \
+	    tests/refs_mkfs_layout_old_test.c \
 	    tests/refs_mkfs_content_test.c tests/refs_mkfs_rand_test.c \
 	    tests/refs_mkfs_layout_grid_test.c $(CORE)/tests/refs_wformat_test.c \
 	    tests/refs_mkfs_rec_test.c tests/refs_mkfs_rec_lab_test.c \
@@ -170,6 +176,8 @@ tools: $(B)/refs-info $(B)/refs-ls $(B)/refs-cat $(B)/refs-extract $(B)/refs-rec
 	$(B)/refs-upgrade \
 	$(B)/rb-write \
 	$(B)/rb-imgcat \
+	$(B)/rb-tdump \
+	$(B)/rb-cslot \
 	$(B)/fuzz-image \
 	$(B)/refs-wstep \
 	$(if $(FUSE_OK),$(B)/refs-fuse,fuse-missing)
@@ -267,6 +275,12 @@ $(B)/refs-wstep-asan: $(WSTEP_SRC) tests/refs_wstep.h $(LIB_SRC) $(wildcard $(CO
 	$(CLANG) $(FUSE_ASAN_FLAGS) $(WARN) -o $@ $(WSTEP_SRC) $(LIB_SRC) $(CODEC_LIBS)
 
 # test helper: writes builder volumes to files for the tool tests
+$(B)/rb-tdump: tests/rb-tdump.c $(B)/librefs.a $(wildcard $(CORE)/*.h)
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tests/rb-tdump.c $(B)/librefs.a $(CODEC_LIBS)
+
+$(B)/rb-cslot: tests/rb-cslot.c $(B)/librefs.a $(wildcard $(CORE)/*.h)
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tests/rb-cslot.c $(B)/librefs.a $(CODEC_LIBS)
+
 $(B)/rb-imgcat: tests/rb-imgcat.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_img.h
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tests/rb-imgcat.c $(B)/librefs.a $(CODEC_LIBS)
 
@@ -332,6 +346,9 @@ $(B)/fuzz_replay: tests/refs_mkfs_testvals.c $(CORE)/tests/refs_mlog_build.c
 # refs-upgrade (spec 043 T005, T051): the parser; classification and check
 # mode on mutated mkfs test volumes (the test values come along)
 FUZZERS += fuzz_upgrade_opts fuzz_upgrade_class
+# fuzz_strict: the mkfs.refs bases of 3.1 to 3.3 are test-build volumes (spec 049 T014)
+$(B)/fuzz_strict: FUZZ_EXTRA += tests/refs_mkfs_testvals.c
+$(B)/fuzz_strict: tests/refs_mkfs_testvals.c
 $(B)/fuzz_upgrade_class: FUZZ_EXTRA += tests/refs_mkfs_testvals.c tests/refs_upgrade_testvals.c
 $(B)/fuzz_upgrade_class: tests/refs_mkfs_testvals.c tests/refs_upgrade_testvals.c
 $(B)/fuzz_wtree: FUZZ_EXTRA += tests/refs_wmodel.c $(CORE)/tests/refs_wchk.c

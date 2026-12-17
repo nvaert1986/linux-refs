@@ -34,6 +34,7 @@
 #include "refs_walloc.h"
 #include "refs_wext.h"
 #include "refs_wintg.h"
+#include "refs_wver.h"
 
 /* Attribute type of data (F-REC-037) */
 #define WD_ATTR_DATA		0x80
@@ -65,7 +66,7 @@ static int empty_table(const struct refs_vbr *v, u16 table_schema,
 	struct refs_wbulk a = {};
 	u8 sum[WD_SUM_LEN] = {};
 
-	if (v->minor == 4) {
+	if (refs_wver_rf34(v->minor)) {
 		refs_put_le32(sum, 1);
 	} else {
 		refs_put_le32(sum + 0x04, 0x28);
@@ -97,7 +98,7 @@ int refs_wdata_empty_table(const struct refs_vbr *v, u16 schema,
 			   bool integrity, u8 *out, u32 max, u32 *len)
 {
 	if (!v || v->v1x || v->major != 3 ||
-	    (v->minor != 4 && v->minor != 7 && v->minor != 14))
+	    !refs_wver_rf_built(v->minor))
 		return -EOPNOTSUPP;
 	return empty_table(v, schema, integrity, out, max, len);
 }

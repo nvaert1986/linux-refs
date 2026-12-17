@@ -32,6 +32,7 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_wnode.h"
+#include "refs_wver.h"
 
 /* Row flag 0x4: a dead row (F-BTREE-048) */
 #define REFS_ROW_FLAG_DEAD	0x0004
@@ -463,8 +464,12 @@ static int row_check(const struct refs_wnode *n, const u8 *key, u16 klen,
 	if ((klen && !key) || (vlen && !val))
 		return -EINVAL;
 	if (flags & REFS_ROW_FLAG_COMPACT) {
-		/* leaves of stream tables only (F-BTREE-054, F-REC-005) */
-		if (n->level || (n->schema != 0x1A0 && n->schema != 0x200))
+		/*
+		 * leaves of stream tables only (F-BTREE-054, F-REC-005; 0x120
+		 * on 3.1 and 3.2: 24-byte extent rows, F-V31-012, F-WR-087)
+		 */
+		if (n->level || (n->schema != 0x1A0 && n->schema != 0x200 &&
+				 n->schema != 0x120))
 			return -EOPNOTSUPP;
 		/* the whole row is the value, its key at +0x0C (F-BTREE-049) */
 		if ((flags & REFS_CROW_REJECT) || vlen < REFS_CROW_MIN ||
@@ -492,7 +497,8 @@ static int row_check(const struct refs_wnode *n, const u8 *key, u16 klen,
 			return -EINVAL;
 		/* an embedded root: not on 3.4, a multiple of 8, >= 0x28 */
 		if ((flags & REFS_ROW_FLAG_EMBEDDED) &&
-		    (n->v->minor == 4 || vlen % 8 || vlen < REFS_IROOT_MIN_FIXED))
+		    (refs_wver_rf34(n->v->minor) || vlen % 8 ||
+		     vlen < REFS_IROOT_MIN_FIXED))
 			return -EINVAL;
 	}
 	if ((u64)klen + vlen > n->page_size)

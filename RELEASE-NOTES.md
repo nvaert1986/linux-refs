@@ -1,3 +1,224 @@
+# linux-refs 2.0.0-beta4 release notes (pre-release)
+
+Release date: 2026-12-17. Release gate: passed (spec 039 and the
+gate of release 2.3: the Windows round trips of 3.1, 3.2 and 3.3 and the
+Windows sample of crash cuts, writer fuzzing, soak runs, the stale-view
+tests, the write-speed rule). Every part ran on the release product code;
+a part that passed is carried across later commits that changed only
+tests, fuzz harnesses, the gate script, the checker or tools, or
+documentation, and its report lists the files changed since. The gate ran
+on the branch beta4-dev:
+
+- write and refs-upgrade: on 1537505. Carried to b2c062e: since then only
+  `tests/kernel/lab-pass.sh`, `userspace/refs_strict.c` and
+  `userspace/refs_recover.c` changed, plus one comment in
+  `fs/refs/refs_wtx.c` (the machine code of the module is the same).
+- checks: on b2c062e (passed 2026-12-17 00:23). The part had failed once
+  on 1537505, for the reasons given below, all fixed.
+- Storage Spaces: on b2c062e (passed 2026-12-17 03:10).
+- Fuzzing, segments 1 and 2: on b2c062e (passed 03:03 and 05:57, no
+  findings). Segment 3: on b2c062e, passed (see the note below).
+  Segment 4: on b2c062e, passed (2026-12-17 15:10, no findings).
+
+Segment 3 note: both kernel campaigns of segment 3 hit VM timeouts in 3
+of 345 chunks (731, 732 and 739) under host load from other work on the
+machine, with no kernel report, oops or hang. The three chunks ran again
+in the same campaign folders on b2c062e with no findings, so segment 3
+counts as passed (owner decision 2026-12-17).
+
+The first run of the checks part on 1537505 failed on four points: the
+lab pass gave the KASAN kernels too little VM time (test; now twice the
+time), the checker's slot check S9 judged the file data containers of
+Windows' own 3.1 base image (checker; see below), refs-recover read an
+old copy of a deleted file whose data was never written (tool; a fault
+in code made after 2.0.0-beta3, never released), and one comment in the kernel source named a
+format fact that does not exist (no effect on the module).
+
+The release commit is the gated b2c062e plus one commit with this
+documentation and the stored write-speed baseline; the gate parts are
+carried onto it.
+
+The fourth pre-release of the 2.x line (release 2.3 of the plan).
+**Which version to use:** the 1.6.x series (or the long-term-support
+1.5.x series) stays the recommended, read-only version. 2.0.x is a beta; writing is **beta** too. Back up the
+volume or image first, use writing only on disks and images you can
+afford to lose, and keep the copy until Windows has mounted the result.
+
+## Changed since 2.0.0-beta3
+
+- **Preliminary support for the 7.4.x kernel series.** The kernel module
+  builds on Linux 7.4, whose VFS hands file systems a
+  `const struct mnt_idmap *` (issue #2; the build detects it from the
+  kernel headers). On kernels before 7.4 the module's machine code is
+  unchanged. Preliminary because 7.4 is still a release candidate: it will
+  be checked again against 7.4 final.
+- **mkfs.refs makes ReFS 3.1, 3.2 and 3.3.** `-V 3.1`, `3.2` and `3.3`
+  make an empty volume at 4 KiB and 64 KiB clusters, at the sizes where
+  Windows' own formats were captured (the target rounded down to 64 MiB;
+  see `mkfs.refs(8)`); another size is refused with `not supported yet:
+  3.N at ...` and the list of sizes. Format puts its pages first fit, not
+  where Windows does; Server 2016 (3.1), Windows 10 1703 (3.2) and 1709
+  (3.3) accepted all 37 test volumes made that way (F-WR-127 "Where format
+  puts its pages"). With `-I` the checkpoint clocks follow the options
+  alone (F-WR-130 "Each option alone"): on 3.3 the extra checkpoint needs
+  a label and `-I`.
+
+- **Writing volumes Windows 11 last mounted now dismounts cleanly.** A
+  3.14 volume whose newest checkpoint Windows 11 24H2 wrote (a volume
+  Windows 11 mounted read-write last) is written in Windows 11's own
+  checkpoint layout: every commit and the unmount keep the layout they
+  find, and the log is left as Windows 11 left it. 2.0.0-beta3 wrote such
+  volumes, but its unmount could not write the clean checkpoint (error
+  -22), so they were left not shut down cleanly. Server 2025 and Windows
+  11 both accept the result; Server 2025 logs event 138 once at its next
+  read-write mount when it replaces Windows 11's log, as it does for
+  volumes only Windows 11 wrote (format facts F-WR-125 "Q-119 (b)",
+  F-CKPT-052). A checkpoint layout the format facts do not describe is
+  refused: "not supported yet: a 3.14 checkpoint layout the facts do not
+  describe (self offset 0x..)". refs-info --strict reports a 0x38 log on
+  3.14 as a warning (it was an info line) and checks the 3.14 checkpoint
+  layout.
+- **Log replay of Windows 11's own volumes.** The replay in memory
+  (`--replay`, `-o ro,replay`) takes a 3.14 volume Windows 11 formatted
+  (4 KiB clusters) whose log is in the form Windows 11 writes, and
+  replays it as Windows 11 does. 2.0.0-beta3 refused such a volume as
+  "an upgraded volume (G-16)", which it is not. A log in Windows 11's
+  form on any other 3.14 volume is refused with "a log in Windows 11's
+  0x38 form on 3.14 (Q-119)". Server 2025 ignores such a log and shows
+  the volume's last checkpoint; the replay shows what Windows 11 shows.
+- **Fixed: named streams of files the log replay creates on 3.14.** When
+  the replayed part of a 3.14 log created a file with a non-resident
+  named stream, 2.0.0-beta3 left that stream's set header at "no
+  elements" (F-FEAT-013), so the stream was unreadable (`EUCLEAN`) after
+  the replay: in memory (`--replay`, `-o ro,replay`) and, worse, on the
+  volume after a read-write mount (`-o rw`, kernel driver and refs-fuse),
+  where `refs-info --check --strict` reported "a named stream is
+  unreadable". Listings and the files' main data were right. Only a
+  replay with `unverified=replay` (`--unverified replay`) got there: the
+  log records of such a create include in-place row writes that need
+  it. The replay
+  now gives that header the same values as the data stream's (one
+  element, as Windows' replay does), and the lab test checks every
+  replayed volume with `refs-info --check --strict`.
+
+- **Writing ReFS 3.3.** Volumes Windows 10 1709 made (ReFS 3.3) are
+  writable in the kernel driver and refs-fuse, after Windows 10 1709
+  mounted four written 3.3 volumes cleanly (spec 046 SC-001). Operations
+  past the metadata space 3.3 has refuse with `ENOSPC`.
+- **3.1 to 3.3: metadata only in the first container (all cluster sizes).**
+  Windows Server 2016 failed (event 134 "file size exceeds the limit",
+  volume offline, bug check 0xC5) on a 3.1 volume whose metadata pages the
+  writer had put into a second container, also at 4 KiB clusters with
+  the container's checksum parity (the 16 words at +0x50 of its table
+  row, computed from the clusters and exact on three Server 2016
+  captures) written right: 72 clusters of such a container pass, 368 and
+  more fail, the cause is open (RE 2026-12-16). Until it is explained,
+  the writer keeps 3.1, 3.2 and 3.3 metadata in the container
+  Windows' format made for it; once it is full, changes fail with
+  `ENOSPC` (logged: "metadata outside the format-time container
+  (Server 2016 fails, cause open, RE 2026-12-16)"). A run-time container
+  that already holds slots (Windows-made) keeps its slots right when a
+  commit frees or rewrites clusters in it (3.1 at 4 KiB). `refs-info --strict` checks those slots. This bounds what can be added to such a volume (on a fresh 2
+  GiB volume about 1,000 named streams of 5,000 bytes, or some 690 small
+  files). The writer keeps room there for one more change and one
+  delete, so a volume whose first container has less left answers
+  `ENOSPC` for new names and data from the start: Windows' own 8 GiB
+  formats with 64 KiB clusters leave 79 pages, the writer needs 86.
+  Deleting named streams now leaves the record trees in Windows' own
+  forms (fewer levels, merged pages).
+- **Pages go into Windows' run-time metadata container (3.4, 3.7, 3.14).**
+  On Server 2019 formats of 40 GiB and more the container Windows
+  itself puts its run-time metadata in has a non-zero area at +0x50 in
+  its container table row. On 3.4 that area is written once at format
+  and never maintained or checked. The writer places pages there as
+  Windows does (Server 2019, 2022 and 2025 accept it); an attempt to
+  skip it made Server 2022's upgrade fail.
+- **Writing ReFS 3.1 and 3.2 (beta).** Volumes Windows Server 2016 and
+  Windows 10 1703 made (ReFS 3.1, 3.2) and `mkfs.refs -V 3.1`/`3.2`
+  volumes are writable in the kernel driver and refs-fuse: creating,
+  writing, extending and truncating files (any number of extents),
+  mkdir and rmdir, renames and replaces in a folder and across folders,
+  moving files and folders, moving a moved file on into another folder
+  and back, deleting files, attributes and times, named streams (also
+  past one attribute page, and records of up to three levels of pages:
+  thousands of named streams), security descriptors of new files, block
+  clones, the change journal (also one Server 2016 or Windows 10 1703
+  created, whose stream it leaves unwritten), log replay before writing.
+  Every file and folder record keeps its rows in leaf pages of its own,
+  as those Windows write it (the byte maps of the format facts,
+  F-WR-087, F-WR-131, F-WR-132). What the facts do not cover yet is
+  refused with "Operation not supported", logged with the open question:
+  a file record that would need a fourth level of pages (W-3a; tens of
+  thousands of named streams), and a change journal whose unwritten
+  part is more than one run (refused at the start, W-13). New files in
+  integrity folders carry their own checksum type in the record
+  (F-WR-132 W-14). Windows Server 2016 and Windows 10 1703 accepted the
+  first two rounds of written 3.1 and 3.2 volumes (spec 046 SC-001,
+  F-WR-132); the move on and the deeper records of the third round are
+  being checked.
+- **refs-upgrade from 3.1, 3.2 and 3.3.** The steps U4 to U12 (3.1, 3.2
+  and 3.3 to 3.4 as Server 2019, to 3.7 as Server 2022, to 3.14 as Server
+  2025) run, with the container table, its reserved containers and table
+  0x21's summary written as those Windows do; each result compares clean,
+  field by field, with Windows' own upgrade of the same volume. The
+  writer keeps these results read-only.
+- **refs-upgrade U13.** The step to 3.14 from a 3.4 volume Server 2022
+  upgraded to 3.7 runs (as Server 2025 does it; the container table
+  words Server 2025 adds at its first mount are left to it).
+- **Finishing a cut upgrade.** Windows Server 2019 finishes a 3.1 to 3.4
+  upgrade that was cut off, but leaves the backup boot sector at 3.1;
+  `refs-upgrade --to 3.4` writes it. A Server 2019 upgrade cut in the
+  middle of its mount is refused with what to do (mount it on Server
+  2019 first).
+- **Upgraded volumes on 4096-byte sectors at 64 KiB clusters.** The
+  writer converts old-form records on 3.4 volumes Windows upgraded to
+  3.7 or 3.14 also with 64 KiB clusters on 4096-byte sectors.
+- **The root folder of the fifth path.** On a 3.4 volume upgraded by
+  Server 2022 and then to 3.14 (by Server 2025 or U13) the root folder's
+  record Server 2022 converted is converted as Server 2025 does it, so
+  changes in the root folder work there; other records Server 2022
+  converted stay refused per change.
+- **Log replay of ReFS 3.1, 3.2 and 3.3.** The replay in memory
+  (`--replay`, `-o ro,replay`) and the read-write replay before writing
+  take the logs of unclean 3.1, 3.2 and 3.3 volumes, with the record and
+  stream table forms those versions use. A 3.4 volume Server 2025 upgraded
+  to 3.14 (4 KiB clusters) is replayed too; its log writes the new forms
+  and converts nothing. A log that names another form is refused.
+- **refs-info --strict knows 3.1, 3.2 and 3.3.** The checker applies the
+  rules of those versions (3.3 with the rules of 3.4), including the
+  checksum slots of 3.1 containers at 4 KiB clusters (S9; a container that
+  holds file data is noted, not checked) and the record trees of three
+  levels.
+- **Files whose record sizes are 0.** Windows sets a file record's sizes
+  from its data stream when it opens the file, and its clean dismount can
+  leave them at 0. refs-ls, refs-cat, refs-fuse and the kernel driver now
+  show the stream's sizes for such a file; refs-info --strict warns
+  instead of failing.
+
+## Fixed since 2.0.0-beta3
+
+- 3.14: a folder rename set the change time in the folder's reference row
+  only; the record gets the same time now, and every rewrite of a folder's
+  standard information writes 0 at +0x58 as Windows does (Windows accepted
+  the old form; this matches what it writes).
+
+## Known limitations
+
+- The results of refs-upgrade's steps from 3.1 to 3.3 are not yet
+  round-tripped on their target Windows.
+- Writing ReFS 3.1 and 3.2: the refusals listed above; the Windows
+  round trip of the third round (move on, records of three levels) is
+  pending. Metadata stays in the first container (above), at every cluster size: volumes
+  whose first container Windows filled (or left too small) answer
+  `ENOSPC`, and the read-write log replay of such a volume is refused (5
+  of the 15 3.1 to 3.3 lab pairs; reading with `-o ro,replay` still
+  works). A volume whose change journal stream has more than one
+  unwritten run (as one Server 2016 lab volume has) is refused for
+  writing at the mount (W-13). The log replay of one 3.1 lab pair (a delete of large
+  files) keeps a file's allocation past its end that Windows trimmed.
+
+---
+
 # linux-refs 2.0.0-beta3 release notes (pre-release)
 
 Release date: 2026-12-13. Release gate: passed (spec 039 with the 2.2

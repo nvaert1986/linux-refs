@@ -619,10 +619,11 @@ part J); since Q-100 the shipped tool makes 3.4, 3.7 and 3.14 volumes.
 
 ### The writer in the release gate (spec 039, release 2.1, in development)
 
-`scripts/release-gate.sh write` runs after `checks` (it uses the kernels
-`checks` builds, now with `6.18.64-lockdep`) and before the fuzzing
-segments; `all` runs checks, spaces, write, segments 1 to 4, and `status`
-lists `write`. It is never carried over with `--fuzz-from`. Its steps:
+`scripts/release-gate.sh write` runs first (from 2.3, before `checks`:
+it builds the kernels it uses, 6.18.64 module, KASAN, lockdep and
+nowrite, itself; `checks` then only brings them up to date) and before
+the fuzzing segments; `all` runs write, checks, spaces, upgrade,
+segments 1 to 4, and `status` lists `write`. It is never carried over with `--fuzz-from`. Its steps:
 
 - refs-fuse read-write: every step file of the round-trip set (`--rset`,
   default `/mnt/vm/linux-refs-w21/roundtrip-2`) `--rsteps` times through
@@ -667,8 +668,9 @@ lists `write`. It is never carried over with `--fuzz-from`. Its steps:
   module kernel, `tests/perf/wbench-vm.c` run as a `::rw=soak` command)
   stores
   `tests/perf/baseline/2.1-write.json` with its records and machine file on
-  a clean full run (`tests/perf/save-baseline.sh --write --replace 2.1
-  DIR`: only a run that `compare.py --write` reads, with records of both
+  a clean full run once every other step of the part passed (a failed
+  part leaves the tree as it was; `tests/perf/save-baseline.sh --write
+  --replace 2.1 DIR`: only a run that `compare.py --write` reads, with records of both
   drivers and no pathology). 2.1 has no regression threshold; only the
   pathology bounds of `tests/perf/write-bounds.txt` fail (10 minutes per
   benchmark, 60 s per call). `compare.py --write --baseline

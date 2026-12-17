@@ -40,6 +40,66 @@ static const u64 sysfiles_34[] = { 0x100, 0x200, 0x400 };
 
 static const struct refs_wobj_policy refs_wobj_pol[] = {
 	{
+		.minor = 1,			/* 3.1 as 3.4: F-WR-087, F-WR-089, V */
+		.id_rule = REFS_WID_FROM_TABLE,		/* H, F-WR-039 */
+		.ctr_rule = REFS_WCTR_NEXT,		/* V, F-WR-026 */
+		.id_floor = REFS_WOBJ_ID_FLOOR,		/* V, F-WR-039 */
+		.val_len_payload = 248,			/* V, F-OBJ-012 */
+		.val_len_plain = 240,
+		.payload_off = 0xC8,			/* V, F-OBJ-007 */
+		.rec_counter = true,			/* V, F-WR-026 */
+		.root_fields = false,			/* V, F-WR-039 */
+		.fmt_ids = fmt_ids_34,
+		.nfmt = ARRAY_SIZE(fmt_ids_34),
+		.fmt_sysfiles = sysfiles_34,
+		.nsysfiles = ARRAY_SIZE(sysfiles_34),
+		.fmt_last_id = 0,			/* V, Q-094 (4) */
+		.fmt_one = 0,
+		.fmt_off70 = { true, 0xC },
+		.fmt_ctr_520 = { true, 0x500 },
+		.fmt_ctr_600 = { true, 1 },
+	},
+	{
+		.minor = 2,			/* 3.2 as 3.4: F-WR-087, F-WR-089, V */
+		.id_rule = REFS_WID_FROM_TABLE,		/* H, F-WR-039 */
+		.ctr_rule = REFS_WCTR_NEXT,		/* V, F-WR-026 */
+		.id_floor = REFS_WOBJ_ID_FLOOR,		/* V, F-WR-039 */
+		.val_len_payload = 248,			/* V, F-OBJ-012 */
+		.val_len_plain = 240,
+		.payload_off = 0xC8,			/* V, F-OBJ-007 */
+		.rec_counter = true,			/* V, F-WR-026 */
+		.root_fields = false,			/* V, F-WR-039 */
+		.fmt_ids = fmt_ids_34,
+		.nfmt = ARRAY_SIZE(fmt_ids_34),
+		.fmt_sysfiles = sysfiles_34,
+		.nsysfiles = ARRAY_SIZE(sysfiles_34),
+		.fmt_last_id = 0,			/* V, Q-094 (4) */
+		.fmt_one = 0,
+		.fmt_off70 = { true, 0xC },
+		.fmt_ctr_520 = { true, 0x500 },
+		.fmt_ctr_600 = { true, 1 },
+	},
+	{
+		.minor = 3,			/* as 3.4: F-WR-087, F-WR-089, V */
+		.id_rule = REFS_WID_FROM_TABLE,		/* H, F-WR-039 */
+		.ctr_rule = REFS_WCTR_NEXT,		/* V, F-WR-026 */
+		.id_floor = REFS_WOBJ_ID_FLOOR,		/* V, F-WR-039 */
+		.val_len_payload = 248,			/* V, F-OBJ-012 */
+		.val_len_plain = 240,
+		.payload_off = 0xC8,			/* V, F-OBJ-007 */
+		.rec_counter = true,			/* V, F-WR-026 */
+		.root_fields = false,			/* V, F-WR-039 */
+		.fmt_ids = fmt_ids_34,
+		.nfmt = ARRAY_SIZE(fmt_ids_34),
+		.fmt_sysfiles = sysfiles_34,
+		.nsysfiles = ARRAY_SIZE(sysfiles_34),
+		.fmt_last_id = 0,			/* V, Q-094 (4) */
+		.fmt_one = 0,
+		.fmt_off70 = { true, 0xC },
+		.fmt_ctr_520 = { true, 0x500 },
+		.fmt_ctr_600 = { true, 1 },
+	},
+	{
 		.minor = 4,
 		.id_rule = REFS_WID_FROM_TABLE,		/* H, F-WR-039 */
 		.ctr_rule = REFS_WCTR_NEXT,		/* V, F-WR-026 */
@@ -103,7 +163,7 @@ static const struct refs_wobj_policy refs_wobj_pol[] = {
 
 /**
  * refs_wobj_policy_get() - the object rules of a version
- * @minor: minor version of the volume (4, 7 or 14)
+ * @minor: minor version of the volume (1, 2, 3, 4, 7 or 14)
  * @out: set to the entry
  *
  * Return: 0, or -EOPNOTSUPP for any other version.

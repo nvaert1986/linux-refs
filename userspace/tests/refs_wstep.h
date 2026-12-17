@@ -15,6 +15,7 @@
 
 #include <stdio.h>
 
+#include "refs_upgrade.h"
 #include "refs_wdev.h"
 #include "refs_wsess.h"
 #include "refs_wpend.h"
@@ -92,6 +93,22 @@ struct ws_handle {
 	bool used;
 };
 
+/*
+ * Test only (docs/format questions Q-119; REFS_TEST_Q119 of refs-wstep):
+ * a 3.14 volume whose log Windows 11 rewrote to the 0x38 form (F-LOG-004)
+ * @WS_Q119_OFF: the shipped writer, which leaves the log as it is (it
+ *	writes no log entry or control block, F-WR-002, F-WR-003) and keeps
+ *	the checkpoint layout it finds (F-CKPT-052, F-WR-125 "Q-119 (b)")
+ * @WS_Q119_NEWLOG: the first commit starts a new log in the 0x40 form as
+ *	refs-upgrade's U3 does (F-WR-126 "The log", generation 1 as at a 3.14
+ *	reset, F-WR-036), for the images of the other choice F-WR-125 "Q-119
+ *	(b)" describes
+ */
+enum ws_q119 {
+	WS_Q119_OFF,
+	WS_Q119_NEWLOG,
+};
+
 struct ws;
 typedef void (*ws_commit_fn)(struct ws *s, void *ctx);
 typedef void (*ws_content_fn)(const char *seed, const char *key, u64 off,
@@ -113,6 +130,9 @@ typedef void (*ws_content_fn)(const char *seed, const char *key, u64 off,
  * @content: the content of writes (default: the lab content stream)
  * @buf: a buffer of WS_CHUNK bytes
  * @commit_events: events after each commit so far (the session's count)
+ * @q119: the Q-119 test mode, set before ws_start()
+ * @q119_lg: the new log of WS_Q119_NEWLOG
+ * @q119_done: its control blocks are written
  */
 struct ws {
 	struct refs_dev *ov;
@@ -128,7 +148,12 @@ struct ws {
 	void *ctx;
 	ws_content_fn content;
 	u8 *buf;
+	enum ws_q119 q119;
+	struct refs_upg_newlog q119_lg;
+	bool q119_done;
 };
+
+int ws_q119_mode(const char *env, enum ws_q119 *mode);
 
 /* the overlay */
 int ws_ov_create(struct refs_dev *base, struct refs_dev **out);
