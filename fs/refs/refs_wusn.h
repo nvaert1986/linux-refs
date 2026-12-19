@@ -27,11 +27,13 @@
 #define REFS_USN_NAMED_DATA_TRUNC	0x00000040u
 #define REFS_USN_FILE_CREATE		0x00000100u
 #define REFS_USN_FILE_DELETE		0x00000200u
+#define REFS_USN_EA_CHANGE		0x00000400u	/* F-USN-007 */
 #define REFS_USN_SECURITY		0x00000800u
 #define REFS_USN_RENAME_OLD		0x00001000u
 #define REFS_USN_RENAME_NEW		0x00002000u
 #define REFS_USN_BASIC_INFO		0x00008000u
 #define REFS_USN_HARD_LINK		0x00010000u
+#define REFS_USN_ENCRYPTION		0x00040000u	/* F-FEAT-072 F-2 */
 #define REFS_USN_REPARSE		0x00100000u
 #define REFS_USN_STREAM_CHANGE		0x00200000u
 #define REFS_USN_INTEGRITY		0x00800000u
@@ -39,18 +41,20 @@
 
 /*
  * The reasons whose values F-USN-008 states (Data truncation, Named data
- * overwrite and Security change added by Q-103 part 8 (1)); any other
- * reason is refused.
+ * overwrite and Security change added by Q-103 part 8 (1); EA change by
+ * F-USN-007, spec 050 FR-017; Encryption change by F-FEAT-072 F-2,
+ * spec 054); any other reason is refused.
  */
 #define REFS_USN_STATED	(REFS_USN_DATA_OVERWRITE | REFS_USN_DATA_EXTEND | \
 			 REFS_USN_DATA_TRUNC | REFS_USN_NAMED_DATA_OVERWRITE | \
 			 REFS_USN_NAMED_DATA_EXTEND | REFS_USN_NAMED_DATA_TRUNC | \
 			 REFS_USN_FILE_CREATE | REFS_USN_FILE_DELETE | \
-			 REFS_USN_SECURITY | \
+			 REFS_USN_EA_CHANGE | REFS_USN_SECURITY | \
 			 REFS_USN_RENAME_OLD | REFS_USN_RENAME_NEW | \
 			 REFS_USN_BASIC_INFO | REFS_USN_HARD_LINK | \
 			 REFS_USN_REPARSE | REFS_USN_STREAM_CHANGE | \
-			 REFS_USN_INTEGRITY | REFS_USN_CLOSE)
+			 REFS_USN_INTEGRITY | REFS_USN_ENCRYPTION | \
+			 REFS_USN_CLOSE)
 
 /* Record layout (F-USN-003; length rule F-WR-060 part 3) */
 #define REFS_WUSN_HDR		76u

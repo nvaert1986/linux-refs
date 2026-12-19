@@ -63,6 +63,9 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <sys/sysmacros.h>
+#include <sys/socket.h>
+#include <linux/falloc.h>
 #include <stdbool.h>
 #include <time.h>
 #include <unistd.h>
@@ -1751,7 +1754,10 @@ static int soak_disk(const char *dev, const char *serial)
 		return 1;
 	snprintf(mnt, sizeof(mnt), "/soak-%s", serial);
 	mkdir(mnt, 0755);
-	r = mount(dev, mnt, "refs", 0, "experimental_write,commit=5");
+	/* rw=soakwsl: with -o wsl (stale-views.sh case 7) */
+	r = mount(dev, mnt, "refs", 0, strstr(serial, "wsl") ?
+		  "experimental_write,commit=5,wsl" :
+		  "experimental_write,commit=5");
 	snprintf(name, sizeof(name), "%s: soak mount", serial);
 	check(name, r == 0, strerror(errno));
 	if (r)
@@ -3651,6 +3657,306 @@ static void usn_checks(const char *dev, const char *serial)
 }
 
 /*
+ * beta5 spec 018 / 051 / 052 / F-WR-135: the kernel writer's new paths on a
+ * fresh volume (serial rwwsl<V>x<N>, V = 34, 37 or 314): symlink(2) in the
+ * Windows form (relative target) and the LX form (absolute target), mkfifo,
+ * a socket, mknod of device nodes (3.14; EOPNOTSUPP on 3.4 and 3.7),
+ * system.refs_reparse on an empty folder, system.refs_integrity, and
+ * fallocate punch and zero range on plain, sparse and integrity files. Each
+ * result is a line; the volume is unmounted, mounted again and read back
+ * (once more read-only with -o wsl); the host checks the volume afterwards.
+ */
+static unsigned char wsl_pat(long i)
+{
+	return (unsigned char)((i * 31 + 3) & 0xff);
+}
+
+static int wsl_fill(const char *path, long size, bool sparse)
+{
+	unsigned char *b = malloc(size);
+	long i;
+	int fd, r = 0;
+
+	if (!b)
+		return -1;
+	for (i = 0; i < size; i++)
+		b[i] = wsl_pat(i);
+	fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+	if (fd < 0) {
+		free(b);
+		return -1;
+	}
+	if (sparse)	/* a hole, 4 KiB of data in the middle, a hole */
+		r = ftruncate(fd, size) ||
+		    pwrite(fd, b + (size / 2), 4096, size / 2) != 4096;
+	else
+		r = write(fd, b, size) != size;
+	r = r || fsync(fd);
+	free(b);
+	return close(fd) || r ? -1 : 0;
+}
+
+/* Is the file the pattern with the zeroed ranges (sparse: only the middle) */
+static int wsl_verify(const char *path, long size, bool sparse,
+		      const long (*z)[2], int nz, const char **why)
+{
+	unsigned char *b = malloc(size);
+	struct stat st;
+	long i;
+	int fd, k;
+	ssize_t n;
+
+	if (!b)
+		return *why = "malloc", -1;
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return free(b), *why = "open", -1;
+	n = pread(fd, b, size, 0);
+	if (n != size || fstat(fd, &st) || st.st_size != size) {
+		close(fd);
+		free(b);
+		return *why = "size or read", -1;
+	}
+	close(fd);
+	for (i = 0; i < size; i++) {
+		unsigned char want = wsl_pat(i);
+
+		if (sparse && !(i >= size / 2 && i < size / 2 + 4096))
+			want = 0;
+		for (k = 0; k < nz; k++)
+			if (i >= z[k][0] && i < z[k][0] + z[k][1])
+				want = 0;
+		if (b[i] != want) {
+			free(b);
+			*why = "content";
+			return -1;
+		}
+	}
+	free(b);
+	return 0;
+}
+
+static void wsl_checks(const char *dev, const char *serial)
+{
+	const char *mnt = "/wmnt";
+	const int dev314 = !strncmp(serial, "rwwsl314", 8);
+	const long SZ = 1 << 20;
+	/* a punch and a zero range, both with KEEP_SIZE */
+	const long z[2][2] = { { 65536, 131072 }, { 524288 + 100, 70000 } };
+	static const char *const names[] = { "plain", "sparse", "integ" };
+	char name[160], p[128], tgt[256], err[160];
+	struct stat st;
+	const char *why = "";
+	char vb[16];
+	ssize_t n;
+	int r, fd, i, ph, kk, lx_ok, fifo_ok, sock_ok, integ_ok;
+
+	mkdir(mnt, 0755);
+#define LCHECK(what, ok, detail) do { \
+		snprintf(name, sizeof(name), "%s: %s", serial, what); \
+		check(name, ok, detail); \
+	} while (0)
+	r = mount(dev, mnt, "refs", 0, "experimental_write,commit=5");
+	snprintf(err, sizeof(err), "%s", strerror(errno));
+	LCHECK("mount read-write", r == 0, err);
+	if (r)
+		return;
+	integ_ok = 0;
+	mkdir("/wmnt/emptyf", 0755);
+	r = symlink("rel/target.txt", "/wmnt/ls_win");
+	LCHECK("symlink relative (Windows form)", r == 0, strerror(errno));
+	/*
+	 * 3.4 and 3.7: a tag other than the Windows link stays one level
+	 * (refs_wns_create_rp(): -E2BIG, shown by symlink as ENAMETOOLONG
+	 * and by mknod as E2BIG); such a refusal is a limit of the core, not
+	 * a failure here, but it is printed (REFS-INFO) and read back as absent
+	 */
+	r = symlink("/abs/target/dir", "/wmnt/ls_lx");
+	lx_ok = r == 0;
+	snprintf(err, sizeof(err), "%s", strerror(errno));
+	printf("REFS-INFO: %s symlink LX: %s\n", serial, lx_ok ? "ok" : err);
+	LCHECK("symlink absolute (LX form)",
+	       lx_ok || (!dev314 && errno == ENAMETOOLONG), err);
+	r = mkfifo("/wmnt/ff", 0640);
+	fifo_ok = r == 0;
+	snprintf(err, sizeof(err), "%s", strerror(errno));
+	printf("REFS-INFO: %s mkfifo: %s\n", serial, fifo_ok ? "ok" : err);
+	LCHECK("mkfifo", fifo_ok || (!dev314 && errno == E2BIG), err);
+	r = mknod("/wmnt/nc", S_IFCHR | 0640, makedev(1, 3));
+	snprintf(err, sizeof(err), "%d %s", r, strerror(errno));
+	LCHECK("mknod char", dev314 ? r == 0 : (r == -1 && errno == EOPNOTSUPP),
+	       err);
+	r = mknod("/wmnt/nb", S_IFBLK | 0600, makedev(7, 5));
+	snprintf(err, sizeof(err), "%d %s", r, strerror(errno));
+	LCHECK("mknod block", dev314 ? r == 0 : (r == -1 && errno == EOPNOTSUPP),
+	       err);
+	/* the guest kernel has no AF_UNIX (tinyconfig): mknod(S_IFSOCK) */
+	r = mknod("/wmnt/sk", S_IFSOCK | 0640, 0);
+	sock_ok = r == 0;
+	snprintf(err, sizeof(err), "%s", strerror(errno));
+	printf("REFS-INFO: %s mknod socket: %s\n", serial, sock_ok ? "ok" : err);
+	LCHECK("mknod socket", sock_ok || (!dev314 && errno == E2BIG), err);
+	{
+		/* tag 0x80001234, 16 data bytes */
+		unsigned char rp[24] = { 0x34, 0x12, 0x00, 0x80, 16, 0, 0, 0 };
+
+		for (i = 8; i < 24; i++)
+			rp[i] = (unsigned char)i;
+		r = setxattr("/wmnt/emptyf", "system.refs_reparse", rp,
+			     sizeof(rp), 0);
+		snprintf(err, sizeof(err), "%s", strerror(errno));
+		LCHECK("setxattr system.refs_reparse on an empty folder",
+		       r == 0, err);
+	}
+	for (i = 0; i < 3; i++) {
+		snprintf(p, sizeof(p), "/wmnt/fa_%s", names[i]);
+		r = wsl_fill(p, SZ, i == 1);
+		snprintf(err, sizeof(err), "%s", strerror(errno));
+		LCHECK("create file", r == 0, err);
+		if (i == 2) {
+			r = setxattr(p, "system.refs_integrity", "1", 1, 0);
+			integ_ok = r == 0;
+			snprintf(err, sizeof(err), "%s", strerror(errno));
+			printf("REFS-INFO: %s integrity on: %s\n", serial,
+			       integ_ok ? "ok" : err);
+			LCHECK("integrity on (file with data)",
+			       integ_ok || (!dev314 && errno == EOPNOTSUPP), err);
+		}
+		fd = open(p, O_RDWR);
+		r = fd < 0 ? -1 : fallocate(fd, FALLOC_FL_PUNCH_HOLE |
+					    FALLOC_FL_KEEP_SIZE, z[0][0], z[0][1]);
+		snprintf(err, sizeof(err), "%s", strerror(errno));
+		snprintf(tgt, sizeof(tgt), "fallocate -p on %s file", names[i]);
+		LCHECK(tgt, r == 0, err);
+		r = fd < 0 ? -1 : fallocate(fd, FALLOC_FL_ZERO_RANGE |
+					    FALLOC_FL_KEEP_SIZE, z[1][0], z[1][1]);
+		snprintf(err, sizeof(err), "%s", strerror(errno));
+		snprintf(tgt, sizeof(tgt), "fallocate -z on %s file", names[i]);
+		LCHECK(tgt, r == 0, err);
+		if (fd >= 0)
+			close(fd);
+		snprintf(tgt, sizeof(tgt), "%s file after -p and -z", names[i]);
+		LCHECK(tgt, wsl_verify(p, SZ, i == 1, z, 2, &why) == 0, why);
+	}
+	wsl_fill("/wmnt/fa_ioff", SZ, false);
+	r = setxattr("/wmnt/fa_ioff", "system.refs_integrity", "1", 1, 0);
+	r = r || setxattr("/wmnt/fa_ioff", "system.refs_integrity", "0", 1, 0);
+	snprintf(err, sizeof(err), "%s", strerror(errno));
+	LCHECK("integrity 1 then 0", r == 0 || (!dev314 && errno == EOPNOTSUPP),
+	       err);
+	LCHECK("integrity file data after 0",
+	       wsl_verify("/wmnt/fa_ioff", SZ, false, z, 0, &why) == 0, why);
+	LCHECK("umount", umount(mnt) == 0, strerror(errno));
+
+	/* the readbacks: ph 0 read-write mount again, ph 1 read-only with wsl */
+	for (ph = 0; ph < 2; ph++) {
+		const char *tag = ph ? "readback (ro,wsl)" : "readback (remount rw)";
+
+		r = mount(dev, mnt, "refs", ph ? MS_RDONLY : 0, ph ?
+			  "wsl" : "experimental_write,commit=5");
+		snprintf(err, sizeof(err), "%s", strerror(errno));
+		snprintf(tgt, sizeof(tgt), "%s: mount", tag);
+		LCHECK(tgt, r == 0, err);
+		if (r)
+			continue;
+		snprintf(tgt, sizeof(tgt), "%s: symlink Windows form", tag);
+		n = readlink("/wmnt/ls_win", err, sizeof(err) - 1);
+		if (n >= 0)
+			err[n] = 0;
+		LCHECK(tgt, lstat("/wmnt/ls_win", &st) == 0 && S_ISLNK(st.st_mode) &&
+		       n > 0, n < 0 ? strerror(errno) : err);
+		printf("REFS-INFO: %s %s ls_win -> %s\n", serial, tag, n > 0 ? err : "?");
+		snprintf(tgt, sizeof(tgt), "%s: symlink LX form", tag);
+		n = readlink("/wmnt/ls_lx", err, sizeof(err) - 1);
+		if (n >= 0)
+			err[n] = 0;
+		LCHECK(tgt, lx_ok ? (lstat("/wmnt/ls_lx", &st) == 0 &&
+		       S_ISLNK(st.st_mode) && n == 15 &&
+		       !strncmp(err, "/abs/target/dir", 15)) :
+		       lstat("/wmnt/ls_lx", &st) == -1,
+		       n < 0 ? strerror(errno) : err);
+		snprintf(tgt, sizeof(tgt), "%s: fifo", tag);
+		LCHECK(tgt, fifo_ok ? (lstat("/wmnt/ff", &st) == 0 &&
+		       S_ISFIFO(st.st_mode)) : lstat("/wmnt/ff", &st) == -1,
+		       "type");
+		snprintf(tgt, sizeof(tgt), "%s: socket", tag);
+		LCHECK(tgt, sock_ok ? (lstat("/wmnt/sk", &st) == 0 &&
+		       S_ISSOCK(st.st_mode)) : lstat("/wmnt/sk", &st) == -1,
+		       "type");
+		if (dev314) {
+			snprintf(tgt, sizeof(tgt), "%s: char device", tag);
+			r = lstat("/wmnt/nc", &st);
+			snprintf(err, sizeof(err), "r=%d mode=%o rdev=%u:%u", r,
+				 st.st_mode, major(st.st_rdev), minor(st.st_rdev));
+			printf("REFS-INFO: %s %s nc %s\n", serial, tag, err);
+			LCHECK(tgt, r == 0 && S_ISCHR(st.st_mode) &&
+			       st.st_rdev == makedev(1, 3), err);
+			snprintf(tgt, sizeof(tgt), "%s: block device", tag);
+			r = lstat("/wmnt/nb", &st);
+			snprintf(err, sizeof(err), "r=%d mode=%o rdev=%u:%u", r,
+				 st.st_mode, major(st.st_rdev), minor(st.st_rdev));
+			printf("REFS-INFO: %s %s nb %s\n", serial, tag, err);
+			LCHECK(tgt, r == 0 && S_ISBLK(st.st_mode) &&
+			       st.st_rdev == makedev(7, 5), err);
+		} else {
+			snprintf(tgt, sizeof(tgt), "%s: no device nodes", tag);
+			LCHECK(tgt, lstat("/wmnt/nc", &st) == -1 &&
+			       lstat("/wmnt/nb", &st) == -1, "exists");
+		}
+		snprintf(tgt, sizeof(tgt), "%s: emptyf reparse xattr", tag);
+		{
+			unsigned char rb[64];
+
+			n = getxattr("/wmnt/emptyf", "system.refs_reparse", rb, sizeof(rb));
+			snprintf(err, sizeof(err), "n=%zd %s", n, n < 0 ? strerror(errno) : "");
+			LCHECK(tgt, n == 24 && rb[0] == 0x34 && rb[1] == 0x12 &&
+			       rb[3] == 0x80, err);
+		}
+		for (i = 0; i < 3; i++) {
+			snprintf(p, sizeof(p), "/wmnt/fa_%s", names[i]);
+			snprintf(tgt, sizeof(tgt), "%s: %s file", tag, names[i]);
+			LCHECK(tgt, wsl_verify(p, SZ, i == 1, z, 2, &why) == 0, why);
+		}
+		snprintf(tgt, sizeof(tgt), "%s: integrity xattr", tag);
+		n = getxattr("/wmnt/fa_integ", "system.refs_integrity", vb, sizeof(vb));
+		kk = n == 1 && vb[0] == '1';
+		n = getxattr("/wmnt/fa_ioff", "system.refs_integrity", vb, sizeof(vb));
+		snprintf(err, sizeof(err), "integ=%d ioff n=%zd v=%c", kk, n,
+			 n > 0 ? vb[0] : '?');
+		LCHECK(tgt, (kk || !integ_ok) && (n <= 0 || vb[0] == '0'), err);
+		snprintf(tgt, sizeof(tgt), "%s: fa_ioff data", tag);
+		LCHECK(tgt, wsl_verify("/wmnt/fa_ioff", SZ, false, z, 0, &why) == 0, why);
+		{
+			DIR *d = opendir(mnt);
+			struct dirent *e;
+			int ok = 0;
+
+			while (d && (e = readdir(d))) {
+				if (!strcmp(e->d_name, "ls_win") ||
+				    !strcmp(e->d_name, "ls_lx"))
+					ok += e->d_type == DT_LNK;
+				else if (!strcmp(e->d_name, "ff"))
+					ok += e->d_type == DT_FIFO;
+				else if (!strcmp(e->d_name, "sk"))
+					ok += e->d_type == DT_SOCK;
+				else if (!strcmp(e->d_name, "nc"))
+					ok += e->d_type == DT_CHR;
+				else if (!strcmp(e->d_name, "nb"))
+					ok += e->d_type == DT_BLK;
+			}
+			if (d)
+				closedir(d);
+			snprintf(tgt, sizeof(tgt), "%s: readdir d_type", tag);
+			snprintf(err, sizeof(err), "%d matches", ok);
+			LCHECK(tgt, ok == 1 + lx_ok + fifo_ok + sock_ok +
+			       (dev314 ? 2 : 0), err);
+		}
+		LCHECK("umount", umount(mnt) == 0, strerror(errno));
+	}
+#undef LCHECK
+}
+
+/*
  * 2.2: the 1.6 features on a writable mount (serial rwp16<N>, a fresh
  * volume attached writable; specs 091 to 096, IMPL-NOTES-2x.md of each).
  * The host checks the volume afterwards (strict checker, clean payload,
@@ -4295,6 +4601,8 @@ static void walk_disks(void)
 			gate_checks(dev, serial);
 		else if (!strncmp(serial, "rwp16", 5))
 			p16_checks(dev, serial);
+		else if (!strncmp(serial, "rwwsl", 5))
+			wsl_checks(dev, serial);
 		else if (!strncmp(serial, "rwreplay", 8))
 			replay_rw(dev, serial);
 		else if (!strncmp(serial, "rwcopy", 6) ||

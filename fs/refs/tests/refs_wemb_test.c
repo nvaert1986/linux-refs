@@ -1348,6 +1348,249 @@ static void wr118_leaves(struct kunit *test, const struct shp *s, u32 nl,
 	}
 }
 
+#define R10_PAGE	16384	/* the leaf page of R-10 */
+
+/* Keys of r10_record(): ordered by their first byte, then length */
+static int r10_cmp(const void *ctx, const u8 *a, u16 alen, const u8 *b,
+		   u16 blen, int *res)
+{
+	*res = a[0] != b[0] ? (a[0] < b[0] ? -1 : 1) :
+	       alen != blen ? (alen < blen ? -1 : 1) : 0;
+	return 0;
+}
+
+/*
+ * F-WR-134 R-10: the record of a new symbolic link on 3.4 (0x180, 640
+ * bytes) and 3.7 (0x1C0, 800 bytes) with its standard information room
+ * (the 0x80-byte table-specific area) and the rows of the link (3.4: the
+ * data row, 14-byte key, value 376, and the reparse row, 14-byte key,
+ * value 76; 3.7: the element row 40/40, the data row 40/376 and the
+ * reparse row 16/76; invented bytes) is two-level: the record keeps its
+ * size, +0x18 1, +0x20 the leaf's rows, level 1, node flags 0x3, one
+ * 64-byte row at 0x28 with flags 0x2, an empty key and a 48-byte page
+ * reference, key index 0xFFFF0028; the leaf has the holder's table ID
+ * (the parent folder), level 0, node flags 0 and all the rows
+ */
+static void r10_record(struct kunit *test, u32 rv)
+{
+	static const u16 klen[2][3] = { { 14, 14 }, { 40, 40, 16 } };
+	const u32 vlen[2][3] = { { 376, rv }, { 40, 376, rv } };
+	static u8 tsa[0x100];
+	unsigned int lay;
+
+	for (lay = 0; lay < 2; lay++) {
+		struct eh *h = refs_zalloc(sizeof(*h));
+		struct shp *s = refs_zalloc(sizeof(*s));
+		u8 *pg = refs_alloc(R10_PAGE);
+		u32 n = lay ? 3 : 2, tlen = 0, i;
+		struct refs_wbulk a = {};
+		const u8 *e, *row;
+		u8 k[40], v[376];
+
+		KUNIT_ASSERT_TRUE(test, h && s && pg);
+		eh_open(test, h, lay, lay ? 0x1C0 : 0x180);
+		/* a new record's root: the standard information room first */
+		refs_wtree_close(&h->wt);
+		KUNIT_ASSERT_EQ(test, refs_wbulk_tsa_len(h->schema, &tlen), 0);
+		KUNIT_ASSERT_TRUE(test, tlen <= sizeof(tsa));
+		a.v = &h->v;
+		a.table_id = TID;
+		a.schema = h->schema;
+		a.tsa = tsa;
+		a.tsa_len = tlen;
+		KUNIT_ASSERT_EQ(test, refs_wbulk_embedded(&a, NULL, 0, h->emb0,
+							  REFS_WBULK_EMB_MAX,
+							  &h->emb0_len), 0);
+		h->t.emb = h->emb0;
+		h->t.emb_len = h->emb0_len;
+		h->t.cmp = r10_cmp;
+		KUNIT_ASSERT_EQ(test, refs_wtree_open(&h->wt, &h->t, &h->pol),
+				0);
+		h->wt.ops = &st_ops;
+		h->wt.ops_ctx = h;
+		for (i = 0; i < n; i++) {
+			memset(k, 0x30 + i, sizeof(k));
+			k[0] = (u8)(i + 1);
+			memset(v, 0x50 + i, sizeof(v));
+			KUNIT_ASSERT_EQ(test, refs_wtree_insert(&h->wt, k,
+								klen[lay][i], v,
+								vlen[lay][i], 0),
+					0);
+		}
+		e = h->wt.emb;
+		KUNIT_ASSERT_NOT_NULL(test, e);
+		KUNIT_EXPECT_EQ(test, h->wt.emb_len, lay ? 800 : 640);
+		KUNIT_EXPECT_EQ(test, refs_le64(e + 0x18), 1);
+		KUNIT_EXPECT_EQ(test, refs_le64(e + 0x20), n);
+		shp_get(test, h, s);
+		KUNIT_EXPECT_EQ(test, s->rlevel, 1);
+		KUNIT_EXPECT_EQ(test, s->rflags, 0x03);
+		KUNIT_EXPECT_EQ(test, s->rrows, 1);
+		KUNIT_ASSERT_EQ(test, s->nleaves, 1);
+		KUNIT_EXPECT_EQ(test, s->lf[0].rows, n);
+		KUNIT_EXPECT_EQ(test, s->lf[0].flags, 0);
+		/* the root's one row: 64 bytes, flags 0x2, no key, 48 value */
+		e = h->wt.emb + refs_le32(h->wt.emb);
+		KUNIT_EXPECT_EQ(test, refs_le32(e), 0x28);
+		KUNIT_EXPECT_EQ(test, refs_le32(e + 4), 0x68);
+		KUNIT_EXPECT_EQ(test, refs_le32(e + refs_le32(e + 0x10)),
+				0xFFFF0028);
+		row = e + 0x28;
+		KUNIT_EXPECT_EQ(test, refs_le32(row), 64);
+		KUNIT_EXPECT_EQ(test, refs_le16(row + 6), 0);
+		KUNIT_EXPECT_EQ(test, refs_le16(row + 8), 0x2);
+		KUNIT_EXPECT_EQ(test, refs_le16(row + 0x0C), 48);
+		/* the leaf: the holder's table ID (F-REC-008) */
+		KUNIT_ASSERT_EQ(test, refs_dev_read(h->dev, refs_le64(row +
+					refs_le16(row + 0x0A)) *
+					h->v.cluster_size, pg,
+					R10_PAGE), 0);
+		KUNIT_EXPECT_EQ(test, refs_le64(pg + 0x48), TID);
+		eh_close(h);
+		refs_free(pg);
+		refs_free(s);
+		refs_free(h);
+	}
+}
+
+static void wemb_symlink_r10(struct kunit *test)
+{
+	r10_record(test, 76);
+}
+
+/*
+ * F-WR-134 R-11: a new file with any tag on 3.4 and 3.7 has R-10's
+ * record; the 0xC0 values Windows wrote: 20 bytes (LX_FIFO, LX_CHR,
+ * LX_BLK), 28 (0x80001234 with 4 bytes), 36 (AF_UNIX, LX_SYMLINK
+ * `target`), 44 (a GUID tag with 4 bytes), 52 and 84 (symlinks)
+ */
+static void wemb_rp_r11(struct kunit *test)
+{
+	static const u32 rv[] = { 20, 28, 36, 44, 52, 84 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rv); i++)
+		r10_record(test, rv[i]);
+}
+
+/* Free bytes of an embedded root: after its rows, less the key index */
+static u32 r12_free(const u8 *emb, u32 len)
+{
+	const u8 *e = emb + refs_le32(emb);
+
+	return len - refs_le32(emb) - refs_le32(e + 4) -
+	       4 * refs_le32(e + 0x14);
+}
+
+/*
+ * F-WR-134 R-12 (3.4): an empty folder's own record (schema 0x190, 640
+ * bytes; the 0x38 row, 14-byte key, value 100, and the 0x90 index row,
+ * 20-byte key, value 148; invented bytes) has 96 bytes free. A new
+ * reparse point grows the 0x38 row to 108 and adds the 0xC0 row (14-byte
+ * key): a value of 44 bytes still fits (one level, 4 bytes left), 60 and
+ * 68 make the record two-level: it keeps 640 bytes, +0x18 1, +0x20 3,
+ * level 1, node flags 0x3, one row, 364 bytes free, and the leaf (level
+ * 0, node flags 0, the holder's table ID: the folder's own) holds the
+ * three rows
+ */
+static void r12_folder(struct kunit *test, u32 rv)
+{
+	static const u16 klen[3] = { 14, 20, 14 };
+	const u32 vlen[3] = { 108, 148, rv };
+	static u8 tsa[0x100];
+	struct eh *h = refs_zalloc(sizeof(*h));
+	struct shp *s = refs_zalloc(sizeof(*s));
+	u8 *pg = refs_alloc(R10_PAGE);
+	struct refs_wbulk a = {};
+	bool two = ((rv + 7) & ~7U) > 48;
+	u32 tlen = 0, i;
+	const u8 *e, *row;
+	u8 k[3][20], v[148];
+
+	KUNIT_ASSERT_TRUE(test, h && s && pg);
+	eh_open(test, h, 0, 0x190);
+	refs_wtree_close(&h->wt);
+	KUNIT_ASSERT_EQ(test, refs_wbulk_tsa_len(h->schema, &tlen), 0);
+	KUNIT_ASSERT_TRUE(test, tlen <= sizeof(tsa));
+	a.v = &h->v;
+	a.table_id = TID;
+	a.schema = h->schema;
+	a.tsa = tsa;
+	a.tsa_len = tlen;
+	KUNIT_ASSERT_EQ(test, refs_wbulk_embedded(&a, NULL, 0, h->emb0,
+						  REFS_WBULK_EMB_MAX,
+						  &h->emb0_len), 0);
+	h->t.emb = h->emb0;
+	h->t.emb_len = h->emb0_len;
+	h->t.cmp = r10_cmp;
+	KUNIT_ASSERT_EQ(test, refs_wtree_open(&h->wt, &h->t, &h->pol), 0);
+	h->wt.ops = &st_ops;
+	h->wt.ops_ctx = h;
+	for (i = 0; i < 3; i++) {
+		memset(k[i], 0x30 + i, sizeof(k[i]));
+		k[i][0] = (u8)(i + 1);
+	}
+	memset(v, 0x50, sizeof(v));
+	/* the empty folder: the 0x38 row (100) and the index row */
+	KUNIT_ASSERT_EQ(test, refs_wtree_insert(&h->wt, k[0], klen[0], v, 100,
+						0), 0);
+	KUNIT_ASSERT_EQ(test, refs_wtree_insert(&h->wt, k[1], klen[1], v,
+						vlen[1], 0), 0);
+	KUNIT_ASSERT_NOT_NULL(test, h->wt.emb);
+	KUNIT_EXPECT_EQ(test, h->wt.emb_len, 640);
+	KUNIT_EXPECT_EQ(test, r12_free(h->wt.emb, h->wt.emb_len), 96);
+	/* the reparse point: the 0x38 row grows, the 0xC0 row comes */
+	KUNIT_ASSERT_EQ(test, refs_wtree_update(&h->wt, k[0], klen[0], v,
+						vlen[0], 0), 0);
+	KUNIT_ASSERT_EQ(test, refs_wtree_insert(&h->wt, k[2], klen[2], v,
+						vlen[2], 0), 0);
+	e = h->wt.emb;
+	KUNIT_ASSERT_NOT_NULL(test, e);
+	KUNIT_EXPECT_EQ(test, h->wt.emb_len, 640);
+	KUNIT_EXPECT_EQ(test, refs_le64(e + 0x18), two ? 1 : 0);
+	KUNIT_EXPECT_EQ(test, refs_le64(e + 0x20), 3);
+	shp_get(test, h, s);
+	if (!two) {
+		KUNIT_EXPECT_EQ(test, s->rlevel, 0);
+		KUNIT_EXPECT_EQ(test, s->rrows, 3);
+		KUNIT_EXPECT_EQ(test, r12_free(e, h->wt.emb_len),
+				96 - 8 - 16 - 16 - ((rv + 7) & ~7U) - 4);
+		goto out;
+	}
+	KUNIT_EXPECT_EQ(test, s->rlevel, 1);
+	KUNIT_EXPECT_EQ(test, s->rflags, 0x03);
+	KUNIT_EXPECT_EQ(test, s->rrows, 1);
+	KUNIT_EXPECT_EQ(test, r12_free(e, h->wt.emb_len), 364);
+	KUNIT_ASSERT_EQ(test, s->nleaves, 1);
+	KUNIT_EXPECT_EQ(test, s->lf[0].rows, 3);
+	KUNIT_EXPECT_EQ(test, s->lf[0].flags, 0);
+	e = h->wt.emb + refs_le32(h->wt.emb);
+	row = e + 0x28;
+	KUNIT_EXPECT_EQ(test, refs_le32(row), 64);
+	KUNIT_EXPECT_EQ(test, refs_le16(row + 6), 0);
+	KUNIT_EXPECT_EQ(test, refs_le16(row + 8), 0x2);
+	KUNIT_EXPECT_EQ(test, refs_le16(row + 0x0C), 48);
+	KUNIT_ASSERT_EQ(test, refs_dev_read(h->dev, refs_le64(row +
+				refs_le16(row + 0x0A)) * h->v.cluster_size,
+				pg, R10_PAGE), 0);
+	KUNIT_EXPECT_EQ(test, refs_le64(pg + 0x48), TID);
+out:
+	eh_close(h);
+	refs_free(pg);
+	refs_free(s);
+	refs_free(h);
+}
+
+/* F-WR-134 R-12: 0xC0 values 44 (one level), 60 and 68 (two-level) */
+static void wemb_rp_r12(struct kunit *test)
+{
+	static const u32 rv[] = { 28, 44, 60, 68 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rv); i++)
+		r12_folder(test, rv[i]);
+}
+
 /*
  * F-WR-118 on 3.4 and 3.7 (the fixed 376-byte root): 7 rows in the root,
  * the 8th moves all to one leaf; a 16 KiB leaf holds 580, the 581st splits
@@ -2120,6 +2363,9 @@ static struct kunit_case refs_wemb_test_cases[] = {
 	KUNIT_CASE(wemb_31_stream_forms),
 	KUNIT_CASE(wemb_stream_grow),
 	KUNIT_CASE(wemb_record_shuffled),
+	KUNIT_CASE(wemb_symlink_r10),
+	KUNIT_CASE(wemb_rp_r11),
+	KUNIT_CASE(wemb_rp_r12),
 	KUNIT_CASE(wemb_314_room),
 	KUNIT_CASE(wemb_314_multilevel),
 	KUNIT_CASE(wemb_update_grow),

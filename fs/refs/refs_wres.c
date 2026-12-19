@@ -71,6 +71,7 @@
 #include "refs_wdata.h"
 #include "refs_wext.h"
 #include "refs_wres.h"
+#include "refs_wsnap.h"
 #include "refs_wtree.h"
 #include "refs_wver.h"
 
@@ -398,7 +399,15 @@ int refs_wres_data_row(const struct refs_vbr *v, const u8 *data, u32 size,
 
 /*
  * The summary area of a stream table (F-REC-057 to F-REC-062; the sparse
- * form F-WR-114 part 2): see refs_wres_table()
+ * form F-WR-114 part 2): see refs_wres_table(). The live layer of a file
+ * with stream snapshots (spec 052 FR-010): the allocated size is the
+ * file's, the size rounded up to clusters (F-FEAT-030, F-FEAT-064: the
+ * summaries of a 4 MiB sparse file hold 4 MiB in every layer; F-WR-128:
+ * 1 MiB with 16 own clusters), and the bytes actually allocated count the
+ * layer's own 0x50, checksummed and 0x40 rows and its 0x60 rows, not weak
+ * copies or tombstones (F-WR-128: 0 after a punch that left a weak copy;
+ * F-FEAT-064: 0 right after a snapshot; F-FEAT-073 S-8: an extension's
+ * 0x60, 0x40 and 0x50 rows all count; refs_wsnap_bytes())
  */
 static int wr_summary(const struct refs_vbr *v,
 		      const struct refs_wdata_policy *p,
@@ -408,6 +417,14 @@ static int wr_summary(const struct refs_vbr *v,
 	u64 alloc = 0, mapped;
 	u32 i;
 
+	if (m->g.layered) {
+		mapped = refs_wsnap_bytes(m, v->cluster_size);
+		if (size > U64_MAX - v->cluster_size)
+			return -EFBIG;
+		alloc = (size + v->cluster_size - 1) / v->cluster_size *
+			v->cluster_size;
+		goto put;
+	}
 	for (i = 0; i < m->n; i++)
 		alloc += (u64)m->r[i].n * v->cluster_size;
 	mapped = alloc;
@@ -417,6 +434,7 @@ static int wr_summary(const struct refs_vbr *v,
 		alloc = (size + v->cluster_size - 1) / v->cluster_size *
 			v->cluster_size;
 	}
+put:
 	memset(sum, 0, WR_SUM_LEN);
 	if (p->summary_form == REFS_WDATA_FORM_34) {
 		refs_put_le32(sum, sparse ? WR_SUM_SPARSE : 1);

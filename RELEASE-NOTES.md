@@ -1,3 +1,168 @@
+# linux-refs 2.0.0-beta5 release notes (pre-release)
+
+Release date: 2026-12-19. Release gate: passed (spec 039 and the gate of
+releases 2.3 and 2.4: the Windows round trips of 3.1, 3.2 and 3.3 and the
+Windows sample of crash cuts, writer fuzzing with the new EFS raw and
+reparse harnesses, soak runs, the stale-view tests, the WSL file type
+steps, the write-speed rule). Every part ran on the release product code;
+a part that passed is carried across later commits that changed only
+tests, fuzz harnesses, the gate script, the checker or tools, or
+documentation, and its report lists the files changed since. The gate ran
+on the branch beta5-dev:
+
+- write: on eef7c4d (passed 2026-12-18 04:37). Carried to 4298701, where
+  only the format of one kernel warning changed (`fs/refs/refs_inode.c`:
+  the inode number printed as a 64-bit number; the same code on x86-64),
+  to 002d6ad, where only `refs-extract`, its man page and the test checker
+  changed, and to f35d87f, where only the writer fuzzer's test executor
+  changed (its steps that use it ran again on f35d87f and passed).
+- checks: on 002d6ad (2026-12-18), carried to f35d87f in the same way.
+  Every step passed; the write-speed step had failed under load from
+  other work on the machine (both runs, with metrics off in both
+  directions) and passed when it ran again alone, with no metric worse
+  than the baseline (owner decision 2026-12-18).
+- Storage Spaces: on 002d6ad (passed 2026-12-18 21:28), carried to
+  f35d87f.
+- refs-upgrade: on f35d87f (passed 2026-12-18 22:46).
+- Fuzzing: segment 1 on 002d6ad (every harness without findings) with its
+  writer fuzzer run again on f35d87f (passed 22:48, no failures);
+  segments 2 and 3 on f35d87f (passed 2026-12-19 01:43 and 04:53, no
+  findings); segment 4 on f35d87f (passed 2026-12-19 08:36, no findings).
+
+The checks part found two faults before this release, both in code new in
+2.0.0-beta5 and never released: on kernel 7.3.5 the new warning for WSL
+device numbers did not compile, and `refs-extract --xattrs` stopped with
+an error on WSL FIFOs, because Linux keeps user xattrs only on files and
+folders (it now reports the FIFO's EAs and goes on). The write part found
+one older bug, fixed below (a killed process during a commit), a test
+model that still expected WSL types to be refused, and a test image that
+had moved. Segment 1's writer fuzzer found that its test executor
+checked renames in another order than the VFS (a test fault; the kernel
+and refs-fuse get these errors from the VFS).
+
+The release commit is the gated f35d87f plus one commit with this
+documentation and the stored write-speed baseline; the gate parts are
+carried onto it.
+
+The fifth pre-release of the 2.x line (release 2.4 of the plan).
+**Which version to use:** the 1.6.x series (or the long-term-support
+1.5.x series) stays the recommended, read-only version. 2.0.x is a beta;
+writing is **beta** too. Back up the volume or image first, use writing
+only on disks and images you can afford to lose, and keep the copy until
+Windows has mounted the result.
+
+## Changed since 2.0.0-beta4
+
+- **Writing extended attributes.** EAs on ReFS 3.14 volumes can be set
+  and removed (`setxattr`, `removexattr`, the `system.refs_ea.<NAME>`
+  names) in the kernel module and in refs-fuse, and `-o wsl` writes the
+  `$LX` EAs again. EA lists are padded to 8 bytes as Windows does. EA
+  changes, new links and moves also work on files with hard links where
+  the format needs no extra field.
+- **Reparse points.** `symlink(2)` makes a link Windows can follow: a
+  relative target in a form Windows understands becomes a Windows
+  symbolic link, any other target becomes a WSL symlink. Sockets and
+  FIFOs can be made, and so can character and block devices on ReFS
+  3.14 (3.4 and 3.7 answer EOPNOTSUPP for devices). Windows symbolic
+  links made on 3.4 and 3.7 are byte-equal to the ones Windows makes.
+  Hard links, moves, times and deletes of reparse entries work.
+- **New reparse files and folders on 3.4 and 3.7.** New reparse files
+  and folders are written in Windows' two-level form on 3.4 and 3.7,
+  for every tag we know: Windows symbolic links, WSL symlinks, FIFOs
+  and sockets. Devices stay 3.14 only.
+- **Setting a reparse point on an existing entry.** Root can set and
+  remove `system.refs_reparse` on an existing empty file or folder.
+- **Files with stream snapshots can be written.** Writes, truncates,
+  zeroing (punch hole), deletes and integrity-file writes on files that
+  have stream snapshots (3.7 and 3.14), in the rows Windows writes.
+- **Compressed files can be written.** Writes, truncates and deletes in
+  files with compressed data on 3.14, including integrity files in
+  compressed containers, with the container and root 10 rows kept as
+  Windows keeps them. Clusters that hold only zeros in a compressed
+  container are released like data clusters.
+- **Zeroing: punch hole and zero range.** Work on non-sparse, sparse,
+  integrity and compressed files, with Windows' rules: in a non-sparse
+  file whole clusters stay allocated and become unwritten, in a sparse
+  file they are freed.
+- **Integrity files.** The zeroed rows (0xC0) of integrity files can be
+  read and written. Integrity can be switched on and off for a plain
+  file through the new `system.refs_integrity` xattr (root only).
+- **EFS: encrypted files can be changed and restored.** Delete, rename,
+  hard links and folder attributes work for EFS files. `refs-efs backup`
+  and `refs-efs restore` use the raw form of Windows'
+  WriteEncryptedFileRaw: a backup is equal to Windows' own, and a restore
+  creates the file in a new transaction. A restore now also works into
+  encrypted folders, and covers folders, sparse files and files with
+  unwritten ranges (extent rows 0x840), besides files with one named
+  stream.
+- **Deduplicated volumes can be written.** Windows Server 2025
+  deduplicated volumes are writable; the first commit clears the
+  checkpoint flag 0x20 as Windows does.
+- **WSL file types show as Linux types.** Symlinks, FIFOs and character
+  and block devices (with their device numbers) made by WSL show as such
+  in the kernel module, in refs-fuse, in refs-ls and in refs-extract,
+  where they were plain files before.
+- **BitLocker.** The documents now say BitLocker volumes are supported
+  through dislocker or `cryptsetup open --type bitlk`: unlock first, then
+  use the decrypted device. linux-refs does not decrypt BitLocker itself.
+
+Tested: the Windows round-trip set 6 checked 41 images written by this
+version on Windows Server 2025, 2022 and 2019 with 0 failures (EFS files
+as the key owner or through the raw export), and the kernel lab (module
+and KASAN) passed the WSL write cases of spec 018.
+
+## Fixed since 2.0.0-beta4
+
+- Truncating a plain file to a size inside a cluster left the file's old
+  bytes after the new end of that cluster on disk. Windows shows them as
+  file content when it later extends the file (on 3.4, 3.7 and 3.14: at
+  once with 64 KiB clusters, after a remount with 4 KiB). This affects
+  2.0.0-beta2 to beta4. The tail is now zeroed at the truncate, as
+  Windows does. Volumes written by those betas: files they truncated may
+  hold up to one cluster of their own old data past the end. Copy such
+  files (a copy writes a clean tail) or rewrite their last cluster.
+- A 3.14 file with integrity on but enforcement off, and data inside its
+  record, was read as damaged. It is now accepted.
+- Files whose integrity rows were zeroed by Windows (0xC0), or that carry
+  more digests than clusters (Windows 3.14), were refused as unsupported
+  or damaged. They are now read.
+- A reparse-point set that was refused inside a larger change could leak
+  a 16 KiB page.
+- Kernel driver: a process killed (for example by Ctrl+C or a timeout)
+  while its write was being committed could make the commit fail with
+  an I/O error, which stopped writing for the whole mount (it went
+  read-only; the changes since the last commit were lost, the volume
+  stayed consistent). Affects 2.0.0-beta2 to beta4. Reading the volume
+  for a commit is no longer interrupted by a signal.
+- BitLocker: the documentation now says it works through dislocker or
+  `cryptsetup bitlk` underneath.
+
+## Known limitations
+
+- Writing to a file with integrity streams on stops with an I/O error
+  once about 15 MiB of it has been written in one contiguous piece (both
+  drivers; also in 2.0.0-beta4). The data written before stays intact,
+  the volume stays consistent and the mount keeps working. Integrity
+  streams are off by default on ReFS on a single disk. Fixed in
+  2.0.0-beta6.
+- Integrity files on 3.7 that need a tombstone and Set-FileIntegrity on
+  compressed files stay refused. So does switching integrity on or off
+  for compressed files whose rows would move into a child page, and
+  zeroing part of a cluster in compressed files without integrity.
+- Writes and deletes that release clusters with deduplication flags
+  stay refused; so do new clones.
+- Layered files with compressed data stay refused.
+- Stream snapshots on 3.4 stay refused.
+- EFS: `refs-efs restore` refuses sparse files at 4 KiB clusters that
+  need more than one table level, and files with several named streams.
+  A volume with an encrypted named stream whose value flags the
+  allocator cannot walk stays refused for writing.
+- EA changes of a linked file's first or last EA, and the first link or
+  move of a file that has EAs, stay refused.
+- Reparse points: devices on 3.4 and 3.7, 3.7 folders whose reparse row
+  does not fit the root, and other tags than the ones checked (relative
+  Windows links, WSL types) are refused.
+
 # linux-refs 2.0.0-beta4 release notes (pre-release)
 
 Release date: 2026-12-17. Release gate: passed (spec 039 and the

@@ -22,9 +22,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <linux/fs.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/statvfs.h>
 #include <syslog.h>
 #include <sys/xattr.h>
@@ -35,6 +38,7 @@
 #include "refs_ns.h"
 #include "refs_ea.h"
 #include "refs_reparse.h"
+#include "refs_wrp.h"
 #include "refs_stream.h"
 #include "refs_tool.h"
 #include "refs_user.h"
@@ -42,7 +46,9 @@
 #include "refs_volume.h"
 #include "refs_volinfo.h"
 #include "refs_replay.h"
+#include "refs_wea.h"
 #include "refs_wgate.h"
+#include "refs_wpolicy_feat.h"
 #include "refs-fuse-wr.h"
 
 #define NAME_BYTES	(3 * 2 * REFS_NS_NAME_MAX + 8)
@@ -52,6 +58,7 @@
 #define ATTR_TIMEOUT	(fs.rw ? 1.0 : TIMEOUT)
 #define FILETIME_UNIX	116444736000000000ULL
 #define FUSE_ATTR_RO	0x1	/* the read-only attribute (F-WR-063) */
+#define FWR_ATTR_INTEGRITY	0x8000	/* integrity streams (F-WR-075) */
 
 /*
  * Node kinds: the volume's own entries, and the stream folder of spec 009
@@ -303,6 +310,7 @@ static u64 sino_of(u8 kind, const struct refs_file_id *id, bool dir,
 }
 
 static bool is_link(const struct node *n);
+static bool is_lxlink(const struct node *n);
 static int link_target(const struct node *n, char *out, size_t size);
 
 /*
@@ -365,7 +373,7 @@ static struct node *node_get_kind(u8 kind, const struct refs_entry *e,
 	fs.by_id[h] = n;
 	n->next_ino = fs.by_ino[n->ino % HASH_SIZE];
 	fs.by_ino[n->ino % HASH_SIZE] = n;
-	if (kind == NK_REAL && is_link(n)) {	/* st_size: the target */
+	if (is_link(n) || is_lxlink(n)) {	/* st_size: the target */
 		char t[4096];
 		int len = link_target(n, t, sizeof(t));
 
@@ -473,10 +481,19 @@ static bool entry_is_link(const struct refs_entry *e)
 	return refs_entry_ftype(e) == REFS_FT_LINK;
 }
 
-/* Windows' AF_UNIX sockets are Linux sockets (spec 018, F-REC-088) */
-static bool is_sock(const struct node *n)
+/*
+ * Types without data (spec 018): AF_UNIX sockets (F-REC-088) and WSL's
+ * FIFOs and device nodes (FR-001, F-FEAT-058)
+ */
+static bool is_special(const struct node *n)
 {
-	return n->kind == NK_REAL && refs_entry_ftype(&n->e) == REFS_FT_SOCK;
+	return n->kind == NK_REAL && refs_ftype_special(refs_entry_ftype(&n->e));
+}
+
+/* WSL's LX_SYMLINK: a Linux symlink with a UTF-8 target (FR-001) */
+static bool is_lxlink(const struct node *n)
+{
+	return n->kind == NK_REAL && refs_entry_ftype(&n->e) == REFS_FT_LXLINK;
 }
 
 /* Symlinks and junctions are Linux symlinks (FR-013, F-REC-087) */
@@ -512,7 +529,7 @@ static void ft_ts(u64 ft, struct timespec *ts)
  * type stays ReFS's, set-ID and sticky bits are not taken over, damaged
  * EAs (logged) leave the options' values
  */
-static void node_wsl(struct node *n, struct stat *st)
+static void node_wsl_load(struct node *n)
 {
 	struct refs_ea_set set;
 
@@ -523,12 +540,47 @@ static void node_wsl(struct node *n, struct stat *st)
 			refs_ea_free(&set);
 		}
 	}
+}
+
+static void node_wsl(struct node *n, struct stat *st)
+{
+	node_wsl_load(n);
 	if (n->wsl.have & REFS_WSL_UID)
 		st->st_uid = n->wsl.uid;
 	if (n->wsl.have & REFS_WSL_GID)
 		st->st_gid = n->wsl.gid;
-	if (n->wsl.have & REFS_WSL_MODE)
+	/* a symlink keeps 0777, as every Linux symlink */
+	if ((n->wsl.have & REFS_WSL_MODE) && !S_ISLNK(st->st_mode))
 		st->st_mode = (st->st_mode & S_IFMT) | (n->wsl.mode & 0777);
+}
+
+/*
+ * A special type's st_mode and st_rdev (spec 018): a device node's
+ * numbers from $LXDEV (F-FEAT-058), always, not only with -o wsl; 0 when
+ * missing or too large for Linux (logged once per node); -o nodev keeps
+ * it from opening a device of the host (FR-005)
+ */
+static void node_special(struct node *n, struct stat *st)
+{
+	enum refs_ftype ft = refs_entry_ftype(&n->e);
+
+	st->st_mode = (ft == REFS_FT_FIFO ? S_IFIFO :
+		       ft == REFS_FT_CHR ? S_IFCHR :
+		       ft == REFS_FT_BLK ? S_IFBLK : S_IFSOCK) |
+		      (0666 & ~fs.o.fmask);
+	if (ft != REFS_FT_CHR && ft != REFS_FT_BLK)
+		return;
+	if (!n->wsl_read) {
+		node_wsl_load(n);
+		if (!refs_ea_wsl_dev_ok(&n->wsl))
+			refs_log_ratelimited(REFS_LOG_WARN,
+					     "refs-fuse: inode %llu: WSL device number %s, shown as 0",
+					     (unsigned long long)n->sino,
+					     (n->wsl.have & REFS_WSL_DEV) ?
+					     "does not fit Linux" : "missing");
+	}
+	if (refs_ea_wsl_dev_ok(&n->wsl))
+		st->st_rdev = makedev(n->wsl.dev_major, n->wsl.dev_minor);
 }
 
 /* stat of a node (FR-012); owner and modes from the options (FR-002) */
@@ -550,15 +602,15 @@ static void node_stat(struct node *n, struct stat *st)
 	} else if (n->kind != NK_REAL) {
 		st->st_mode = S_IFDIR | (0777 & ~fs.o.dmask);
 		st->st_nlink = 1;
-	} else if (is_link(n)) {
+	} else if (is_link(n) || is_lxlink(n)) {
 		st->st_mode = S_IFLNK | 0777;
 		st->st_nlink = 1;
 		st->st_size = n->link_len;
 	} else if (n->e.is_dir) {
 		st->st_mode = S_IFDIR | (0777 & ~fs.o.dmask);
 		st->st_nlink = 1;	/* unknown: find takes no shortcuts */
-	} else if (is_sock(n)) {
-		st->st_mode = S_IFSOCK | (0666 & ~fs.o.fmask);
+	} else if (is_special(n)) {
+		node_special(n, st);
 		st->st_nlink = r->link_count ? r->link_count : 1;
 	} else {
 		st->st_mode = S_IFREG | (0666 & ~fs.o.fmask);
@@ -1342,7 +1394,9 @@ static void op_releasedir(fuse_req_t req, fuse_ino_t ino,
  * The Linux target of a symlink or junction (FR-013): the core's rule
  * (refs_reparse_target(), spec 006 FR-023) with the mount's drive letter
  * and the link's depth below the root, as UTF-8 with the stored
- * backslashes kept single. Return: its length, or a negative errno.
+ * backslashes kept single; WSL's LX_SYMLINK: its UTF-8 target as stored
+ * (spec 018 FR-001), ENAMETOOLONG when it does not fit @out. Return: its
+ * length, or a negative errno.
  */
 static int link_target(const struct node *n, char *out, size_t size)
 {
@@ -1357,6 +1411,21 @@ static int link_target(const struct node *n, char *out, size_t size)
 	ret = refs_reparse_read(fs.ns, &n->e, &rp);
 	if (ret)
 		return ret;
+	if (rp.tag == REFS_TAG_LX_SYMLINK) {
+		const u8 *lt;
+		u32 llen;
+
+		ret = refs_reparse_lx_target(&rp, &lt, &llen);
+		if (!ret && llen >= size)
+			ret = -ENAMETOOLONG;
+		if (!ret) {
+			memcpy(out, lt, llen);
+			out[llen] = 0;
+			ret = llen;
+		}
+		refs_reparse_free(&rp);
+		return ret;
+	}
 	ret = refs_reparse_target(&rp, fs.drive, n->level ? n->level - 1 : 0,
 				  t16, 4096, &units);
 	refs_reparse_free(&rp);
@@ -1384,7 +1453,7 @@ static void op_readlink(fuse_req_t req, fuse_ino_t ino)
 	wr_sync(n);
 	if (!n)
 		ret = -ENOENT;
-	else if (!is_link(n))
+	else if (!is_link(n) && !is_lxlink(n))
 		ret = -EINVAL;
 	else
 		ret = link_target(n, target, sizeof(target));
@@ -1492,7 +1561,7 @@ static void op_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi)
 		ret = wr ? wr_pre() : 0;	/* streams: whole rewrites */
 	else if (n->kind != NK_REAL || n->e.is_dir)
 		ret = -EISDIR;
-	else if (is_sock(n))	/* as Linux answers for a socket */
+	else if (is_special(n))	/* as Linux answers for a socket */
 		ret = -ENXIO;
 	else if (wr)
 		ret = wr_pre();
@@ -2066,8 +2135,12 @@ static void wr_attr(struct node *n)
 	struct refs_entry e;
 	bool changed;
 
+	/*
+	 * -o wsl: a node not yet holding its WSL values reads them from the
+	 * last commit, so its uncommitted changes are committed first
+	 */
 	if (!fs.rw || !n || n->kind != NK_REAL || !n->wdirty || n->gone ||
-	    !fs.w.changed || fs.w.poisoned) {
+	    !fs.w.changed || fs.w.poisoned || (fs.o.wsl && !n->wsl_read)) {
 		wr_sync(n);
 		return;
 	}
@@ -2705,9 +2778,54 @@ static int wr_stream_delete(struct node *p, const char *name)
 	return wr_post(ret, 0);
 }
 
-/* create, mknod (regular files): the new file, opened when @fi is given */
+/*
+ * What a new file is made of besides its name (spec 018 T012): a reparse
+ * buffer (symlink, FIFO, socket; refs_wns_create_rp()) or a device node
+ * (refs_wns_create_dev()); both NULL for a regular file
+ */
+struct wr_kind {
+	const u8 *rp;
+	u32 rplen;
+	const struct refs_wns_dev *dev;
+};
+
+/*
+ * The entry of a symlink or special file just made, as the open transaction
+ * has it (its tag, link count and size), so the node shows its type at
+ * once; a device node is committed first (as the kernel's
+ * refs_kns_new_rp()), so its $LXDEV and LX EAs read from the last commit
+ */
+static int wr_made(const struct wr_kind *k, u64 dir, const u8 *n16,
+		   u16 units, struct refs_entry *e)
+{
+	static u8 stored[2 * REFS_NS_NAME_MAX];
+	bool changed = false;
+	int ret = 0;
+
+	if (k->dev) {
+		ret = wr_commit();
+		if (!ret && fs.w.poisoned)
+			ret = -EIO;
+	}
+	if (!ret)
+		ret = wr_view(dir, n16, units, e, stored, &changed);
+	if (ret == -EAGAIN && !wr_commit())
+		ret = wr_view(dir, n16, units, e, stored, &changed);
+	if (!ret && e->rec_err)
+		ret = e->rec_err;
+	if (ret)
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs-fuse: %s: the new entry did not read back (%d)",
+				     wr_what, ret);
+	return ret;
+}
+
+/*
+ * create, mknod: the new file, opened when @fi is given; @k: a symlink or
+ * special file (spec 018 T012), NULL for a regular file
+ */
 static void wr_create(fuse_req_t req, fuse_ino_t parent, const char *name,
-		      struct fuse_file_info *fi)
+		      struct fuse_file_info *fi, const struct wr_kind *k)
 {
 	static u8 n16[2 * REFS_NS_NAME_MAX];
 	struct fuse_entry_param ep = {
@@ -2724,7 +2842,8 @@ static void wr_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 	bool waited = false;
 	int ret;
 
-	wr_what = "create";
+	if (!k)
+		wr_what = "create";
 	if (fi) {
 		h = calloc(1, sizeof(*h));
 		if (!h) {
@@ -2738,7 +2857,7 @@ static void wr_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 again:
 	ret = wr_pre();
 	p = node_by_ino(parent);
-	if (!ret && p && p->kind == NK_SLIST) {	/* a new named stream */
+	if (!ret && p && p->kind == NK_SLIST && !k) {	/* a new named stream */
 		ret = wr_stream_create(p, name, &n);
 		goto made;
 	}
@@ -2752,8 +2871,19 @@ again:
 		/* create with open: the new handle's reasons (036, F-WR-060) */
 		wr_ctx(&c, h);
 		do {
-			ret = refs_wns_create(fs.w.tx, &c, p->e.dir_id, n16,
-					      units, now, &nw);
+			if (k && k->dev)
+				ret = refs_wns_create_dev(fs.w.tx, &c,
+							  p->e.dir_id, n16,
+							  units, now, k->dev,
+							  &nw);
+			else if (k)
+				ret = refs_wns_create_rp(fs.w.tx, &c,
+							 p->e.dir_id, n16,
+							 units, now, k->rp,
+							 k->rplen, &nw);
+			else
+				ret = refs_wns_create(fs.w.tx, &c, p->e.dir_id,
+						      n16, units, now, &nw);
 		} while (wr_again(ret, &c));
 	}
 	/*
@@ -2776,7 +2906,7 @@ again:
 		waited = true;
 		goto again;
 	}
-	if (!ret) {
+	if (!ret && !k) {
 		touch(p->e.dir_id, n16, units);
 		wr_dirty(p);
 		wr_new_entry(&e, n16, units, p->e.dir_id, nw.number, false,
@@ -2784,8 +2914,21 @@ again:
 		n = node_get(&e, p);
 		if (n)
 			node_new_entry(n, &e, p);
+	} else if (!ret) {
+		touch(p->e.dir_id, n16, units);
+		wr_dirty(p);
 	}
 	ret = wr_post(ret, 0);
+	/* a symlink or special file: its entry from the transaction */
+	if (!ret && k) {
+		ret = wr_made(k, p->e.dir_id, n16, units, &e);
+		n = ret ? NULL : node_get(&e, p);
+		if (n) {
+			node_new_entry(n, &e, p);
+			memset(&n->wsl, 0, sizeof(n->wsl));
+			n->wsl_read = 0;
+		}
+	}
 made:
 	if (!ret && !n)
 		ret = -ENOMEM;
@@ -2809,6 +2952,9 @@ made:
 		}
 	}
 	pthread_mutex_unlock(&fs.lock);
+	/* a link record too large, as the kernel's refs_kns_symlink() */
+	if (k && k->rp && !k->dev && ret == -E2BIG)
+		ret = -ENAMETOOLONG;
 	if (ret) {
 		free(h);
 		fuse_reply_err(req, fuse_err(ret));
@@ -2830,20 +2976,72 @@ static void op_create(fuse_req_t req, fuse_ino_t parent, const char *name,
 	else if (!S_ISREG(mode))
 		fuse_reply_err(req, EOPNOTSUPP);
 	else
-		wr_create(req, parent, name, fi);
+		wr_create(req, parent, name, fi, NULL);
 }
 
-/* Regular files only; devices, FIFOs and sockets are reparse points (2.4) */
+/*
+ * mknod (spec 051 FR-013, spec 018 T012; F-WR-134 R-1, R-3, R-8), as the
+ * kernel's refs_kns_mknod(): a FIFO is LX_FIFO, a socket AF_UNIX in
+ * Windows' 24-byte form, both without data, on 3.4, 3.7 and 3.14; a
+ * character or block device is LX_CHR or LX_BLK with the four LX EAs in
+ * the same step (refs_wns_create_dev(): $LXUID and $LXGID the caller's,
+ * $LXMOD the mode, $LXDEV the numbers), 3.14 only (the core answers
+ * EOPNOTSUPP on 3.4 and 3.7). -o nodev keeps a device node from opening.
+ */
 static void op_mknod(fuse_req_t req, fuse_ino_t parent, const char *name,
 		     mode_t mode, dev_t rdev)
 {
-	(void)rdev;
-	if (!fs.rw)
+	const struct fuse_ctx *fc = fuse_req_ctx(req);
+	u8 buf[REFS_WRP_AF_UNIX_LEN];
+	struct refs_wns_dev dev = {};
+	struct wr_kind k = {};
+	u32 blen = 0, tag;
+	int ret;
+
+	if (!fs.rw) {
 		fuse_reply_err(req, EROFS);
-	else if (!S_ISREG(mode))
+		return;
+	}
+	switch (mode & S_IFMT) {
+	case S_IFREG:
+		wr_create(req, parent, name, NULL, NULL);
+		return;
+	case S_IFIFO:
+		tag = REFS_TAG_LX_FIFO;
+		break;
+	case S_IFSOCK:
+		tag = REFS_TAG_AF_UNIX;
+		break;
+	case S_IFCHR:
+		tag = REFS_TAG_LX_CHR;
+		break;
+	case S_IFBLK:
+		tag = REFS_TAG_LX_BLK;
+		break;
+	default:
 		fuse_reply_err(req, EOPNOTSUPP);
-	else
-		wr_create(req, parent, name, NULL);
+		return;
+	}
+	wr_what = "mknod";
+	if (tag == REFS_TAG_LX_CHR || tag == REFS_TAG_LX_BLK) {
+		dev.tag = tag;
+		dev.uid = fc->uid;
+		dev.gid = fc->gid;
+		dev.mode = mode & (S_IFMT | 07777);
+		dev.major = major(rdev);
+		dev.minor = minor(rdev);
+		k.dev = &dev;
+		wr_create(req, parent, name, NULL, &k);
+		return;
+	}
+	ret = refs_wrp_build_special(tag, buf, sizeof(buf), &blen);
+	if (ret) {
+		fuse_reply_err(req, fuse_err(ret));
+		return;
+	}
+	k.rp = buf;
+	k.rplen = blen;
+	wr_create(req, parent, name, NULL, &k);
 }
 
 static void op_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
@@ -3081,11 +3279,63 @@ static void op_rmdir(fuse_req_t req, fuse_ino_t parent, const char *name)
 	fuse_reply_err(req, ret ? fuse_err(ret) : 0);
 }
 
+/*
+ * symlink (spec 051 FR-011, FR-012, spec 018 T012; F-WR-134), as the
+ * kernel's refs_kns_symlink() (owner decision O-1): a relative target that
+ * fits Windows' name rules is a Windows symbolic link in the form `mklink`
+ * writes (refs_wrp_build_win_link()), every other target LX_SYMLINK
+ * (refs_wrp_build_lx_link()). Always a file link. 3.4, 3.7 and 3.14 only;
+ * an LX_SYMLINK whose record would need a second level on 3.4 and 3.7
+ * answers ENAMETOOLONG.
+ */
 static void op_symlink(fuse_req_t req, const char *link, fuse_ino_t parent,
 		       const char *name)
 {
-	(void)link; (void)parent; (void)name;
-	fuse_reply_err(req, fs.rw ? EOPNOTSUPP : EROFS);	/* 2.4 */
+	size_t len = strlen(link);
+	struct wr_kind k = {};
+	u32 blen = 0, tag;
+	u8 *buf;
+	int ret;
+
+	if (!fs.rw) {
+		fuse_reply_err(req, EROFS);
+		return;
+	}
+	if (!len) {
+		fuse_reply_err(req, ENOENT);
+		return;
+	}
+	if (len > REFS_WRP_LX_TARGET_MAX) {
+		fuse_reply_err(req, ENAMETOOLONG);
+		return;
+	}
+	tag = refs_wrp_link_form((const u8 *)link, len);
+	if (!tag) {
+		fuse_reply_err(req, EINVAL);
+		return;
+	}
+	buf = malloc(REFS_WRP_MAX);
+	if (!buf) {
+		fuse_reply_err(req, ENOMEM);
+		return;
+	}
+	if (tag == REFS_TAG_SYMLINK)
+		ret = refs_wrp_build_win_link((const u8 *)link, len, buf,
+					      REFS_WRP_MAX, &blen);
+	else
+		ret = refs_wrp_build_lx_link((const u8 *)link, len, buf,
+					     REFS_WRP_MAX, &blen);
+	if (ret) {
+		free(buf);
+		fuse_reply_err(req, ret == -E2BIG ? ENAMETOOLONG :
+				    fuse_err(ret));
+		return;
+	}
+	wr_what = "symlink";
+	k.rp = buf;
+	k.rplen = blen;
+	wr_create(req, parent, name, NULL, &k);
+	free(buf);
 }
 
 #ifndef RENAME_NOREPLACE
@@ -3374,7 +3624,169 @@ static int wr_setsize(struct node *n, struct fileh *h, u64 size, u64 now)
 	return wr_post(ret, 0);
 }
 
-/* Size, then times, then the mode's read-only bit; owners never change */
+/*
+ * WSL's values of @n after the EA changes @ops (as refs_ea_wsl() reads
+ * them: names without case, 4 bytes, 8 for $LXDEV; another length or a
+ * removal leaves the value out)
+ */
+static void wsl_apply(struct node *n, const struct refs_wea_op *ops, u32 cnt)
+{
+	static const struct {
+		const char *name;
+		unsigned int bit;
+	} f[] = {
+		{ "$LXUID", REFS_WSL_UID }, { "$LXGID", REFS_WSL_GID },
+		{ "$LXMOD", REFS_WSL_MODE }, { "$LXDEV", REFS_WSL_DEV },
+	};
+	struct refs_ea_wsl *w = &n->wsl;
+	u32 i, k;
+
+	for (i = 0; i < cnt; i++) {
+		for (k = 0; k < ARRAY_SIZE(f); k++) {
+			const struct refs_wea_op *o = &ops[i];
+			u32 len = f[k].bit == REFS_WSL_DEV ? 8 : 4;
+
+			if (o->nlen != 6 ||
+			    strncasecmp((const char *)o->name, f[k].name, 6))
+				continue;
+			w->have &= ~f[k].bit;
+			if (!o->val || o->vlen != len)
+				continue;
+			w->have |= f[k].bit;
+			switch (f[k].bit) {
+			case REFS_WSL_UID:
+				w->uid = refs_le32(o->val);
+				break;
+			case REFS_WSL_GID:
+				w->gid = refs_le32(o->val);
+				break;
+			case REFS_WSL_MODE:
+				w->mode = refs_le32(o->val);
+				break;
+			default:
+				w->dev_major = refs_le32(o->val);
+				w->dev_minor = refs_le32(o->val + 4);
+				break;
+			}
+		}
+	}
+}
+
+/*
+ * -o wsl: before @n's WSL values are first read in a handler, its
+ * uncommitted changes are committed (the reader sees EAs as of the last
+ * commit)
+ */
+static void wsl_ready(struct node *n)
+{
+	if (fs.rw && fs.o.wsl && n && n->kind == NK_REAL && !n->wsl_read)
+		wr_sync(n);
+}
+
+/*
+ * EA changes of node @n in one core call (spec 050 FR-018). With -o wsl
+ * the node's WSL values are kept here: the reader sees the changed EAs
+ * only after a commit, and a stat in between (the setattr reply) showed
+ * the old mode and owner. They are loaded first, after a commit when the
+ * node has uncommitted changes (wr_sync()).
+ */
+static int wr_ea_ops(struct node *n, const struct refs_wea_op *ops, u32 cnt,
+		     u64 bytes)
+{
+	struct refs_wns_ctx c;
+	struct stat st;
+	int ret = wr_space(bytes);
+
+	if (ret)
+		return ret;
+	if (fs.o.wsl && !n->wsl_read) {
+		wsl_ready(n);
+		node_wsl(n, &st);
+	}
+	wr_ctx(&c, NULL);
+	do {
+		ret = refs_wns_ea_set(fs.w.tx, &c, n->pdir, n->e.name,
+				      n->e.name_len, ops, cnt, fwr_now());
+	} while (wr_again(ret, &c));
+	if (!ret) {
+		wr_dirty(n);
+		if (fs.o.wsl)
+			wsl_apply(n, ops, cnt);
+	}
+	return wr_post(ret, 0);
+}
+
+/*
+ * system.refs_ea.<NAME> (spec 050 T013, FR-004, FR-005): set, change or
+ * (@value NULL) remove an EA; only the owner or root (CAP_FOWNER: the
+ * system. namespace leaves the check to the file system)
+ */
+static int wr_ea(fuse_req_t req, struct node *n, const char *ea,
+		 const char *value, size_t size, int flags)
+{
+	const struct fuse_ctx *fc = fuse_req_ctx(req);
+	struct refs_wea_op op = {
+		.name = (const u8 *)ea, .nlen = strlen(ea),
+		.val = (const u8 *)value, .vlen = value ? size : 0,
+		.xflags = value ? flags & (XATTR_CREATE | XATTR_REPLACE) : 0,
+	};
+	struct stat st;
+
+	wsl_ready(n);
+	node_stat(n, &st);
+	if (fc->uid && fc->uid != st.st_uid)
+		return -EPERM;
+	if (value && size > REFS_WEA_VAL_MAX)
+		return -E2BIG;
+	return wr_ea_ops(n, &op, 1, op.vlen);
+}
+
+/* -o wsl on 3.14 (spec 050 FR-019): chmod and chown write WSL's EAs */
+static bool wr_wsl(const struct node *n)
+{
+	const struct refs_wpolicy_feat *fp;
+
+	return fs.o.wsl && n->kind == NK_REAL &&
+	       !is_link(n) && n->ino != FUSE_ROOT_ID &&
+	       !refs_wpolicy_feat_get(fs.vol->vbr.minor, &fp) && fp->ea_wsl;
+}
+
+/* $LXMOD (the full st_mode), then $LXUID and $LXGID, as F-WR-080 */
+static int wr_wsl_set(struct node *n, const struct stat *st,
+		      const struct stat *attr, int to_set)
+{
+	struct refs_wea_op ops[3];
+	u8 v[3][4];
+	u32 cnt = 0, i;
+
+	if ((to_set & FUSE_SET_ATTR_MODE) &&
+	    (attr->st_mode & 07777) != (st->st_mode & 07777)) {
+		refs_put_le32(v[cnt], (st->st_mode & S_IFMT) |
+			      (attr->st_mode & 07777));
+		ops[cnt++] = (struct refs_wea_op){ .name = (const u8 *)"$LXMOD",
+						   .nlen = 6 };
+	}
+	if ((to_set & FUSE_SET_ATTR_UID) && attr->st_uid != st->st_uid) {
+		refs_put_le32(v[cnt], attr->st_uid);
+		ops[cnt++] = (struct refs_wea_op){ .name = (const u8 *)"$LXUID",
+						   .nlen = 6 };
+	}
+	if ((to_set & FUSE_SET_ATTR_GID) && attr->st_gid != st->st_gid) {
+		refs_put_le32(v[cnt], attr->st_gid);
+		ops[cnt++] = (struct refs_wea_op){ .name = (const u8 *)"$LXGID",
+						   .nlen = 6 };
+	}
+	for (i = 0; i < cnt; i++) {
+		ops[i].val = v[i];
+		ops[i].vlen = 4;
+	}
+	return cnt ? wr_ea_ops(n, ops, cnt, 0) : 0;
+}
+
+/*
+ * Size, then times, then the mode's read-only bit; owners never change
+ * (with -o wsl on 3.14: mode and owners into WSL's EAs, spec 050 FR-019)
+ */
 static void op_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
 		       int to_set, struct fuse_file_info *fi)
 {
@@ -3383,6 +3795,7 @@ static void op_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
 	struct stat st;
 	struct node *n = NULL;
 	u64 now = fwr_now(), wt = 0, at = 0;
+	bool wsl = false;
 	u32 nattr = 0;
 	int ret;
 
@@ -3417,16 +3830,19 @@ static void op_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
 		goto out;
 	if (!n)
 		n = node_by_ino(ino);
+	wsl_ready(n);
 	node_stat(n, &st);
+	wsl = wr_wsl(n);
 	/* the checks that refuse come first (FR-007, FR-014) */
-	if (to_set & (FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID))
+	/* with wsl the kernel checked chown (default_permissions) */
+	if (!wsl && (to_set & (FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID)))
 		ret = refs_wns_chown_ok(st.st_uid, st.st_gid,
 					to_set & FUSE_SET_ATTR_UID ?
 					attr->st_uid : st.st_uid,
 					to_set & FUSE_SET_ATTR_GID ?
 					attr->st_gid : st.st_gid);
 	nattr = n->e.rec.attributes;
-	if (!ret && (to_set & FUSE_SET_ATTR_MODE))
+	if (!ret && !wsl && (to_set & FUSE_SET_ATTR_MODE))
 		ret = refs_wns_chmod_attr(n->e.is_dir, n->e.rec.attributes,
 					  st.st_mode & 07777,
 					  attr->st_mode & 07777, &nattr);
@@ -3481,6 +3897,8 @@ static void op_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr,
 		}
 		ret = wr_post(ret, 0);
 	}
+	if (!ret && wsl)
+		ret = wr_wsl_set(n, &st, attr, to_set);
 out:
 	if (!ret && n)
 		node_stat(n, &st);
@@ -3506,6 +3924,85 @@ static void op_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
 }
 
 /* user.<stream> (spec 009) and the attribute xattrs (FR-012) */
+/*
+ * system.refs_reparse (spec 051 T011, FR-010): change (@value) or remove
+ * the reparse point of @n through the core (refs_wns_reparse_set()). The
+ * caller's capabilities are not visible here, so only uid 0 may; links and
+ * junctions keep their own interfaces. XATTR_CREATE takes only an entry
+ * without a reparse point, XATTR_REPLACE only one with. A new reparse point
+ * (F-WR-134 R-1, R-9) may change the Linux type of a file (a regular file
+ * turning into a FIFO, socket, device or LX symlink): unlike the kernel
+ * driver, refs-fuse lets it, as the next lookup gives the new type and the
+ * FUSE module replaces an inode whose type changed.
+ */
+static int wr_reparse(fuse_req_t req, struct node *n, const char *value,
+		      size_t size, int flags)
+{
+	const struct fuse_ctx *fc = fuse_req_ctx(req);
+	struct refs_wns_ctx c;
+	int ret;
+
+	if (fc->uid)
+		return -EPERM;
+	if (n->kind != NK_REAL || is_link(n))
+		return -EOPNOTSUPP;
+	if (value && size > REFS_WRP_MAX)
+		return -E2BIG;
+	wr_sync(n);
+	if ((flags & XATTR_CREATE) && refs_entry_tag(&n->e))
+		return -EEXIST;
+	if ((flags & XATTR_REPLACE) && !refs_entry_tag(&n->e))
+		return -ENODATA;
+	ret = wr_space(value ? size : 0);
+	if (ret)
+		return ret;
+	wr_ctx(&c, NULL);
+	do {
+		ret = refs_wns_reparse_set(fs.w.tx, &c, n->pdir, n->e.name,
+					   n->e.name_len, (const u8 *)value,
+					   value ? size : 0, fwr_now());
+	} while (wr_again(ret, &c));
+	if (!ret)
+		wr_dirty(n);
+	return wr_post(ret, 0);
+}
+
+/*
+ * system.refs_integrity (2.4, F-WR-075): "1" turns the integrity streams
+ * of a regular file on, "0" off, through the core (refs_wns_integrity());
+ * only uid 0 (the caller's capabilities are not visible here). Folders are
+ * refused (not built).
+ */
+static int wr_integrity(fuse_req_t req, struct node *n, const char *value,
+			size_t size)
+{
+	const struct fuse_ctx *fc = fuse_req_ctx(req);
+	struct refs_wns_ctx c;
+	int ret;
+
+	if (fc->uid)
+		return -EPERM;
+	if (!value || size != 1 || (value[0] != '0' && value[0] != '1'))
+		return -EINVAL;
+	if (n->kind != NK_REAL || is_link(n) || n->e.is_dir)
+		return -EOPNOTSUPP;
+	wr_sync(n);
+	wr_ctx(&c, NULL);
+	do {
+		ret = refs_wns_integrity(fs.w.tx, &c, n->pdir, n->e.name,
+					 n->e.name_len, value[0] == '1',
+					 fwr_now());
+	} while (wr_again(ret, &c));
+	if (!ret) {
+		wr_dirty(n);
+		if (value[0] == '1')
+			n->e.rec.attributes |= FWR_ATTR_INTEGRITY;
+		else
+			n->e.rec.attributes &= ~(u32)FWR_ATTR_INTEGRITY;
+	}
+	return wr_post(ret, 0);
+}
+
 static void op_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 			const char *value, size_t size, int flags)
 {
@@ -3551,6 +4048,20 @@ static void op_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 			n->e.rec.attributes = v;
 		}
 		ret = wr_post(ret, 0);
+		goto out;
+	}
+	if (!strncmp(name, REFS_EA_XATTR_SYSTEM,
+		     sizeof(REFS_EA_XATTR_SYSTEM) - 1)) {
+		ret = wr_ea(req, n, name + sizeof(REFS_EA_XATTR_SYSTEM) - 1,
+			    value, size, flags);
+		goto out;
+	}
+	if (!strcmp(name, "system.refs_reparse")) {
+		ret = wr_reparse(req, n, value ? value : "", size, flags);
+		goto out;
+	}
+	if (!strcmp(name, "system.refs_integrity")) {
+		ret = wr_integrity(req, n, value, size);
 		goto out;
 	}
 	if (strncmp(name, REFS_MAP_XATTR_PREFIX,
@@ -3612,6 +4123,16 @@ static void op_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
 	ret = wr_pre();
 	if (!ret)
 		n = wr_node(ino, &ret);
+	if (!ret && !strncmp(name, REFS_EA_XATTR_SYSTEM,
+			     sizeof(REFS_EA_XATTR_SYSTEM) - 1)) {
+		ret = wr_ea(req, n, name + sizeof(REFS_EA_XATTR_SYSTEM) - 1,
+			    NULL, 0, 0);
+		goto out;
+	}
+	if (!ret && !strcmp(name, "system.refs_reparse")) {
+		ret = wr_reparse(req, n, NULL, 0, 0);
+		goto out;
+	}
 	if (!ret && (strncmp(name, REFS_MAP_XATTR_PREFIX,
 			     sizeof(REFS_MAP_XATTR_PREFIX) - 1) ||
 		     fs.mode == REFS_MAP_NONE))
@@ -3634,11 +4155,20 @@ static void op_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name)
 		if (ret == -ENOENT)
 			ret = -ENODATA;
 	}
+out:
 	pthread_mutex_unlock(&fs.lock);
 	fuse_reply_err(req, ret ? fuse_err(ret) : 0);
 }
 
-/* Mode 0 past the end only; punch hole and the rest: not built (035) */
+/*
+ * Mode 0 past the end; PUNCH_HOLE with KEEP_SIZE and ZERO_RANGE through
+ * the core's refs_wns_punch() (spec 052 FR-009, F-FEAT-073 S-4: files with
+ * stream snapshots, in the forms Windows writes; 2.4: every uncompressed
+ * file, F-WR-135: a sparse file gets a hole, a file that is not sparse
+ * keeps its clusters as unwritten rows, both read as zeros, the size
+ * stays); ZERO_RANGE without KEEP_SIZE then grows the size as mode 0; the
+ * rest: not built (035)
+ */
 static void op_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
 			 off_t offset, off_t length, struct fuse_file_info *fi)
 {
@@ -3654,8 +4184,14 @@ static void op_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
 		fuse_reply_err(req, EROFS);
 		return;
 	}
-	if (mode || offset < 0 || length <= 0) {
-		fuse_reply_err(req, mode ? EOPNOTSUPP : EINVAL);
+	if (mode && mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) &&
+	    mode != FALLOC_FL_ZERO_RANGE &&
+	    mode != (FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE)) {
+		fuse_reply_err(req, EOPNOTSUPP);
+		return;
+	}
+	if (offset < 0 || length <= 0) {
+		fuse_reply_err(req, EINVAL);
 		return;
 	}
 	pthread_mutex_lock(&fs.lock);
@@ -3668,6 +4204,22 @@ static void op_fallocate(fuse_req_t req, fuse_ino_t ino, int mode,
 	if (!ret)
 		ret = wr_ro(n);
 	end = (u64)offset + (u64)length;
+	if (!ret && mode && (u64)offset < n->e.rec.size) {
+		wr_ctx(&c, h);
+		do {
+			ret = refs_wns_punch(fs.w.tx, &c, n->pdir, n->e.name,
+					     n->e.name_len, (u64)offset,
+					     (u64)length, now);
+		} while (wr_again(ret, &c));
+		if (!ret)
+			wr_dirty(n);
+		ret = wr_post(ret, 0);
+	}
+	if (ret || (mode && mode != FALLOC_FL_ZERO_RANGE)) {
+		pthread_mutex_unlock(&fs.lock);
+		fuse_reply_err(req, ret ? fuse_err(ret) : 0);
+		return;
+	}
 	if (!ret && end > n->e.rec.size)
 		ret = wr_space(0);
 	if (!ret && end > n->e.rec.size) {
@@ -3763,7 +4315,8 @@ static bool has_markers(const struct node *n)
 {
 	if (n->kind == NK_SFILE || n->kind == NK_SNAPFILE)
 		return true;
-	return n->kind == NK_REAL && !n->e.is_dir && !is_link(n) && !is_sock(n);
+	return n->kind == NK_REAL && !n->e.is_dir && !is_link(n) &&
+	       !is_lxlink(n) && !is_special(n);
 }
 
 /* The marker totals of @s; caller holds the lock */
@@ -3828,6 +4381,7 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 	    strcmp(name, "system.ntfs_security") &&
 	    strcmp(name, "system.refs_compressed") &&
 	    strcmp(name, "system.refs_shared") &&
+	    strcmp(name, "system.refs_integrity") &&
 	    strncmp(name, REFS_MAP_XATTR_PREFIX,
 		    sizeof(REFS_MAP_XATTR_PREFIX) - 1)) {
 		fuse_reply_err(req, ENODATA);
@@ -3842,6 +4396,10 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name,
 		ret = -ENODATA;
 	} else if (a >= 0) {
 		len = refs_map_attrib(n->e.rec.attributes, a, small);
+	} else if (!strcmp(name, "system.refs_integrity")) {
+		/* 2.4, F-WR-075: attribute 0x8000 as "1" or "0" */
+		small[0] = n->e.rec.attributes & FWR_ATTR_INTEGRITY ? '1' : '0';
+		len = 1;
 	} else if (!strncmp(name, REFS_EA_XATTR_SYSTEM,
 			    sizeof(REFS_EA_XATTR_SYSTEM) - 1)) {
 		/* an EA (spec 015 T003), case-insensitive (F-FEAT-056) */

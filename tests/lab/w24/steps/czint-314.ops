@@ -1,0 +1,36 @@
+write	/m/q8.txt	1048576	65536	e1
+write	/m/q9.txt	2101248	8192	e2
+write	/m/q10.txt	0	4096	e3
+append	/m/q11.txt	70000	e4
+trunc	/m/q12.txt	3145828
+trunc	/m/q13.txt	6291456
+write	/m/q13.txt	5242880	4096	e5
+punch	/m/q14.txt	1048576	1048576
+delete	/m/q15.txt
+write	/m/p9.txt	1048576	65536	e6
+append	/m/q16.txt	4096	e7
+trunc	/m/q17.txt	100001
+write	/m/q18.txt	4190000	10000	e8
+append	/m/p10.txt	70000	e9
+trunc	/m/p11.txt	3145828
+trunc	/m/p12.txt	6291456
+write	/m/p12.txt	5242880	4096	e10
+trunc	/m/p13.txt	100001
+write	/m/p14.txt	2101248	8192	e11
+delete	/m/p15.txt
+write	/m/q8.txt	1048576	4096	e12
+punch	/m/p16.txt	1048576	1048576
+punch	/m/q19.txt	1050000	20000
+punch	/m/p17.txt	0	4096
+trunc	/m/p18.txt	65536
+integ	/m/p18.txt	1
+integ	/m/p18.txt	0
+trunc	/m/p21.txt	102400
+integ	/m/p21.txt	1
+punch	/m/p19.txt	1050000	20000
+integ	/m/p20.txt	1
+integ	/m/q20.txt	0
+delete	/m/p16.txt
+write	/m/q14.txt	1310720	65536	e13
+trunc	/m/q14.txt	1572864
+write	/m/p17.txt	0	8192	e14

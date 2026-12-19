@@ -19,6 +19,16 @@
 #define REFS_WCKPT_FLAG_EXTRA		0x2000
 /* Dev Drive, 3.14 only (F-WR-072) */
 #define REFS_WCKPT_FLAG_DEV_DRIVE	0x0040
+/* Deduplication enabled, 3.14 (F-CKPT-053) */
+#define REFS_WCKPT_FLAG_DEDUP		0x0010
+/* Block weak references enabled, 3.14 (F-CKPT-053, F-CKPT-055) */
+#define REFS_WCKPT_FLAG_WEAKREF		0x0020
+/*
+ * A deduplicated Server 2025 volume (F-CKPT-055, V: 0x2682 with 0x10, 0x20
+ * and 0x100) and the same with 0x20 cleared by a writer's first commit
+ */
+#define REFS_WCKPT_DEDUP_314		0x27B2
+#define REFS_WCKPT_DEDUP_314_CLEARED	0x2792
 #define REFS_WCKPT_EXTRA_LEN		0x48
 #define REFS_WCKPT_EXTRA_OFF_OFF	0xA4
 #define REFS_WCKPT_EXTRA_LEN_OFF	0xA8

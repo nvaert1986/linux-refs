@@ -1,0 +1,12 @@
+slink	/slink-rel.txt	target-a.txt
+slink	/slink-sub.txt	sub/target-b.txt
+commit
+slink	/slink-lx.txt	/target
+mkdev	/fifo-1	4480	0	0	0	0
+mkdev	/sock-1	49536	0	0	0	0
+create	/rp-empty.dat	0	e1
+create	/rp-data.dat	100	e2
+commit
+rpset	/rp-empty.dat	4	e3
+rpset	/rp-data.dat	4	e4
+commit

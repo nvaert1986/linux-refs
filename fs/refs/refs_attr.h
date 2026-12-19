@@ -69,6 +69,9 @@ struct refs_attr {
  * @snap_elem: layer of a snapshot (flags 0x1C000000, F-FEAT-016)
  * @snap_time: the time it was taken (FILETIME, UTC; F-FEAT-062)
  * @snap_sparse: the snapshot's value had the sparse bit (F-FEAT-062)
+ * @efs: a reference with the encrypted bit (0x50000000, a named stream
+ *	of an encrypted file, F-FEAT-072 F-5); given as REFS_VAL_REFERENCE,
+ *	only by refs_attr_value_efs()
  */
 struct refs_value {
 	u32 flags;
@@ -80,12 +83,14 @@ struct refs_value {
 	u64 snap_elem;
 	u64 snap_time;
 	bool snap_sparse;
+	bool efs;
 };
 
 #define REFS_VAL_RESIDENT	0x00000000	/* F-FEAT-026 */
 #define REFS_VAL_REFERENCE	0x10000000	/* F-STRM-011 */
 #define REFS_VAL_SNAPSHOT	0x1C000000	/* F-FEAT-016 */
 #define REFS_VAL_SNAP_SPARSE	0x9C000000	/* F-FEAT-062 */
+#define REFS_VAL_EFS_BIT	0x40000000	/* F-FEAT-039 (d), F-FEAT-072 F-5 */
 
 typedef int (*refs_attr_fn)(void *ctx, const struct refs_attr *a);
 
@@ -95,6 +100,8 @@ int refs_attr_iter(struct refs_volume *vol, const struct refs_recval *rv,
 		   refs_attr_fn fn, void *ctx);
 int refs_attr_value(const struct refs_attr *a, u16 data_csum,
 		    struct refs_value *v);
+int refs_attr_value_efs(const struct refs_attr *a, u16 data_csum,
+			struct refs_value *v);
 bool refs_attr_simple_keys(u32 schema);
 
 #endif /* REFS_ATTR_H */

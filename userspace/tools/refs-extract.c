@@ -17,7 +17,10 @@
  * symlinks (relative targets with / for \, absolute targets on the
  * --driveletter drive rewritten into DEST, others as stored); other
  * reparse points are extracted as files or directories with their data
- * (F-REC-087 to F-REC-089). With --streams the named streams go to
+ * (F-REC-087 to F-REC-089). WSL's types (spec 018 FR-001): an LX_SYMLINK
+ * becomes a symlink with its target as stored, an LX_FIFO a FIFO
+ * (mkfifo); device nodes and AF_UNIX sockets are skipped with a message
+ * (refs-extract has no option for special files). With --streams the named streams go to
  * DEST/.refs-streams/<path>/<stream>, with --snapshots the stream snapshots
  * to DEST/.refs-streams/<path>/:snapshots/<name> (spec 014). A file that cannot be read is
  * removed (or kept as NAME.partial) and reported; the rest goes on.
@@ -93,6 +96,8 @@ struct counts {
 	u64 eas;
 	u64 snapshots;
 	u64 sockets;	/* skipped (spec 018, clarification 3) */
+	u64 fifos;	/* WSL's FIFOs made (spec 018 FR-001) */
+	u64 devices;	/* WSL's device nodes, skipped */
 };
 
 struct ctx {
@@ -678,10 +683,12 @@ static void extract_dir(struct ctx *c, int fd, const char *path, u64 dir_id,
  * --xattrs: every EA of @e as user.refs_ea.<NAME> on @fd (spec 015
  * decision 1); --wsl: owner, group and permission bits from WSL's EAs
  * (decision 2; set-ID and sticky bits not taken over). Failures are
- * reported; the file stays.
+ * reported; the file stays. Linux allows user xattrs only on files and
+ * directories, so on a FIFO (@special) the EAs are not written as xattrs:
+ * one message, not a failure (--wsl still applies).
  */
 static void extract_eas(struct ctx *c, int fd, const char *path,
-			const struct refs_entry *e)
+			const struct refs_entry *e, bool special)
 {
 	char xn[REFS_EA_XATTR_NAME_MAX + 1];
 	struct refs_ea_set set;
@@ -695,7 +702,11 @@ static void extract_eas(struct ctx *c, int fd, const char *path,
 		       refs_tool_errtext(ret), ret);
 		return;
 	}
-	for (i = 0; c->xattrs && i < set.n; i++) {
+	if (c->xattrs && special && set.n)
+		fprintf(stderr,
+			"refs-extract: %s: %u extended attributes not kept as xattrs: Linux allows user xattrs only on files and directories\n",
+			refs_tool_text(path), set.n);
+	for (i = 0; c->xattrs && !special && i < set.n; i++) {
 		if (refs_ea_xattr_name(&set.e[i], REFS_EA_XATTR_USER, xn,
 				       sizeof(xn)) < 0)
 			continue;
@@ -724,13 +735,112 @@ static void extract_file_eas(struct ctx *c, int dirfd, const char *name,
 
 	if (!c->xattrs && !c->wsl)
 		return;
-	fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	/* O_NONBLOCK: a FIFO opens without a writer */
+	fd = openat(dirfd, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW |
+		    O_CLOEXEC);
 	if (fd < 0) {
 		report(c, path, "extended attributes: %s", strerror(errno));
 		return;
 	}
-	extract_eas(c, fd, path, e);
+	extract_eas(c, fd, path, e,
+		    refs_entry_ftype(e) == REFS_FT_FIFO);
 	close(fd);
+}
+
+/*
+ * WSL's symlink (LX_SYMLINK, spec 018 FR-001, F-FEAT-058): a Linux
+ * symlink with the UTF-8 target as stored (no rewriting: it is a Linux
+ * path already)
+ */
+static int make_lx_link(struct ctx *c, int dirfd, const char *name,
+			const char *path, const struct refs_entry *e)
+{
+	struct refs_reparse rp;
+	struct timespec ts[2];
+	const u8 *t;
+	char *target;
+	u32 len;
+	int ret;
+
+	ret = refs_reparse_read(c->ns, e, &rp);
+	if (ret) {
+		report(c, path, "reparse point: %s (%d)", refs_tool_errtext(ret),
+		       ret);
+		return ret;
+	}
+	ret = refs_reparse_lx_target(&rp, &t, &len);
+	if (ret) {
+		refs_reparse_free(&rp);
+		report(c, path, "WSL symlink target: %s (%d)",
+		       refs_tool_errtext(ret), ret);
+		return ret;
+	}
+	target = strndup((const char *)t, len);
+	refs_reparse_free(&rp);
+	if (!target) {
+		report(c, path, "%s", strerror(ENOMEM));
+		return -ENOMEM;
+	}
+	ret = clear_name(c, dirfd, name, path, false);
+	if (!ret && symlinkat(target, dirfd, name)) {
+		ret = -errno;
+		report(c, path, "cannot create symlink: %s", strerror(errno));
+	}
+	free(target);
+	if (ret)
+		return ret;
+	times_of(&e->rec, ts);
+	utimensat(dirfd, name, ts, AT_SYMLINK_NOFOLLOW);
+	c->n.links++;
+	return 0;
+}
+
+/* WSL's FIFO (LX_FIFO): mkfifo, its EAs (--xattrs, --wsl), its times */
+static int make_fifo(struct ctx *c, int dirfd, const char *name,
+		     const char *path, const struct refs_entry *e)
+{
+	struct timespec ts[2];
+	int ret;
+
+	ret = clear_name(c, dirfd, name, path, false);
+	if (ret)
+		return ret;
+	if (mkfifoat(dirfd, name, 0644)) {
+		ret = -errno;
+		report(c, path, "cannot create FIFO: %s", strerror(errno));
+		return ret;
+	}
+	c->n.fifos++;
+	extract_file_eas(c, dirfd, name, path, e);
+	times_of(&e->rec, ts);
+	utimensat(dirfd, name, ts, AT_SYMLINK_NOFOLLOW);
+	return 0;
+}
+
+/*
+ * WSL's device nodes (LX_CHR, LX_BLK): refs-extract has no option for
+ * special files, so they are skipped with a message (spec 018 T013)
+ */
+static void skip_device(struct ctx *c, const char *path,
+			const struct refs_entry *e)
+{
+	struct refs_ea_set set;
+	struct refs_ea_wsl w = {};
+
+	if (!refs_ea_read(c->ns, e, &set)) {
+		refs_ea_wsl(&set, &w);
+		refs_ea_free(&set);
+	}
+	if (!refs_ea_wsl_dev_ok(&w)) {
+		w.dev_major = 0;
+		w.dev_minor = 0;
+	}
+	fprintf(stderr,
+		"refs-extract: %s: a WSL %s device (%u, %u), skipped: no option for device nodes\n",
+		refs_tool_text(path),
+		refs_entry_ftype(e) == REFS_FT_CHR ? "character" : "block",
+		w.dev_major, w.dev_minor);
+	c->n.devices++;
 }
 
 static void extract_entry(struct ctx *c, int dirfd, const char *name,
@@ -753,6 +863,23 @@ static void extract_entry(struct ctx *c, int dirfd, const char *name,
 		c->n.sockets++;
 		return;
 	}
+	/* WSL's types (spec 018 FR-001); a folder with a tag stays one */
+	switch (refs_entry_ftype(e)) {
+	case REFS_FT_CHR:
+	case REFS_FT_BLK:
+		skip_device(c, path, e);
+		return;
+	case REFS_FT_LXLINK:
+	case REFS_FT_FIFO:
+		ret = refs_entry_ftype(e) == REFS_FT_FIFO ?
+		      make_fifo(c, dirfd, name, path, e) :
+		      make_lx_link(c, dirfd, name, path, e);
+		if (!ret && (c->streams || c->snapshots))
+			extract_streams(c, path, e);
+		return;
+	default:
+		break;
+	}
 	if (tag) {
 		ret = make_link(c, dirfd, name, path, e);
 		if (ret <= 0) {
@@ -773,7 +900,7 @@ static void extract_entry(struct ctx *c, int dirfd, const char *name,
 		if (c->streams)
 			extract_streams(c, path, e);
 		if (c->xattrs || c->wsl)
-			extract_eas(c, fd, path, e);
+			extract_eas(c, fd, path, e, false);
 		times_of(&e->rec, ts);
 		futimens(fd, ts);
 		close(fd);
@@ -965,6 +1092,10 @@ static void summary(const struct ctx *c)
 			printf(",\"snapshots\":%" PRIu64, n->snapshots);
 		if (n->sockets)
 			printf(",\"sockets_skipped\":%" PRIu64, n->sockets);
+		if (n->fifos)
+			printf(",\"fifos\":%" PRIu64, n->fifos);
+		if (n->devices)
+			printf(",\"devices_skipped\":%" PRIu64, n->devices);
 		printf("}\n");
 		return;
 	}
@@ -973,8 +1104,12 @@ static void summary(const struct ctx *c)
 	       n->files, n->dirs, n->links, n->hardlinks, n->streams);
 	if (c->snapshots)
 		printf("%" PRIu64 " snapshots, ", n->snapshots);
+	if (n->fifos)
+		printf("%" PRIu64 " FIFOs, ", n->fifos);
 	if (n->sockets)
 		printf("%" PRIu64 " sockets skipped, ", n->sockets);
+	if (n->devices)
+		printf("%" PRIu64 " devices skipped, ", n->devices);
 	printf("%" PRIu64 " bytes; %" PRIu64 " not copied%s\n", n->bytes,
 	       n->failed, n->escaped ? ", some names escaped" : "");
 }

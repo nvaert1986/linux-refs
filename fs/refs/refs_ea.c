@@ -345,3 +345,24 @@ void refs_ea_wsl(const struct refs_ea_set *set, struct refs_ea_wsl *w)
 		w->have |= REFS_WSL_DEV;
 	}
 }
+
+/* The largest numbers Linux's 32-bit device number holds (12 and 20 bits) */
+#define WSL_DEV_MAJOR_MAX	0xFFFU
+#define WSL_DEV_MINOR_MAX	0xFFFFFU
+
+/**
+ * refs_ea_wsl_dev_ok() - $LXDEV present and a Linux device number
+ * @w: the values of refs_ea_wsl()
+ *
+ * Spec 018 FR-005: a device node shows $LXDEV's major and minor (two u32,
+ * F-FEAT-058) when both fit the 12-bit major and 20-bit minor of the
+ * device number the kernel and FUSE carry (new_encode_dev()); else the
+ * caller shows 0.
+ *
+ * Return: true when @w's numbers can be shown.
+ */
+bool refs_ea_wsl_dev_ok(const struct refs_ea_wsl *w)
+{
+	return (w->have & REFS_WSL_DEV) && w->dev_major <= WSL_DEV_MAJOR_MAX &&
+	       w->dev_minor <= WSL_DEV_MINOR_MAX;
+}

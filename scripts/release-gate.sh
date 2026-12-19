@@ -10,6 +10,8 @@
 #   checks       make quality, test, itest (from 1.5 with the older
 #                checkpoint and refs-recover on cache/forensics),
 #                itest-containers (1.5), itest-large;
+#                the 2.4 lab steps (tests/lab/w24/gate-steps.sh: needs
+#                /mnt/vm/linux-refs/exp EXP-875 to EXP-900);
 #                every kernel built (6.18, 6.18.64, 7.0.14, 7.3.5 built in
 #                and as a module; 6.18.64 kasan, fuzz, perf and lockdep;
 #                6.18.64 and 7.3.5 nowrite, the module without
@@ -47,7 +49,8 @@
 #                T020, T021 the Linux side), the fault classes it must
 #                find (SC-001: four builds with one injected fault each,
 #                tests/lab/w21/fault-check.sh), the kernel write itests on
-#                the KASAN and lockdep kernels,
+#                the KASAN and lockdep kernels (from 2.4 the beta5 kernel
+#                paths, write-wsl-itest.sh, on the module and KASAN),
 #                the soaks on refs-fuse and the kernel, the write-speed
 #                baseline; from 2.2 the writer fuzzer's part (spec 044
 #                FR-027): its corpus through the core executor, refs-fuse
@@ -95,7 +98,9 @@
 #                upgrade, segment N) as the gate runs it, or the NAMEs
 #                given, each a userspace harness (fuzz_*, --utime or
 #                --wtime) or wfuzz[:N] (the writer fuzzer of segment N,
-#                default 1, --qtime). Results in the gate folder's trial/;
+#                default 1, --qtime), w24steps (checks' 2.4 lab steps) or
+#                wsl:module, wsl:kasan (write's 2.4 kernel itest on that
+#                6.18.64 kernel, built before). Results in the gate folder's trial/;
 #                never marks anything passed, never stores a baseline
 #   carry PART --from REV --reason TEXT [--note FILE]
 #                PART (checks, spaces, write, upgrade) passed on REV and
@@ -225,8 +230,8 @@ SEGMENTS=4
 # (spec 039 FR-003: fuzz_wns, fuzz_wdata, fuzz_wusn in segments 1 to 3),
 # then 2.0's (spec 040 T084, 031 T053, 032 T042, 033); 2.2's writer fuzzer
 # harnesses (spec 044: fuzz_wseq, fuzz_wgate) in segment 4, the shortest
-HARNESSES=("fuzz_wns fuzz_wtree fuzz_btree fuzz_ckpt fuzz_data" "fuzz_wdata fuzz_alloc fuzz_dev fuzz_ns fuzz_open fuzz_strict fuzz_globals"
-	   "fuzz_wusn fuzz_wobj fuzz_page fuzz_part fuzz_compress fuzz_img fuzz_log"
+HARNESSES=("fuzz_wns fuzz_wtree fuzz_btree fuzz_ckpt fuzz_data fuzz_efsraw" "fuzz_wdata fuzz_alloc fuzz_dev fuzz_ns fuzz_open fuzz_strict fuzz_globals"
+	   "fuzz_wusn fuzz_wobj fuzz_page fuzz_part fuzz_compress fuzz_img fuzz_log fuzz_wrp"
 	   "fuzz_wseq fuzz_wgate fuzz_mkfs_opts fuzz_supb fuzz_vbr fuzz_ea fuzz_efs fuzz_recover fuzz_usn")
 WRITE_HARNESSES=" fuzz_mkfs_opts fuzz_wobj fuzz_alloc fuzz_wtree fuzz_wns fuzz_wdata fuzz_wusn fuzz_wseq fuzz_wgate "
 
@@ -363,6 +368,14 @@ checks() {
 		# and read-write, with the strict check on every replayed state
 		step "itest-replay (R1)" tests/lab/itest-replay.sh
 		step "itest-replay (read-write)" tests/lab/itest-replay.sh --rw
+		# release 2.4 (2.0.0-beta5, specs 050 to 055): every step of
+		# tests/lab/w24/steps on its lab images through the core
+		# executor (errnos, strict after every commit, the manifests'
+		# read back; czkeep, snaprows.py, trunc-tail.py where the
+		# README names them); images from REFS_CACHE and the lab
+		# captures in /mnt/vm/linux-refs/exp (EXP-875 to EXP-900)
+		step "lab steps 2.4 (w24)" env REFS_CACHE="$C" JOBS="$workers" \
+			tests/lab/w24/gate-steps.sh userspace/build "$G/w24-steps"
 	) &
 	upid=$!
 	(
@@ -760,6 +773,11 @@ write() {
 		[[ $k == module ]] && env=(env REFS_MODULE="$K/6.18.64-module/fs/refs/refs.ko")
 		step "kernel write itest $k" "${env[@]}" tests/kernel/write-itest.sh "$bz"
 		step "kernel write gates $k" "${env[@]}" tests/kernel/write-gate-itest.sh "$bz"
+		# release 2.4 (spec 018, 051, 052, F-WR-135): symlinks, FIFOs,
+		# sockets, device nodes, reparse points, integrity and
+		# punch/zero range through the kernel, on module and KASAN
+		[[ $k == lockdep ]] ||
+			step "kernel wsl itest $k" "${env[@]}" tests/kernel/write-wsl-itest.sh "$bz"
 		step "kernel step files $k" "${env[@]}" tests/kernel/write-step-itest.sh \
 			"$bz" --mnt "$mnt/k" --set "$rset" --out "$W/kernel-step-$k" --keep
 		# long mixed sequences (029 E) through the kernel: the 3000
@@ -1129,8 +1147,8 @@ carry() {
 # trial PART [N] | trial NAME...: a part, or harnesses and writer fuzzer
 # runs, at their gate length in $G/trial (G set above); never passed
 trial() {
-	local a h n
-	[[ -n ${1:-} ]] || refuse "trial write|checks|spaces|upgrade|segment N, or trial HARNESS|wfuzz[:N]..."
+	local a h n k
+	[[ -n ${1:-} ]] || refuse "trial write|checks|spaces|upgrade|segment N, or trial HARNESS|wfuzz[:N]|w24steps|wsl:module|wsl:kasan..."
 	case $1 in
 	write | checks | spaces | upgrade) "$1"; return ;;
 	segment) segment "${2:?trial segment N}" ;;	# it exits
@@ -1138,18 +1156,38 @@ trial() {
 	for a; do	# every name checked before anything runs
 		case $a in
 		wfuzz | wfuzz:[1-4]) ;;	# SEGMENTS
+		w24steps | wsl:module | wsl:kasan) ;;	# 2.4's gate steps
 		fuzz_*) [[ -f fuzz/$a.c || -d fuzz/corpus/$a ]] ||
 			refuse "trial: no harness $a (fuzz/$a.c)" ;;
-		*) refuse "trial: $a is not a part, a harness (fuzz_*) or wfuzz[:N]" ;;
+		*) refuse "trial: $a is not a part, a harness (fuzz_*), wfuzz[:N], w24steps or wsl:module|kasan" ;;
 		esac
 	done
 	begin trial
 	echo "Trial of: $*" >>"$report"
+	# the 2.4 steps need the tools only (no harness build)
+	n="fuzz-build tools"
+	[[ " $* " =~ \ (fuzz_|wfuzz) ]] || n=tools
+	# shellcheck disable=SC2086 # n is words
 	step "build harnesses and tools" \
-		flock "$G/.build.lock" make -s -C userspace fuzz-build tools
+		flock "$G/.build.lock" make -s -C userspace $n
 	((fail)) && finish trial
 	for a; do
-		if [[ $a == wfuzz* ]]; then
+		if [[ $a == w24steps ]]; then
+			h="trial lab steps 2.4 (w24)"
+			rm -rf "$G/w24-steps"
+			step "$h" env REFS_CACHE="$C" JOBS="$workers" \
+				tests/lab/w24/gate-steps.sh userspace/build "$G/w24-steps"
+		elif [[ $a == wsl:* ]]; then
+			k=${a#wsl:}
+			h="trial kernel wsl itest $k"
+			if [[ $k == module ]]; then
+				step "$h" env REFS_MODULE="$K/6.18.64-module/fs/refs/refs.ko" \
+					tests/kernel/write-wsl-itest.sh "$K/6.18.64-module/arch/x86/boot/bzImage"
+			else
+				step "$h" env REFS_APPEND=panic_on_warn=1 \
+					tests/kernel/write-wsl-itest.sh "$K/6.18.64-kasan/arch/x86/boot/bzImage"
+			fi
+		elif [[ $a == wfuzz* ]]; then
 			n=1
 			[[ $a == wfuzz:* ]] && n=${a#wfuzz:}
 			((dry)) || [[ ! -e $G/wfuzz/segment-$n ]] ||
@@ -1216,7 +1254,7 @@ all)	# write, checks, the others, then the segments, back to back, up to
 *) echo "usage: release-gate.sh [options] write|checks|spaces|upgrade|segment N|all|status"
    echo "       release-gate.sh [options] rerun segment N --from REV [--wfuzz] [HARNESS ...]"
    echo "       release-gate.sh [options] trial write|checks|spaces|upgrade|segment N"
-   echo "       release-gate.sh [options] trial HARNESS|wfuzz[:N] ..."
+   echo "       release-gate.sh [options] trial HARNESS|wfuzz[:N]|w24steps|wsl:module|wsl:kasan ..."
    echo "       release-gate.sh [options] carry checks|spaces|write|upgrade --from REV --reason TEXT [--note FILE]"
    exit 2 ;;
 esac

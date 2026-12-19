@@ -1,0 +1,19 @@
+easet	/ea/one.txt	user.added	300	e1	0
+easet	/ea/one.txt	USER.TEST	20	e2	0
+eadel	/ea/many.txt	USER.A
+easet	/ea/need.txt	user.more	5	e3	0
+easet	/ea/dir	user.dir2	40	e4	0
+easet	/plain	user.first	12	e5	0
+commit
+write	/ea/one.txt	10	100	e6
+rename	/ea/big.txt	/ea/big2.txt
+link	/plain/control.txt	/plain/control2.txt
+link	/ea/one.txt	/ea/one-link.txt
+rename	/ea/one.txt	/plain/one.txt
+commit
+eadel	/ea/one.txt	USER.TEST
+eadel	/ea/one.txt	USER.ADDED
+link	/ea/one.txt	/ea/one-link.txt
+easet	/plain/control2.txt	user.x	4	e7	0
+delete	/ea/need.txt
+commit

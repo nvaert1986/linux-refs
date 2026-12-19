@@ -9,8 +9,12 @@
  * library.
  *
  * Choices that are not format facts:
- *  - a version other than 3.4, 3.7 and 3.14, a compacted or compressed
- *    container, more rows in a table than containers + REFS_AOPEN_MAX_ROWS
+ *  - a compressed and compacted container of 3.14 (flags 0xA, spec 053
+ *    FR-002) is left out of the allocator's containers: its range is a
+ *    virtual LCN in a compaction reserve (F-FEAT-034), it owns no clusters
+ *    of its own and is never allocated from nor changed (FR-003, FR-004);
+ *  - a version other than 3.4, 3.7 and 3.14, any other compacted or
+ *    compressed container, more rows in a table than containers + REFS_AOPEN_MAX_ROWS
  *    and a row that does not decode, overlaps its neighbour or lies
  *    outside the volume refuse the open; a summary that disagrees with its rows does
  *    not (the self check and the settle step report it);
@@ -59,6 +63,7 @@ struct cwalk {
 	struct refs_volume *vol;
 	struct refs_acont *c;
 	u32 n;
+	u32 rows;	/* rows seen, the position in the container map */
 	bool live;
 };
 
@@ -87,12 +92,15 @@ static int cont_row(void *ctx, const struct refs_row *row)
 	struct cwalk *w = ctx;
 	const struct refs_cont *e;
 	struct refs_acont *c;
+	u32 cz = REFS_CONT_FLAG_COMPRESSED | REFS_CONT_FLAG_COMPACTED;
 
-	if (w->n >= w->vol->cmap.count ||
+	if (w->rows >= w->vol->cmap.count ||
 	    row->val_len < CONT_MIN_LEN)
 		return -REFS_EFSCORRUPTED;
-	e = &w->vol->cmap.e[w->n];
-	if (e->flags & (REFS_CONT_FLAG_COMPRESSED | REFS_CONT_FLAG_COMPACTED))
+	e = &w->vol->cmap.e[w->rows++];
+	if ((e->flags & cz) == cz && w->vol->vbr.minor == 14)
+		return 0;	/* spec 053: not an allocator container */
+	if (e->flags & cz)
 		return -EOPNOTSUPP;
 	c = &w->c[w->n++];
 	c->id = e->id;
@@ -124,7 +132,7 @@ static int load_conts(struct refs_volume *vol, struct refs_alloc *al)
 		return -ENOMEM;
 	root_tree(vol, root, &t);
 	ret = refs_tree_iter(&t, cont_row, &w, NULL);
-	if (!ret && w.n != vol->cmap.count)
+	if (!ret && w.rows != vol->cmap.count)
 		ret = -REFS_EFSCORRUPTED;
 	if (!ret)
 		ret = refs_alloc_set_conts(al, w.c, w.n);
@@ -313,7 +321,8 @@ static int named_stream(void *ctx, const struct refs_stream_ent *se)
 
 	if (se->snapshot || se->resident)
 		return 0;
-	ret = refs_stream_open_rec(s->vol, rv, REFS_S_NAMED, se->name,
+	/* extents only: an encrypted file's marks too (spec 054) */
+	ret = refs_stream_open_rec(s->vol, rv, REFS_S_NAMED_EXT, se->name,
 				   se->name_len, &st);
 	if (ret)
 		return ret;
@@ -351,7 +360,7 @@ static int seed_entry(void *ctx, const struct refs_entry *e)
 	if (!e->is_dir) {
 		sys0 = e->dir_id == REFS_DIR_SYSTEM && !rv.rec.size &&
 		       !rv.rec.alloc_size;
-		ret = refs_stream_open_rec(s->vol, &rv, REFS_S_DATA_RAW, NULL,
+		ret = refs_stream_open_rec(s->vol, &rv, REFS_S_DATA_EXT, NULL,
 					   0, &st);
 		if (!ret) {
 			ret = refs_stream_extents(st, ext_none, NULL);

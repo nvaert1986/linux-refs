@@ -180,6 +180,36 @@ static int refs_xattr_sd(struct inode *inode, void *buffer, size_t size)
 	return len;
 }
 
+/*
+ * system.refs_integrity (2.4, F-WR-075): "1" when the entry has integrity
+ * streams (attribute 0x8000), else "0"; readable by everyone, set by
+ * refs_kns_integrity_set(); read by name, not listed
+ */
+static int refs_xattr_integrity(struct inode *inode, void *buffer,
+				size_t size)
+{
+#ifdef REFS_FS_WRITE
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+#endif
+	struct refs_inode_info *ri = REFS_I(inode);
+	u32 attr;
+
+#ifdef REFS_FS_WRITE
+	if (sbi->kwr) {
+		mutex_lock(&sbi->lock);
+		refs_kns_prepare_read(inode);
+		mutex_unlock(&sbi->lock);
+	}
+#endif
+	attr = ri->e.rec.attributes;
+	if (buffer) {
+		if (size < 1)
+			return -ERANGE;
+		*(char *)buffer = attr & 0x8000 ? '1' : '0';
+	}
+	return 1;
+}
+
 static int refs_xattr_system_get(const struct xattr_handler *handler,
 				 struct dentry *unused, struct inode *inode,
 				 const char *name, void *buffer, size_t size)
@@ -222,6 +252,8 @@ static int refs_xattr_system_get(const struct xattr_handler *handler,
 		}
 		return len;
 	}
+	if (!strcmp(name, "refs_integrity"))
+		return refs_xattr_integrity(inode, buffer, size);
 	if (!strcmp(name, "ntfs_security"))
 		return refs_xattr_sd(inode, buffer, size);
 	if (!strcmp(name, "refs_compressed"))
@@ -259,16 +291,28 @@ static int refs_xattr_user_set(const struct xattr_handler *handler,
 	return refs_kns_stream_set(inode, name, value, size, flags);
 }
 
-/* the attribute xattrs; the others of system. are read-only */
+/*
+ * the attribute xattrs, the EAs (system.refs_ea.<NAME>, spec 050 T012)
+ * and system.refs_reparse (spec 051 T011); the others of system. are
+ * read-only
+ */
 static int refs_xattr_system_set(const struct xattr_handler *handler,
 				 REFS_IDMAP_CONST struct mnt_idmap *idmap,
 				 struct dentry *unused,
 				 struct inode *inode, const char *name,
 				 const void *value, size_t size, int flags)
 {
+	const char *ea = REFS_EA_XATTR_SYSTEM + XATTR_SYSTEM_PREFIX_LEN;
 	char full[64];
 	int a;
 
+	if (!strncmp(name, ea, strlen(ea)))
+		return refs_kns_ea_set(idmap, inode, name + strlen(ea), value,
+				       size, flags);
+	if (!strcmp(name, "refs_reparse"))
+		return refs_kns_reparse_set(inode, value, size, flags);
+	if (!strcmp(name, "refs_integrity"))
+		return refs_kns_integrity_set(inode, value, size);
 	snprintf(full, sizeof(full), "%s%s", XATTR_SYSTEM_PREFIX, name);
 	a = refs_map_attrib_of(full);
 	if (a < 0)

@@ -3665,7 +3665,7 @@ static void gate_image(struct kunit *test, const struct nimage *im)
 	struct nopen o = {};
 	u64 *todo = calloc(8192, sizeof(u64));
 	u32 nt = 1, t, i, seen = 0, refused = 0, plain = 0, bad = 0;
-	u32 by[5] = {};
+	u32 by[6] = {};
 
 	KUNIT_ASSERT_NOT_NULL(test, todo);
 	KUNIT_ASSERT_EQ(test, nopen(im, &o), 0);
@@ -3699,7 +3699,8 @@ static void gate_image(struct kunit *test, const struct nimage *im)
 			attr = rv.rec.attributes_raw;
 			if ((attr & 0x400) || rv.rec.reparse_tag)
 				want |= REFS_WGATE_F_REPARSE;
-			if (attr & 0x40000)
+			/* EAs are written on 3.14 (spec 050 FR-002) */
+			if ((attr & 0x40000) && im->minor != 14)
 				want |= REFS_WGATE_F_EA;
 			if (attr & 0x4000)
 				want |= REFS_WGATE_F_EFS;
@@ -3708,18 +3709,23 @@ static void gate_image(struct kunit *test, const struct nimage *im)
 				want |= REFS_WGATE_F_SNAPSHOT;
 			ret = refs_wgate_entry(&o.vol->pc, &o.vol->cmap, rv.holder,
 					       rv.val, rv.len, e.is_dir, 0, &feat);
-			if (ret == -EOPNOTSUPP) {
+			/* 3.14 refuses EFS for want of a key (054 FR-004) */
+			if (ret == -EACCES &&
+			    (im->minor != 14 ||
+			     feat != refs_wgate_feature(REFS_WGATE_F_EFS)))
+				bad++;
+			if (ret == -EOPNOTSUPP || ret == -EACCES) {
 				u32 b;
 
 				refused++;
-				for (b = 0; b < 5; b++)
+				for (b = 0; b < 6; b++)
 					if (feat == refs_wgate_feature(1u << b))
 						by[b]++;
 			} else if (!ret) {
 				plain++;
 			}
 			/* every feature the reader sees is refused */
-			if (want && ret != -EOPNOTSUPP)
+			if (want && ret != -EOPNOTSUPP && ret != -EACCES)
 				bad++;
 			if (!want && ret && getenv("WNS_DEBUG"))
 				printf("        #  refused beyond the reader: %s\n",

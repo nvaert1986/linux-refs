@@ -41,7 +41,9 @@ def main():
     want = {}
     for e in json.loads(r.stdout):
         p = e["path"].lstrip("/")
-        t = {"dir": "d", "socket": "o"}.get(e["type"], "f")
+        # spec 018 FR-001: WSL's types as the kernel shows them
+        t = {"dir": "d", "socket": "o", "fifo": "o", "chardev": "o",
+             "blockdev": "o", "lxlink": "l"}.get(e["type"], "f")
         if e.get("reparse"):    # symlinks and junctions, dir ones too
             t = "l"
         want[p] = {"type": t, "size": e.get("size")}

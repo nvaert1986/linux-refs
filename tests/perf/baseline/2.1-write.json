@@ -8,8 +8,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "seq",
-   "seconds": 1.103,
-   "slowest_call": 0.0409,
+   "seconds": 0.9943,
+   "slowest_call": 0.0403,
    "pathology": ""
   },
   {
@@ -19,8 +19,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "small",
-   "seconds": 1.0896,
-   "slowest_call": 0.027,
+   "seconds": 0.901,
+   "slowest_call": 0.0157,
    "pathology": ""
   },
   {
@@ -30,107 +30,107 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "storm",
-   "seconds": 0.7474,
-   "slowest_call": 0.0156,
-   "pathology": ""
-  },
-  {
-   "driver": "fuse",
-   "version": "3.4",
-   "image": "3.4-4k",
-   "size_mib": 256,
-   "files": 2000,
-   "bench": "fsync",
-   "seconds": 1.2601,
-   "slowest_call": 0.0065,
-   "pathology": ""
-  },
-  {
-   "driver": "fuse",
-   "version": "3.7",
-   "image": "3.7-4k",
-   "size_mib": 256,
-   "files": 2000,
-   "bench": "seq",
-   "seconds": 0.881,
-   "slowest_call": 0.0414,
-   "pathology": ""
-  },
-  {
-   "driver": "fuse",
-   "version": "3.7",
-   "image": "3.7-4k",
-   "size_mib": 256,
-   "files": 2000,
-   "bench": "small",
-   "seconds": 1.168,
-   "slowest_call": 0.027,
-   "pathology": ""
-  },
-  {
-   "driver": "fuse",
-   "version": "3.7",
-   "image": "3.7-4k",
-   "size_mib": 256,
-   "files": 2000,
-   "bench": "storm",
-   "seconds": 0.8383,
-   "slowest_call": 0.0144,
-   "pathology": ""
-  },
-  {
-   "driver": "fuse",
-   "version": "3.7",
-   "image": "3.7-4k",
-   "size_mib": 256,
-   "files": 2000,
-   "bench": "fsync",
-   "seconds": 1.1684,
-   "slowest_call": 0.0057,
-   "pathology": ""
-  },
-  {
-   "driver": "fuse",
-   "version": "3.14",
-   "image": "3.14-4k",
-   "size_mib": 256,
-   "files": 2000,
-   "bench": "seq",
-   "seconds": 1.0239,
-   "slowest_call": 0.0451,
-   "pathology": ""
-  },
-  {
-   "driver": "fuse",
-   "version": "3.14",
-   "image": "3.14-4k",
-   "size_mib": 256,
-   "files": 2000,
-   "bench": "small",
-   "seconds": 0.7995,
-   "slowest_call": 0.0248,
-   "pathology": ""
-  },
-  {
-   "driver": "fuse",
-   "version": "3.14",
-   "image": "3.14-4k",
-   "size_mib": 256,
-   "files": 2000,
-   "bench": "storm",
-   "seconds": 1.068,
+   "seconds": 0.773,
    "slowest_call": 0.0137,
    "pathology": ""
   },
   {
    "driver": "fuse",
+   "version": "3.4",
+   "image": "3.4-4k",
+   "size_mib": 256,
+   "files": 2000,
+   "bench": "fsync",
+   "seconds": 1.2624,
+   "slowest_call": 0.0058,
+   "pathology": ""
+  },
+  {
+   "driver": "fuse",
+   "version": "3.7",
+   "image": "3.7-4k",
+   "size_mib": 256,
+   "files": 2000,
+   "bench": "seq",
+   "seconds": 0.8195,
+   "slowest_call": 0.0386,
+   "pathology": ""
+  },
+  {
+   "driver": "fuse",
+   "version": "3.7",
+   "image": "3.7-4k",
+   "size_mib": 256,
+   "files": 2000,
+   "bench": "small",
+   "seconds": 1.1101,
+   "slowest_call": 0.0212,
+   "pathology": ""
+  },
+  {
+   "driver": "fuse",
+   "version": "3.7",
+   "image": "3.7-4k",
+   "size_mib": 256,
+   "files": 2000,
+   "bench": "storm",
+   "seconds": 0.7374,
+   "slowest_call": 0.0163,
+   "pathology": ""
+  },
+  {
+   "driver": "fuse",
+   "version": "3.7",
+   "image": "3.7-4k",
+   "size_mib": 256,
+   "files": 2000,
+   "bench": "fsync",
+   "seconds": 0.9729,
+   "slowest_call": 0.0056,
+   "pathology": ""
+  },
+  {
+   "driver": "fuse",
+   "version": "3.14",
+   "image": "3.14-4k",
+   "size_mib": 256,
+   "files": 2000,
+   "bench": "seq",
+   "seconds": 0.8738,
+   "slowest_call": 0.0442,
+   "pathology": ""
+  },
+  {
+   "driver": "fuse",
+   "version": "3.14",
+   "image": "3.14-4k",
+   "size_mib": 256,
+   "files": 2000,
+   "bench": "small",
+   "seconds": 0.9616,
+   "slowest_call": 0.0255,
+   "pathology": ""
+  },
+  {
+   "driver": "fuse",
+   "version": "3.14",
+   "image": "3.14-4k",
+   "size_mib": 256,
+   "files": 2000,
+   "bench": "storm",
+   "seconds": 0.8702,
+   "slowest_call": 0.0122,
+   "pathology": ""
+  },
+  {
+   "driver": "fuse",
    "version": "3.14",
    "image": "3.14-4k",
    "size_mib": 256,
    "files": 2000,
    "bench": "fsync",
-   "seconds": 1.1002,
-   "slowest_call": 0.0042,
+   "seconds": 1.0763,
+   "slowest_call": 0.0056,
    "pathology": ""
   }
  ],
@@ -142,8 +142,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "seq",
-   "seconds": 2.9802,
-   "slowest_call": 1.9768,
+   "seconds": 2.8268,
+   "slowest_call": 1.9902,
    "pathology": ""
   },
   {
@@ -153,8 +153,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "small",
-   "seconds": 0.7455,
-   "slowest_call": 0.2728,
+   "seconds": 0.7413,
+   "slowest_call": 0.283,
    "pathology": ""
   },
   {
@@ -164,8 +164,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "storm",
-   "seconds": 0.7493,
-   "slowest_call": 0.0302,
+   "seconds": 0.7346,
+   "slowest_call": 0.0307,
    "pathology": ""
   },
   {
@@ -175,8 +175,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "fsync",
-   "seconds": 1.6123,
-   "slowest_call": 0.0095,
+   "seconds": 1.9286,
+   "slowest_call": 0.0082,
    "pathology": ""
   },
   {
@@ -186,8 +186,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "seq",
-   "seconds": 2.1175,
-   "slowest_call": 1.3328,
+   "seconds": 2.0428,
+   "slowest_call": 1.2431,
    "pathology": ""
   },
   {
@@ -197,8 +197,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "small",
-   "seconds": 0.7094,
-   "slowest_call": 0.2236,
+   "seconds": 0.7102,
+   "slowest_call": 0.2288,
    "pathology": ""
   },
   {
@@ -208,8 +208,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "storm",
-   "seconds": 0.7477,
-   "slowest_call": 0.035,
+   "seconds": 0.7058,
+   "slowest_call": 0.0324,
    "pathology": ""
   },
   {
@@ -219,8 +219,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "fsync",
-   "seconds": 0.9435,
-   "slowest_call": 0.0069,
+   "seconds": 0.9452,
+   "slowest_call": 0.0038,
    "pathology": ""
   },
   {
@@ -230,8 +230,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "seq",
-   "seconds": 2.2958,
-   "slowest_call": 1.3924,
+   "seconds": 2.2465,
+   "slowest_call": 1.4002,
    "pathology": ""
   },
   {
@@ -241,8 +241,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "small",
-   "seconds": 0.5721,
-   "slowest_call": 0.2387,
+   "seconds": 0.5614,
+   "slowest_call": 0.2333,
    "pathology": ""
   },
   {
@@ -252,8 +252,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "storm",
-   "seconds": 0.7546,
-   "slowest_call": 0.0349,
+   "seconds": 0.7377,
+   "slowest_call": 0.0363,
    "pathology": ""
   },
   {
@@ -263,8 +263,8 @@
    "size_mib": 256,
    "files": 2000,
    "bench": "fsync",
-   "seconds": 0.9675,
-   "slowest_call": 0.0069,
+   "seconds": 0.9802,
+   "slowest_call": 0.0037,
    "pathology": ""
   }
  ],

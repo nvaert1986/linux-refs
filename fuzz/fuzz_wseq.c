@@ -20,6 +20,10 @@
  * (its -EAGAIN retry, or a bound after it) shows the model before or
  * after that operation.
  *
+ * EAs (spec 050): set and remove of four names on 3.14, in the model as a
+ * list in Windows' order (F-WR-080), checked through the reader; lists
+ * are written in Windows' form, padded to 8 (F-FEAT-054, refs_wea_pad).
+ *
  * Input: byte 0 the version, then 4 bytes per operation (kind, name, two
  * argument bytes), then 3 bytes of the cut (event, two bytes; loss).
  *
@@ -37,9 +41,11 @@
 #ifdef REFS_FUZZING
 #error "fuzz_wseq needs the checksums on: build it without REFS_FUZZING"
 #endif
+#include "refs_ea.h"
 #include "refs_mkfs.h"
 #include "refs_stream.h"
 #include "refs_strict.h"
+#include "refs_wea.h"
 #include "tests/refs_wstep.h"
 
 #define NVER	3
@@ -48,6 +54,8 @@
 #define MAXDATA	(48U << 10)
 #define MAXSTRM	2048U
 #define MAXOPS	96
+#define NEA	4	/* EA names: ea0..ea3 */
+#define MAXEA	600
 
 static struct refs_dev *base[NVER];
 
@@ -59,6 +67,11 @@ struct mobj {
 	u8 *sdata;
 	u32 ssize;
 	bool stream;
+	/* EAs (spec 050): slots of EANAMES in list order, their values */
+	u8 nea;
+	u8 ea[NEA];
+	u16 ealen[NEA];
+	u8 eaval[NEA][MAXEA];
 };
 
 struct model {
@@ -98,6 +111,8 @@ static void m_copy(struct model *d, const struct model *s)
 		memcpy(d->o[i].sdata, s->o[i].sdata, s->o[i].ssize);
 	}
 }
+
+static const char *const eanames[NEA] = { "ea0", "ea1", "ea2", "ea3" };
 
 static const char *const paths[NNAME] = {
 	"/f0", "/f1", "/f2", "/f3", "/d/f0", "/d/f1", "/d/f2", "/d/f3",
@@ -214,9 +229,56 @@ static void m_apply(struct model *m, const struct fop *f)
 		o->stream = true;
 		break;
 	}
+	case 7:		/* EA set: a hit moves to the end (F-WR-080) */
+	case 8:		/* EA remove */
+	{
+		char key[24];
+		int i, k = f->b % NEA;
+
+		for (i = 0; i < o->nea && o->ea[i] != k; i++)
+			;
+		if (i < o->nea) {
+			for (; i + 1 < o->nea; i++) {
+				o->ea[i] = o->ea[i + 1];
+				o->ealen[i] = o->ealen[i + 1];
+				memcpy(o->eaval[i], o->eaval[i + 1], MAXEA);
+			}
+			o->nea--;
+		}
+		if (f->kind == 8 || !f->len)
+			break;
+		snprintf(key, sizeof(key), "%s:%s", paths[f->a] + 1,
+			 eanames[k]);
+		content(f->seed, key, 0, o->eaval[o->nea], f->len);
+		o->ea[o->nea] = k;
+		o->ealen[o->nea++] = f->len;
+		break;
+	}
 	default:	/* commits */
 		break;
 	}
+}
+
+/* The EAs of @e equal the model's (names upper-cased, F-FEAT-070) */
+static bool eas_are(struct refs_ns *ns, const struct refs_entry *e,
+		    const struct mobj *o)
+{
+	struct refs_ea_set set;
+	bool ok;
+	int i;
+
+	if (refs_ea_read(ns, e, &set))
+		return false;
+	ok = set.n == o->nea;
+	for (i = 0; ok && i < o->nea; i++) {
+		char up[4] = { 'E', 'A', (char)('0' + o->ea[i]), 0 };
+
+		ok = set.e[i].name_len == 3 && !memcmp(set.e[i].name, up, 3) &&
+		     set.e[i].val_len == o->ealen[i] &&
+		     !memcmp(set.e[i].val, o->eaval[i], o->ealen[i]);
+	}
+	refs_ea_free(&set);
+	return ok;
 }
 
 static int checks_bad;
@@ -284,6 +346,8 @@ static bool view_is(struct refs_dev *dev, const struct model *m)
 						     &done) && done == si.size &&
 				   !memcmp(buf, m->o[m->name[i]].data, si.size)));
 		refs_stream_close(st);
+		if (ok)
+			ok = eas_are(ns, &e, &m->o[m->name[i]]);
 		if (ok && m->o[m->name[i]].stream) {
 			u8 sn[2] = { 's', 0 };
 
@@ -313,6 +377,9 @@ static void image_ok(struct refs_dev *dev)
 
 	FUZZ_ASSERT(!ws_view_create(dev, &v));
 	FUZZ_ASSERT(!ws_check_dev(v, NULL, true, &c));
+	if (!c.opened || c.errors || c.read_errors)
+		fprintf(stderr, "fuzz_wseq: %u strict errors, %u read errors: %s\n",
+			c.errors, c.read_errors, c.first);
 	FUZZ_ASSERT(c.opened && !c.errors && !c.read_errors);
 	refs_dev_put(v);
 }
@@ -385,7 +452,7 @@ static bool decode(const u8 *in, unsigned int idx, struct fop *f)
 	f->op.path = paths[a];
 	f->a = a;
 	f->b = b;
-	f->kind = in[0] % 9;
+	f->kind = in[0] % 11;
 	switch (f->kind) {
 	case 0:
 		f->op.kind = WS_CREATE;	/* empty: one core call */
@@ -422,6 +489,16 @@ static bool decode(const u8 *in, unsigned int idx, struct fop *f)
 		f->op.stream = "s";
 		f->op.a = f->len;
 		return oa >= 0;
+	case 7:
+	case 8:
+		/* an EA: value 0 to MAXEA - 1 bytes (0 removes, FR-004) */
+		f->len = (u32)in[2] * 13U % MAXEA;
+		f->op.kind = f->kind == 7 ? WS_EASET : WS_EADEL;
+		f->op.stream = eanames[b % NEA];
+		f->op.a = f->len;
+		if (f->kind == 7 && !f->len)
+			return false;	/* an empty set is a remove */
+		return oa >= 0;
 	default:
 		f->op.kind = in[2] & 1 ? WS_COMMIT : WS_SYNC;
 		return true;
@@ -442,6 +519,7 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 	if (size < 1)
 		return 0;
 	refs_user_set_log_quiet(true);
+	refs_wea_pad = 8;	/* F-FEAT-054: as Windows' lists */
 	k = data[0] % NVER;
 	if (!base[k])
 		FUZZ_ASSERT(!mkfs_base(k, &base[k]));

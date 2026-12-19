@@ -93,6 +93,18 @@ static void wgate_ns_policy(struct kunit *test)
 		x = *p;
 		KUNIT_EXPECT_EQ(test, x.minor, 3);
 		x.minor = 4;
+		/* but no reparse creates: F-WR-134 states 3.4, not 3.3 */
+		KUNIT_EXPECT_FALSE(test, x.reparse_create);
+		KUNIT_EXPECT_TRUE(test, p4->reparse_create);
+		x.reparse_create = true;
+		/* nor R-10's two-level link record (3.4 and 3.7) */
+		KUNIT_EXPECT_FALSE(test, x.rp_two_level);
+		KUNIT_EXPECT_TRUE(test, p4->rp_two_level);
+		x.rp_two_level = true;
+		/* nor R-12's two-level folder record (3.4 only) */
+		KUNIT_EXPECT_FALSE(test, x.rp_dir_two_level);
+		KUNIT_EXPECT_TRUE(test, p4->rp_dir_two_level);
+		x.rp_dir_two_level = true;
 		KUNIT_EXPECT_EQ(test, memcmp(&x, p4, sizeof(x)), 0);
 	}
 }
@@ -205,6 +217,12 @@ static void wgate_allow_items(struct kunit *test)
 	/* every Server 2025 upgrade to 3.14 (F-CKPT-054), kept as found */
 	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(14, 0x2602));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(7, 0x2602));
+	/* a deduplicated Server 2025 volume, 0x20 set or cleared (F-CKPT-055) */
+	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(14, 0x27B2));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(14, 0x2792));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(14, 0x07B2));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(14, 0x27F2));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(7, 0x27B2));
 	/* containers (F-WR-042) and the container table word (F-FEAT-051) */
 	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_flags(4, 0x0040));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(4, 0x2000));
@@ -212,6 +230,13 @@ static void wgate_allow_items(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_flags(7, 0x4001));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(14, 0x0002));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(14, 0x0008));
+	/* spec 053 FR-002: compressed and compacted, a reserve with data */
+	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_flags(14, 0x000A));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_flags(14, 0x0440));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(7, 0x000A));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(7, 0x0440));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(4, 0x000A));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(14, 0x400A));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_cont_flags(14, 0x10000));
 	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_root(4, 0x7));
 	KUNIT_EXPECT_TRUE(test, refs_wallow_cont_root(14, 0xF));
@@ -290,20 +315,38 @@ static void wgate_allow_items(struct kunit *test)
 	/* root 6 rows (F-WR-046) */
 	refs_put_le32(r6 + 0x10, 1);
 	refs_put_le32(r6 + 0x14, 1);
-	KUNIT_EXPECT_TRUE(test, refs_wallow_root6_row(r6, 2080));
-	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(r6, 2072));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_root6_row(14, r6, 2080));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(14, r6, 2072));
 	refs_put_le32(r6 + 0x10, 0x2825E001);
-	KUNIT_EXPECT_TRUE(test, refs_wallow_root6_row(r6, 2080));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_root6_row(14, r6, 2080));
 	refs_put_le32(r6 + 0x10, 0xFFFFF001);
-	KUNIT_EXPECT_TRUE(test, refs_wallow_root6_row(r6, 2080));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_root6_row(14, r6, 2080));
 	refs_put_le32(r6 + 0x10, 0x2825E000);
-	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(r6, 2080));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(14, r6, 2080));
 	refs_put_le32(r6 + 0x10, 0);
-	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(r6, 2080));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(14, r6, 2080));
 	refs_put_le32(r6 + 0x10, 1);
 	refs_put_le32(r6 + 0x14, 2);
-	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(r6, 2080));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(14, r6, 2080));
 	refs_put_le32(r6 + 0x14, 1);
+	/* deduplication's flags: 3.14 only, never both (055 FR-004) */
+	KUNIT_EXPECT_TRUE(test, refs_wallow_root6_row(4, r6, 2080));
+	refs_put_le16(r6 + 0x1C + 2 * 7, 0x8002);
+	refs_put_le16(r6 + 0x1C + 2 * 9, 0x4000);
+	refs_put_le32(r6 + 0x10, 0xC0000001);
+	KUNIT_EXPECT_TRUE(test, refs_wallow_root6_row(14, r6, 2080));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(7, r6, 2080));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(4, r6, 2080));
+	/* 3.1 to 3.3: release 2.3's form check (refs_wrc_load() refuses) */
+	KUNIT_EXPECT_TRUE(test, refs_wallow_root6_row(1, r6, 2080));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_root6_row(3, r6, 2080));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(3, r6, 2072));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(5, r6, 2080));
+	refs_put_le16(r6 + 0x1C + 2 * 9, 0xC000);
+	KUNIT_EXPECT_FALSE(test, refs_wallow_root6_row(14, r6, 2080));
+	refs_put_le16(r6 + 0x1C + 2 * 7, 0);
+	refs_put_le16(r6 + 0x1C + 2 * 9, 0);
+	refs_put_le32(r6 + 0x10, 1);
 	/* system files (F-WR-037, F-USN-001) */
 	KUNIT_EXPECT_TRUE(test, refs_wallow_sysfile(4, n_vdi, sizeof(n_vdi) / 2));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_sysfile(14, n_vdi,
@@ -664,6 +707,10 @@ static void wgate_upgrade_paths(struct kunit *test)
 		{ 7, 0x26, 0x2, 0, 0, NULL },
 		{ 14, 0x66, 0x2682, 0, 0, NULL },
 		{ 14, 0x66, 0x26C2, 0x40, 0, NULL },
+		/* deduplicated by Server 2025, 0x20 set or cleared (F-CKPT-055) */
+		{ 14, 0x66, 0x27B2, 0x40, 0, NULL },
+		{ 14, 0x66, 0x2792, 0x40, 0, NULL },
+		{ 14, 0x06, 0x27B2, 0x40, -EROFS, "checkpoint flags 0x27b2" },
 		/* 3.4 upgraded by Server 2022 and by Server 2025 */
 		{ 7, 0x06, 0x2, 0, 0, NULL },
 		{ 14, 0x06, 0x2602, 0x40, 0, NULL },

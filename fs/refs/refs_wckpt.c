@@ -49,6 +49,17 @@
 #define V34_CONT	(REFS_WCKPT_ROOT(REFS_ROOT_CONTAINER) | \
 			 REFS_WCKPT_ROOT(REFS_ROOT_CONTAINER2) | \
 			 REFS_WCKPT_ROOT(REFS_ROOT_ALLOC_SMALL))
+/*
+ * Root 6 (block reference counts) when a count changes (F-WR-046: its rows
+ * change in the clone steps on every version; its pages from table 0x20's
+ * range, F-WR-017, spec 055 D-5)
+ */
+#define RC_ROOT6	REFS_WCKPT_ROOT(6)
+/*
+ * Root 10 (compression) on 3.14 when a change leaves compressed clusters
+ * unreferenced (F-WR-083 (1): their type 5 bits are cleared, EXP-456)
+ */
+#define CZ_ROOT10	REFS_WCKPT_ROOT(REFS_ROOT_COMPRESSION)
 /* Roots 0 and 5 (object tables), 1 and 2 (allocators): every step (V) */
 #define ALWAYS_ALL	(REFS_WCKPT_ROOT(REFS_ROOT_OBJECT) | \
 			 REFS_WCKPT_ROOT(REFS_ROOT_OBJECT2) | \
@@ -74,11 +85,15 @@ static const struct refs_wckpt_ver wckpt_vers[] = {
 	{ 3, REFS_REF_SIZE_LARGE, 0x2, 0xD0, 0xD0 + 14 * REFS_REF_SIZE_LARGE,
 	  ALWAYS_ALL | V34_CONT, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) },
 	{ 4, REFS_REF_SIZE_LARGE, 0x2, 0xD0, 0xD0 + 14 * REFS_REF_SIZE_LARGE,
-	  ALWAYS_ALL | V34_CONT, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) },
+	  ALWAYS_ALL | V34_CONT,
+	  REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) | RC_ROOT6 },
 	{ 7, REFS_REF_SIZE_LARGE, 0x2, 0xD0, 0xD0 + 14 * REFS_REF_SIZE_LARGE,
-	  ALWAYS_ALL, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) | V34_CONT },
+	  ALWAYS_ALL,
+	  REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) | V34_CONT | RC_ROOT6 },
 	{ 14, REFS_REF_SIZE_SMALL, 0x2682, 0xE8, 0xE8 + 14 * REFS_REF_SIZE_SMALL,
-	  ALWAYS_ALL, REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) | V34_CONT },
+	  ALWAYS_ALL,
+	  REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) | V34_CONT | RC_ROOT6 |
+	  CZ_ROOT10 },
 };
 
 /**
@@ -103,9 +118,10 @@ const struct refs_wckpt_ver *refs_wckpt_ver_get(u8 minor)
  * @minor: minor version of the volume
  * @idx: root index, 0 to 12
  *
- * The roots that change in a step or may change (F-WR-022); roots 3, 6, 9,
- * 10 and 11 never do; roots 7, 8 and 12 always on 3.4 and on 3.7 and 3.14
- * only with a data container's state word (F-WR-100).
+ * The roots that change in a step or may change (F-WR-022); roots 3, 9, 10
+ * and 11 never do, root 6 when a shared cluster's count changes
+ * (F-WR-046); roots 7, 8 and 12 always on 3.4 and on 3.7 and 3.14 only
+ * with a data container's state word (F-WR-100).
  *
  * Return: true when the root may be set.
  */
@@ -518,6 +534,13 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 	refs_put_le64(out + REFS_HDR_SELF_LCN_OFF, in->target_lcn);
 	if (in->log_pos)
 		refs_put_le64(out + REFS_CKPT_LOG_LSN_OFF, in->log_pos);
+	/*
+	 * A deduplicated volume: weak references off from the first commit
+	 * on, the marks are neither kept nor broken (F-CKPT-055, V)
+	 */
+	if (v->minor == 14 && ck->flags == REFS_WCKPT_DEDUP_314)
+		refs_put_le32(out + REFS_CKPT_FLAGS_OFF,
+			      ck->flags & ~REFS_WCKPT_FLAG_WEAKREF);
 	arr = root_array(out, ck->flags);
 	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
 		u32 off = refs_le32(out + arr + 4 * i);

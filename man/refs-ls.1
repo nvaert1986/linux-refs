@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-LS 1 2026-12-09 "linux-refs 2.0.0-beta4" "User Commands"
+.TH REFS-LS 1 2026-12-09 "linux-refs 2.0.0-beta5" "User Commands"
 .nh
 .SH NAME
 refs-ls \- list directories of a ReFS volume
@@ -44,7 +44,21 @@ Long format, one line per entry:
 .B dir
 or
 .B sock
-(a Windows AF_UNIX socket),
+(a Windows AF_UNIX socket), or for WSL's types the letter
+.BR ls (1)
+shows:
+.B l
+(a WSL symlink),
+.B p
+(a FIFO),
+.B c
+or
+.B b
+(a character or block device, with
+.I major, minor
+from
+.B $LXDEV
+where the size goes, 0, 0 when missing or too large for Linux);
 the size in bytes and the last-write time (UTC);
 .IP \(bu 2
 the Windows attributes as letters:
@@ -96,7 +110,9 @@ the name, and for symlinks and junctions
 .B \->
 and the target as Windows stores it, for example
 .B \e??\eD:\esizes
-(the drive letter is the one the volume had in Windows).
+(the drive letter is the one the volume had in Windows); for a WSL
+symlink the target as stored (control bytes as
+.BI \ex NN ).
 .RE
 .TP
 .B \-R
@@ -105,13 +121,19 @@ Junctions and directory symlinks are not followed.
 .TP
 .B \-\-json
 A JSON array with one object per entry: path, name, type
-.RB ( file ", " dir " or " socket ),
+.RB ( file ", " dir ", " socket ", " lxlink ", " fifo ", " chardev
+or
+.BR blockdev ),
 file number,
 directory ID, size, allocated size, attributes (also as
 .BR attributes_text ),
 link count, reparse tag, the four times as Windows FILETIME values,
 .B reparse
 (tag, relative, substitute and print name) for symlinks and junctions,
+.B lx_target
+for a WSL symlink,
+.B rdev
+(major, minor) for a WSL device node,
 and
 .B streams
 (name, size, snapshot).

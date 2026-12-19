@@ -24,6 +24,16 @@ enum refs_stream_kind {
 	 * compares them itself and reports each difference)
 	 */
 	REFS_S_DATA_RAW,
+	/*
+	 * The extents of the unnamed data stream or of a named stream, as
+	 * REFS_S_DATA_RAW and REFS_S_NAMED, for the writer's delete (spec
+	 * 054): the EFS stream marks of an encrypted file (summary flag
+	 * 0x40000000, extent rows 0x850, F-FEAT-039; 0x8D0 in an integrity
+	 * folder, F-FEAT-072 F-3) are accepted without a decryptor, and
+	 * refs_stream_read() refuses such a stream: its bytes are never read
+	 */
+	REFS_S_DATA_EXT,
+	REFS_S_NAMED_EXT,
 };
 
 /**
@@ -57,6 +67,9 @@ struct refs_stream_info {
  * @size: size in bytes
  * @snap_elem: the snapshot's layer
  * @snap_time: the snapshot's FILETIME
+ * @efs: a named stream of an encrypted file (reference 0x50000000,
+ *	F-FEAT-072 F-5); its data is refused, its extents open with
+ *	REFS_S_NAMED_EXT
  */
 struct refs_stream_ent {
 	const u8 *name;
@@ -66,6 +79,7 @@ struct refs_stream_ent {
 	u64 size;
 	u64 snap_elem;
 	u64 snap_time;
+	bool efs;
 };
 
 typedef int (*refs_stream_fn)(void *ctx, const struct refs_stream_ent *se);
@@ -138,6 +152,11 @@ int refs_stream_extents(struct refs_stream *s, refs_extent_fn fn, void *ctx);
 int refs_stream_rows(struct refs_stream *s, refs_row_fn fn, void *ctx);
 int refs_stream_rows_info(struct refs_stream *s, refs_row_fn fn, void *ctx,
 			  struct refs_tree_info *info);
+u32 refs_stream_layers(const struct refs_stream *s);
+int refs_stream_layer(const struct refs_stream *s, u32 i, u64 *elem,
+		      u64 *parent, const u8 **val, u32 *len);
+int refs_stream_layer_rows(struct refs_stream *s, u32 i, refs_row_fn fn,
+			   void *ctx, struct refs_tree_info *info);
 int refs_stream_extent(struct refs_stream *s, u64 off, struct refs_extent *x);
 void refs_stream_markers_init(const struct refs_stream *s,
 			      struct refs_markers *m, bool shared);

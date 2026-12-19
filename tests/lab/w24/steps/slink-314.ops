@@ -1,0 +1,3 @@
+slink	/slink-rel.txt	target-a.txt
+slink	/slink-sub.txt	sub/target-b.txt
+commit

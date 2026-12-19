@@ -246,16 +246,23 @@ int refs_dirlist_add(struct refs_dirlist *l, const char *name, size_t len,
 	return 0;
 }
 
-/* The d_type of an entry (spec 018: sockets) */
+/* The d_type of an entry (spec 018: sockets, WSL's types) */
 static unsigned char refs_dtype(const struct refs_entry *e)
 {
 	switch (refs_entry_ftype(e)) {
 	case REFS_FT_LINK:
+	case REFS_FT_LXLINK:
 		return DT_LNK;
 	case REFS_FT_DIR:
 		return DT_DIR;
 	case REFS_FT_SOCK:
 		return DT_SOCK;
+	case REFS_FT_FIFO:
+		return DT_FIFO;
+	case REFS_FT_CHR:
+		return DT_CHR;
+	case REFS_FT_BLK:
+		return DT_BLK;
 	default:
 		return DT_REG;
 	}

@@ -30,7 +30,9 @@
  * names loses this name at once (refs-fuse hides it too; the kernel
  * keeps the inode alive through the other names).
  */
+#include <linux/capability.h>
 #include <linux/fs.h>
+#include <linux/falloc.h>
 #include <linux/math64.h>
 #include <linux/overflow.h>
 #include <linux/pagemap.h>
@@ -42,6 +44,10 @@
 #include "refs_fs.h"
 #include "refs_kwr.h"
 #include "refs_name.h"
+#include "refs_reparse.h"
+#include "refs_wea.h"
+#include "refs_wrp.h"
+#include "refs_wpolicy_feat.h"
 
 /* 7.3.5 names the walk of an inode's aliases; 6.18 and 7.0 have d_u */
 #ifndef for_each_alias
@@ -287,11 +293,16 @@ static void refs_kns_touch(struct inode *dir)
 }
 
 /*
- * create and mkdir: the core call, the commit, the new inode; @uh: the
- * reason set of the open that creates the file (NULL: a path operation)
+ * create, mkdir, symlink and mknod: the core call, the commit, the new
+ * inode; @uh: the reason set of the open that creates the file (NULL: a
+ * path operation); @rp: the reparse buffer of a symlink or special file
+ * (spec 051, refs_wns_create_rp()), NULL for a plain file or folder;
+ * @dev: a device node (refs_wns_create_dev()), NULL otherwise
  */
-static int refs_kns_new(struct inode *dir, struct dentry *dentry, bool is_dir,
-			struct refs_wusn_hctx *uh)
+static int refs_kns_new_rp(struct inode *dir, struct dentry *dentry,
+			   bool is_dir, struct refs_wusn_hctx *uh,
+			   const u8 *rp, u32 rplen,
+			   const struct refs_wns_dev *dev)
 {
 	struct super_block *sb = dir->i_sb;
 	struct refs_sb_info *sbi = REFS_SB(sb);
@@ -319,15 +330,37 @@ static int refs_kns_new(struct inode *dir, struct dentry *dentry, bool is_dir,
 		refs_kwr_ctx(sb, &c);
 		do {
 			c.usn_h = uh;
-			ret = is_dir ?
-			      refs_wns_mkdir(sbi->kwr->w.tx, &c, &sbi->kwr->w.ids,
-					     REFS_I(dir)->e.dir_id, n16, units,
-					     now, &id) :
-			      refs_wns_create(sbi->kwr->w.tx, &c,
-					      REFS_I(dir)->e.dir_id, n16, units,
-					      now, &nw);
+			if (is_dir)
+				ret = refs_wns_mkdir(sbi->kwr->w.tx, &c,
+						     &sbi->kwr->w.ids,
+						     REFS_I(dir)->e.dir_id, n16,
+						     units, now, &id);
+			else if (dev)
+				ret = refs_wns_create_dev(sbi->kwr->w.tx, &c,
+							  REFS_I(dir)->e.dir_id,
+							  n16, units, now, dev,
+							  &nw);
+			else if (rp)
+				ret = refs_wns_create_rp(sbi->kwr->w.tx, &c,
+							 REFS_I(dir)->e.dir_id,
+							 n16, units, now, rp,
+							 rplen, &nw);
+			else
+				ret = refs_wns_create(sbi->kwr->w.tx, &c,
+						      REFS_I(dir)->e.dir_id,
+						      n16, units, now, &nw);
 		} while (refs_kns_again(sb, ret, &c));
 		ret = refs_kns_done(sb, ret);
+		/*
+		 * a device node: committed at once, so the new inode reads its
+		 * $LXDEV (and with -o wsl its owner and mode) from the EAs
+		 * just written (spec 018 FR-005)
+		 */
+		if (!ret && dev) {
+			ret = refs_kwr_commit(sb);
+			if (!ret && sbi->kwr->w.poisoned)
+				ret = -EIO;
+		}
 	}
 	if (!ret) {
 		refs_kns_mark(dir);
@@ -348,6 +381,12 @@ out:
 	return ret;
 }
 
+static int refs_kns_new(struct inode *dir, struct dentry *dentry, bool is_dir,
+			struct refs_wusn_hctx *uh)
+{
+	return refs_kns_new_rp(dir, dentry, is_dir, uh, NULL, 0, NULL);
+}
+
 /* mknod of a regular file (and creat without atomic_open): by path */
 int refs_kns_create(REFS_IDMAP_CONST struct mnt_idmap *idmap, struct inode *dir,
 		    struct dentry *dentry, umode_t mode, bool excl)
@@ -363,22 +402,108 @@ struct dentry *refs_kns_mkdir(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 }
 
 /*
- * symlink, and mknod other than a regular file (FR-016, 037 FR-011): not
- * written before 2.4 (reparse points); EOPNOTSUPP as refs-fuse answers.
- * Without these the VFS answered EPERM. A regular file of mknod(2) goes
- * to ->create.
+ * symlink(2) (spec 051 FR-011, FR-012; F-WR-134): a new file with the
+ * reparse point of owner decision O-1 in the same operation. A relative
+ * target that fits Windows' name rules is a Windows symbolic link in the
+ * form `mklink` writes (refs_wrp_build_win_link()), every other target
+ * LX_SYMLINK (refs_wrp_build_lx_link()). Always a file link: Linux cannot
+ * say whether the target is a folder. 3.4, 3.7 and 3.14 only. On 3.4
+ * and 3.7 the record of either form is two-level as Windows writes it
+ * (F-WR-134 R-10, R-11); a record that would need more answers
+ * ENAMETOOLONG. The readers show LX_SYMLINK as a symlink with its target
+ * (spec 018 FR-001).
  */
 int refs_kns_symlink(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 		     struct inode *dir,
 		     struct dentry *dentry, const char *target)
 {
-	return -EOPNOTSUPP;
+	size_t len = strlen(target);
+	u32 blen = 0, tag;
+	u8 *buf;
+	int ret;
+
+	if (!len)
+		return -ENOENT;
+	if (len > REFS_WRP_LX_TARGET_MAX)
+		return -ENAMETOOLONG;
+	tag = refs_wrp_link_form((const u8 *)target, len);
+	if (!tag)
+		return -EINVAL;
+	buf = kmalloc(REFS_WRP_MAX, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	if (tag == REFS_TAG_SYMLINK)
+		ret = refs_wrp_build_win_link((const u8 *)target, len, buf,
+					      REFS_WRP_MAX, &blen);
+	else
+		ret = refs_wrp_build_lx_link((const u8 *)target, len, buf,
+					     REFS_WRP_MAX, &blen);
+	if (!ret)
+		ret = refs_kns_new_rp(dir, dentry, false, NULL, buf, blen,
+				      NULL);
+	if (ret == -E2BIG)
+		ret = -ENAMETOOLONG;
+	kfree(buf);
+	return ret;
 }
 
+/*
+ * mknod(2) other than a regular file (spec 051 FR-013; F-WR-134 R-1,
+ * R-3): a FIFO is LX_FIFO, a socket AF_UNIX in Windows' 24-byte form,
+ * both without data, on 3.4, 3.7 and 3.14. Device nodes are LX_CHR and
+ * LX_BLK with the four LX EAs in the same step (refs_wns_create_dev(),
+ * F-WR-134 R-8): $LXUID and $LXGID the caller's (through the mount's
+ * idmap), $LXMOD the mode, $LXDEV the numbers; 3.14 only, the core
+ * answers EOPNOTSUPP on 3.4 and 3.7 (no EAs). On 3.4 and 3.7 a FIFO's
+ * and a socket's record is two-level (F-WR-134 R-11); one that does not
+ * fit answers ENOSPC. The readers show all four as their Linux types
+ * (spec 018 FR-001). A regular file of mknod(2) goes to ->create.
+ */
 int refs_kns_mknod(REFS_IDMAP_CONST struct mnt_idmap *idmap, struct inode *dir,
 		   struct dentry *dentry, umode_t mode, dev_t rdev)
 {
-	return -EOPNOTSUPP;
+	u8 buf[REFS_WRP_AF_UNIX_LEN];
+	struct refs_wns_dev dev = {};
+	u32 blen = 0, tag;
+	kuid_t uid;
+	kgid_t gid;
+	int ret;
+
+	switch (mode & S_IFMT) {
+	case S_IFIFO:
+		tag = REFS_TAG_LX_FIFO;
+		break;
+	case S_IFSOCK:
+		tag = REFS_TAG_AF_UNIX;
+		break;
+	case S_IFCHR:
+		tag = REFS_TAG_LX_CHR;
+		break;
+	case S_IFBLK:
+		tag = REFS_TAG_LX_BLK;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	if (tag == REFS_TAG_LX_CHR || tag == REFS_TAG_LX_BLK) {
+		uid = mapped_fsuid(idmap, i_user_ns(dir));
+		gid = mapped_fsgid(idmap, i_user_ns(dir));
+		if (!uid_valid(uid) || !gid_valid(gid))
+			return -EOVERFLOW;
+		dev.tag = tag;
+		dev.uid = from_kuid(&init_user_ns, uid);
+		dev.gid = from_kgid(&init_user_ns, gid);
+		dev.mode = mode & (S_IFMT | 07777);
+		dev.major = MAJOR(rdev);
+		dev.minor = MINOR(rdev);
+		ret = refs_kns_new_rp(dir, dentry, false, NULL, NULL, 0, &dev);
+		return ret == -E2BIG ? -ENOSPC : ret;
+	}
+	ret = refs_wrp_build_special(tag, buf, sizeof(buf), &blen);
+	if (!ret)
+		ret = refs_kns_new_rp(dir, dentry, false, NULL, buf, blen,
+				      NULL);
+	return ret == -E2BIG ? -ENOSPC : ret;
 }
 
 /*
@@ -1296,6 +1421,10 @@ int refs_kns_write(struct inode *inode, loff_t pos, const void *data, u32 len)
 	return ret;
 }
 
+static bool refs_kns_wsl(struct super_block *sb);
+static int refs_kns_wsl_set(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+			    struct inode *inode, const struct iattr *attr);
+
 /*
  * setattr (FR-016, 037 FR-014): size and times through the core; a mode
  * change maps to the read-only attribute as refs-fuse's
@@ -1317,9 +1446,10 @@ int refs_kns_setattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 	struct refs_inode_info *ri = REFS_I(inode);
 	u64 wt, at, *pw = NULL, *pa = NULL, dir;
 	struct refs_wusn_hctx *uh = NULL;
+	struct iattr wattr = {};
 	struct refs_wns_ctx c;
 	bool stimes = true;
-	bool chmod;
+	bool chmod, wsl;
 	u32 nattr;
 	int ret;
 
@@ -1333,11 +1463,23 @@ int refs_kns_setattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 	/*
 	 * the owner compared as the mount shows it: through an idmapped
 	 * mount (spec 092) ia_vfsuid is in the mount's view, not the
-	 * volume's
+	 * volume's; with -o wsl on 3.14 owner, group and mode go into WSL's
+	 * EAs instead (spec 050 FR-019)
 	 */
-	if (i_uid_needs_update(idmap, attr, inode) ||
-	    i_gid_needs_update(idmap, attr, inode))
+	wsl = refs_kns_wsl(sb) && inode != d_inode(sb->s_root) &&
+	      !refs_entry_is_link(&ri->e);
+	if (!wsl && (i_uid_needs_update(idmap, attr, inode) ||
+		     i_gid_needs_update(idmap, attr, inode)))
 		return -EPERM;
+	if (wsl) {
+		wattr.ia_valid = (chmod ? ATTR_MODE : 0) |
+			(i_uid_needs_update(idmap, attr, inode) ? ATTR_UID : 0) |
+			(i_gid_needs_update(idmap, attr, inode) ? ATTR_GID : 0);
+		wattr.ia_mode = attr->ia_mode;
+		wattr.ia_vfsuid = attr->ia_vfsuid;
+		wattr.ia_vfsgid = attr->ia_vfsgid;
+		chmod = false;	/* no read-only attribute from the mode */
+	}
 	if (ri->kind != REFS_K_REAL)
 		return -EPERM;
 	if ((attr->ia_valid & ATTR_SIZE) && !S_ISREG(inode->i_mode))
@@ -1413,6 +1555,8 @@ int refs_kns_setattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 		if (!ret)
 			ri->e.rec.attributes = nattr;
 	}
+	if (!ret && wsl && wattr.ia_valid)
+		ret = refs_kns_wsl_set(idmap, inode, &wattr);
 	if (!ret)
 		refs_kns_mark(inode);
 	mutex_unlock(&sbi->lock);
@@ -1680,16 +1824,376 @@ int refs_kns_attrib_set(struct inode *inode, int a, const void *value,
 	return ret;
 }
 
+/*
+ * The EA changes @ops of @inode in one core call (spec 050 FR-018), as
+ * refs-fuse's
+ */
+static int refs_kns_ea_ops(struct inode *inode, const struct refs_wea_op *ops,
+			   u32 n, u64 bytes)
+{
+	struct super_block *sb = inode->i_sb;
+	struct refs_sb_info *sbi = REFS_SB(sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_wns_ctx c;
+	u64 dir;
+	int ret;
+
+	ret = refs_kwr_check(sb);
+	if (!ret)
+		ret = refs_kns_space(sb, bytes);
+	if (ret)
+		return ret;
+	refs_kns_addr(inode, &dir);
+	refs_kwr_ctx(sb, &c);
+	do {
+		ret = refs_wns_ea_set(sbi->kwr->w.tx, &c, dir, ri->e.name,
+				      ri->e.name_len, ops, n, refs_kwr_now());
+	} while (refs_kns_again(sb, ret, &c));
+	if (ret == -EAGAIN)
+		ret = -EIO;
+	ret = refs_kwr_done(sb, ret, 0);
+	if (!ret)
+		refs_kns_mark(inode);
+	return ret;
+}
+
+/**
+ * refs_kns_ea_set() - setxattr and removexattr of system.refs_ea.<NAME>
+ *	(spec 050 T012, FR-004, FR-005)
+ * @idmap: the mount's idmap
+ * @inode: the file or directory
+ * @ea: the EA name (without "system.refs_ea.")
+ * @value: the value, NULL to remove (an empty one removes too)
+ * @size: its length
+ * @flags: XATTR_CREATE, XATTR_REPLACE
+ *
+ * Only the owner or a caller with CAP_FOWNER (the system. namespace
+ * leaves the check to the file system). 3.4 and 3.7 refuse with
+ * EOPNOTSUPP before anything is written (F-WR-080). The root directory
+ * has no name to change it by: EOPNOTSUPP.
+ *
+ * Return: 0 or a negative errno.
+ */
+int refs_kns_ea_set(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		    struct inode *inode, const char *ea, const void *value,
+		    size_t size, int flags)
+{
+	struct super_block *sb = inode->i_sb;
+	struct refs_sb_info *sbi = REFS_SB(sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_wea_op op = {
+		.name = (const u8 *)ea, .nlen = strlen(ea), .val = value,
+		.vlen = value ? size : 0,
+		.xflags = flags & (XATTR_CREATE | XATTR_REPLACE),
+	};
+	int ret;
+
+	if (ri->kind != REFS_K_REAL || inode == d_inode(sb->s_root))
+		return -EOPNOTSUPP;
+	if (!inode_owner_or_capable(idmap, inode))
+		return -EPERM;
+	if (value && size > REFS_WEA_VAL_MAX)
+		return -E2BIG;
+	if (!value)
+		op.xflags = 0;	/* removexattr: a missing name is ENODATA */
+	mutex_lock(&sbi->lock);
+	refs_kns_prepare_read(inode);
+	ret = refs_kns_ea_ops(inode, &op, 1, op.vlen);
+	if (ret == -EOPNOTSUPP)
+		pr_warn_ratelimited("refs: %pg: not supported: this EA change on this entry\n",
+				    sb->s_bdev);
+	mutex_unlock(&sbi->lock);
+	if (!ret)
+		inode_set_ctime_current(inode);
+	return ret;
+}
+
+/*
+ * The xattr flags against the entry's reparse point, and a new one only
+ * with a tag that keeps the inode's type (refs_kns_reparse_set())
+ */
+static int refs_kns_reparse_new_ok(struct inode *inode, const void *value,
+				   size_t size, int flags)
+{
+	bool has = refs_entry_tag(&REFS_I(inode)->e) != 0;
+	__le32 tag;
+
+	if (!value)
+		return 0;
+	if ((flags & XATTR_CREATE) && has)
+		return -EEXIST;
+	if ((flags & XATTR_REPLACE) && !has)
+		return -ENODATA;
+	if (has || S_ISDIR(inode->i_mode))
+		return 0;
+	if (size < 4 || !S_ISREG(inode->i_mode))
+		return -EOPNOTSUPP;
+	/* the type the new tag gives a file */
+	memcpy(&tag, value, sizeof(tag));
+	return refs_tag_ftype(le32_to_cpu(tag), false) == REFS_FT_REG ?
+	       0 : -EOPNOTSUPP;
+}
+
+/**
+ * refs_kns_reparse_set() - setxattr and removexattr of system.refs_reparse
+ *	(spec 051 T011, FR-008 to FR-010)
+ * @inode: the file or directory
+ * @value: the new reparse buffer, NULL to remove the reparse point
+ * @size: its length
+ * @flags: XATTR_CREATE (only an entry without one), XATTR_REPLACE (only
+ *	an entry with one)
+ *
+ * Only a caller with CAP_SYS_ADMIN (Windows needs an administrator for
+ * these tags, F-REC-088); not on links and junctions, whose interfaces are
+ * symlink(2) and unlink; not on the root directory (no name to change it
+ * by). A new reparse point on an entry that has none (F-WR-134 R-1, R-9)
+ * only with a tag that keeps the inode's Linux type: on a directory any
+ * tag, on a regular file a tag shown as a regular file. A tag that would
+ * turn a live inode into a symlink, FIFO, socket or device is refused
+ * (its dentries and open files would hold the wrong type).
+ *
+ * Return: 0 or a negative errno (refs_wns_reparse_set()).
+ */
+int refs_kns_reparse_set(struct inode *inode, const void *value, size_t size,
+			 int flags)
+{
+	struct super_block *sb = inode->i_sb;
+	struct refs_sb_info *sbi = REFS_SB(sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_wns_ctx c;
+	u64 dir;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (ri->kind != REFS_K_REAL || inode == d_inode(sb->s_root) ||
+	    refs_entry_is_link(&ri->e))
+		return -EOPNOTSUPP;
+	if (value && size > REFS_WRP_MAX)
+		return -E2BIG;
+	mutex_lock(&sbi->lock);
+	refs_kns_prepare_read(inode);
+	ret = refs_kns_reparse_new_ok(inode, value, size, flags);
+	if (!ret)
+		ret = refs_kwr_check(sb);
+	if (!ret)
+		ret = refs_kns_space(sb, value ? size : 0);
+	if (!ret) {
+		refs_kns_addr(inode, &dir);
+		refs_kwr_ctx(sb, &c);
+		do {
+			ret = refs_wns_reparse_set(sbi->kwr->w.tx, &c, dir,
+						   ri->e.name, ri->e.name_len,
+						   value, value ? size : 0,
+						   refs_kwr_now());
+		} while (refs_kns_again(sb, ret, &c));
+		if (ret == -EAGAIN)
+			ret = -EIO;
+		ret = refs_kwr_done(sb, ret, 0);
+		if (!ret)
+			refs_kns_mark(inode);
+	}
+	mutex_unlock(&sbi->lock);
+	return ret;
+}
+
+/* Attribute 0x8000: the file has integrity streams (F-WR-075) */
+#define KNS_ATTR_INTEGRITY	0x8000
+
+/**
+ * refs_kns_integrity_set() - system.refs_integrity: "1" turns a file's
+ *	integrity streams on, "0" off (2.4, F-WR-075)
+ * @inode: a regular file
+ * @value: "0" or "1"
+ * @size: 1
+ *
+ * Only a caller with CAP_SYS_ADMIN (Set-FileIntegrity needs an
+ * administrator); the file's dirty pages are written first, then the core
+ * switches the rows in place (refs_wns_integrity()). Folders are refused
+ * (not built); the core refuses what the facts do not state.
+ *
+ * Return: 0 or a negative errno (refs_wns_integrity()).
+ */
+int refs_kns_integrity_set(struct inode *inode, const void *value,
+			   size_t size)
+{
+	struct super_block *sb = inode->i_sb;
+	struct refs_sb_info *sbi = REFS_SB(sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	const char *v = value;
+	struct refs_wns_ctx c;
+	u64 dir;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!value || size != 1 || (v[0] != '0' && v[0] != '1'))
+		return -EINVAL;
+	if (ri->kind != REFS_K_REAL || !S_ISREG(inode->i_mode) ||
+	    refs_entry_is_link(&ri->e))
+		return -EOPNOTSUPP;
+	ret = filemap_write_and_wait(inode->i_mapping);
+	if (ret)
+		return ret;
+	mutex_lock(&sbi->lock);
+	refs_kns_prepare_read(inode);
+	ret = refs_kwr_check(sb);
+	if (!ret) {
+		refs_kns_addr(inode, &dir);
+		refs_kwr_ctx(sb, &c);
+		do {
+			ret = refs_wns_integrity(sbi->kwr->w.tx, &c, dir,
+						 ri->e.name, ri->e.name_len,
+						 v[0] == '1', refs_kwr_now());
+		} while (refs_kns_again(sb, ret, &c));
+		if (ret == -EAGAIN)
+			ret = -EIO;
+		ret = refs_kwr_done(sb, ret, 0);
+		if (!ret) {
+			if (v[0] == '1')
+				ri->e.rec.attributes |= KNS_ATTR_INTEGRITY;
+			else
+				ri->e.rec.attributes &=
+					~(u32)KNS_ATTR_INTEGRITY;
+			refs_kns_mark(inode);
+		}
+	}
+	mutex_unlock(&sbi->lock);
+	return ret;
+}
+
+/*
+ * The $LX EAs of a setattr with -o wsl (spec 050 FR-019, F-FEAT-058). The
+ * version is read under the lock: a commit of another task frees sbi->vol
+ * and opens it again (the FIEMAP use-after-free pattern, c3fbed4).
+ */
+static bool refs_kns_wsl(struct super_block *sb)
+{
+	struct refs_sb_info *sbi = REFS_SB(sb);
+	const struct refs_wpolicy_feat *fp;
+	bool wsl;
+
+	if (!sbi->opts.wsl)
+		return false;
+	mutex_lock(&sbi->lock);
+	wsl = !refs_wpolicy_feat_get(sbi->vol->vbr.minor, &fp) && fp->ea_wsl;
+	mutex_unlock(&sbi->lock);
+	return wsl;
+}
+
+/*
+ * chmod and chown with -o wsl on 3.14: $LXMOD (the full st_mode), then
+ * $LXUID and $LXGID (the volume's IDs, through the mount's idmap), in one
+ * call (F-WR-080: a chmod then chown appends $LXMOD then $LXUID)
+ */
+static int refs_kns_wsl_set(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+			    struct inode *inode, const struct iattr *attr)
+{
+	struct refs_wea_op ops[3];
+	__le32 v[3];
+	u32 n = 0, i;
+
+	if (attr->ia_valid & ATTR_MODE) {
+		v[n] = cpu_to_le32((inode->i_mode & S_IFMT) |
+				   (attr->ia_mode & 07777));
+		ops[n] = (struct refs_wea_op){ .name = (const u8 *)"$LXMOD",
+					       .nlen = 6 };
+		n++;
+	}
+	if (attr->ia_valid & ATTR_UID) {
+		kuid_t k = from_vfsuid(idmap, i_user_ns(inode),
+				       attr->ia_vfsuid);
+
+		if (!uid_valid(k))
+			return -EINVAL;
+		v[n] = cpu_to_le32(from_kuid(&init_user_ns, k));
+		ops[n] = (struct refs_wea_op){ .name = (const u8 *)"$LXUID",
+					       .nlen = 6 };
+		n++;
+	}
+	if (attr->ia_valid & ATTR_GID) {
+		kgid_t k = from_vfsgid(idmap, i_user_ns(inode),
+				       attr->ia_vfsgid);
+
+		if (!gid_valid(k))
+			return -EINVAL;
+		v[n] = cpu_to_le32(from_kgid(&init_user_ns, k));
+		ops[n] = (struct refs_wea_op){ .name = (const u8 *)"$LXGID",
+					       .nlen = 6 };
+		n++;
+	}
+	if (!n)
+		return 0;
+	for (i = 0; i < n; i++) {
+		ops[i].val = (const u8 *)&v[i];
+		ops[i].vlen = 4;
+	}
+	return refs_kns_ea_ops(inode, ops, n, 0);
+}
+
+/*
+ * fallocate PUNCH_HOLE | KEEP_SIZE and ZERO_RANGE (spec 052 FR-009,
+ * F-FEAT-073 S-4; F-WR-135): the core's refs_wns_punch(), built for files
+ * with stream snapshots in the forms Windows writes and for every
+ * uncompressed file (FSCTL_SET_ZERO_DATA's rules: a sparse file gets a
+ * hole, a file that is not sparse keeps its clusters as unwritten rows);
+ * a compressed file refuses with -EOPNOTSUPP. The dirty folios go first
+ * (the core reads the file), the zeroed range leaves the page cache after.
+ */
+static long refs_kns_punch(struct file *file, loff_t off, loff_t len)
+{
+	struct inode *inode = file_inode(file);
+	struct super_block *sb = inode->i_sb;
+	struct refs_sb_info *sbi = REFS_SB(sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_wns_ctx c;
+	u64 dir;
+	int ret;
+
+	inode_lock(inode);
+	ret = refs_kns_ro(inode) ? -EPERM : file_modified(file);
+	if (!ret)
+		ret = filemap_write_and_wait(inode->i_mapping);
+	if (ret)
+		goto unlock;
+	mutex_lock(&sbi->lock);
+	refs_kns_addr(inode, &dir);
+	ret = refs_kns_space(sb, 0);
+	if (!ret) {
+		refs_kwr_ctx(sb, &c);
+		do {
+			c.usn_h = refs_kns_uh(file);
+			ret = refs_wns_punch(sbi->kwr->w.tx, &c, dir,
+					     ri->e.name, ri->e.name_len, off,
+					     len, refs_kwr_now());
+		} while (refs_kns_again(sb, ret, &c));
+		ret = refs_kns_done(sb, ret);
+		if (!ret)
+			refs_kns_mark(inode);
+	}
+	mutex_unlock(&sbi->lock);
+	if (!ret) {
+		truncate_pagecache_range(inode, off, off + len - 1);
+		inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
+	}
+unlock:
+	inode_unlock(inode);
+	return ret;
+}
+
 /**
  * refs_kns_fallocate() - fallocate (T016) as refs-fuse's (035)
  * @file: the open file
- * @mode: only 0 is built; others are -EOPNOTSUPP
+ * @mode: 0, PUNCH_HOLE with KEEP_SIZE (spec 052), or ZERO_RANGE with or
+ *	without KEEP_SIZE (F-WR-135); others are -EOPNOTSUPP
  * @off: the start
  * @len: the length
  *
  * Mode 0 past the end sets the size to the end (the core's
  * refs_wns_setsize(), as a truncate up); within the size it changes
- * nothing.
+ * nothing. A punch and a zero range go to refs_kns_punch() (the part
+ * inside the size); a zero range without KEEP_SIZE then grows the size
+ * as mode 0 (the new bytes read as zeros).
  *
  * Return: 0 or a negative errno.
  */
@@ -1704,13 +2208,22 @@ long refs_kns_fallocate(struct file *file, int mode, loff_t off, loff_t len)
 	u64 dir;
 	int ret;
 
-	if (mode)
+	if (mode && mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) &&
+	    mode != FALLOC_FL_ZERO_RANGE &&
+	    mode != (FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE))
 		return -EOPNOTSUPP;
 	if (off < 0 || len <= 0 || check_add_overflow(off, len, &end) ||
 	    end > inode->i_sb->s_maxbytes)
 		return -EINVAL;
 	if (ri->kind != REFS_K_REAL || !S_ISREG(inode->i_mode))
 		return -EOPNOTSUPP;
+	if (mode && off < i_size_read(inode)) {
+		ret = refs_kns_punch(file, off, len);
+		if (ret)
+			return ret;
+	}
+	if (mode != FALLOC_FL_ZERO_RANGE && mode)
+		return 0;
 	inode_lock(inode);
 	ret = refs_kns_ro(inode) ? -EPERM : file_modified(file);
 	if (ret || end <= i_size_read(inode))

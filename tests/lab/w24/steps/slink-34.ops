@@ -1,0 +1,25 @@
+slink	/slink-rel.txt	target-a.txt
+slink	/slink-sub.txt	sub/target-b.txt
+commit
+slink	/slink-lx.txt	/target
+mkdev	/fifo-1	4480	0	0	0	0
+mkdev	/sock-1	49536	0	0	0	0
+create	/rp-empty.dat	0	e1
+create	/rp-data.dat	100	e2
+commit
+rpset	/rp-empty.dat	4	e3
+rpset	/rp-data.dat	4	e4
+commit
+mkdir	/rpd-28
+mkdir	/rpd-44
+mkdir	/rpd-60
+mkdir	/rpd-68
+commit
+rpset	/rpd-28	4	e5
+rpset	/rpd-44	20	e6
+rpset	/rpd-60	36	e7
+rpset	/rpd-68	44	e8
+commit
+rpdel	/rpd-60
+rmdir	/rpd-68
+commit

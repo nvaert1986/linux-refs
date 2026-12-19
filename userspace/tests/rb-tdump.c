@@ -12,6 +12,7 @@
  *        rb-tdump IMAGE --record PATH
  *        rb-tdump IMAGE --stream PATH
  *        rb-tdump IMAGE --rtree PATH
+ *        rb-tdump IMAGE --layers PATH
  *        rb-tdump IMAGE --journal
  *
  * --record (spec 046): the record of the file or folder PATH (ASCII) as
@@ -30,6 +31,19 @@
  *
  * --journal (F-WR-132 W-13): the extent rows of the change journal's
  * stream, one line each ("run VCN COUNT VLCN FLAGS").
+ *
+ * --layers (spec 052, F-FEAT-073): the elements of the unnamed data of
+ * the file PATH ("elem I ELEMENT PARENT") and every extent row of each
+ * ("lrow I VCN COUNT VLCN FLAGS"), for comparing the rows the writer
+ * leaves in a file with stream snapshots with Windows' own
+ * (tests/lab/w24/snaprows.py).
+ *
+ * --digest PATH (spec 053 C-3, F-FEAT-074): every cluster of a
+ * checksummed run (0xD0, 0x150) of the file PATH, read through the reader
+ * (decompressed in a compressed container), is checked against the
+ * row's digests; unwritten (0x40, 0xC0) runs are skipped, a plain written
+ * run is an error. Prints "digest PATH checked N bad M plain P"; exit 1
+ * when M or P is not 0.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -45,6 +59,8 @@
 #include "refs_stream.h"
 #include "refs_user.h"
 #include "refs_volume.h"
+#include "refs_wext.h"
+#include "refs_wintg.h"
 
 struct dump {
 	const char *tag;
@@ -431,6 +447,60 @@ static int jrow(void *ctx, u32 layer, u64 vcn, u32 count, u64 vlcn,
 	return 0;
 }
 
+static int lrow_fn(void *ctx, u32 layer, u64 vcn, u32 count, u64 vlcn,
+		   u16 flags)
+{
+	printf("lrow %u %llu %u 0x%llx 0x%x\n", layer, (unsigned long long)vcn,
+	       count, (unsigned long long)vlcn, flags);
+	return 0;
+}
+
+/* --layers: the elements of PATH's unnamed data and their rows */
+static int layers(struct refs_volume *vol, const char *path)
+{
+	u32 n = strlen(path), i;
+	u8 *u = calloc(2, n + 1), *nb = malloc(4096);
+	struct refs_stream_info info;
+	struct refs_stream *s = NULL;
+	struct refs_ns *ns = NULL;
+	struct refs_entry e;
+	int ret;
+
+	if (!u || !nb || n > 0x7FFF) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < n; i++)
+		u[2 * i] = (u8)path[i];
+	ret = refs_ns_open(vol, &ns);
+	if (!ret)
+		ret = refs_ns_resolve(ns, u, (u16)n, &e, nb);
+	if (!ret)
+		ret = refs_stream_open(ns, &e, REFS_S_DATA, NULL, 0, &s);
+	if (ret)
+		goto out;
+	refs_stream_stat(s, &info);
+	printf("size %llu\n", (unsigned long long)info.size);
+	for (i = 0; !ret && i < refs_stream_layers(s); i++) {
+		u64 elem, parent;
+
+		ret = refs_stream_layer(s, i, &elem, &parent, NULL, NULL);
+		if (!ret)
+			printf("elem %u 0x%llx 0x%llx\n", i,
+			       (unsigned long long)elem,
+			       (unsigned long long)parent);
+	}
+	if (!ret)
+		ret = refs_stream_extents(s, lrow_fn, NULL);
+out:
+	refs_stream_close(s);
+	if (ns)
+		refs_ns_close(ns);
+	free(u);
+	free(nb);
+	return ret;
+}
+
 /* --journal: the rows of the change journal's stream (object 0x520) */
 static int journal(struct refs_volume *vol)
 {
@@ -462,6 +532,78 @@ static int journal(struct refs_volume *vol)
 	return ret;
 }
 
+static int digest_row(void *ctx, const struct refs_row *row)
+{
+	return refs_wext_load_row(ctx, row->val, row->val_len);
+}
+
+/* --digest PATH: the clusters of the checksummed runs against their digests */
+static int digest_check(struct refs_volume *vol, const char *path)
+{
+	u32 n = strlen(path), i, done, cs = vol->vbr.cluster_size;
+	u8 *u = calloc(2, n + 1), *nb = malloc(4096), *cl = malloc(cs);
+	u64 checked = 0, bad = 0, plain = 0, k;
+	struct refs_wext_map m = {};
+	struct refs_tree_info ti;
+	struct refs_stream *s = NULL;
+	struct refs_ns *ns = NULL;
+	struct refs_entry e;
+	int ret;
+
+	if (!u || !nb || !cl || n > 0x7FFF) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < n; i++)
+		u[2 * i] = (u8)path[i];
+	ret = refs_wext_geom_ck(&vol->vbr, vol->ck.flags, &m.g);
+	if (!ret)
+		ret = refs_ns_open(vol, &ns);
+	if (!ret)
+		ret = refs_ns_resolve(ns, u, (u16)n, &e, nb);
+	if (!ret)
+		ret = refs_stream_open(ns, &e, REFS_S_DATA, NULL, 0, &s);
+	if (!ret)
+		ret = refs_stream_rows_info(s, digest_row, &m, &ti);
+	for (i = 0; !ret && i < m.n; i++) {
+		const struct refs_wext *r = &m.r[i];
+
+		if (r->flags == REFS_WEXT_WRITTEN) {
+			plain += r->n;
+			continue;
+		}
+		if (r->flags != m.g.csum_flag || !r->dig)
+			continue;
+		for (k = 0; !ret && k < r->n; k++) {
+			memset(cl, 0, cs);
+			ret = refs_stream_read(s, (r->vcn + k) * cs, cl, cs,
+					       &done);
+			if (ret)
+				break;
+			checked++;
+			if (refs_wintg_verify(&m.g, cl, 1, r->dig + k *
+					      m.g.units_per_cluster *
+					      m.g.dsize))
+				bad++;
+		}
+	}
+	if (!ret)
+		printf("digest %s checked %llu bad %llu plain %llu\n", path,
+		       (unsigned long long)checked, (unsigned long long)bad,
+		       (unsigned long long)plain);
+	if (!ret && (bad || plain))
+		ret = -EIO;
+out:
+	refs_wext_free(&m);
+	refs_stream_close(s);
+	if (ns)
+		refs_ns_close(ns);
+	free(u);
+	free(nb);
+	free(cl);
+	return ret;
+}
+
 int main(int argc, char **argv)
 {
 	struct refs_volume *vol;
@@ -471,10 +613,12 @@ int main(int argc, char **argv)
 
 	if (argc != 2 && (argc != 4 || (strcmp(argv[2], "--record") &&
 					strcmp(argv[2], "--stream") &&
-					strcmp(argv[2], "--rtree"))) &&
+					strcmp(argv[2], "--rtree") &&
+					strcmp(argv[2], "--layers") &&
+					strcmp(argv[2], "--digest"))) &&
 	    (argc != 3 || strcmp(argv[2], "--journal"))) {
 		fprintf(stderr,
-			"usage: rb-tdump IMAGE [--record PATH | --stream PATH | --rtree PATH | --journal]\n");
+			"usage: rb-tdump IMAGE [--record PATH | --stream PATH | --rtree PATH | --layers PATH | --digest PATH | --journal]\n");
 		return 2;
 	}
 	if (refs_filedev_open(argv[1], &dev) ||
@@ -498,6 +642,10 @@ int main(int argc, char **argv)
 			ret = stream(vol, argv[3]);
 		else if (!strcmp(argv[2], "--rtree"))
 			ret = rtree(vol, argv[3]);
+		else if (!strcmp(argv[2], "--layers"))
+			ret = layers(vol, argv[3]);
+		else if (!strcmp(argv[2], "--digest"))
+			ret = digest_check(vol, argv[3]);
 		else
 			ret = record(vol, argv[3]);
 

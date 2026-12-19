@@ -378,6 +378,7 @@ void refs_alloc_release(struct refs_alloc *al)
 	refs_atxn_release(&al->txn);
 	refs_free(al->cont);
 	refs_free(al->hold.runs);
+	refs_free(al->deny.runs);
 	memset(al, 0, sizeof(*al));
 }
 

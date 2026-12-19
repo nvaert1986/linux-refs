@@ -148,17 +148,64 @@ version allows them, hard links (3.7, 3.14), times (`touch`), `chmod u-w`
 and `a-w` (sets the read-only attribute) and `chmod u+w` (clears it),
 named streams as `user.*` xattrs up to 64 KiB and as files in
 `.refs-streams` (each change rewrites the whole stream; a file's folder
-there appears with its first stream), and the attribute xattrs.
-Refused: symlinks, device nodes, FIFOs and sockets (`EOPNOTSUPP`), other
-mode changes and owner changes (`EPERM`; owner and modes come from the
+there appears with its first stream), and the attribute xattrs. New in
+2.4, as the kernel driver (3.4, 3.7 and 3.14): `ln -s` writes a Windows
+symbolic link for a relative target that fits Windows' name rules and a
+WSL symlink for every other target; `mkfifo` and sockets; device nodes
+(3.14 only, with the caller's owner and group, the mode and the numbers
+in WSL's EAs; `EOPNOTSUPP` on 3.4 and 3.7; the mount stays `nodev`).
+Refused: other mode changes and owner changes (`EPERM`; owner and modes come from the
 mount options), `RENAME_EXCHANGE`, names Windows cannot open (a trailing
 dot or space, `CON`, `NUL`, `COM1`, ..., `\ : * ? " < > |`: `EINVAL`),
-renames and folders inside `.refs-streams`, punching holes, and changes the 2.1
-writer does not support yet on that entry (`EOPNOTSUPP`, logged once with
-the operation): files that are compressed, EFS-encrypted, have stream
-snapshots, a reparse point or extended attributes stay read-only (unlink
-and rename of junctions work), and on a volume with block-cloned or
-deduplicated clusters file data is not rewritten or freed. A file with
+renames and folders inside `.refs-streams`, punching holes (except on
+sparse files, below), and changes the writer does not support yet on that entry
+(`EOPNOTSUPP`, logged once with the operation): files that are
+EFS-encrypted or have a reparse point stay read-only (unlink and rename
+of junctions work); files with extended attributes are written like
+others on ReFS 3.14 (2.4); a file with extended attributes cannot get
+its first hard link or move to another folder yet (Windows writes a
+value of unknown meaning into the new name's entry), while a file that
+already has several names gets more names and moves. On a volume with
+block-cloned clusters a shared cluster is copied on write and its count
+lowered as Windows does, and a truncate or delete lowers the count
+instead of freeing it; clusters deduplication touched are never written
+or freed ("deduplicated clusters"), and volumes Windows deduplicated
+stay read-only.
+
+**Punching holes (2.4).** `fallocate --punch-hole` (with `KEEP_SIZE`) works
+on a sparse file without integrity streams, as Windows'
+`FSCTL_SET_ZERO_DATA` does: the whole clusters of the range are freed
+and their extent rows removed, the bytes of a cluster the range covers
+only in part are written as zeros, the size stays. Files that are not
+sparse, integrity files, compressed files and files with resident data
+are `EOPNOTSUPP`; `fallocate --zero-range` is `EOPNOTSUPP`.
+
+**Files with stream snapshots (new in 2.0.0-beta5, ReFS 3.7 and 3.14).**
+They are written like other files: writes, appends, `truncate`, renames,
+links, times, attributes, named streams and deletes. Every change goes
+into the live file the way Windows does it; every snapshot keeps its
+data, and no snapshot is ever made, changed or deleted (a named stream
+with a snapshot's name is `EEXIST`). `fallocate --punch-hole` works on a
+sparse file with snapshots when the hole lies inside data one snapshot
+holds, as Windows' own zeroing does; other holes are `EOPNOTSUPP`.
+Clusters the volume's block reference count table counts as shared
+follow the rule above (Windows leaves such counts when a range of a file
+is zeroed after a snapshot). Still `EOPNOTSUPP`: a write into a range
+Windows extended without data on 3.14 (a 0x60 row), on 3.7 a truncate
+of an integrity file with snapshots, and a file with snapshots that has
+compressed data.
+
+**Compressed volumes (new in 2.0.0-beta5, ReFS 3.14).** A volume Windows
+compressed (`Enable-ReFSDedup -Type Compress` and the like) is writable;
+the compressed data stays where it is and nothing new is ever
+compressed: new files, appends and changed data are written
+uncompressed elsewhere. Writes, truncates and deletes of compressed
+files work as on Windows: written clusters move out of the compressed
+data into new plain clusters, and the compressed clusters a change gives
+up are taken out of the container's bitmap and counters. Still
+`EOPNOTSUPP`: compressed files with integrity streams, compressed
+clusters that other files share, and Windows 11 volumes (their
+checkpoint form is not known well enough). A file with
 the Windows read-only attribute cannot be changed, deleted or replaced
 (`EPERM`) until `chmod u+w`; rename and move are allowed. When the volume
 has a change journal on, every change adds the records Windows would. A
@@ -272,7 +319,8 @@ given to a remount unchanged.
   frozen is a clean volume); `fsfreeze -u` goes on writing. Refused
   (`EBUSY`) while a file unlinked while open is still open.
 - Files: buffered writes, shared writable `mmap`, `truncate`,
-  `fallocate` mode 0 past the end (other modes `EOPNOTSUPP`); `O_DIRECT`
+  `fallocate` mode 0 past the end, punch hole on sparse files (2.4;
+  other modes `EOPNOTSUPP`); `O_DIRECT`
   writes `EINVAL` (reads work). A write into an integrity-stream file
   whose units around the written range do not match their digests fails
   with `EIO` at the call.
@@ -399,6 +447,19 @@ read like any file. To see which they are:
 - `refs-ls --json --markers` adds `compressed_bytes` and `shared_bytes`
   per file.
 
+**Integrity streams on or off (new in 2.0.0-beta5; ReFS 3.4, 3.7 and
+3.14; both drivers).** `getfattr -n system.refs_integrity FILE` gives `1`
+when the file or folder has integrity streams (checksummed data), else
+`0`; everyone may read it, by name (not listed). On a read-write mount
+root turns them on or off for a regular file with `setfattr -n
+system.refs_integrity -v 1 FILE` (or `-v 0`), as Windows'
+`Set-FileIntegrity` does: the data stays where it is, its pieces get or
+lose their checksums. Refused (`EOPNOTSUPP`), with nothing changed:
+folders, sparse, compressed, encrypted and hard-linked files, files with a
+reparse point or stream snapshots, files whose integrity is not enforced,
+a 3.14 file with data kept in its record (under 2 KiB) and ReFS 3.1/3.2;
+other users get `EPERM`.
+
 **Label, UUID and Windows permissions (new in 2.0.0-beta3, from 1.6;
 ReFS 3.4, 3.7 and 3.14).** `refs-info` shows the volume label Windows
 gave the volume; on a kernel mount programs get it with
@@ -445,6 +506,22 @@ normal user can write `user.*` xattrs on the target; values above about
 about 16 KB, or tmpfs: ext4 and f2fs refuse them, and refs-extract
 reports each one it could not write), and `refs-ls -l`
 marks entries with EAs (`eas=N`; `--json` lists them, values in base64).
+
+Writing (2.4, ReFS 3.14 only; 3.4 and 3.7 answer `EOPNOTSUPP` as
+Windows refuses EAs there): on a read-write mount the file's owner (or
+root) sets, changes and removes EAs with `setfattr -n system.refs_ea.NAME
+-v VALUE` and `setfattr -x`; an empty value removes the EA too. Names are
+stored upper case (ASCII letters), 1 to 240 bytes of printable ASCII
+(`EINVAL` otherwise); a changed EA moves to the end of the list as on
+Windows; `XATTR_CREATE` on an existing name is `EEXIST`, `XATTR_REPLACE`
+or a remove of a missing name `ENODATA`; a list whose packed size would
+pass 65,531 bytes is `E2BIG`, one the file's record cannot hold `ENOSPC`.
+With `-o wsl`, `chmod` and `chown` write WSL's `$LXMOD`, `$LXUID` and
+`$LXGID`. Lists are stored in Windows' own form. A file with hard links
+takes EA changes only when it has EAs already and keeps some: its first
+EA and the removal of its last one are `EOPNOTSUPP` (Windows writes a
+value of unknown meaning into each name's entry then), and so are the
+first hard link and a move to another folder of a file with EAs.
 
 WSL keeps the Linux owner, group and mode of files in EAs (`$LXUID`,
 `$LXGID`, `$LXMOD`). With the mount option `wsl` (both drivers) those
@@ -807,7 +884,9 @@ root (`PATH` is created at `DEST/PATH`; `/` copies the whole volume). Data
 is read and checked as by `refs-cat`, holes stay holes, last-write and
 last-access times are set, hard links are recreated, symlinks and junctions
 become Linux symlinks (absolute targets on the `--driveletter` drive point
-into `DEST`), and with `--streams` named streams go to
+into `DEST`), WSL symlinks become symlinks with their stored target and
+WSL FIFOs FIFOs (2.4; sockets and WSL device nodes are skipped with a
+message), and with `--streams` named streams go to
 `DEST/.refs-streams/<path>/<stream>`. A file that cannot be read is removed
 (or kept as `NAME.partial`) and reported; the rest is copied. Nothing is
 written outside `DEST`, and no symlink inside `DEST` is followed. A whole
@@ -822,7 +901,9 @@ dir            0 2020-07-28T04:38:42.7932720Z L      - links=1 id=...0000 dir-re
 
 Attributes as letters (R H S A T O I X P U F L E, see the manual page), `s`
 for named streams or snapshots, the link count, the file ID, and for links
-the target as Windows stores it.
+the target as Windows stores it. WSL's types (2.4) show as `ls -l` does:
+`l` (a WSL symlink, `-> target` as stored), `p` (a FIFO), `c` and `b`
+(devices, `major, minor` in place of the size).
 
 
 ## mkfs.refs (2.0, experimental)

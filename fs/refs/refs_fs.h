@@ -292,6 +292,13 @@ int refs_kns_stream_set(struct inode *inode, const char *sname,
 			const void *value, size_t size, int flags);
 int refs_kns_attrib_set(struct inode *inode, int a, const void *value,
 			size_t size);
+int refs_kns_ea_set(REFS_IDMAP_CONST struct mnt_idmap *idmap,
+		    struct inode *inode, const char *ea, const void *value,
+		    size_t size, int flags);
+int refs_kns_reparse_set(struct inode *inode, const void *value, size_t size,
+			 int flags);
+int refs_kns_integrity_set(struct inode *inode, const void *value,
+			   size_t size);
 bool refs_kns_hidden(struct refs_sb_info *sbi, u64 dir_id, const u8 *name,
 		     u16 units);
 int refs_kns_rmdir(struct inode *dir, struct dentry *dentry);

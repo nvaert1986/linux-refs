@@ -19,6 +19,7 @@
 #include "refs_user.h"
 #include "refs_crc.h"
 #include "refs_vbr.h"
+#include "refs_wea.h"
 #include "refs_wver.h"
 #ifdef REFS_TEST_WRITE_LOG
 #include <pthread.h>
@@ -37,14 +38,20 @@ void refs_user_fail_alloc_after(int n)
 #ifdef REFS_TEST_HOOKS
 /*
  * The tool tests read synthetic volumes with small containers
- * (refs_vbr_any_container_size, refs_vbr.c): only in the test build of
+ * (refs_vbr_any_container_size, refs_vbr.c) and may write EA lists
+ * unpadded (refs_wea_pad, F-FEAT-054): only in the test build of
  * the tools (make test: userspace/build/test, -DREFS_TEST_HOOKS), never in
  * the tools that are installed or packaged (review N5)
  */
 __attribute__((constructor)) static void refs_user_test_env(void)
 {
+	const char *pad = getenv("REFS_TEST_EA_PAD");
+
 	if (getenv("REFS_TEST_ANY_CONTAINER_SIZE"))
 		refs_vbr_any_container_size = true;
+	/* the padding of EA lists: 8 (Windows' form) unless 1 is asked */
+	if (pad && (!strcmp(pad, "1") || !strcmp(pad, "8")))
+		refs_wea_pad = atoi(pad);
 	/* spec 046 FR-042: write the versions whose switch is off (3.3) */
 	if (getenv("REFS_TEST_WRITE_OLD"))
 		refs_wver_test_old = true;

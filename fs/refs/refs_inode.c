@@ -477,8 +477,49 @@ static void refs_apply_wsl(struct refs_sb_info *sbi, struct inode *inode,
 		inode->i_uid = uid;
 	if ((w.have & REFS_WSL_GID) && gid_valid(gid))
 		inode->i_gid = gid;
-	if (w.have & REFS_WSL_MODE)
+	/* a symlink keeps 0777, as every Linux symlink */
+	if ((w.have & REFS_WSL_MODE) && !S_ISLNK(inode->i_mode))
 		inode->i_mode = (inode->i_mode & S_IFMT) | (w.mode & 0777);
+}
+
+/*
+ * The device number of WSL's LX_CHR or LX_BLK (spec 018 FR-005): $LXDEV
+ * (F-FEAT-058), always, not only with -o wsl; 0 when it is missing, does
+ * not fit Linux's number (logged) or the EAs cannot be read. SB_I_NODEV
+ * keeps the node from opening a device of the host.
+ */
+static dev_t refs_wsl_rdev(struct refs_sb_info *sbi, struct inode *inode,
+			   const struct refs_entry *e)
+{
+	struct refs_ea_set set;
+	struct refs_ea_wsl w;
+
+	if (refs_ea_read(sbi->ns, e, &set))
+		return 0;
+	refs_ea_wsl(&set, &w);
+	refs_ea_free(&set);
+	if (refs_ea_wsl_dev_ok(&w))
+		return MKDEV(w.dev_major, w.dev_minor);
+	pr_warn_ratelimited("refs: %pg: inode %llu: WSL device number %s, shown as 0\n",
+			    inode->i_sb->s_bdev, (unsigned long long)inode->i_ino,
+			    (w.have & REFS_WSL_DEV) ? "does not fit Linux" :
+			    "missing");
+	return 0;
+}
+
+/* The S_IFMT of a type without data (refs_ftype_special()) */
+static umode_t refs_special_fmt(enum refs_ftype ft)
+{
+	switch (ft) {
+	case REFS_FT_FIFO:
+		return S_IFIFO;
+	case REFS_FT_CHR:
+		return S_IFCHR;
+	case REFS_FT_BLK:
+		return S_IFBLK;
+	default:
+		return S_IFSOCK;
+	}
 }
 
 /**
@@ -497,9 +538,11 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
 	struct refs_iget_key k = { .ino = refs_ino_of(sbi, e),
 				   .kind = REFS_K_REAL };
 	const struct refs_record *r = &e->rec;
+	enum refs_ftype ft = refs_entry_ftype(e);
 	struct refs_inode_info *ri;
 	struct inode *inode;
 	char *target;
+	dev_t rdev;
 	int len;
 
 	if (!k.ino)
@@ -525,7 +568,7 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
 	ri->stream = NULL;
 	inode->i_uid = sbi->opts.uid;
 	inode->i_gid = sbi->opts.gid;
-	if (refs_entry_is_link(e)) {
+	if (refs_ftype_symlink(ft)) {
 		inode->i_mode = S_IFLNK | 0777;
 		inode->i_op = &refs_symlink_iops;
 		set_nlink(inode, 1);
@@ -543,10 +586,16 @@ struct inode *refs_iget(struct super_block *sb, const struct refs_entry *e,
 		inode->i_fop = &refs_dir_fops;
 		set_nlink(inode, 1);	/* unknown: find takes no shortcuts */
 		ri->case_sensitive = r->flags_raw & REFS_NS_CASE_SENSITIVE;
-	} else if (refs_entry_ftype(e) == REFS_FT_SOCK) {
-		/* Windows' AF_UNIX socket (spec 018): no data, opens fail */
-		init_special_inode(inode, S_IFSOCK | (0666 & ~sbi->opts.fmask),
-				   0);
+	} else if (refs_ftype_special(ft)) {
+		/*
+		 * spec 018: an AF_UNIX socket or WSL's FIFO or device node, no
+		 * data; a socket's open fails, a FIFO is a local pipe, a device
+		 * never opens (SB_I_NODEV)
+		 */
+		rdev = ft == REFS_FT_CHR || ft == REFS_FT_BLK ?
+		       refs_wsl_rdev(sbi, inode, e) : 0;
+		init_special_inode(inode, refs_special_fmt(ft) |
+				   (0666 & ~sbi->opts.fmask), rdev);
 		inode->i_op = &refs_file_iops;
 		set_nlink(inode, r->link_count ? r->link_count : 1);
 	} else {

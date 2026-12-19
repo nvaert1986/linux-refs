@@ -22,6 +22,15 @@
  *     marker xattrs, FS_IOC_GETFLAGS and statx; FIEMAP used the volume a
  *     commit had freed (KASAN slab-use-after-free in refs_refcount_known(),
  *     beta3 gate soak; refs_fiemap()).
+ *  7. chmod and chown while commits run: on a 3.14 mount with -o wsl they
+ *     write WSL's EAs (spec 050 FR-019); setattr read the volume's version
+ *     without the lock, from a volume a commit may have freed
+ *     (refs_kns_wsl()). Elsewhere chown refuses (EPERM) and chmod runs.
+ *     A -o wsl mount runs case 7 alone.
+ *  8. a process killed in fsync(2) while the caches drop: its commit read
+ *     the volume again, the read waited killably and failed with the
+ *     signal, and writing stopped for the whole mount (-EIO, beta5 gate on
+ *     3.4; refs_bdev_folio()). It drops the caches in both rounds.
  * Every sequence runs twice, the second time with the caches dropped
  * between the change and the reads. Names and contents are invented.
  *
@@ -54,6 +63,7 @@ static const char *mnt;
 static char work[256];		/* MOUNT/sv<round> */
 static char sf[256];		/* MOUNT/.refs-streams/sv<round> */
 static int checks, failed, round_drop;
+static int wsl_mnt;		/* mounted with -o wsl: case 7 alone */
 static int links_ok;		/* 3.7 and 3.14; 3.4 refuses hard links */
 
 static void check(int ok, const char *fmt, ...)
@@ -112,19 +122,24 @@ static void commit(const char *rel)
 	}
 }
 
-static void drop(void)
+/* the page caches and the slab caches dropped, in both rounds */
+static void drop_now(void)
 {
-	int fd;
+	int fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
 
-	if (!round_drop)
-		return;
-	sync();
-	fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
 	if (fd >= 0) {
 		if (write(fd, "3", 1) != 1)
 			perror("drop_caches");
 		close(fd);
 	}
+}
+
+static void drop(void)
+{
+	if (!round_drop)
+		return;
+	sync();
+	drop_now();
 }
 
 /* @fd's content (the page cache dropped first), or "" with errno set */
@@ -444,6 +459,149 @@ static void case_markers(int secs)
 	      shared);
 }
 
+/*
+ * 7: chmod and chown of one file while another process commits. With -o
+ * wsl on 3.14 both go into the $LX EAs and must succeed every pass, the
+ * last values read back; elsewhere chown is EPERM and chmod (0644 and
+ * 0444, the read-only attribute) succeeds.
+ */
+static void case_owner(int secs)
+{
+	int i, passes = 0, bad_mod = 0, bad_own = 0, own_ok = 0;
+	struct stat st;
+	time_t end;
+	char p[512], c[512];
+	pid_t pid;
+
+	pth(p, sizeof(p), work, "own");
+	i = open(p, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+	check(i >= 0, "7: create own: %s", strerror(errno));
+	if (i < 0)
+		return;
+	close(i);
+	commit("own");
+	end = time(NULL) + secs;
+	pth(c, sizeof(c), work, "commits7");
+	pid = fork();
+	if (pid == 0) {
+		int cfd;
+
+		while (time(NULL) < end) {
+			cfd = open(c, O_CREAT | O_WRONLY | O_APPEND, 0644);
+			if (cfd >= 0) {
+				if (write(cfd, "o", 1) != 1)
+					_exit(1);
+				fsync(cfd);
+				close(cfd);
+			}
+		}
+		_exit(0);
+	}
+	while (time(NULL) < end) {
+		/* without wsl the mode maps to the read-only attribute */
+		mode_t m = passes & 1 ? (wsl_mnt ? 0640 : 0444) :
+			   (wsl_mnt ? 0604 : 0644);
+		/* a caller other than root may only give it to itself */
+		uid_t u = getuid() ? getuid() : 1000 + passes % 7;
+		gid_t g = getuid() ? getgid() : 1000 + passes % 7;
+
+		bad_mod += chmod(p, m) != 0;
+		if (!chown(p, u, g))
+			own_ok++;
+		else if (errno != EPERM || wsl_mnt)
+			bad_own++;
+		passes++;
+	}
+	kill(pid, SIGTERM);
+	waitpid(pid, NULL, 0);
+	check(passes > 0, "7: no pass of chmod and chown");
+	check(!bad_mod, "7: chmod across commits: %d failed in %d passes",
+	      bad_mod, passes);
+	check(!bad_own, "7: chown across commits: %d failed in %d passes",
+	      bad_own, passes);
+	check(!wsl_mnt || own_ok == passes,
+	      "7: -o wsl: chown took effect in %d of %d passes", own_ok, passes);
+	if (wsl_mnt && passes && !stat(p, &st)) {
+		check((st.st_mode & 07777) == ((passes - 1) & 1 ? 0640 : 0604),
+		      "7: -o wsl: mode %o after the last chmod", st.st_mode & 07777);
+		check(st.st_uid == (getuid() ? getuid() :
+				    (uid_t)(1000 + (passes - 1) % 7)),
+		      "7: -o wsl: owner %u after the last chown",
+		      (unsigned int)st.st_uid);
+	}
+}
+
+/*
+ * 8: a child appends and commits (fsync) without end, the caches drop,
+ * the child is killed (SIGKILL) a little later, most often inside its
+ * commit; then the mount must still make, write and commit a file
+ */
+static void case_killed(int secs)
+{
+	int kills = 0, bad = 0, err = 0, fd;
+	time_t end = time(NULL) + secs;
+	char c[512], p[512];
+	pid_t pid;
+
+	pth(c, sizeof(c), work, "commits8");
+	pth(p, sizeof(p), work, "alive8");
+	while (time(NULL) < end && !bad) {
+		pid = fork();
+		if (pid < 0)
+			break;
+		if (pid == 0) {
+			int cfd;
+
+			for (;;) {
+				cfd = open(c, O_CREAT | O_WRONLY | O_APPEND, 0644);
+				if (cfd < 0 || write(cfd, "k", 1) != 1)
+					_exit(1);
+				fsync(cfd);
+				close(cfd);
+			}
+		}
+		drop_now();
+		usleep(kills % 20 * 500);
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+		kills++;
+		fd = open(p, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+		if (fd < 0 || write(fd, "alive", 5) != 5 || fsync(fd)) {
+			err = errno;
+			bad++;
+		}
+		if (fd >= 0)
+			close(fd);
+	}
+	check(kills > 0, "8: no kill of a committing child");
+	check(!bad, "8: writing stopped after %d kills in fsync: %s", kills,
+	      strerror(err));
+}
+
+/*
+ * Is @m mounted with the option wsl (/proc/self/mounts; refs-fuse's own
+ * options are not listed there: STALE_VIEWS_WSL=1 says so)
+ */
+static int mounted_wsl(const char *m)
+{
+	char line[1024], dir[512], opts[512];
+	const char *e = getenv("STALE_VIEWS_WSL");
+	FILE *f;
+	int on = 0;
+
+	if (e && !strcmp(e, "1"))
+		return 1;
+	f = fopen("/proc/self/mounts", "r");
+	if (!f)
+		return 0;
+	while (fgets(line, sizeof(line), f))
+		if (sscanf(line, "%*s %511s %*s %511s", dir, opts) == 2 &&
+		    !strcmp(dir, m))
+			on = !!strstr(opts, "wsl");
+	fclose(f);
+	return on;
+}
+
 /* 5a: rename in the folder, the old name given to another file */
 static void case_rename(void)
 {
@@ -655,7 +813,20 @@ int main(int argc, char **argv)
 	if (rsecs < 1)
 		rsecs = 1;
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	wsl_mnt = mounted_wsl(mnt);
 	for (round_drop = 0; round_drop < 2; round_drop++) {
+		if (wsl_mnt) {
+			snprintf(work, sizeof(work), "%s/sv%d", mnt, round_drop);
+			if (mkdir(work, 0755)) {
+				printf("stale-views: cannot make %s: %s\n", work,
+				       strerror(errno));
+				return 1;
+			}
+			printf("stale-views: round %d (-o wsl: case 7 alone)\n",
+			       round_drop);
+			case_owner(rsecs);
+			continue;
+		}
 		if (setup())
 			return 1;
 		printf("stale-views: round %d (%s), hard links %s\n", round_drop,
@@ -670,6 +841,8 @@ int main(int argc, char **argv)
 		case_dir();
 		case_race(rsecs);
 		case_markers(rsecs);
+		case_owner(rsecs);
+		case_killed(rsecs);
 	}
 	printf("stale-views: %d checks, %d failed\n", checks, failed);
 	return 0;

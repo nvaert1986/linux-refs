@@ -1366,6 +1366,28 @@ static void stream_efs_decrypt(struct kunit *test)
 		refs_stream_close(s);
 		KUNIT_EXPECT_EQ(test, opened, 0);	/* key released */
 
+		/*
+		 * an unwritten 0x840 row (F-FEAT-072 F-13): opened with the
+		 * decryptor and for the extents only; it reads as zeros and
+		 * is never decrypted
+		 */
+		e[1] = (struct rb_ext){ 1, 1, C4(131), 0x840 };
+		KUNIT_ASSERT_EQ(test, efs_open(test, d, &ef, REFS_S_DATA, &s), 0);
+		KUNIT_ASSERT_EQ(test, refs_stream_read(s, 0, buf, 3 * cs, &done),
+				0);
+		KUNIT_EXPECT_EQ(test, (u64)done, size);
+		ef.n = 1;
+		for (k = 0; k < done; k++)
+			if (buf[k] != efs_expect(&d->bp, &ef, k))
+				bad++;
+		ef.n = 2;
+		KUNIT_EXPECT_EQ(test, bad, 0);
+		refs_stream_close(s);
+		KUNIT_ASSERT_EQ(test, efs_open(test, d, &ef, REFS_S_DATA_EXT, &s),
+				0);
+		refs_stream_close(s);
+		e[1] = (struct rb_ext){ 2, 1, C4(132), 0x850 };
+
 		/* no entry for this key */
 		ef.thumb0 = 0xB0;
 		KUNIT_EXPECT_EQ(test, efs_open(test, d, &ef, REFS_S_DATA, &s),
@@ -1617,6 +1639,174 @@ static void stream_checksums(struct kunit *test)
 		dvol_close(d);
 	}
 }
+
+/*
+ * A zeroed range of an integrity file (0xC0, F-WR-135): checksummed row
+ * length, the clusters read as zeros, the kept digests (of the old data)
+ * are never verified, also when the old data no longer matches them
+ */
+static void stream_zeroed(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+		struct refs_stream_info si;
+		struct refs_stream *s;
+		struct rb_ext a[3];
+		struct rb_sum s1;
+		u32 cs, tlen;
+		bool simple;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, i, 0), 0);
+		cs = d->bp.cluster_size;
+		/* 0xC0 is the zeroed form of 0xD0 only (F-WR-135) */
+		if (cs == 65536 && d->bp.minor < 14) {
+			dvol_close(d);
+			continue;
+		}
+		simple = d->bp.minor < 7;
+		a[0] = (struct rb_ext){ 0, 2, C4(160), 0xD0 };
+		a[1] = (struct rb_ext){ 2, 2, C4(162), 0xC0 };
+		a[2] = (struct rb_ext){ 4, 1, C4(164), 0xD0 };
+		s1 = (struct rb_sum){ 5 * cs, 5 * cs, 5 * cs, 5 * cs, 0x1 };
+		f->table = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, f->table);
+		tlen = rb_stream_table_vol(f->table, &d->bp, simple, a, 3, &s1,
+					   d->img);
+		KUNIT_ASSERT_NE(test, tlen, 0);
+		data_rows(&f->r, simple, f->table, tlen, f->hdr, 1);
+		make_rec(test, &d->bp, &f->r, s1.size, s1.alloc,
+			 rb_rec_schema(&d->bp, false), &f->rv);
+		/* the zeroed clusters' old data changes: nothing verifies it */
+		d->img[162 * (u64)cs + 100] ^= 0x01;
+		d->img[163 * (u64)cs + 7] ^= 0x80;
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(d->vol, &f->rv,
+							   REFS_S_DATA, NULL, 0,
+							   &s), 0);
+		refs_stream_stat(s, &si);
+		KUNIT_EXPECT_TRUE(test, si.checksummed);
+		check_reads(test, &d->bp, s, a, 3, s1.size);
+		refs_stream_close(s);
+		dvol_close(d);
+	}
+}
+
+/*
+ * Build @e (@extra leftover groups per row, the first row's length moved
+ * by @delta bytes) as one file and open
+ * its data stream: 0 with *@s open, or the error
+ */
+static int long_open(struct kunit *test, struct dvol *d, struct dfile *f,
+		     const struct rb_ext *e, u32 n, const u32 *extra, int delta,
+		     struct refs_stream **s)
+{
+	bool simple = d->bp.minor < 7;
+	u64 size = (e[n - 1].vcn + e[n - 1].count) * d->bp.cluster_size;
+	struct rb_sum sum = { size, size, size, size, 0x1 };
+	u32 tlen;
+
+	memset(f, 0, sizeof(*f));
+	f->table = kunit_kzalloc(test, rb_page_size(&d->bp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f->table);
+	tlen = rb_stream_table_extra(f->table, &d->bp, simple, e, n, &sum,
+				     d->img, extra);
+	KUNIT_ASSERT_NE(test, tlen, 0);
+	if (delta) {
+		u8 *row = f->table + refs_le32(f->table) + REFS_IHDR_SIZE;
+
+		rb_put16(row + REFS_CROW_LEN_OFF,
+			 refs_le16(row + REFS_CROW_LEN_OFF) + delta);
+	}
+	data_rows(&f->r, simple, f->table, tlen, f->hdr, 1);
+	make_rec(test, &d->bp, &f->r, size, size,
+		 rb_rec_schema(&d->bp, false), &f->rv);
+	return refs_stream_open_rec(d->vol, &f->rv, REFS_S_DATA, NULL, 0, s);
+}
+
+/*
+ * Checksummed rows longer than their count (F-FEAT-025, Q-119): 0x18 + n
+ * groups (units per cluster x digest size) with n at least the count are
+ * read, only the first count groups verified (group i for VCN + i), the
+ * leftovers ignored even when they are wrong; fewer groups than the count
+ * or a length that is not whole groups is refused
+ */
+#define LROW(delta)	long_open(test, d, f, a, 3, extra, (delta), &s)
+
+static void stream_long_rows(struct kunit *test)
+{
+	unsigned int i;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct dvol *d = kunit_kzalloc(test, sizeof(*d), GFP_KERNEL);
+		struct dfile *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+		u8 *buf = kunit_kzalloc(test, 65536, GFP_KERNEL);
+		struct refs_stream *s;
+		struct rb_ext a[3];
+		u32 extra[3] = { 1, 129, 0 }, cs, done;
+		int ds, grp;
+		u16 fl, zfl;
+		int ret;
+
+		KUNIT_ASSERT_NOT_NULL(test, d);
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		KUNIT_ASSERT_NOT_NULL(test, buf);
+		KUNIT_ASSERT_EQ(test, dvol_init(d, i, 0), 0);
+		cs = d->bp.cluster_size;
+		ds = cs == 4096 ? 4 : 8;
+		grp = (cs == 4096 ? 1 : 4) * ds;
+		/* 0x150 on 64 KiB 3.4/3.7 volumes, 0xD0 elsewhere (F-FEAT-003) */
+		fl = cs == 65536 && d->bp.minor < 14 ? 0x150 : 0xD0;
+		/* 0xC0 is the zeroed form of 0xD0 only (F-WR-135) */
+		zfl = fl == 0xD0 ? 0xC0 : fl;
+		a[0] = (struct rb_ext){ 0, 2, C4(160), fl };
+		a[1] = (struct rb_ext){ 2, 2, C4(162), zfl };
+		a[2] = (struct rb_ext){ 4, 1, C4(164), fl };
+		KUNIT_ASSERT_EQ(test, dvol_open(d), 0);
+
+		/* exact, +1 and +129 groups (wrong ones): every byte reads */
+		KUNIT_ASSERT_EQ(test, LROW(0), 0);
+		check_reads(test, &d->bp, s, a, 3, 5 * (u64)cs);
+		refs_stream_close(s);
+
+		/* one group short of the leftover: exact, still read */
+		KUNIT_ASSERT_EQ(test, LROW(-grp), 0);
+		check_reads(test, &d->bp, s, a, 3, 5 * (u64)cs);
+		refs_stream_close(s);
+		/* fewer groups than the count */
+		KUNIT_EXPECT_EQ(test, LROW(-2 * grp), -REFS_EFSCORRUPTED);
+		/* not whole groups: half a digest, or one digest of a group */
+		KUNIT_EXPECT_EQ(test, LROW(-2), -REFS_EFSCORRUPTED);
+		if (grp != ds)
+			KUNIT_EXPECT_EQ(test, LROW(-ds), -REFS_EFSCORRUPTED);
+		/* an exact row one group short */
+		extra[0] = 0;
+		KUNIT_EXPECT_EQ(test, LROW(-grp), -REFS_EFSCORRUPTED);
+		extra[0] = 1;
+
+		/*
+		 * the count's digests are verified: a wrong digest for VCN 1
+		 * of the +1 row (made from changed data; the device keeps the
+		 * old) is an I/O error, VCN 0 and the rest still read
+		 */
+		d->img[161 * (u64)cs + 100] ^= 0x01;
+		ret = LROW(0);
+		d->img[161 * (u64)cs + 100] ^= 0x01;
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, rd(s, 0, buf, cs, &done), 0);
+		KUNIT_EXPECT_EQ(test, rd(s, cs, buf, 10, &done), -EIO);
+		KUNIT_EXPECT_EQ(test, rd(s, 4 * (u64)cs, buf, cs, &done), 0);
+		KUNIT_EXPECT_EQ(test, done, cs);
+		refs_stream_close(s);
+		dvol_close(d);
+	}
+}
+
+#undef LROW
 
 /* Keys of named streams and of 0x200 stream sets (F-STRM-003, F-STRM-014) */
 static u16 key_stream(u8 *k, bool simple, const char *name)
@@ -2322,6 +2512,8 @@ static struct kunit_case refs_stream_test_cases[] = {
 	KUNIT_CASE(stream_efs_decrypt),
 	KUNIT_CASE(stream_efs_seed),
 	KUNIT_CASE(stream_checksums),
+	KUNIT_CASE(stream_zeroed),
+	KUNIT_CASE(stream_long_rows),
 	KUNIT_CASE(stream_set_refusals),
 	KUNIT_CASE(stream_snapshots),
 	KUNIT_CASE(stream_layer_rows),

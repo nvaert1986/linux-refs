@@ -19,6 +19,16 @@ struct refs_vbr;
 #define REFS_WEXT_UNWRITTEN	0x40	/* allocated, never written: zeros */
 #define REFS_WEXT_WRITTEN	0x50	/* written data */
 #define REFS_WEXT_NODATA	0x60	/* maps no data (F-REC-070) */
+/* zeroed range of an integrity file: reads as zeros, keeps old digests */
+#define REFS_WEXT_ZEROED	0xC0	/* F-WR-135 */
+/* Rows found only in layered files (F-FEAT-061) */
+#define REFS_WEXT_TOMB314	0x48	/* tombstone, 3.14: start VCN as LCN */
+#define REFS_WEXT_TOMB37	0x58	/* tombstone, 3.7: the lower clusters */
+#define REFS_WEXT_WEAK		0x450	/* weak copy of a lower layer's row */
+/* Encrypted data of a raw EFS restore (F-FEAT-039 (e), spec 054) */
+#define REFS_WEXT_EFS		0x850
+/* An unwritten cluster of an encrypted file that is not sparse (F-13) */
+#define REFS_WEXT_EFS_UNWR	0x840
 
 /**
  * struct refs_wext_geom - the data checksum geometry of a volume
@@ -28,6 +38,15 @@ struct refs_vbr;
  * @dsize: bytes per digest
  * @csum_type: REFS_CSUM_CRC32C or REFS_CSUM_CRC64 (F-FEAT-031)
  * @csum_flag: row flags of a checksummed extent (F-FEAT-003)
+ * @layered: not 0 for a layer of a stream set with stream snapshots
+ *	(spec 052): its rows may also be tombstones and weak copies
+ *	(F-FEAT-061); a u32, so that the structure has no padding
+ *	(refs_wext_store() compares two geometries bytewise)
+ * @efs: not 0 for the map of an encrypted file written from a raw EFS
+ *	stream (spec 054): its rows are 0x850 (F-FEAT-039 (e)), 0x40 over
+ *	the holes of a sparse one (F-FEAT-072 F-9) and 0x840 over the
+ *	unwritten clusters of one that is not (F-13); a u32 for the same
+ *	reason
  */
 struct refs_wext_geom {
 	u32 cluster_size;
@@ -36,6 +55,8 @@ struct refs_wext_geom {
 	u32 dsize;
 	u16 csum_type;
 	u16 csum_flag;
+	u32 layered;
+	u32 efs;
 };
 
 /**
@@ -45,14 +66,22 @@ struct refs_wext_geom {
  *	0x60 run (F-REC-070)
  * @n: clusters
  * @flags: row flags, see REFS_WEXT_*, or the checksummed flag
- * @dig: the digests of its units in order, or NULL (owned by the map)
+ * @cut: never merged into the run before it (a row boundary the writer
+ *	keeps, spec 052 S-2); not stored, set only for runs a change puts
+ * @dig: the digests of its units in order, or NULL (owned by the map);
+ *	followed by @xlen bytes of leftovers
+ * @xlen: bytes of leftover digest groups after the count's that a 3.14
+ *	row as loaded held (F-FEAT-025, Q-119): written back with the run
+ *	while it is unchanged, dropped when the run is cut or merged
  */
 struct refs_wext {
 	u64 vcn;
 	u64 vlcn;
 	u32 n;
 	u16 flags;
+	u8 cut;
 	u8 *dig;
+	u32 xlen;
 };
 
 /**

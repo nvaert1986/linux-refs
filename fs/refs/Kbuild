@@ -21,7 +21,7 @@ ccflags-y += $(if $(shell grep -s 'const struct mnt_idmap nop_mnt_idmap' \
 refs-y := refs_dev.o refs_crc.o refs_ref.o refs_vbr.o refs_supb.o \
 	refs_ckpt.o refs_page.o refs_cont.o refs_compress.o refs_refcount.o refs_volinfo.o refs_btree.o refs_obj.o \
 	refs_volume.o refs_record.o refs_upcase.o refs_ns.o refs_attr.o refs_stream.o \
-	refs_reparse.o refs_ea.o refs_efs.o refs_name.o refs_kshim.o refs_super.o refs_inode.o \
+	refs_reparse.o refs_ea.o refs_efs.o refs_efsraw.o refs_name.o refs_kshim.o refs_super.o refs_inode.o \
 	refs_dir.o refs_file.o refs_map.o refs_sdir.o refs_xattr.o refs_kpcache.o \
 	refs_module.o refs_export.o
 # The writer (release 2.1): CONFIG_REFS_FS_WRITE in a kernel tree; out of
@@ -42,6 +42,9 @@ refs-$(REFS_W) += refs_alloc_sum.o refs_alloc_fmt.o refs_alloc_settle.o
 refs-$(REFS_W) += refs_wformat.o
 refs-$(REFS_W) += refs_wpolicy_ns.o refs_wpolicy_allow.o refs_wgate.o refs_wname.o refs_wrec.o refs_wconv.o refs_wdirrow.o refs_wpend.o refs_wns.o refs_wsd.o
 refs-$(REFS_W) += refs_wpolicy_data.o refs_wext.o refs_wintg.o refs_wdata.o refs_wres.o
+# the 2.4 feature writers (specs 050 to 055): EAs, shared clusters,
+# files with stream snapshots, compressed volumes
+refs-$(REFS_W) += refs_wpolicy_feat.o refs_wea.o refs_wrc.o refs_wcz.o refs_wsnap.o refs_wrp.o
 refs-$(REFS_W) += refs_wusn.o refs_wsess.o refs_kwr.o refs_kns.o
 # the log replay and R1 (spec 041): the replay runs as a write transaction
 # into an overlay, so it needs the writer also for read-only mounts
@@ -59,7 +62,7 @@ refs-$(if $(CONFIG_REFS_FS_KUNIT_TEST),$(CONFIG_REFS_FS_KUNIT_TEST),$(REFS_KUNIT
 	tests/refs_record_test.o tests/refs_upcase_test.o tests/refs_map_test.o \
 	tests/refs_ns_test.o tests/refs_attr_test.o tests/refs_stream_test.o \
 	tests/refs_reparse_test.o tests/refs_name_test.o tests/refs_ino_test.o \
-	tests/refs_kpcache_test.o tests/refs_ea_test.o tests/refs_efs_test.o \
+	tests/refs_kpcache_test.o tests/refs_ea_test.o tests/refs_efs_test.o tests/refs_efsraw_test.o \
 	tests/refs_v1x_test.o tests/refs_refcount_test.o tests/refs_nsparent_test.o
 refs-$(REFS_KTW) += \
 	tests/refs_wpage_test.o tests/refs_walloc_test.o \
@@ -81,6 +84,9 @@ refs-$(REFS_KTW) += \
 refs-$(REFS_KTW) += tests/refs_wver_test.o
 refs-$(REFS_KTW) += tests/refs_wgate_test.o tests/refs_wdata_test.o tests/refs_wname_test.o tests/refs_wrec_test.o tests/refs_wconv_test.o tests/refs_wpend_test.o tests/refs_wsd_test.o
 refs-$(REFS_KTW) += tests/refs_wusn_test.o tests/refs_kresv_test.o
+refs-$(REFS_KTW) += tests/refs_wea_test.o tests/refs_wrc_test.o
+# files with stream snapshots (spec 052)
+refs-$(REFS_KTW) += tests/refs_wsnap_test.o tests/refs_wrp_test.o
 # the log replay (spec 041)
 refs-$(REFS_KTW) += tests/refs_mlog_build.o tests/refs_mlog_test.o tests/refs_rovl_test.o
 

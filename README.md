@@ -104,8 +104,10 @@ makes empty ReFS 3.4, 3.7 and 3.14 volumes (see
 [docs/USAGE.md](docs/USAGE.md)). Windows may upgrade a 3.4 volume when it
 mounts it.
 
-It cannot read BitLocker volumes (unlock those first, for
-example with dislocker). EFS-encrypted files (Windows
+BitLocker volumes are supported through dislocker (or
+`cryptsetup open --type bitlk`): unlock the volume first, then use the
+decrypted device or file like any disk; linux-refs itself does not
+decrypt BitLocker. EFS-encrypted files (Windows
 Server 2025 and later) are refused, unless you give the tools or
 `refs-fuse` your own key, exported from Windows as a PFX file (new in 1.3,
 see [docs/USAGE.md](docs/USAGE.md)); the kernel driver never decrypts.

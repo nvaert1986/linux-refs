@@ -1,0 +1,34 @@
+write	/snap/case.bin	4096	8192	a1
+write	/snap/case.bin	0	5000	a2
+write	/snap/case.bin	2000	100	a3
+commit
+write	/snap/zero-sparse.bin	300000	200000	a4
+write	/snap/zero-plain.bin	200000	100000	a5
+append	/snap/many.bin	70000	a6
+write	/snap/many.bin	1000	3000	a7
+punch	/snap/sparse.bin	1064960	40960
+punch	/snap/sparse.bin	3145728	16384
+punch	/snap/sparse.bin	1069056	4096
+punch	/snap/case.bin	0	4096
+punch	/snap/sparse.bin	1000	4096
+trunc	/snap/trunc-extend.bin	300000
+trunc	/snap/shrunk.bin	600000
+write	/snap/integrity.bin	70000	9000	a8
+trunc	/snap/integrity.bin	100001
+append	/snap/empty.bin	5000	a9
+write	/snap/small.bin	50	4000	a10
+commit
+trunc	/snap/del.bin	0
+append	/snap/del.bin	8192	a11
+trunc	/snap/case.bin	10000
+trunc	/snap/case.bin	70000
+delete	/snap/zero-plain.bin
+xset	/snap/sparse.bin	s1	100	a12
+xset	/snap/sparse.bin	S1	100	a12
+xset	/snap/case.bin	note	3000	a13
+settime	/snap/many.bin	1700000000000000000	1700000000000000000
+setattr	/snap/trunc-extend.bin	1
+write	/snap/named.bin	1000	9000	n1
+xdel	/snap/named.bin	side
+delete	/snap/case.bin
+commit

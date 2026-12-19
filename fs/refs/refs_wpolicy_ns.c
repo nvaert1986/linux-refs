@@ -82,6 +82,9 @@ static const struct refs_wns_policy wns_pol[] = {
 		.first_file = 1,		/* F-WR-026, V */
 		.resident_empty = false,	/* F-WR-095, V */
 		.case_sensitive = false,	/* F-NS-024, V */
+		.reparse_create = true,		/* F-WR-134, V */
+		.rp_two_level = true,		/* F-WR-134 R-10, R-11, V */
+		.rp_dir_two_level = true,	/* F-WR-134 R-12, V */
 	},
 	{
 		.minor = 7,
@@ -100,6 +103,9 @@ static const struct refs_wns_policy wns_pol[] = {
 		.first_file = 2,		/* F-WR-026, V */
 		.resident_empty = false,	/* F-WR-095, V */
 		.case_sensitive = false,	/* F-NS-024, V */
+		.reparse_create = true,		/* F-WR-134, V */
+		.rp_two_level = true,		/* F-WR-134 R-10, R-11, V */
+		.rp_dir_two_level = false,	/* never seen two-level, R-12 */
 	},
 	{
 		.minor = 14,
@@ -118,6 +124,8 @@ static const struct refs_wns_policy wns_pol[] = {
 		.first_file = 2,		/* F-WR-026, V */
 		.resident_empty = true,		/* F-WR-095, V */
 		.case_sensitive = true,		/* F-NS-024, V */
+		.reparse_create = true,		/* F-WR-134, V */
+		.rp_two_level = false,	/* R-10, R-11 state 3.4, 3.7 */
 	},
 };
 
@@ -167,6 +175,8 @@ static const struct refs_wns_policy wns_pol_up34[] = {
 		.first_file = 2,		/* F-WR-026, V */
 		.resident_empty = false,	/* F-WR-095, V */
 		.case_sensitive = false,	/* F-NS-024, V */
+		.reparse_create = true,		/* F-WR-134, V */
+		.rp_two_level = false,	/* not stated (R-10, R-11) */
 	},
 	{
 		.minor = 14,
@@ -185,6 +195,8 @@ static const struct refs_wns_policy wns_pol_up34[] = {
 		.first_file = 2,		/* F-WR-026, V */
 		.resident_empty = true,		/* F-WR-095, V */
 		.case_sensitive = true,		/* F-NS-024, V */
+		.reparse_create = true,		/* F-WR-134, V */
+		.rp_two_level = false,	/* not stated (R-10, R-11) */
 	},
 };
 

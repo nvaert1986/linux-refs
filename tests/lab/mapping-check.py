@@ -27,18 +27,36 @@ LINKS = ("symlink", "junction")
 
 
 AF_UNIX = 0x80000023   # F-REC-088, F-REC-090
+# WSL's tags on files (spec 018 FR-001, F-FEAT-058)
+LX_TYPES = {0xA000001D: "lxlink", 0x80000024: "fifo",
+            0x80000025: "chardev", 0x80000026: "blockdev"}
 
 
-def normalize(entries):
+def lx_target(buf_hex):
+    """LX_SYMLINK's target: u32 version 2, then UTF-8 (F-FEAT-058)"""
+    b = bytes.fromhex(buf_hex or "")
+    if len(b) < 13 or struct.unpack_from("<I", b, 8)[0] != 2:
+        return None
+    dlen = struct.unpack_from("<H", b, 4)[0]
+    return b[12:8 + dlen].decode("utf-8", "surrogateescape")
+
+
+def normalize(entries, wsl_types=True):
     """Type "reparse" (reparse points other than links) as file or dir"""
     for e in entries:
         if e["type"] == "reparse":
             kind = e.get("reparse_kind") or \
                 ("dir" if "directory" in (e.get("attributes") or []) else "file")
             e["type"] = "dir" if kind == "dir" else "file"
+            tag = int(str(e.get("reparse_tag") or 0), 0)
             # Windows' AF_UNIX sockets are Linux sockets (spec 018)
-            if kind != "dir" and int(str(e.get("reparse_tag") or 0), 0) == AF_UNIX:
+            if kind != "dir" and tag == AF_UNIX:
                 e["type"] = "socket"
+            # and WSL's types (FR-001), where the reader shows them
+            elif kind != "dir" and tag in LX_TYPES and wsl_types:
+                e["type"] = LX_TYPES[tag]
+                if e["type"] == "lxlink":
+                    e["lx_target"] = lx_target(e.get("reparse_buffer"))
             e["raw_reparse"] = e.get("reparse_buffer")
     return entries
 

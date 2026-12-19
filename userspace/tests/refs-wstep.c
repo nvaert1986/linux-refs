@@ -7,7 +7,13 @@
  * Usage: refs-wstep --image SEED --ops FLAT --out DIR [options]
  *   --image SEED     the seed image (opened read-only, never written)
  *   --ops FLAT       the step in the flat form (tests/kernel/step-flat.py
- *                    --v2): one operation per line, fields by tabs
+ *                    --v2): one operation per line, fields by tabs; also
+ *                    "easet P NAME SIZE SEED FLAGS" and "eadel P NAME"
+ *                    (spec 050: system.refs_ea.NAME); "rpset P SIZE
+ *                    SEED" (a new buffer of the entry's own tag with
+ *                    SIZE data bytes; on an entry without one tag
+ *                    0x80001234) and "rpdel P" (spec 051:
+ *                    system.refs_reparse)
  *   --out DIR        results (made if missing): ops.json, checks.jsonl,
  *                    result.json
  *   --every-commit   the checks after every commit (FR-010)
@@ -23,6 +29,9 @@
  *   --save-image F   the final image as a sparse file
  *   --save-cut N:F   the image after cut N as a sparse file
  *   --no-listing     checks without the listing (strict and reader only)
+ *   --ea-pad 1|8     EA lists with their data padded to that multiple in
+ *                    the value (default 8, Windows' form; 1 is the
+ *                    unpadded form Windows also accepts, F-FEAT-054)
  *
  * REFS_TEST_WRITE_OLD in the environment writes the versions whose
  * readiness switch is off (spec 046 FR-042: 3.3; test tooling only).
@@ -45,6 +54,8 @@
 #include "refs_sha256.h"
 #include "refs_user.h"
 #include "refs_wckpt.h"
+#include "refs_wea.h"
+#include "refs_wrc.h"
 #include "refs_wver.h"
 #include "tests/refs_wstep.h"
 
@@ -117,6 +128,12 @@ static const struct {
 	{ "trunc_h", WS_TRUNC, 4, true }, { "falloc_h", WS_FALLOC, 4, true },
 	{ "symlink", WS_SYMLINK, 2, false }, { "mknod", WS_MKNOD, 2, false },
 	{ "unsupported", WS_UNSUPPORTED, 1, false },
+	{ "easet", WS_EASET, 6, false }, { "eadel", WS_EADEL, 3, false },
+	{ "punch", WS_PUNCH, 4, false },
+	{ "rpset", WS_RPSET, 4, false }, { "rpdel", WS_RPDEL, 2, false },
+	{ "slink", WS_SLINK, 3, false },
+	{ "mkdev", WS_MKDEV, 7, false },	/* core only, not the kernel */
+	{ "integ", WS_INTEG, 3, false },	/* integ P 0|1 */
 };
 
 /*
@@ -183,6 +200,7 @@ static int parse(char *line, struct ws_op *op)
 		break;
 	case WS_RENAME:
 	case WS_LINK:
+	case WS_SLINK:	/* slink P TARGET */
 		op->dst = f[i];
 		op->a = nf == 4 ? num(f[i + 1]) : 0;
 		break;
@@ -191,7 +209,11 @@ static int parse(char *line, struct ws_op *op)
 		op->seed = f[i + 1];
 		op->zeros = f[i + 2];
 		break;
+	case WS_INTEG:
+		op->a = num(f[i]);
+		break;
 	case WS_SETTIME:
+	case WS_PUNCH:
 		op->a = num(f[i]);
 		op->b = num(f[i + 1]);
 		break;
@@ -201,7 +223,24 @@ static int parse(char *line, struct ws_op *op)
 		op->seed = f[i + 2];
 		break;
 	case WS_XDEL:
+	case WS_EADEL:
 		op->stream = f[i];
+		break;
+	case WS_RPSET:	/* rpset P SIZE SEED */
+		op->a = num(f[i]);
+		op->seed = f[i + 1];
+		break;
+	case WS_MKDEV:	/* mkdev P MODE MAJOR MINOR UID GID (decimal); */
+			/* a FIFO or socket MODE: mknod(2) of the kernel */
+		op->a = num(f[i]);
+		op->b = num(f[i + 1]) << 32 | (u32)num(f[i + 2]);
+		op->c = num(f[i + 4]) << 32 | (u32)num(f[i + 3]);
+		break;
+	case WS_EASET:	/* easet P NAME SIZE SEED FLAGS */
+		op->stream = f[i];
+		op->a = num(f[i + 1]);
+		op->seed = f[i + 2];
+		op->c = num(f[i + 3]);
 		break;
 	default:
 		break;
@@ -225,7 +264,8 @@ static int bad_args(void)
 	fputs("Usage: refs-wstep --image SEED --ops FLAT --out DIR [--every-commit]\n"
 	      "       [--cuts K|all] [--cut-seed S] [--loss none|drop|tear]\n"
 	      "       [--fail-at N] [--bound BYTES] [--max-mem MIB] [--log FILE]\n"
-	      "       [--save-image FILE] [--save-cut N:FILE] [--no-listing]\n",
+	      "       [--save-image FILE] [--save-cut N:FILE] [--no-listing]\n"
+	      "       [--ea-pad 1|8]\n",
 	      stderr);
 	return 2;
 }
@@ -247,6 +287,7 @@ int main(int argc, char **argv)
 		{ "save-image", required_argument, NULL, 'S' },
 		{ "save-cut", required_argument, NULL, 'C' },
 		{ "no-listing", no_argument, NULL, 'n' },
+		{ "ea-pad", required_argument, NULL, 'P' },
 		{ NULL, 0, NULL, 0 },
 	};
 	const char *image = NULL, *flat = NULL, *out = NULL, *logp = NULL;
@@ -324,6 +365,12 @@ int main(int argc, char **argv)
 		case 'n':
 			r.listing = false;
 			break;
+		case 'P':
+			/* the padding of an EA list (F-FEAT-054) */
+			refs_wea_pad = atoi(optarg);
+			if (refs_wea_pad != 1 && refs_wea_pad != 8)
+				return bad_args();
+			break;
 		default: return bad_args();
 		}
 	}
@@ -333,7 +380,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "refs-wstep: REFS_TEST_Q119 is newlog\n");
 		return 2;
 	}
-	refs_user_set_log_quiet(!getenv("REFS_TEST_LOG"));
+	/* REFS_TEST_LOG=1 (or REFS_WSTEP_LOG=1) shows the core's log lines */
+	refs_user_set_log_quiet(!getenv("REFS_TEST_LOG") &&
+				!getenv("REFS_WSTEP_LOG"));
 	mkdir(out, 0755);
 	in = fopen(flat, "r");
 	snprintf(path, sizeof(path), "%s/checks.jsonl", out);

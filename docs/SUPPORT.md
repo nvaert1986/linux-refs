@@ -69,7 +69,7 @@ Insider (preview) builds of Windows are not followed.
 | Volume size | any; the largest tested is 10 GiB |
 | Containers with one range | Yes |
 | Containers with more than one range | No, refused per file |
-| Compressed and compacted containers (ReFS compression, LZ4 and ZSTD) | Yes on 3.8 to 3.14, 4 KiB and 64 KiB clusters, unit checksums CRC-32C, CRC-64 or none (below 3.13), one or two compacted ranges, several compressed containers per volume. Refused per file: three or four ranges (until tested), format 3 (LZ4 with Intel QAT hardware; cannot be made for testing) |
+| Compressed and compacted containers (ReFS compression, LZ4 and ZSTD) | Yes on 3.8 to 3.14, 4 KiB and 64 KiB clusters, unit checksums CRC-32C, CRC-64 or none (below 3.13), one or two compacted ranges, several compressed containers per volume. Refused per file: three or four ranges (until tested), format 3 (LZ4 with Intel QAT hardware; cannot be made for testing). Writing (from 2.0.0-beta5): 3.14 volumes with compressed containers are writable and nothing new is compressed; overwrites, truncates and deletes of compressed data work as on Windows (copy on write to plain clusters, the given-up compressed clusters taken out of the container's bitmap and counters); refused: compressed files with integrity streams or snapshots, shared compressed clusters, Windows 11 volumes (checkpoint flags 0x682) |
 
 ## Volume state
 
@@ -95,7 +95,7 @@ Insider (preview) builds of Windows are not followed.
 | GPT and MBR partition tables | Yes; the ReFS partition is found by its boot record |
 | VHDX, VHD, qcow2 | **Yes** (new in 1.5), read directly by the tools and `refs-fuse`: VHDX fixed, dynamic and differencing (log replayed in memory), VHD dynamic and differencing, qcow2 versions 2 and 3 (compressed clusters, subclusters, backing files); every lab disk converted by `qemu-img` reads byte for byte as the raw disk. The kernel driver reads them through `qemu-nbd --read-only`. Refused: encrypted qcow2, external data files |
 | Storage Spaces (pools, mirror, parity) | **Yes** (new in 1.4), through the separate project linux-storage-spaces 1.0: its `sspaces-export` (nbd) or its `dm-sspaces` device-mapper target assembles the virtual disk, linux-refs reads it like any disk (see [USAGE](USAGE.md#refs-on-storage-spaces)). Tested on 36 lab spaces made by Windows (Server 2016 to 2025, Windows 10 and 11; simple, mirror, single and dual parity; degraded, replaced and returning members) through every tool, `refs-fuse` and the kernel driver |
-| BitLocker | No; unlock first, for example with dislocker |
+| BitLocker | **Yes, through dislocker** (or `cryptsetup open --type bitlk`): unlock the volume first, then use the decrypted device or file like any disk. linux-refs itself does not decrypt BitLocker |
 
 ## Files and their properties
 
@@ -119,12 +119,12 @@ Insider (preview) builds of Windows are not followed.
 | Cloud placeholders (OneDrive-style files with data only in the cloud) | do not occur on ReFS: Windows does not make them there; a file with a cloud tag set by hand has all its data on the volume and reads normally | | |
 | Device files | none are shown yet; both drivers mount with `nodev` (from 1.3), so a volume can never open a device of the host | | |
 | Named streams (alternate data streams) | listed, read (`refs-cat --stream`), extracted (`refs-extract --streams`) | files in `.refs-streams`; up to 64 KiB also `user.*` xattrs | the same |
-| Stream snapshots | read (`refs-cat --snapshot`), extracted (`refs-extract --snapshots`) | files in `.refs-streams/<path>/:snapshots/` | the same |
+| Stream snapshots | read (`refs-cat --snapshot`), extracted (`refs-extract --snapshots`) | files in `.refs-streams/<path>/:snapshots/`; from 2.0.0-beta5 files with snapshots are writable on 3.7 and 3.14 (snapshots kept, never created) | the same |
 | Windows attributes (read-only, hidden, system, ...) | letters in `refs-ls -l` | `system.dos_attrib`, `system.ntfs_attrib`, `system.ntfs_attrib_be` | the same |
 | EFS-encrypted files | refused per file; from 1.3 decrypted with your key (`--pfx`), see below | refused per file; from 1.3 decrypted with your key (`-o pfx=`), see below | refused per file (the kernel never decrypts; names, sizes, times and attributes are still listed) |
 | Compressed files (LZ4, ZSTD) | Yes (liblz4, libzstd; each optional) | Yes (the same) | Yes (the kernel's decompressors) |
 | Compressed and shared markers (from 2.0.0-beta3, as 1.6) | `refs-ls --json --markers`: `compressed_bytes`, `shared_bytes` | `lsattr` `c`; xattrs `system.refs_compressed`, `system.refs_shared` | `lsattr` `c`, statx compressed, FIEMAP (`filefrag -v`: `encoded`, `shared`, `inline`); the same xattrs. Shared bytes on ReFS 3.4, 3.7 and 3.14 only, not on compressed data |
-| Extended attributes (ReFS 3.8 and later) | counted by `refs-ls -l`, listed by `refs-ls --json`; written as `user.refs_ea.<NAME>` by `refs-extract --xattrs` | `system.refs_ea.<NAME>` (read-only) | the same |
+| Extended attributes (ReFS 3.8 and later) | counted by `refs-ls -l`, listed by `refs-ls --json`; written as `user.refs_ea.<NAME>` by `refs-extract --xattrs` | `system.refs_ea.<NAME>`; on 3.14 read-write mounts set and removed (2.4; on a file with hard links not its first or last EA) | the same |
 | Owners, ACLs, security descriptors | No; `refs-extract --wsl` takes owner, group and mode from WSL's EAs | No; owner and modes from `uid=`, `gid=`, `umask=`, `fmask=`, `dmask=`, or with `-o wsl` from WSL's EAs | the same (`wsl`) |
 | File names Linux cannot show (`/` or NUL in the name; Windows does not create them, so only on damaged or crafted volumes) | not tested | hidden, logged | hidden, logged |
 

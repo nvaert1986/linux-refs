@@ -38,6 +38,18 @@ enum ws_kind {
 	WS_RENAME, WS_LINK, WS_SPARSE, WS_SETATTR, WS_ATTRIB, WS_SETTIME,
 	WS_DELETE, WS_RMDIR, WS_FSYNC, WS_SYNC, WS_COMMIT, WS_XSET, WS_XDEL,
 	WS_FALLOC, WS_HOLD, WS_CLOSE, WS_SYMLINK, WS_MKNOD, WS_UNSUPPORTED,
+	WS_EASET, WS_EADEL,
+	WS_PUNCH,	/* fallocate PUNCH_HOLE | KEEP_SIZE by path (spec 052) */
+	WS_RPSET, WS_RPDEL,	/* system.refs_reparse (spec 051) */
+	WS_SLINK,		/* symlink(2) with a target (spec 051) */
+	/*
+	 * a character or block device by the core (spec 051, F-WR-134 R-8):
+	 * @a its st_mode, @b major << 32 | minor, @c gid << 32 | uid; tests
+	 * only, the kernel
+	 * refuses mknod(2) of a device until the readers show the type
+	 */
+	WS_MKDEV,
+	WS_INTEG,	/* system.refs_integrity "0"/"1" (2.4, F-WR-075) */
 };
 
 /* rename flags (renameat2) */
@@ -49,11 +61,12 @@ enum ws_kind {
  * @kind: what it does
  * @path: its path, absolute, UTF-8 (the content key without the "/")
  * @dst: the target of a rename or link
- * @stream: the stream name of xset and xdel
+ * @stream: the stream name of xset and xdel, the EA name of easet and
+ *	eadel (spec 050: system.refs_ea.<NAME>)
  * @a: size, offset, read-only bit, attribute bits, rename flags or the
  *	access time (ns since the Unix epoch, ~0 to keep)
- * @b: length, or the write time as @a
- * @c: fallocate mode
+ * @b: length (of a write or a punch), or the write time as @a
+ * @c: fallocate mode; the xattr flags of easet (1 create, 2 replace)
  * @seed: the content seed (decimal string of the step's seed)
  * @zeros: "off,len;..." of sparse, or NULL
  * @via: the handle it acts through (write_h, append_h, trunc_h,

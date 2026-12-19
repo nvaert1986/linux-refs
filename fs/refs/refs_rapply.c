@@ -1806,7 +1806,13 @@ static int load_cb(void *ctx, const struct refs_row *row)
 	dl = e.flags & RA_X_DIGEST ? dig_len(l->c, e.n) : 0;
 	if ((e.flags & RA_X_DIGEST) && !dl)
 		goto bad;
-	if (REFS_WEXT_ROW_LEN + dl != row->val_len)
+	/*
+	 * a 3.14 row may hold leftover groups after its count's: whole
+	 * groups, never used (F-FEAT-025, Q-119)
+	 */
+	if (REFS_WEXT_ROW_LEN + dl != row->val_len &&
+	    (!dl || REFS_WEXT_ROW_LEN + dl > row->val_len ||
+	     (row->val_len - REFS_WEXT_ROW_LEN) % dig_len(l->c, 1)))
 		goto bad;
 	if (l->m->n && l->m->r[l->m->n - 1].vcn + l->m->r[l->m->n - 1].n >
 		       e.vcn)

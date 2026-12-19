@@ -161,8 +161,47 @@ start "$itmp/a.raw" "$RW,commit=60" && {
 		fail "namespace: mkdir, create, rename"
 	mv "$w/f" "$w/sub/f2" 2>/dev/null	# a move: refused where not built
 	rm "$w/sub/y" || fail "unlink"
-	mknod "$w/fifo" p 2>/dev/null && fail "mknod of a FIFO"
-	ln -s x "$w/sl" 2>/dev/null && fail "symlink"
+	# symlinks and special files (spec 018 T012), the kernel's rules:
+	# 3.4, 3.7 and 3.14 only, devices 3.14 only and as root (CAP_MKNOD)
+	ver=$(grep -o 'ReFS 3\.[0-9]*' "$tmp/log" | head -1)
+	case "$ver" in
+	"ReFS 3.4" | "ReFS 3.7" | "ReFS 3.14")
+		ln -s x "$w/sl" || fail "symlink (Windows form)"
+		[[ -L $w/sl && $(readlink "$w/sl") == x ]] ||
+			fail "Windows-form symlink read back: $(readlink "$w/sl")"
+		ln -s /abs/t "$w/lx" || fail "symlink (LX form)"
+		[[ -L $w/lx && $(readlink "$w/lx") == /abs/t ]] ||
+			fail "LX symlink read back: $(readlink "$w/lx")"
+		ln -s 'a//b' "$w/lx2" && [[ $(readlink "$w/lx2") == a//b ]] ||
+			fail "LX symlink a//b"
+		mknod "$w/fifo" p || fail "mknod of a FIFO"
+		[[ -p $w/fifo ]] || fail "FIFO type: $(stat -c %F "$w/fifo")"
+		python3 -I -c 'import os,stat,sys; os.mknod(sys.argv[1], stat.S_IFSOCK | 0o644)' \
+			"$w/sock" || fail "mknod of a socket"
+		[[ -S $w/sock ]] || fail "socket type: $(stat -c %F "$w/sock")"
+		cat "$w/sock" 2>/dev/null && fail "open of a socket"
+		if ((EUID == 0)); then
+			if [[ $ver == "ReFS 3.14" ]]; then
+				mknod "$w/cdev" c 1 3 || fail "mknod c 1 3"
+				[[ $(stat -c '%F %t:%T' "$w/cdev") == "character special file 1:3" ]] ||
+					fail "chardev: $(stat -c '%F %t:%T' "$w/cdev")"
+				mknod "$w/bdev" b 8 0 || fail "mknod b 8 0"
+				[[ $(stat -c '%F %t:%T' "$w/bdev") == "block special file 8:0" ]] ||
+					fail "blockdev: $(stat -c '%F %t:%T' "$w/bdev")"
+				cat "$w/cdev" 2>/dev/null && fail "nodev: a device opened"
+			else
+				mknod "$w/cdev" c 1 3 2>"$tmp/err" &&
+					fail "mknod c on $ver"
+				grep -q 'not supported' "$tmp/err" ||
+					fail "mknod c on $ver: $(cat "$tmp/err")"
+			fi
+		fi
+		;;
+	*)
+		mknod "$w/fifo" p 2>/dev/null && fail "mknod of a FIFO on $ver"
+		ln -s x "$w/sl" 2>/dev/null && fail "symlink on $ver"
+		;;
+	esac
 	touch "$w/CON" 2>/dev/null && fail "a Win32 device name"
 	# modes and times (T009)
 	touch -d '2021-02-03 04:05:06' "$w/d"
@@ -227,6 +266,58 @@ if command -v setfattr >/dev/null; then
 		fail "deleted stream still there"
 fi
 "$B/refs-ls" "$itmp/a.raw" /A/w 2>/dev/null | grep -q held && fail "pending delete back"
+# spec 018 T012: the symlinks and special files after the unmount
+case "$ver" in
+"ReFS 3.4" | "ReFS 3.7" | "ReFS 3.14")
+	"$B/refs-ls" -l "$itmp/a.raw" /A/w >"$tmp/ls" 2>&1 || fail "refs-ls -l of A/w"
+	grep -q ' sl -> x$' "$tmp/ls" || fail "refs-ls: sl"
+	grep -q '^l .* lx -> /abs/t$' "$tmp/ls" || fail "refs-ls: lx"
+	grep -q '^p .* fifo$' "$tmp/ls" || fail "refs-ls: fifo"
+	grep -q '^sock .* sock$' "$tmp/ls" || fail "refs-ls: sock"
+	if ((EUID == 0)) && [[ $ver == "ReFS 3.14" ]]; then
+		grep -q '^c  *1, 3 .* cdev$' "$tmp/ls" || fail "refs-ls: cdev"
+		grep -q '^b  *8, 0 .* bdev$' "$tmp/ls" || fail "refs-ls: bdev"
+	fi
+	# spec 018 T013: refs-extract makes the symlinks and the FIFO, skips
+	# the socket and the devices (no option for device nodes)
+	mkdir -p "$tmp/x"
+	"$B/refs-extract" "$itmp/a.raw" /A/w "$tmp/x" >"$tmp/xo" 2>"$tmp/xe" ||
+		fail "refs-extract of A/w: $(cat "$tmp/xe")"
+	[[ $(readlink "$tmp/x/A/w/lx") == /abs/t ]] || fail "refs-extract: lx"
+	[[ $(readlink "$tmp/x/A/w/sl") == x ]] || fail "refs-extract: sl"
+	[[ -p $tmp/x/A/w/fifo ]] || fail "refs-extract: fifo"
+	[[ ! -e $tmp/x/A/w/sock ]] || fail "refs-extract: socket made"
+	grep -q 'sock: an AF_UNIX socket, skipped' "$tmp/xe" ||
+		fail "refs-extract: socket message"
+	grep -q ' 1 FIFOs, ' "$tmp/xo" || fail "refs-extract: FIFO count: $(cat "$tmp/xo")"
+	if ((EUID == 0)) && [[ $ver == "ReFS 3.14" ]]; then
+		[[ ! -e $tmp/x/A/w/cdev ]] || fail "refs-extract: device made"
+		grep -q 'cdev: a WSL character device (1, 3), skipped: no option for device nodes' \
+			"$tmp/xe" || fail "refs-extract: device message"
+		grep -q ' 2 devices skipped, ' "$tmp/xo" ||
+			fail "refs-extract: device count"
+	fi
+	"$B/refs-ls" --json "$itmp/a.raw" /A/w 2>/dev/null | python3 -I -c '
+import json, sys
+t = {e["name"]: e for e in json.load(sys.stdin)}
+assert t["lx"]["type"] == "lxlink" and t["lx"]["lx_target"] == "/abs/t", t["lx"]
+assert t["fifo"]["type"] == "fifo", t["fifo"]
+assert t["sock"]["type"] == "socket", t["sock"]
+if "cdev" in t:
+    assert t["cdev"]["type"] == "chardev", t["cdev"]
+    assert t["cdev"]["rdev"] == {"major": 1, "minor": 3}, t["cdev"]
+' || fail "refs-ls --json: WSL types"
+	start "$itmp/a.raw" ro && {
+		[[ $(readlink "$m/A/w/lx") == /abs/t && -p $m/A/w/fifo ]] ||
+			fail "remount: LX symlink or FIFO"
+		if ((EUID == 0)) && [[ $ver == "ReFS 3.14" ]]; then
+			[[ $(stat -c '%t:%T' "$m/A/w/cdev") == 1:3 ]] ||
+				fail "remount: chardev numbers"
+		fi
+		stop
+	}
+	;;
+esac
 
 # ---- T005: commit= timer and data bound ----
 copy b exp205

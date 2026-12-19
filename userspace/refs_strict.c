@@ -26,6 +26,7 @@
 #include "refs_btree.h"
 #include "refs_cont.h"
 #include "refs_crc.h"
+#include "refs_ea.h"
 #include "refs_format.h"
 #include "refs_le.h"
 #include "refs_log.h"
@@ -70,6 +71,8 @@
 /* Upgrade pending (F-VBR-031, F-WR-012) */
 #define VBR_FLAG_UPGRADE	0x80
 
+#define S4_ATTR_SPARSE	0x200	/* sparse file attribute */
+#define S4_ATTR_ENC	0x4000	/* encrypted file attribute */
 #define MAX_DIRS		0x400000	/* 4 Mi directories */
 
 /* The system directory (F-WR-025: 0x600 -> 0x520) */
@@ -1180,9 +1183,15 @@ static void check_alloc_table(struct strict *st, int root)
 
 /*
  * S8: what owns clusters (F-WR-035). Extent rows by their flags: written
- * (0x50, 0xD0, 0x150), unwritten (0x40), a weak copy (0x450) and the 3.7
- * tombstone (0x58) own their clusters; the 3.14 tombstone (0x48) and a row
- * that maps no data (0x60) do not. Clusters named twice count once.
+ * (0x50, 0xD0, 0x150), unwritten (0x40), zeroed with the old digests
+ * (0xC0, F-WR-135; the digests are not checked) and a weak copy (0x450)
+ * own their clusters; tombstones (0x48, 0x58) and a row that maps no data (0x60) do
+ * not. A 0x58 row names another layer's clusters, which that layer's row
+ * owns, or own clusters its truncate or zeroing freed (F-FEAT-073 S-3
+ * (b), Windows on 3.7). The encrypted rows of an EFS file own theirs as
+ * written data (0x850, F-FEAT-039 (e); 0x8D0 with integrity, F-FEAT-072
+ * F-3) and their unwritten rows as 0x40 does (0x840, F-FEAT-072 F-13).
+ * Clusters named twice count once.
  */
 struct ext_own {
 	struct strict *st;
@@ -1199,9 +1208,10 @@ static int ext_row(void *ctx, u32 layer, u64 vcn, u32 count, u64 vlcn,
 	int ret;
 
 	switch (flags) {
-	case 0x50: case 0xD0: case 0x150: case 0x40: case 0x450: case 0x58:
+	case 0x50: case 0xD0: case 0x150: case 0x40: case 0x450:
+	case 0x850: case 0x8D0: case 0x840: case 0xC0:
 		break;
-	case 0x48: case 0x60:
+	case 0x48: case 0x58: case 0x60:
 		return 0;
 	default:
 		add(st->r, REFS_STRICT_WARN, "S8", "F-WR-035",
@@ -1266,7 +1276,8 @@ static int named_one(void *ctx, const struct refs_stream_ent *se)
 	/* snapshots are layers of a stream set: walked with the set */
 	if (se->snapshot || se->resident)
 		return 0;
-	ret = refs_stream_open_rec(n->st->vol, n->rv, REFS_S_NAMED,
+	/* extents only: an encrypted file's marks too (F-FEAT-072 F-5) */
+	ret = refs_stream_open_rec(n->st->vol, n->rv, REFS_S_NAMED_EXT,
 				   se->name, se->name_len, &s);
 	if (ret) {
 		add(n->st->r, REFS_STRICT_ERR, "S1", "F-STRM-002",
@@ -1652,6 +1663,58 @@ static struct file_ent *file_slot(struct strict *st, u64 dir, u64 num)
 	return NULL;
 }
 
+/*
+ * S18: extended attributes (spec 050; F-FEAT-054 to F-FEAT-057, F-REC-020):
+ * a 0xD0 and 0xE0 pair the reader accepts, attribute 0x40000 with it and
+ * only with it, and from 3.10 on the standard information's +0x50 equal
+ * to its packed size, 0 without EAs (on 3.4 and 3.7 +0x50 is part of the
+ * reparse tag, also in such records kept on an upgraded volume)
+ */
+#define S18_ATTR_EA	0x40000
+#define S18_ATTR_REPARSE	0x400
+#define S18_SI_ATTR	(0x28 + 0x20)
+#define S18_SI_EA	(0x28 + 0x50)
+
+static void check_ea(struct strict *st, const struct refs_entry *e,
+		     const struct refs_recval *rv)
+{
+	struct refs_ea_set set;
+	u32 attr, size;
+	int ret;
+
+	if (rv->len < S18_SI_EA + 4)
+		return;
+	attr = refs_le32(rv->val + S18_SI_ATTR);
+	size = refs_le32(rv->val + S18_SI_EA);
+	ret = refs_ea_read_rec(st->vol, rv, &set);
+	if (ret == -EOPNOTSUPP)
+		return;	/* EAs below 3.8: refused per entry by the reader */
+	if (ret) {
+		add(st->r, REFS_STRICT_ERR, "S18", "F-FEAT-057",
+		    "entry 0x%llx:0x%llx: EA information and list damaged (%d)",
+		    (unsigned long long)e->dir_id,
+		    (unsigned long long)e->file_number, ret);
+		return;
+	}
+	if (!!set.n != !!(attr & S18_ATTR_EA))
+		add(st->r, REFS_STRICT_ERR, "S18", "F-WR-080",
+		    "entry 0x%llx:0x%llx: %u EAs, attribute 0x40000 %s",
+		    (unsigned long long)e->dir_id,
+		    (unsigned long long)e->file_number, set.n,
+		    attr & S18_ATTR_EA ? "set" : "clear");
+	/*
+	 * a reparse point of an older form keeps part of its tag there
+	 * (F-REC-020: 3.4 and 3.7 records on an upgraded volume)
+	 */
+	if (st->vol->vbr.minor >= 10 && size != set.packed &&
+	    (set.n || !(attr & S18_ATTR_REPARSE)))
+		add(st->r, REFS_STRICT_ERR, "S18", "F-REC-020",
+		    "entry 0x%llx:0x%llx: EA size %u in the record, packed size %u",
+		    (unsigned long long)e->dir_id,
+		    (unsigned long long)e->file_number, size, set.packed);
+	refs_ea_free(&set);
+}
+
 static void check_file(struct strict *st, const struct refs_entry *e)
 {
 	struct refs_strict_report *r = st->r;
@@ -1671,7 +1734,7 @@ static void check_file(struct strict *st, const struct refs_entry *e)
 		return;
 	}
 	check_record(st, &rv, e->dir_id, e->file_number, false);
-	ret = refs_stream_open_rec(st->vol, &rv, REFS_S_DATA_RAW, NULL, 0, &s);
+	ret = refs_stream_open_rec(st->vol, &rv, REFS_S_DATA_EXT, NULL, 0, &s);
 	sys0 = e->dir_id == REFS_DIR_SYSTEM && !rv.rec.size &&
 	       !rv.rec.alloc_size;
 	if (ret == -ENODATA) {
@@ -1732,6 +1795,15 @@ static void check_file(struct strict *st, const struct refs_entry *e)
 		 * record keeps the size before the latest one (F-FEAT-064)
 		 */
 		alloc = si.sparse ? si.bytes : si.alloc_size;
+		/*
+		 * Right after WriteEncryptedFileRaw a restored sparse
+		 * encrypted file's record holds the summary's allocated size
+		 * plus exactly one cluster (F-FEAT-072 F-10, V)
+		 */
+		if (si.sparse && (rv.rec.attributes_raw & S4_ATTR_ENC) &&
+		    (rv.rec.attributes_raw & S4_ATTR_SPARSE) &&
+		    rv.rec.alloc_size == alloc + st->vol->vbr.cluster_size)
+			goto extents;
 		if (si.layers <= 1 && rv.rec.alloc_size != alloc)
 			add(r, REFS_STRICT_ERR, "S4", "F-REC-018",
 			    "file 0x%llx:0x%llx: record allocated size %llu, data %llu%s",
@@ -1745,6 +1817,7 @@ extents:
 		refs_stream_close(s);
 	}
 	own_named(st, &rv, e, !sys0);
+	check_ea(st, e, &rv);
 	refs_recval_free(&rv);
 }
 
@@ -1767,6 +1840,7 @@ static void own_dir_record(struct strict *st, const struct refs_entry *e)
 		return;
 	}
 	own_named(st, &rv, e, true);
+	check_ea(st, e, &rv);
 	refs_recval_free(&rv);
 }
 

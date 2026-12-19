@@ -178,14 +178,23 @@ static void check_eas(struct refs_volume *vol, const struct refs_recval *rv)
 	refs_ea_free(&s);
 }
 
-/* A reparse buffer (F-REC-077, F-REC-087): names and data inside it */
+/*
+ * A reparse buffer (F-REC-077, F-REC-087): names and data inside it;
+ * LX_SYMLINK's target (spec 018 FR-001) inside the data, without a NUL
+ */
 static void check_reparse(const u8 *buf, u32 len)
 {
 	struct refs_reparse r;
+	const u8 *t;
+	u32 tlen;
 
 	if (refs_reparse_parse(buf, len, &r))
 		return;
 	FUZZ_ASSERT(r.data >= buf && r.data + r.data_len <= buf + len);
+	if (!refs_reparse_lx_target(&r, &t, &tlen))
+		FUZZ_ASSERT(tlen && t >= r.data + 4 &&
+			    t + tlen <= r.data + r.data_len &&
+			    !memchr(t, 0, tlen));
 	if (r.subst) {
 		FUZZ_ASSERT(r.subst_len && r.subst >= buf &&
 			    r.subst + 2 * r.subst_len <= buf + len);

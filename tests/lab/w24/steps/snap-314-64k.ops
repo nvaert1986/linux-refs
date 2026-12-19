@@ -1,0 +1,13 @@
+write	/snap/base-extended.bin	65536	131072	b1
+write	/snap/extend-far.bin	60000000	70000	b2
+trunc	/snap/trunc0.bin	0
+commit
+append	/snap/trunc0.bin	100000	b3
+trunc	/snap/trunc-extend-8m.bin	3000000
+trunc	/snap/trunc-extend.bin	2000000
+write	/snap/zero-sparse.bin	600000	800000	b4
+write	/snap/zero-plain.bin	10	70000	b5
+trunc	/snap/base-extended.bin	1048577
+commit
+delete	/snap/extend-far.bin
+commit

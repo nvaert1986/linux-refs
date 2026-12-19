@@ -1,0 +1,42 @@
+rpset	/ms/wci.dat	40	r1
+rpset	/custom/file.dat	100	r2
+rpset	/custom/dir	8	r4
+rpdel	/ms/nfs.dat
+commit
+rename	/ms/cloud.dat	/ms/cloud2.dat
+rename	/custom/dir	/custom/dir2
+move	/custom/dir2	/ms/dir2	0
+move	/sock/inner.sock	/ms/inner.sock	0
+delete	/ms/wof.dat
+delete	/sock-root.sock
+rmdir	/ms/dir2
+mkdir	/newrp
+mkdir	/newrp/d
+mkdir	/newrp/full
+create	/newrp/full/x.dat	100	n1
+create	/newrp/p.dat	3000	n2
+create	/newrp/q.dat	0	n3
+commit
+rpset	/newrp/d	8	n4
+rpset	/newrp/full	8	n5
+rpset	/newrp/p.dat	16	n6
+rpset	/newrp/p.dat	16	n7
+commit
+link	/newrp/p.dat	/newrp/d2-l.dat
+commit
+rpset	/newrp/d2-l.dat	24	n8
+commit
+rpdel	/newrp/d2-l.dat
+commit
+link	/newrp/q.dat	/newrp/q-l.dat
+commit
+rpset	/newrp/q-l.dat	8	n9
+rpdel	/newrp/d
+rmdir	/newrp/d
+commit
+mkdir	/newrp/d37a
+mkdir	/newrp/d37b
+commit
+rpset	/newrp/d37a	44	n10
+rpset	/newrp/d37b	128	n11
+commit

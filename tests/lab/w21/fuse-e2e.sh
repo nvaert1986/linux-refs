@@ -189,7 +189,7 @@ W20=$w20 WFUZZ=$repo/tests/lab/wfuzz PROFILE=$profile "${py[@]}" - "$step" \
 	"$out/ops.json" "$out/before.json" "$out/live.json" \
 	"$out/after.json" "$out/reader.json" "$version" "$out/expected.json" \
 	>>"$out/checks.txt" 2>&1 <<'PY'
-import json, sys, os
+import json, sys, os, re
 sys.path.insert(0, os.environ["W20"])
 import step as steplib
 stepf, opsf, bef, livef, aftf, readf, ver, expf = sys.argv[1:9]
@@ -201,8 +201,14 @@ body = [l for l in lines if l.strip() and not l.startswith("step ")
 ok = {r["index"] for r in recs if r["return"] in ("ok", "unsupported")}
 # a compound op refused after its first system call: what took effect
 part = {r["index"]: r["partial"] for r in recs if r.get("partial")}
+recs_by = {r["index"]: r["return"] for r in recs}
 kept = []
 for i, l in enumerate(body):
+    # an operation that returned ok changed the volume: the model applies
+    # it, also where the step predicted a refusal (expect=; the errno
+    # rule below judges that), instead of skipping it as refused
+    if recs_by.get(i) == "ok":
+        l = re.sub(r"\s+expect=\S+", "", l)
     kept += [l] if i in ok else part.get(i, [])
 filt = expf + ".step"
 with open(filt, "w") as f:

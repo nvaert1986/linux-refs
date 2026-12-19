@@ -56,18 +56,36 @@ def ft_ts(ft):
 
 
 AF_UNIX = 0x80000023   # F-REC-088, F-REC-090
+# WSL's tags on files (spec 018 FR-001, F-FEAT-058)
+LX_TYPES = {0xA000001D: "lxlink", 0x80000024: "fifo",
+            0x80000025: "chardev", 0x80000026: "blockdev"}
 
 
-def normalize(entries):
+def lx_target(buf_hex):
+    """LX_SYMLINK's target: u32 version 2, then UTF-8 (F-FEAT-058)"""
+    b = bytes.fromhex(buf_hex or "")
+    if len(b) < 13 or struct.unpack_from("<I", b, 8)[0] != 2:
+        return None
+    dlen = struct.unpack_from("<H", b, 4)[0]
+    return b[12:8 + dlen].decode("utf-8", "surrogateescape")
+
+
+def normalize(entries, wsl_types=True):
     """Type "reparse" (reparse points other than links) as file or dir"""
     for e in entries:
         if e["type"] == "reparse":
             kind = e.get("reparse_kind") or \
                 ("dir" if "directory" in (e.get("attributes") or []) else "file")
             e["type"] = "dir" if kind == "dir" else "file"
+            tag = int(str(e.get("reparse_tag") or 0), 0)
             # Windows' AF_UNIX sockets are Linux sockets (spec 018)
-            if kind != "dir" and int(str(e.get("reparse_tag") or 0), 0) == AF_UNIX:
+            if kind != "dir" and tag == AF_UNIX:
                 e["type"] = "socket"
+            # and WSL's types (FR-001), where the reader shows them
+            elif kind != "dir" and tag in LX_TYPES and wsl_types:
+                e["type"] = LX_TYPES[tag]
+                if e["type"] == "lxlink":
+                    e["lx_target"] = lx_target(e.get("reparse_buffer"))
             e["raw_reparse"] = e.get("reparse_buffer")
     return entries
 
@@ -95,7 +113,9 @@ def mapping(want, got, sgot, excl, diff, skip=frozenset()):
         for s in snaps:
             want_files[f"{p}/:snapshots/{s['name']}"] = s
         g = got.get(p)
-        if not g or "xattrs" not in g or w["type"] in ("symlink", "junction"):
+        # links: the kernel lists no xattrs on a symlink (no listxattr)
+        if not g or "xattrs" not in g or \
+                w["type"] in ("symlink", "junction", "lxlink"):
             continue
         wx = {"user." + s["name"]: s for s in streams if s["size"] <= XATTR_MAX}
         # the EAs as system.refs_ea.<NAME> (spec 015), names upper case
@@ -334,7 +354,8 @@ def main():
             diff("error", p, f"errno {g['error']}")
             continue
         t = {"dir": "d", "file": "f", "symlink": "l", "junction": "l",
-             "socket": "o"}[w["type"]]
+             "lxlink": "l", "socket": "o", "fifo": "o", "chardev": "o",
+             "blockdev": "o"}[w["type"]]
         who = w.get("hardlink_group") or p
         if not g["ino"]:
             diff("ino", p, "inode number 0")
@@ -392,13 +413,15 @@ def main():
                                               "markers_errno")):
             check_markers(p, w, g, diff, a.refused is not None, dedup_vol)
         if t == "l":
-            tw = want_target(p, w["link_substitute"], w.get("link_relative"))
+            tw = w.get("lx_target") if w["type"] == "lxlink" else \
+                want_target(p, w["link_substitute"], w.get("link_relative"))
             if "link_errno" in g:
                 diff("link", p, f"errno {g['link_errno']}")
-            elif g.get("target") != tw:
+            elif tw is None or g.get("target") != tw:
                 diff("target", p, f"want {tw!r}, got {g.get('target')!r}")
-            elif g["size"] != len(tw.encode()):
-                diff("link size", p, f"want {len(tw.encode())}, got {g['size']}")
+            elif g["size"] != len(tw.encode("utf-8", "surrogateescape")):
+                tl = len(tw.encode("utf-8", "surrogateescape"))
+                diff("link size", p, f"want {tl}, got {g['size']}")
         lw = w["times"]["last_write"]
         if t != "l" and lw is not None and g["mtime"] != ft_ts(lw):
             diff("mtime", p, f"want {ft_ts(lw)}, got {g['mtime']}")

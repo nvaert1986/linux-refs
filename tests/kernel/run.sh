@@ -35,7 +35,8 @@
 # (serial rwgatepass<N>: written through the remount to read-write, then
 # mounted read-write again; the caller checks the image), rw=soak (serial
 # rwsoak<N>: the soak commands of REFS_SOAK_ROOT run on it, all soak disks
-# at once; tests/soak/kernel-soak.sh), rw=p16 (serial rwp16<N>: the 1.6
+# at once; tests/soak/kernel-soak.sh; rw=soakwsl: serial rwsoak<N>wsl,
+# mounted with -o wsl), rw=p16 (serial rwp16<N>: the 1.6
 # features on a writable mount, 2.2; write-itest.sh checks the image),
 # nbd (with rw=...: IMAGE is the
 # unix socket of an NBD server, tests/crash/logdev), older (1.6, spec
@@ -109,7 +110,9 @@ for arg in "$@"; do
 		[[ $arg == *::rw=usn7* ]] && serial=rwusn7x$i
 		[[ $arg == *::rw=usn14* ]] && serial=rwusn14x$i
 		[[ $arg == *::rw=soak* ]] && serial=rwsoak$i
+		[[ $arg == *::rw=soakwsl* ]] && serial=rwsoak${i}wsl
 		[[ $arg == *::rw=p16* ]] && serial=rwp16$i
+		[[ $arg =~ ::rw=wsl([0-9]+) ]] && serial=rwwsl${BASH_REMATCH[1]}x$i
 		[[ $arg == *::rw=replay* ]] && serial=rwreplay$i
 		[[ $arg == *::rw=replayref* ]] && serial=rwreplayref$i
 		ro=off

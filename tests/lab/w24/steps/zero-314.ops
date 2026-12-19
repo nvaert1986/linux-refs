@@ -1,0 +1,16 @@
+punch	/x/za	1048576	1048576
+punch	/x/zd	1048576	1048576
+punch	/x/zs	1048576	1048576
+punch	/x/ig/ia	1048576	1048576
+punch	/x/ig/id	1048576	1048576
+punch	/x/ig/is	1048576	1048576
+punch	/x/zb	1049576	1050576
+punch	/x/zs2	1049576	1050576
+punch	/x/ig/ib	1049576	1050576
+punch	/x/ig/is2	1049576	1050576
+punch	/x/zb2	100	2900
+punch	/x/ig/ib2	100	2900
+write	/x/zd	1179648	65536	d1
+write	/x/zd	1572964	1000	d2
+write	/x/ig/id	1179648	65536	d3
+write	/x/ig/id	1572964	1000	d4

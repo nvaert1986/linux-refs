@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-FUSE 1 2026-12-10 "linux-refs 2.0.0-beta4" "User Commands"
+.TH REFS-FUSE 1 2026-12-10 "linux-refs 2.0.0-beta5" "User Commands"
 .nh
 .SH NAME
 refs-fuse \- mount a ReFS volume with FUSE, read-only unless asked to write
@@ -103,6 +103,23 @@ does not list them.
 An entry with a reparse point other than a link shows as a normal file or
 directory, its raw reparse data in
 .BR system.refs_reparse .
+New in 2.0.0-beta5:
+.B system.refs_integrity
+is
+.B 1
+when the entry has integrity streams, else
+.BR 0 ;
+anyone may read it by name (not listed); on a read-write mount uid 0 sets
+it to
+.B 1
+or
+.B 0
+on a regular file to turn its integrity streams on or off in place, as
+Windows' Set-FileIntegrity does; what the format facts do not state
+(folders, sparse, compressed, encrypted, hard-linked and reparse files,
+stream snapshots, integrity that is not enforced, small 3.14 files kept in
+the record) is refused with
+.BR EOPNOTSUPP .
 New in 2.0.0-beta3 (as 1.6):
 .BR lsattr (1)
 shows
@@ -128,6 +145,13 @@ gives the volume label.
 Extended attributes (ReFS 3.8 and later) are listed as
 .BI system.refs_ea. NAME
 with the name as stored (upper case; a lookup ignores case).
+On a read-write mount of ReFS 3.14 the file's owner or root sets and
+removes them (an empty value removes); ReFS 3.4 and 3.7 answer
+.BR EOPNOTSUPP .
+Until an open format question (E-5) is answered, a change that writes an
+EA list is refused with
+.BR EOPNOTSUPP ;
+removing the last EA works.
 If the volume itself has a top-level entry named
 .IR .refs-streams ,
 the folder is not shown (see
@@ -326,9 +350,21 @@ and at the unmount, which marks the volume clean; a crash keeps the last
 commit and leaves the volume not clean (refused for writing until Windows
 mounts it). A write error stops writing for the mount
 .RB ( EIO ),
-reading goes on. Symlinks, device nodes, mode changes other than the
+reading goes on. On 3.4, 3.7 and 3.14
+.BR symlink (2)
+writes a Windows symbolic link for a relative target that fits Windows'
+name rules and a WSL symlink for every other target, and
+.BR mknod (2)
+writes FIFOs and sockets; character and block devices (3.14 only, the
+caller's owner and group, the mode and the numbers in the WSL extended
+attributes) are refused with
+.B EOPNOTSUPP
+on 3.4 and 3.7; the mount stays
+.BR nodev .
+Mode changes other than the
 write bits of a file, owner changes, renames and folders in the stream
-folder, and punching holes are refused (files in the stream folder are
+folder, and punching holes in files that are not sparse, have integrity
+streams or are compressed are refused (files in the stream folder are
 written as whole streams); changes the writer does not support yet on an
 entry fail with
 .B EOPNOTSUPP

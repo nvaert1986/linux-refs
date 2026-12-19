@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 2.0.0-beta4
+VERSION ?= 2.0.0-beta5
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -40,7 +40,7 @@ CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_crc.c $(CORE)/refs_ref.c \
 	    $(CORE)/refs_upcase.c $(CORE)/refs_ns.c $(CORE)/refs_attr.c \
 	    $(CORE)/refs_stream.c $(CORE)/refs_reparse.c $(CORE)/refs_name.c \
 	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_refcount.c $(CORE)/refs_volinfo.c $(CORE)/refs_ea.c \
-	    $(CORE)/refs_efs.c $(CORE)/refs_wpage.c \
+	    $(CORE)/refs_efs.c $(CORE)/refs_efsraw.c $(CORE)/refs_wpage.c \
 	    $(CORE)/refs_alloc_row.c $(CORE)/refs_alloc_map.c \
 	    $(CORE)/refs_alloc_txn.c $(CORE)/refs_alloc_chk.c
 # the B+ tree writer (spec 032)
@@ -67,6 +67,9 @@ CORE_SRC += $(CORE)/refs_wpolicy_ns.c $(CORE)/refs_wpolicy_allow.c \
 # file data (spec 035)
 CORE_SRC += $(CORE)/refs_wpolicy_data.c $(CORE)/refs_wext.c $(CORE)/refs_wintg.c \
 	    $(CORE)/refs_wdata.c $(CORE)/refs_wres.c
+# the 2.4 feature writers (specs 050 to 055)
+CORE_SRC += $(CORE)/refs_wpolicy_feat.c $(CORE)/refs_wea.c $(CORE)/refs_wrc.c \
+	    $(CORE)/refs_wcz.c $(CORE)/refs_wsnap.c $(CORE)/refs_wrp.c
 # the change journal writer (spec 036)
 CORE_SRC += $(CORE)/refs_wusn.c
 # the writer session of one mount (refs-fuse and the kernel, spec 038)
@@ -105,6 +108,7 @@ TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
 	    $(CORE)/tests/refs_stream_test.c $(CORE)/tests/refs_reparse_test.c \
 	    $(CORE)/tests/refs_name_test.c $(CORE)/tests/refs_map_test.c \
 	    $(CORE)/tests/refs_ea_test.c $(CORE)/tests/refs_efs_test.c \
+	    $(CORE)/tests/refs_efsraw_test.c \
 	    $(CORE)/tests/refs_v1x_test.c $(CORE)/tests/refs_refcount_test.c $(CORE)/tests/refs_nsparent_test.c $(CORE)/tests/refs_wpage_test.c \
 	    $(CORE)/tests/refs_walloc_test.c $(CORE)/tests/refs_alloc_row_test.c \
 	    $(CORE)/tests/refs_alloc_map_test.c $(CORE)/tests/refs_alloc_tx_test.c \
@@ -137,6 +141,11 @@ TEST_SRC += $(CORE)/tests/refs_wname_test.c $(CORE)/tests/refs_wrec_test.c \
 TEST_SRC += $(CORE)/tests/refs_wconv_test.c tests/refs_wconv_lab_test.c
 TEST_SRC += $(CORE)/tests/refs_wdata_test.c tests/refs_wdata_grid_test.c tests/refs_wdata_steps_test.c
 TEST_SRC += $(CORE)/tests/refs_wusn_test.c tests/refs_wusn_grid_test.c
+# the 2.4 feature writers (specs 050 to 055)
+TEST_SRC += $(CORE)/tests/refs_wea_test.c $(CORE)/tests/refs_wrc_test.c \
+	    tests/refs_wrc_grid_test.c tests/refs_wea_grid_test.c \
+	    tests/refs_wea_steps_test.c tests/refs_wstep.c \
+	    $(CORE)/tests/refs_wsnap_test.c $(CORE)/tests/refs_wrp_test.c
 TEST_SRC += $(CORE)/tests/refs_alloc_cls_test.c $(CORE)/tests/refs_alloc_hold_test.c \
 	    $(CORE)/tests/refs_alloc_fixed_test.c $(CORE)/tests/refs_alloc_load_test.c \
 	    $(CORE)/tests/refs_alloc_sum_test.c $(CORE)/tests/refs_alloc_fmt_test.c
@@ -171,7 +180,7 @@ FUSE_CFLAGS := $(shell pkg-config --cflags fuse3 2>/dev/null)
 FUSE_LIBS   := $(shell pkg-config --libs fuse3 2>/dev/null)
 
 tools: $(B)/refs-info $(B)/refs-ls $(B)/refs-cat $(B)/refs-extract $(B)/refs-recover \
-	$(B)/refs-log $(B)/refs-usn \
+	$(B)/refs-log $(B)/refs-usn $(B)/refs-efs \
 	$(B)/mkfs.refs \
 	$(B)/refs-upgrade \
 	$(B)/rb-write \
@@ -225,6 +234,11 @@ $(B)/refs-ls: tools/refs-ls.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_user.h
 $(B)/refs-cat: tools/refs-cat.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_user.h \
 		refs_utf.h refs_sha256.h
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tools/refs-cat.c $(B)/librefs.a $(CODEC_LIBS)
+
+# the raw EFS stream of encrypted folders (spec 054 T007); not installed yet
+$(B)/refs-efs: tools/refs-efs.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_user.h \
+		refs_utf.h
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tools/refs-efs.c $(B)/librefs.a $(CODEC_LIBS)
 
 $(B)/refs-usn: tools/refs-usn.c $(B)/librefs.a $(wildcard $(CORE)/*.h) \
 		refs_user.h refs_usn.h
@@ -319,7 +333,7 @@ FUZZFLAGS := -std=gnu11 -D_GNU_SOURCE -g -O1 -I$(CORE) -I. $(CODEC_CFLAGS) \
 	     -I../fuzz -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_TIME ?= 10
 FUZZERS := fuzz_img fuzz_recover fuzz_log fuzz_usn fuzz_dev fuzz_vbr fuzz_supb fuzz_ckpt fuzz_page fuzz_btree fuzz_open fuzz_ns fuzz_data \
-	   fuzz_part fuzz_compress fuzz_ea fuzz_efs fuzz_strict fuzz_mkfs_opts fuzz_globals
+	   fuzz_part fuzz_compress fuzz_ea fuzz_efs fuzz_efsraw fuzz_strict fuzz_mkfs_opts fuzz_globals
 FUZZERS += fuzz_wobj
 FUZZERS += fuzz_alloc
 FUZZ_EXTRA := $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/tests/refs_overlay.c
@@ -329,6 +343,8 @@ FUZZERS += fuzz_wtree
 FUZZERS += fuzz_wdata
 FUZZERS += fuzz_wns
 FUZZERS += fuzz_wusn
+# the reparse writer's buffers (spec 051 T015)
+FUZZERS += fuzz_wrp
 # the writer fuzzer (spec 044): sequences on the core executor's loop, and
 # the read-write start of damaged volumes
 FUZZERS += fuzz_wseq fuzz_wgate

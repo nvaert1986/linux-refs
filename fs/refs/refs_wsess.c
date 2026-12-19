@@ -26,6 +26,7 @@
  *    poisons the mount (its pages may be written already).
  */
 #include "refs_wsess.h"
+#include "refs_wrc.h"
 
 /* Tables a delete or a rename touches besides directories (FR-015) */
 static const unsigned int margin_roots[] = {
@@ -52,6 +53,7 @@ static void cycle_close(struct refs_wsess *w)
 static int cycle_open(struct refs_wsess *w, bool session)
 {
 	struct refs_wtx_opts opts = { .payload = REFS_WCKPT_PL_NONE };
+	u64 denied;
 	int ret;
 
 	w->al = refs_zalloc(sizeof(*w->al));
@@ -59,8 +61,12 @@ static int cycle_open(struct refs_wsess *w, bool session)
 	if (!w->al || !w->tx)
 		return -ENOMEM;
 	ret = refs_alloc_open(w->vol, NULL, w->al);
+	/* deduplication's flagged clusters are never taken (spec 055 FR-008) */
+	if (!ret)
+		ret = refs_wrc_deny(w->vol, &w->al->deny, &denied);
 	if (ret)
 		return ret;
+	refs_alloc_set_deny(w->al);
 	refs_alloc_set_margin(w->al, w->margin);
 	refs_alloc_walloc_ops(&w->ops);
 	if (session) {

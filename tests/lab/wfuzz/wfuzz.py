@@ -1265,6 +1265,9 @@ def summarize(args, results, secs):
                per[ver].get("kind:" + k, 0) < args.floor]
         low += ["refuse:" + k for k in steplib.REFUSE_KINDS
                 if per[ver].get("refuse:" + k, 0) < args.floor and
+                k not in steplib.ACCEPTED_KINDS and
+                not (k == "special" and
+                     ver not in ("3.1", "3.2", "3.3")) and
                 not (k == "link34" and
                      ver not in ("3.1", "3.2", "3.3", "3.4"))]
         out.append("  coverage %s: %s" % (ver, ", ".join(

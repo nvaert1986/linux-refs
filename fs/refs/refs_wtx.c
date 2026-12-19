@@ -37,6 +37,7 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_wtx_int.h"
+#include "refs_wrc.h"
 
 /* VBR flag: an upgrade is pending (F-VBR-031, F-WR-012) */
 #define REFS_WTX_VBR_UPGRADE	0x80

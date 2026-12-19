@@ -68,7 +68,7 @@ int refs_wallow_cont_root_u64(struct refs_volume *vol, u32 off, u64 *val);
 bool refs_wallow_schema(u8 minor, u32 schema);
 bool refs_wallow_schema_row(u8 minor, u32 vbr, u32 ck, u32 schema);
 bool refs_wallow_object(u8 minor, u64 id);
-bool refs_wallow_root6_row(const u8 *val, u32 len);
+bool refs_wallow_root6_row(u8 minor, const u8 *val, u32 len);
 bool refs_wallow_sysfile(u8 minor, const u8 *name, u16 units);
 int refs_wallow_volume(struct refs_volume *vol, char *msg, size_t len);
 int refs_wgate_path(u8 minor, u32 vbr, u32 ck, u32 log, char *msg,
@@ -114,6 +114,9 @@ int refs_wgate_check(const struct refs_wgate *g);
 #define REFS_WGATE_F_EFS	0x4
 #define REFS_WGATE_F_SNAPSHOT	0x8
 #define REFS_WGATE_F_SCHEMA	0x10
+/* the deduplication tag 0x80000013: rename and move only (051 FR-001) */
+#define REFS_WGATE_F_DEDUPTAG	0x20
+#define REFS_WGATE_F_LAST	REFS_WGATE_F_DEDUPTAG
 
 struct refs_pctx;
 struct refs_cmap;

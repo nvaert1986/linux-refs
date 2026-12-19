@@ -79,9 +79,8 @@ REFUSALS = {
                              "open unlinked file"),
     "busy_open": ("EBUSY", "034 (owner 2026-12-06): a rename over an open "
                            "file"),
-    "special": ("EOPNOTSUPP", "037: symlinks and device nodes are not "
-                              "written (2.4)"),
-    "punch": ("EOPNOTSUPP", "035: fallocate other than mode 0"),
+    "special": ("EOPNOTSUPP", "051 FR-011 to FR-013: symlinks and special "
+                              "files only on 3.4, 3.7 and 3.14"),
     "nodata": ("ENODATA", "POSIX removexattr: the delete of a named stream "
                           "the file does not have (037 FR-012)"),
 }
@@ -99,7 +98,8 @@ class Refused(ModelError):
 
 # Generator version of format v2 (the gen= of its header): raised on every
 # change of the v2 generator's choices, so a seed names one step (FR-016)
-GEN_VERSION = 2     # 2: the nodata refusals (2026-12-10)
+GEN_VERSION = 3     # 2: the nodata refusals (2026-12-10); 3: symlink,
+#                     mknod and punch valid on 3.4, 3.7 and 3.14 (2026-12-17)
 # the errno names expect= takes (EOPNOTSUPP and ENOTSUP are one number)
 EXPECT_NAMES = sorted({e for e, _ in REFUSALS.values()} | {"ENOSPC"})
 
@@ -418,6 +418,9 @@ class Rules:
 
     version = "posix"
     hard_links = True
+    # symlink and mknod make entries (spec 051 FR-011 to FR-013): 3.4,
+    # 3.7 and 3.14; refs_wns refuses them with EOPNOTSUPP on 3.1 to 3.3
+    specials = True
     # the writer refuses mkdir and rmdir on the version: the v2 generator
     # does not make them (3.1 and 3.2 until F-WR-131 W-2b, W-4b; none now)
     no_mkdir = False
@@ -581,8 +584,9 @@ class Rules34(WindowsRules):
 
 class Rules33(Rules34):
     """3.3 (Windows 10 1709): 3.4's rows, rules and refusals (F-WR-087,
-    F-WR-127; spec 046 FR-021)."""
+    F-WR-127; spec 046 FR-021); no symlinks or special files (051)."""
     version = "3.3"
+    specials = False
 
 
 class Rules32(Rules34):
@@ -591,8 +595,9 @@ class Rules32(Rules34):
     splits, a move back and a replace across folders).  The writer refuses
     the shapes the facts do not cover yet with EOPNOTSUPP (a moved file moving on into a third
     folder W-4c, an index page split of a record), which the harness counts as not
-    supported yet."""
+    supported yet.  No symlinks or special files (051)."""
     version = "3.2"
+    specials = False
 
 
 class Rules31(Rules32):
@@ -849,18 +854,25 @@ class Model:
         node.blob.resize(op["size"])
 
     def op_falloc(self, op):
-        # by a handle the mode comes first; by a path the open (FUSE, VFS)
-        if "via" in op:
-            if op.get("punch"):
-                raise Refused("punch", op["path"])
-            node = self.target(op)
-        else:
-            node = self.target(op)
-            if op.get("punch"):
-                raise Refused("punch", op["path"])
+        node = self.target(op)
         if op["size"] < 1:
             raise ModelError("falloc needs a size")
         self.last_node = node
+        if op.get("punch"):
+            # PUNCH_HOLE | KEEP_SIZE from offset 0 (2.4, F-WR-135, spec 052
+            # FR-009): the range reads as zeros, the part past the end is
+            # ignored, the size stays; sparse, not sparse and integrity
+            # files alike.  refs_wns_punch() answers EOPNOTSUPP for resident
+            # data (3.14 files of at most 2,047 bytes without integrity
+            # streams), compressed clusters covered in part, and stream
+            # snapshots: what the model cannot tell (the volume's integrity
+            # default) it leaves to the errno rule, which counts EOPNOTSUPP
+            # as not supported yet; fuse-e2e.sh's model follows only the
+            # operations that returned ok.
+            n = min(op["size"], node.blob.size)
+            if not self.dry and n:
+                node.blob.write(0, bytes(n))
+            return
         if self.dry or op["size"] <= node.blob.size:
             return
         node.blob.resize(op["size"])
@@ -917,12 +929,13 @@ class Model:
             if op.get("exchange"):
                 raise Refused("exchange", dst)
             return
-        # the order of the VFS: both names, the flags, then the kinds
+        # the order of the VFS: both names, the flags, then the kinds;
+        # both parents first (filename_parentat()), then the source
         sparent, sname = self.split(src)
+        dparent, dname = self.split(dst)
         node = self.child(sparent, sname)
         if node is None:
             raise Refused("noent", src)
-        dparent, dname = self.split(dst)
         raw = dparent.children.get(dname)
         if op.get("exchange"):
             if raw is None or raw.pending is not None:
@@ -941,6 +954,10 @@ class Model:
             raise Refused("noreplace", dst)     # the VFS, before the rest
         if old is node:
             return
+        if old is not None and src.startswith(dst + "/"):
+            # the VFS: a target that is an ancestor of the source (the
+            # trap of lock_rename()), before the kinds
+            raise Refused("notempty", dst)
         if old is not None:
             if old.kind != node.kind:
                 raise Refused("notdir" if node.kind == "dir" else "isdir",
@@ -1096,12 +1113,25 @@ class Model:
         return tail
 
     def op_symlink(self, op):
-        self.new_entry(op["path"])
-        raise Refused("special", op["path"])
+        self._special(op)
 
     def op_mknod(self, op):
-        self.new_entry(op["path"])
-        raise Refused("special", op["path"])
+        self._special(op)
+
+    def _special(self, op):
+        """symlink (the executors' target "target": relative and Windows
+        compatible, a Windows symbolic link) and mknod (a FIFO, LX_FIFO):
+        an entry without data that the scanners list as "other", as the
+        seeds' reparse points (spec 051 FR-011 to FR-013, F-WR-134)."""
+        parent, name = self.new_entry(op["path"])
+        if not self.rules.specials:
+            raise Refused("special", op["path"])
+        if self.dry:
+            return
+        node = Node("file")
+        node.blob = Blob(None, 0, None)
+        node.other = True
+        parent.children[name] = node
 
     # -- export
     def manifest(self):
@@ -1318,13 +1348,21 @@ class Generator:
     def content_seed(self):
         return self.rng.randrange(1, 1_000_000)
 
+    def walk(self, hidden=True):
+        """The model's names without symlinks and special files (spec
+        051): an operation through one would follow the link or open the
+        FIFO, and refs-fuse does not rename them yet; they stay as the
+        steps made them, names the namespace refusals still meet."""
+        return [(p, n) for p, n in self.model.walk(hidden)
+                if not getattr(n, "other", False)]
+
     def dirs(self):
         out = ["/"]
-        out += [p for p, n in self.model.walk() if n.kind == "dir"]
+        out += [p for p, n in self.walk() if n.kind == "dir"]
         return [d for d in out if d.count("/") <= MAX_DEPTH - 1 or d == "/"]
 
     def files(self, writable=False):
-        return [p for p, n in self.model.walk()
+        return [p for p, n in self.walk()
                 if n.kind == "file" and not (writable and n.readonly)]
 
     def new_path(self, prefix):
@@ -1395,12 +1433,12 @@ class Generator:
             return {"op": "setattr", "path": path,
                     "readonly": 0 if node.readonly else 1}
         if kind == "rename":
-            src = self.pick([p for p, _ in m.walk()])
+            src = self.pick([p for p, _ in self.walk()])
             if src is None:
                 return None
             node = m.lookup(src)
             if rng.random() < 0.15:
-                same = [p for p, n in m.walk() if n.kind == node.kind
+                same = [p for p, n in self.walk() if n.kind == node.kind
                         and n is not node and p != src
                         and not (n.kind == "file" and n.readonly)]
                 dst = self.pick(same)
@@ -1432,7 +1470,7 @@ class Generator:
             return {"op": "sparse", "path": path, "size": size, "zero": zero,
                     "seed": self.content_seed()}
         if kind == "settime":
-            path = self.pick(["/"] + [p for p, n in m.walk()
+            path = self.pick(["/"] + [p for p, n in self.walk()
                                       if not (n.kind == "file" and n.readonly)])
             op = {"op": "settime", "path": path, "mtime": self.timestamp()}
             if rng.random() < 0.4:
@@ -1449,11 +1487,11 @@ class Generator:
                         "stream": rng.choice(streams)}
             return {"op": "delete", "path": path}
         if kind == "rmdir":
-            empty = [p for p, n in m.walk() if n.kind == "dir" and not n.children]
+            empty = [p for p, n in self.walk() if n.kind == "dir" and not n.children]
             path = self.pick(empty)
             return {"op": "rmdir", "path": path} if path else None
         if kind == "fsync":
-            path = self.pick(["/"] + [p for p, _ in m.walk()])
+            path = self.pick(["/"] + [p for p, _ in self.walk()])
             return {"op": "fsync", "path": path}
         return {"op": "sync"}
 
@@ -1519,7 +1557,11 @@ PROFILES = {
                         trunc=6, mkdir=2),
     "journal": _profile(),
 }
-# the refusal kinds the generator builds, as REFUSALS rules (FR-003)
+# the refusal kinds the generator builds, as REFUSALS rules (FR-003);
+# "special" builds a symlink or mknod, refused only on 3.1 to 3.3, and
+# "punch" a falloc punch, no longer refused (2.4): kept so that a seed
+# makes the same choices, the operations then run as valid ones
+ACCEPTED_KINDS = ("punch",)
 REFUSE_KINDS = ("noent", "exists", "noreplace", "notempty", "isdir",
                 "notdir", "intoself", "exchange", "badname", "ro_write",
                 "ro_delete", "ro_target", "link34", "link_dir",
@@ -1555,13 +1597,13 @@ class GeneratorV2(Generator):
         self.held = {}          # handle -> path it was held by
 
     def files(self, writable=False):
-        return [p for p, n in self.model.walk(hidden=False)
+        return [p for p, n in self.walk(hidden=False)
                 if n.kind == "file" and not getattr(n, "other", False) and
                 not (writable and n.readonly)]
 
     def dirs(self):
         out = ["/"]
-        out += [p for p, n in self.model.walk(hidden=False)
+        out += [p for p, n in self.walk(hidden=False)
                 if n.kind == "dir"]
         return [d for d in out if d.count("/") <= MAX_DEPTH - 1 or d == "/"]
 
@@ -1576,7 +1618,7 @@ class GeneratorV2(Generator):
 
     def hidden_paths(self):
         out = []
-        for path, node in self.model.walk():
+        for path, node in self.walk():
             if node.pending is not None:
                 out.append(path)
         return out
@@ -1605,7 +1647,7 @@ class GeneratorV2(Generator):
             return {"op": "falloc", "path": path,
                     "size": rng.randrange(1, max(top, 1) + 1)}
         if kind == "move":
-            src = self.pick([p for p, _ in m.walk(hidden=False)])
+            src = self.pick([p for p, _ in self.walk(hidden=False)])
             if src is None:
                 return None
             node = m.lookup(src)
@@ -1619,7 +1661,7 @@ class GeneratorV2(Generator):
                 return None
             dparent = rng.choice(others)
             if rng.random() < 0.3:
-                same = [p for p, n in m.walk(hidden=False)
+                same = [p for p, n in self.walk(hidden=False)
                         if n.kind == node.kind and n is not node and
                         (p.rpartition("/")[0] or "/") == dparent and
                         not (n.kind == "file" and n.readonly) and

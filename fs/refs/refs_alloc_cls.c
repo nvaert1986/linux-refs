@@ -13,7 +13,8 @@
  *  - a container is classed from its state word (F-WR-042) and the key
  *    ranges of the tables together; a state the table does not list, or one
  *    that contradicts the key ranges, is UNKNOWN and never used; any state
- *    with bit 0x40 or 0x400 is RESERVED (H);
+ *    with bit 0x40 or 0x400 is RESERVED (H), and so is a row beyond the
+ *    volume's containers (F-CONT-017, spec 053 FR-004);
  *  - the last container, which holds the backup superblocks, has its own
  *    class TAIL and is never allocated from;
  *  - pages go to the first metadata container (F-WR-041 (1)); when it has
@@ -337,6 +338,15 @@ enum refs_acls refs_alloc_class(const struct refs_alloc *al,
 		return old_class(al, c);
 	if (c->flags & (REFS_CF_RESERVE40 | REFS_CF_RESERVE400))
 		return REFS_ACLS_RESERVED;
+	/*
+	 * a row beyond the volume's containers (IDs 2 to 1 + clusters /
+	 * container clusters, a last partial container counted), added by
+	 * compaction (F-CONT-017): never allocated from (spec 053 FR-004)
+	 */
+	if (al->cont_clusters && al->clusters &&
+	    c->id > 1 + (al->clusters + al->cont_clusters - 1) /
+			al->cont_clusters)
+		return REFS_ACLS_RESERVED;
 	for (i = 0; i < ARRAY_SIZE(refs_cflags); i++)
 		if (refs_cflags[i].flags == c->flags && (refs_cflags[i].vers & ver))
 			cls = refs_cflags[i].cls;
@@ -573,7 +583,7 @@ static int find_in(struct refs_alloc *al, const struct refs_acont *c,
 		u64 from = r->start > c->start ? r->start : c->start;
 
 		while (from < cend) {
-			u64 at, e1 = 0, e2 = 0;
+			u64 at, e1 = 0, e2 = 0, e3 = 0;
 			bool h, x;
 			int ret = row_run(al, r, n, from, &at);
 
@@ -585,6 +595,10 @@ static int find_in(struct refs_alloc *al, const struct refs_acont *c,
 				break;
 			h = refs_hold_overlaps(&al->hold, at, n, &e1);
 			x = refs_fixed_overlaps(&al->fixed, at, n, &e2);
+			if (refs_hold_overlaps(&al->deny, at, n, &e3)) {
+				h = true;
+				e1 = e1 > e3 ? e1 : e3;
+			}
 			if (h || x) {
 				from = e1 > e2 ? e1 : e2;
 				continue;
@@ -703,7 +717,7 @@ u64 refs_alloc_meta_room(struct refs_alloc *al, u32 n, u64 want)
 			u64 from = r->start > c->start ? r->start : c->start;
 
 			while (from < cend && got < want) {
-				u64 at, e1 = 0, e2 = 0;
+				u64 at, e1 = 0, e2 = 0, e3 = 0;
 				bool h, x;
 
 				if (row_run(al, r, n, from, &at) ||
@@ -711,6 +725,10 @@ u64 refs_alloc_meta_room(struct refs_alloc *al, u32 n, u64 want)
 					break;
 				h = refs_hold_overlaps(&al->hold, at, n, &e1);
 				x = refs_fixed_overlaps(&al->fixed, at, n, &e2);
+				if (refs_hold_overlaps(&al->deny, at, n, &e3)) {
+					h = true;
+					e1 = e1 > e3 ? e1 : e3;
+				}
 				if (h || x) {
 					from = e1 > e2 ? e1 : e2;
 					continue;
@@ -870,7 +888,8 @@ int refs_alloc_take_at(struct refs_alloc *al, enum refs_walloc_kind k,
 		return -EINVAL;
 	if (refs_fixed_overlaps(&al->fixed, lcn, n, NULL))
 		return -EINVAL;
-	if (refs_hold_overlaps(&al->hold, lcn, n, NULL))
+	if (refs_hold_overlaps(&al->hold, lcn, n, NULL) ||
+	    refs_hold_overlaps(&al->deny, lcn, n, NULL))
 		return -EBUSY;
 	ret = reserve_guard(al, k, n);
 	if (ret)
@@ -1284,7 +1303,28 @@ u64 refs_alloc_free_data(const struct refs_alloc *al)
 		held = refs_hold_count(&al->hold, c->start, c->len);
 		free += f > held ? f - held : 0;
 	}
-	return free;
+	/* the deny set's free clusters are never handed out (spec 055) */
+	return free > al->deny_free ? free - al->deny_free : 0;
+}
+
+/**
+ * refs_alloc_set_deny() - count the free clusters of the deny set
+ * @al: the allocator, @al->deny filled (refs_wrc_deny())
+ *
+ * Its clusters keep their state: the writer never takes them and never
+ * frees one (a change that would free a flagged cluster is refused, spec
+ * 055 FR-005), so the count stays right for the session.
+ */
+void refs_alloc_set_deny(struct refs_alloc *al)
+{
+	u32 i;
+	u64 k;
+
+	al->deny_free = 0;
+	for (i = 0; i < al->deny.n; i++)
+		for (k = 0; k < al->deny.runs[i].len; k++)
+			if (refs_alloc_is_free(al, al->deny.runs[i].start + k))
+				al->deny_free++;
 }
 
 /* The row of table @tbl that holds @lcn, or NULL */

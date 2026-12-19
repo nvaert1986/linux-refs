@@ -58,6 +58,8 @@
 #define EXT_F_NODATA		(EXT_F_HOLE | EXT_F_TOMB)
 #define EXT_F_CSUM		0x180	/* F-FEAT-003 */
 #define EXT_EFS_DATA		0x850	/* data of an EFS file (F-FEAT-039) */
+#define EXT_EFS_INTEG		0x8D0	/* in an integrity folder (F-FEAT-072) */
+#define EXT_EFS_UNWR		0x840	/* unwritten (F-FEAT-072 F-13) */
 #define EFS_CHUNK		65536	/* bytes decrypted at a time */
 #define UNIT_4K			4096	/* F-FEAT-006 */
 #define UNIT_64K		16384	/* F-FEAT-007 */
@@ -112,6 +114,7 @@ struct refs_stream {
 	const struct refs_efs_ops *efs;	/* opened for decryption (spec 017) */
 	void *efs_key;		/* the file key from @efs->open */
 	u8 *ebuf;		/* EFS_CHUNK bytes of whole units */
+	bool efs_ext;		/* EFS marks taken, bytes never read (054) */
 };
 
 static int st_bad(const struct refs_stream *s, const char *what)
@@ -396,7 +399,7 @@ static int read_summary(struct refs_stream *s, const struct refs_layer *l,
 	if (!(*flags & SUM_FLAG_ONE))
 		return st_bad(s, "summary flags without bit 0x1");
 	/* an encrypted file's table has 0x40000000 (F-FEAT-039) */
-	if (s->efs) {
+	if (s->efs || s->efs_ext) {
 		if (!(*flags & SUM_FLAG_EFS) || s->simple)
 			return st_unsup(s, "summary of an encrypted file");
 		*flags &= ~SUM_FLAG_EFS;
@@ -484,11 +487,27 @@ static int check_ext(void *ctx, const struct refs_row *row)
 	if (!(row->flags & REFS_ROW_FLAG_COMPACT))
 		return st_bad(s, "extent row not in the compact form");
 	get_ext(row, &e);
-	/* an encrypted file: every row 0x850, nothing else (F-FEAT-039) */
-	if (s->efs) {
-		if (e.flags != EXT_EFS_DATA)
+	/*
+	 * an encrypted file: 0x850 data (F-FEAT-039), the unwritten 0x840 as
+	 * 0x40 and the 0x40 rows of a restored sparse file as they are
+	 * (F-FEAT-072 F-13): they read as zeros and are never decrypted
+	 */
+	if (s->efs && e.flags != 0x40) {
+		if (e.flags != EXT_EFS_DATA && e.flags != EXT_EFS_UNWR)
 			return st_unsup(s, "extent flags of an encrypted file");
-		e.flags = 0x50;
+		e.flags &= ~0x800;
+	}
+	/*
+	 * extents only (spec 054): 0x850, or 0x8D0 in an integrity folder
+	 * (F-FEAT-072 F-3), and the unwritten 0x840 (F-13), checked as 0x50,
+	 * 0xD0 and 0x40; the 0x40 rows of a restored sparse file (one per
+	 * cluster, F-FEAT-072 F-9, F-13) as they are
+	 */
+	if (s->efs_ext && e.flags != 0x40) {
+		if (e.flags != EXT_EFS_DATA && e.flags != EXT_EFS_INTEG &&
+		    e.flags != EXT_EFS_UNWR)
+			return st_unsup(s, "extent flags of an encrypted file");
+		e.flags &= ~0x800;
 	}
 	switch (e.flags) {
 	case 0x40:		/* unwritten (F-REC-085) */
@@ -502,13 +521,25 @@ static int check_ext(void *ctx, const struct refs_row *row)
 		break;
 	case 0xD0:
 	case 0x150:		/* with data checksums (F-FEAT-025) */
+	/*
+	 * a zeroed range of an integrity file (F-WR-135): the old data's
+	 * digests are kept, the clusters read as zeros (no 0x10) and the
+	 * digests are never verified (find_run())
+	 */
+	case 0xC0:
 		s->checksummed = true;
 		if (!s->unit)
 			return st_unsup(s, "this data checksum type");
-		/* 0x18 + units x digest size, exactly (F-FEAT-025) */
-		if ((u64)e.count * (s->cs / s->unit) * s->dsize >
-		    U16_MAX - EXT_SIZE ||
-		    e.len != EXT_SIZE + e.count * (s->cs / s->unit) * s->dsize)
+		/*
+		 * 0x18 + n groups of units per cluster x digest size, n at
+		 * least the count: group i is VCN + i's for i below the count,
+		 * the rest are leftovers of a cut on 3.14, never used
+		 * (F-FEAT-025, Q-119)
+		 */
+		if (e.len < EXT_SIZE ||
+		    (u32)(e.len - EXT_SIZE) % ((s->cs / s->unit) * s->dsize) ||
+		    (u64)e.count * (s->cs / s->unit) * s->dsize >
+		    (u32)(e.len - EXT_SIZE))
 			return st_bad(s, "checksummed extent row length");
 		break;
 	default:
@@ -642,8 +673,8 @@ static int open_data(struct refs_stream *s, const struct refs_recval *rv,
 			return st_bad(s, "resident and non-resident data");
 		if (rv->rec.schema != REFS_SCHEMA_FILE_314)
 			return st_unsup(s, "resident data in this record");
-		/* never resident (F-FEAT-040) */
-		if (s->efs)
+		/* never resident (F-FEAT-040, F-FEAT-072 F-5) */
+		if (s->efs || s->efs_ext)
 			return st_unsup(s, "resident data of an encrypted file");
 		return nosizes ? 0 : check_sizes(s, &rv->rec);
 	}
@@ -676,7 +707,11 @@ static int pick_b0(void *ctx, const struct refs_attr *a)
 	if (a->type != REFS_ATTR_STREAM || !a->name || a->name_len != p->len ||
 	    memcmp(a->name, p->name, 2 * (size_t)p->len))
 		return 0;
-	ret = refs_attr_value(a, data_csum_type(s->vol), &p->v);
+	/* the encrypted bit only for the extents of an encrypted file (054) */
+	if (s->efs_ext)
+		ret = refs_attr_value_efs(a, data_csum_type(s->vol), &p->v);
+	else
+		ret = refs_attr_value(a, data_csum_type(s->vol), &p->v);
 	if (ret)
 		return ret;
 	/* a snapshot is never a named stream, nor the other way (F-FEAT-019) */
@@ -786,10 +821,12 @@ static int efs_key(struct refs_stream *s, const struct refs_recval *rv)
  * also when empty; the stream marks (summary flag 0x40000000, extent flag
  * 0x800) are refused as unknown forms too. With one (spec 017), the data
  * stream of an encrypted file is opened for decryption; its other streams
- * stay refused.
+ * stay refused. REFS_S_DATA_EXT and REFS_S_NAMED_EXT (@ext, spec 054)
+ * take the marks for the extents and allocation only; refs_stream_read()
+ * refuses them, so ciphertext is never returned as plaintext.
  */
 static int efs_check(struct refs_stream *s, const struct refs_recval *rv,
-		     enum refs_stream_kind kind)
+		     enum refs_stream_kind kind, bool ext)
 {
 	bool found = rv->rec.attributes_raw & REFS_ATTR_ENCRYPTED;
 	int ret = 0;
@@ -798,6 +835,11 @@ static int efs_check(struct refs_stream *s, const struct refs_recval *rv,
 		ret = refs_attr_iter(s->vol, rv, find_efs, &found);
 	if (ret || !found)
 		return ret;
+	/* the writer's delete takes the extents only, never the data (054) */
+	if (ext) {
+		s->efs_ext = true;
+		return 0;
+	}
 	/* the strict checker reads extents and sizes only, never the data */
 	if (kind == REFS_S_DATA_RAW)
 		return 0;
@@ -830,9 +872,15 @@ int refs_stream_open_rec(struct refs_volume *vol,
 			 u16 name_len, struct refs_stream **out)
 {
 	struct refs_stream *s;
+	bool ext = kind == REFS_S_DATA_EXT || kind == REFS_S_NAMED_EXT;
 	int ret;
 
 	*out = NULL;
+	/* the extents-only kinds open as their plain ones (spec 054) */
+	if (kind == REFS_S_DATA_EXT)
+		kind = REFS_S_DATA_RAW;
+	else if (kind == REFS_S_NAMED_EXT)
+		kind = REFS_S_NAMED;
 	if ((kind == REFS_S_DATA || kind == REFS_S_JOURNAL ||
 	     kind == REFS_S_DATA_RAW) && rv->rec.is_dir)
 		return -EISDIR;
@@ -841,7 +889,7 @@ int refs_stream_open_rec(struct refs_volume *vol,
 		return -ENOMEM;
 	s->vol = vol;
 	s->holder = rv->holder;
-	ret = efs_check(s, rv, kind);
+	ret = efs_check(s, rv, kind, ext);
 	if (ret) {
 		refs_stream_close(s);
 		return ret;
@@ -981,6 +1029,15 @@ static int take_ext(void *ctx, const struct refs_row *row)
 	if (x->dig && (x->e.flags & EXT_F_CSUM)) {
 		if (row->val_len < x->e.len || x->e.len < EXT_SIZE)
 			return -REFS_EFSCORRUPTED;
+		/* the count's groups only, never the leftovers (Q-119) */
+		if (x->s && x->s->unit) {
+			u64 used = (u64)x->e.count *
+				   (x->s->cs / x->s->unit) * x->s->dsize;
+
+			if (used > (u32)(x->e.len - EXT_SIZE))
+				return -REFS_EFSCORRUPTED;
+			x->e.len = EXT_SIZE + used;
+		}
 		memcpy(x->dig, row->val + EXT_SIZE, x->e.len - EXT_SIZE);
 	}
 	x->found = true;
@@ -1231,6 +1288,12 @@ int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,
 	u64 end;
 
 	*done = 0;
+	/* opened for its extents only: the bytes are ciphertext (spec 054) */
+	if (s->efs_ext) {
+		refs_err_ratelimited("record in table 0x%llx: EFS-encrypted, its data cannot be read",
+				     (unsigned long long)s->holder);
+		return -EOPNOTSUPP;
+	}
 	if (off >= s->size || !len)
 		return 0;
 	end = off + min_u64(len, s->size - off);
@@ -1553,10 +1616,82 @@ int refs_stream_rows_info(struct refs_stream *s, refs_row_fn fn, void *ctx,
 	return ret == REFS_ITER_STOP ? 0 : ret;
 }
 
+/**
+ * refs_stream_layers() - the number of layers of a stream's set
+ * @s: the stream
+ *
+ * Return: every layer of the set (not only the opened view's chain), 0 for
+ * a resident stream; 1 without stream snapshots (F-FEAT-011, F-FEAT-019).
+ */
+u32 refs_stream_layers(const struct refs_stream *s)
+{
+	return s->resident ? 0 : s->nlay;
+}
+
+/**
+ * refs_stream_layer() - one layer of a stream's set (the writer, spec 052)
+ * @s: the stream (3.x), non-resident
+ * @i: the layer, below refs_stream_layers(); in element ID order
+ * @elem: gets its element ID (F-FEAT-012)
+ * @parent: gets its parent's element ID, 8 for none (F-FEAT-012)
+ * @val: gets its stream table value as stored (owned by @s), or NULL
+ * @len: gets the value's length, or NULL
+ *
+ * Return: 0, -EINVAL for a layer that does not exist, -EOPNOTSUPP for
+ * ReFS 1.x.
+ */
+int refs_stream_layer(const struct refs_stream *s, u32 i, u64 *elem,
+		      u64 *parent, const u8 **val, u32 *len)
+{
+	if (s->v1x)
+		return -EOPNOTSUPP;
+	if (s->resident || i >= s->nlay)
+		return -EINVAL;
+	*elem = s->lay[i].elem;
+	*parent = s->lay[i].parent;
+	if (val)
+		*val = s->lay[i].val;
+	if (len)
+		*len = s->lay[i].len;
+	return 0;
+}
+
+/**
+ * refs_stream_layer_rows() - the extent rows of one layer, as stored
+ * @s: the stream (3.x), non-resident
+ * @i: the layer (refs_stream_layer())
+ * @fn: called per row in key order with the whole compact row as value
+ * @ctx: passed to @fn
+ * @info: gets the layer table's root level and pages, or NULL
+ *
+ * Every row whatever its flags (checked at open, check_ext()), so a
+ * writer sees tombstones and weak copies (F-FEAT-061).
+ *
+ * Return: 0, -EINVAL for a layer that does not exist, -EOPNOTSUPP for
+ * ReFS 1.x, or the first error.
+ */
+int refs_stream_layer_rows(struct refs_stream *s, u32 i, refs_row_fn fn,
+			   void *ctx, struct refs_tree_info *info)
+{
+	struct refs_tree t;
+	int ret;
+
+	if (info)
+		memset(info, 0, sizeof(*info));
+	if (s->v1x)
+		return -EOPNOTSUPP;
+	if (s->resident || i >= s->nlay)
+		return -EINVAL;
+	layer_tree(s, &s->lay[i], &t);
+	ret = refs_tree_iter(&t, fn, ctx, info);
+	return ret == REFS_ITER_STOP ? 0 : ret;
+}
+
 struct list_ctx {
 	struct refs_volume *vol;
 	refs_stream_fn fn;
 	void *ctx;
+	bool enc;	/* the record is encrypted (F-FEAT-041) */
 };
 
 static int list_b0(void *ctx, const struct refs_attr *a)
@@ -1568,9 +1703,13 @@ static int list_b0(void *ctx, const struct refs_attr *a)
 
 	if (a->type != REFS_ATTR_STREAM || !a->name)
 		return 0;
-	ret = refs_attr_value(a, data_csum_type(lc->vol), &v);
+	if (lc->enc)
+		ret = refs_attr_value_efs(a, data_csum_type(lc->vol), &v);
+	else
+		ret = refs_attr_value(a, data_csum_type(lc->vol), &v);
 	if (ret)
 		return ret;
+	se.efs = v.efs;
 	se.name = a->name;
 	se.name_len = a->name_len;
 	se.snapshot = v.flags == REFS_VAL_SNAPSHOT;
@@ -1592,15 +1731,22 @@ static int list_b0(void *ctx, const struct refs_attr *a)
  *
  * Snapshots are reported as such, never as streams (F-FEAT-019). Sizes
  * come from the 0xB0 values (F-STRM-006, F-STRM-011, F-FEAT-016); opening
- * a stream checks them against its data.
+ * a stream checks them against its data. A named stream of an encrypted
+ * file (reference 0x50000000, F-FEAT-072 F-5) is listed with @efs set.
  *
  * Return: 0, @fn's negative return, or a negative errno.
  */
 int refs_stream_list_rec(struct refs_volume *vol, const struct refs_recval *rv,
 			 refs_stream_fn fn, void *ctx)
 {
-	struct list_ctx lc = { vol, fn, ctx };
+	struct list_ctx lc = { .vol = vol, .fn = fn, .ctx = ctx };
+	int ret = 0;
 
+	lc.enc = rv->rec.attributes_raw & REFS_ATTR_ENCRYPTED;
+	if (!lc.enc)
+		ret = refs_attr_iter(vol, rv, find_efs, &lc.enc);
+	if (ret)
+		return ret;
 	return refs_attr_iter(vol, rv, list_b0, &lc);
 }
 

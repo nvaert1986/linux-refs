@@ -1,0 +1,21 @@
+rename	/efs/t100.txt	/efs/t100-renamed.txt
+move	/efs/r511.bin	/plain/r511-enc.bin	0
+settime	/efs/r512.bin	1700000000000000000	1700000000000000000
+attrib	/efs/r513.bin	34
+delete	/efs/empty.txt
+commit
+move	/plain/t100.txt	/efsdir/t100-plain.txt	0
+link	/plain/r4097.bin	/efsdir/r4097-link.bin
+rename	/efsdir	/efsdir2
+commit
+create	/efsdir2/new.txt	10	e1
+mkdir	/efsdir2/sub
+write	/efs/r4097.bin	0	10	e2
+trunc	/efs/r200k.bin	100
+link	/efs/r4097.bin	/efs/r4097-l.bin
+xset	/efs/r4097.bin	alt	10	e3
+delete	/efs/r200k.bin
+commit
+delete	/efsdir2/t100-plain.txt
+delete	/efsdir2/r4097-link.bin
+commit

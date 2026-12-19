@@ -24,10 +24,15 @@
  *    at the first item that is not on the list.
  */
 #include "refs_btree.h"
+#include "refs_compress.h"
+#include "refs_format.h"
 #include "refs_le.h"
 #include "refs_obj.h"
 #include "refs_util.h"
+#include "refs_wckpt.h"
 #include "refs_wgate.h"
+#include "refs_wpolicy_feat.h"
+#include "refs_wrc.h"
 #include "refs_wver.h"
 
 /* The schema IDs of the schema table at format, per version (F-WR-109, V) */
@@ -86,6 +91,22 @@ static const u16 cont_37[] = {
  */
 static const u16 cont_31[] = { 0x0000, 0x0001, 0x0200, 0x0201 };
 static const u16 cont_33[] = { 0x0000, 0x0001, 0x0200, 0x0201, 0x0040 };
+
+/*
+ * 3.14 with compressed containers (spec 053 FR-002): the compressed and
+ * compacted row (0x2 with 0x8, F-FEAT-027, F-FEAT-032, V; 0x8 alone is not
+ * read by the reader, so not written either) and a compaction reserve that
+ * holds compacted data (0x2440 becomes 0x440, F-FEAT-032, V)
+ */
+static const u16 cont_314_cz[] = { 0x000A, 0x0440 };
+
+/* Root 10 rows: key (u64 container, u32 index, u32 type) (F-FEAT-035, V) */
+#define WAL_R10_KEY_LEN		16
+#define WAL_R10_INDEX_OFF	8
+#define WAL_R10_TYPE_OFF	12
+#define WAL_R10_INITIAL		3	/* initial allocation bitmap */
+#define WAL_R10_CURRENT		5	/* current allocation bitmap */
+#define WAL_R10_HEADER		7	/* compression header */
 
 /* Root 6 rows (F-WR-046, V) */
 #define WAL_R6_VAL_LEN		2080
@@ -188,7 +209,8 @@ bool refs_wallow_ckpt_flags(u8 minor, u32 flags)
 		return flags == 0x2;
 	if (minor == 14)
 		return flags == 0x2682 || flags == (0x2682 | 0x40) ||
-		       flags == 0x2602;
+		       flags == 0x2602 || flags == REFS_WCKPT_DEDUP_314 ||
+		       flags == REFS_WCKPT_DEDUP_314_CLEARED;
 	return false;
 }
 
@@ -197,9 +219,13 @@ bool refs_wallow_ckpt_flags(u8 minor, u32 flags)
  * @minor: minor version
  * @flags: the u32 at container row +0x14 (F-CONT-005)
  *
- * The values of F-WR-042 (and the tiered reserves of Q-093): no compressed
- * or compacted container (bits 0x2, 0x8, F-FEAT-027) is on the list. 3.1
- * to 3.3: the values of F-WR-130 (spec 046 FR-007).
+ * The values of F-WR-042 (and the tiered reserves of Q-093); on 3.14 also
+ * a compressed and compacted container (0xA) and a compaction reserve that
+ * holds compacted data (0x440) (spec 053 FR-002, F-FEAT-027, F-FEAT-032).
+ * The writer keeps both as found and never allocates there (FR-003,
+ * FR-004); a compacted container without compression (0x8 alone) is not
+ * read by the reader and stays off the list. 3.1 to 3.3: the values of
+ * F-WR-130 (spec 046 FR-007); no compressed or compacted container there.
  *
  * Return: true when on the list.
  */
@@ -213,6 +239,8 @@ bool refs_wallow_cont_flags(u8 minor, u32 flags)
 		return in_list(cont_33, ARRAY_SIZE(cont_33), flags);
 	if (minor == 4)
 		return in_list(cont_34, ARRAY_SIZE(cont_34), flags);
+	if (minor == 14 && in_list(cont_314_cz, ARRAY_SIZE(cont_314_cz), flags))
+		return true;
 	if (minor == 7 || minor == 14)
 		return in_list(cont_37, ARRAY_SIZE(cont_37), flags);
 	return false;
@@ -324,19 +352,41 @@ bool refs_wallow_object(u8 minor, u64 id)
 
 /**
  * refs_wallow_root6_row() - a block reference count row in its known form
+ * @minor: minor version
  * @val: the row value
  * @len: its length
  *
  * 2,080 bytes, +0x10 with bit 0 set (upper bits not read) and +0x14 1
- * (F-WR-046, V).
+ * (F-WR-046, V); any 4 trailing bytes. Entries with the deduplication
+ * flags 0x8000 or 0x4000 only where deduplication exists (3.14, F-WR-081;
+ * spec 055 FR-004: such volumes are no longer refused wholesale, the
+ * changes touching flagged clusters are, refs_wrc_check()), never both on
+ * one entry (F-WR-046 "Reference counts, checked"). 3.1 to 3.3 keep
+ * release 2.3's check of the form alone: no change there touches a
+ * cluster while root 6 holds a row (refs_wrc_load()).
  *
  * Return: true when on the list.
  */
-bool refs_wallow_root6_row(const u8 *val, u32 len)
+bool refs_wallow_root6_row(u8 minor, const u8 *val, u32 len)
 {
-	return len == WAL_R6_VAL_LEN &&
-	       (refs_le32(val + WAL_R6_ONE1_OFF) & WAL_R6_BIT0) &&
-	       refs_le32(val + WAL_R6_ONE2_OFF) == 1;
+	const struct refs_wpolicy_feat *fp;
+	u32 i;
+
+	if (len != WAL_R6_VAL_LEN ||
+	    !(refs_le32(val + WAL_R6_ONE1_OFF) & WAL_R6_BIT0) ||
+	    refs_le32(val + WAL_R6_ONE2_OFF) != 1)
+		return false;
+	/* 3.1 to 3.3: release 2.3's rule, the form only (refs_wrc_load()) */
+	if (refs_wpolicy_feat_get(minor, &fp))
+		return refs_wver_known(minor);
+	for (i = 0; i < REFS_WRC_RANGE; i++) {
+		u16 e = refs_le16(val + REFS_WRC_ENT_OFF + 2 * i);
+
+		if ((e & REFS_WRC_FLAGS) &&
+		    (!fp->rc_flags || (e & REFS_WRC_FLAGS) == REFS_WRC_FLAGS))
+			return false;
+	}
+	return true;
 }
 
 static bool name_is(const u8 *name, u16 units, const char *s)
@@ -485,23 +535,40 @@ static int walk_flags(struct wal_ctx *c)
 	if (!refs_wallow_ckpt_flags(c->minor, vol->ck.flags))
 		return refuse(c, "checkpoint flags", vol->ck.flags);
 	for (i = 0; i < vol->cmap.count; i++) {
-		u32 st = vol->cmap.e[i].flags;
+		u32 f = vol->cmap.e[i].flags;
 
-		if (refs_wallow_cont_flags(c->minor, st))
+		if (!refs_wallow_cont_flags(c->minor, f)) {
+			/*
+			 * spec 048 FR-015: a 3.4 or later volume with the
+			 * states of the 3.3 layout (F-WR-130), as an upgrade
+			 * from 3.3 leaves it
+			 */
+			if (c->minor >= 4 && refs_wallow_cont_flags(3, f)) {
+				if (c->msg && c->len)
+					snprintf(c->msg, c->len,
+						 "not supported yet: writing a volume upgraded from 3.3 (container state 0x%x)",
+						 f);
+				c->ret = -EROFS;
+				return -EROFS;
+			}
+			return refuse(c, "container state", f);
+		}
+		if (!(f & REFS_CONT_FLAG_COMPRESSED))
 			continue;
 		/*
-		 * spec 048 FR-015: a 3.4 or later volume with the states of
-		 * the 3.3 layout (F-WR-130), as an upgrade from 3.3 leaves it
+		 * spec 053 FR-002: only forms the reader verifies; with an
+		 * unverified= read option on, writing is refused (writes
+		 * never depend on unverified facts)
 		 */
-		if (c->minor >= 4 && refs_wallow_cont_flags(3, st)) {
-			if (c->msg && c->len)
-				snprintf(c->msg, c->len,
-					 "not supported yet: writing a volume upgraded from 3.3 (container state 0x%x)",
-					 st);
-			c->ret = -EROFS;
-			return -EROFS;
-		}
-		return refuse(c, "container state", st);
+		if (vol->cz_allow != REFS_CZ_ALLOW_DEFAULT)
+			return refuse(c, "compressed container read option",
+				      vol->cz_allow);
+		ret = refs_cz_check(vol, i);
+		if (ret == -EOPNOTSUPP || ret == -REFS_EFSCORRUPTED)
+			return refuse(c, "compressed container form",
+				      vol->cmap.e[i].id);
+		if (ret)
+			return ret;
 	}
 	ret = refs_wallow_cont_root_flags(vol, &flags);
 	if (ret == -REFS_EFSCORRUPTED)
@@ -558,7 +625,7 @@ static int root6_row(void *ctx, const struct refs_row *row)
 {
 	struct wal_ctx *c = ctx;
 
-	if (!refs_wallow_root6_row(row->val, row->val_len))
+	if (!refs_wallow_root6_row(c->minor, row->val, row->val_len))
 		return refuse(c, "root 6 row at",
 			      row->key_len >= 8 ? refs_le64(row->key) : 0);
 	return 0;
@@ -621,6 +688,35 @@ static int sysdir_row(void *ctx, const struct refs_row *row)
 	return refuse(c, "system file of length", (row->key_len - 4) / 2);
 }
 
+/*
+ * A row of root 10 (spec 053 FR-002, F-FEAT-035, V): the two bitmaps
+ * (types 3 and 5, index 0) and the compression headers (type 7) of a
+ * compressed container of the map; anything else is refused. The writer
+ * never changes root 10 (FR-003).
+ */
+static int root10_row(void *ctx, const struct refs_row *row)
+{
+	struct wal_ctx *c = ctx;
+	const struct refs_cmap *m = &c->vol->cmap;
+	u32 type, idx, i;
+	u64 id;
+
+	if (c->minor != 14 || row->key_len != WAL_R10_KEY_LEN)
+		return refuse(c, "root 10 row of key length", row->key_len);
+	id = refs_le64(row->key);
+	idx = refs_le32(row->key + WAL_R10_INDEX_OFF);
+	type = refs_le32(row->key + WAL_R10_TYPE_OFF);
+	if (type != WAL_R10_HEADER &&
+	    !((type == WAL_R10_INITIAL || type == WAL_R10_CURRENT) && !idx))
+		return refuse(c, "root 10 row type", type);
+	for (i = 0; i < m->count; i++)
+		if (m->e[i].id == id)
+			break;
+	if (i == m->count || !(m->e[i].flags & REFS_CONT_FLAG_COMPRESSED))
+		return refuse(c, "root 10 row of container", id);
+	return 0;
+}
+
 static int walk_tree(struct wal_ctx *c, const struct refs_tree *t,
 		     refs_row_fn fn)
 {
@@ -637,8 +733,8 @@ static int walk_tree(struct wal_ctx *c, const struct refs_tree *t,
  *
  * The flags (VBR, checkpoint, containers, container table), every global
  * root with its table and schema, the schema table and its copy, every
- * object and its table schema, the rows of root 6 and the files of the
- * system directory (034 FR-035).
+ * object and its table schema, the rows of root 6 and root 10 and the
+ * files of the system directory (034 FR-035, 053 FR-002).
  *
  * Return: 0 when everything is on the list; -EROFS with @msg set for the
  * first item that is not; -EOPNOTSUPP for a version without a list; or
@@ -675,6 +771,10 @@ int refs_wallow_volume(struct refs_volume *vol, char *msg, size_t len)
 	if (!ret) {
 		groot_tree(vol, WAL_ROOT_BLOCK_REFS, &t);
 		ret = walk_tree(&c, &t, root6_row);
+	}
+	if (!ret) {
+		groot_tree(vol, REFS_ROOT_COMPRESSION, &t);
+		ret = walk_tree(&c, &t, root10_row);
 	}
 	if (!ret)
 		ret = refs_obj_lookup(vol, 0x520, &o);

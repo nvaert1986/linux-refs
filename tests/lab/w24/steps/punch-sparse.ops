@@ -1,0 +1,8 @@
+punch	/s/sp2.bin	262144	131072
+punch	/s/sp2.bin	1000	5000
+punch	/s/sp2.bin	1048576	65536
+punch	/s/sp2.bin	450000	2000000
+punch	/s/sp1.bin	0	4096
+punch	/s/i1.bin	0	4096
+write	/s/sp2.bin	300000	4096	e1
+punch	/s/sp2.bin	0	4096

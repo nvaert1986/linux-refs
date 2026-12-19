@@ -173,6 +173,45 @@ void refs_log_ratelimited(enum refs_log_level level, const char *fmt, ...)
 }
 
 /*
+ * A folio of the block device, up to date. read_mapping_folio() waits for
+ * the read killably: with a fatal signal pending it gives -EINTR, and a
+ * commit that read the volume in the fsync(2) of a process being killed
+ * (the device's page cache dropped, drop_caches) failed and stopped
+ * writing for the whole mount. A volume read never fails for a signal:
+ * the folio is then read again with an uninterruptible wait.
+ */
+static struct folio *refs_bdev_folio(struct address_space *mapping,
+				     pgoff_t index)
+{
+	struct folio *folio;
+	int err;
+
+	folio = read_mapping_folio(mapping, index, NULL);
+	if (!IS_ERR(folio) || PTR_ERR(folio) != -EINTR)
+		return folio;
+	folio = __filemap_get_folio(mapping, index, FGP_LOCK | FGP_CREAT,
+				    mapping_gfp_mask(mapping));
+	if (IS_ERR(folio))
+		return folio;
+	if (folio_test_uptodate(folio)) {
+		folio_unlock(folio);
+		return folio;
+	}
+	/* read_folio() unlocks the folio once the read ends */
+	err = mapping->a_ops->read_folio(NULL, folio);
+	if (!err) {
+		folio_wait_locked(folio);
+		if (!folio_test_uptodate(folio))
+			err = -EIO;
+	}
+	if (err) {
+		folio_put(folio);
+		return ERR_PTR(err);
+	}
+	return folio;
+}
+
+/*
  * Reads through the block device's page cache, folio by folio, so that
  * 512- and 4096-byte logical sectors behave alike and repeated reads of
  * the same metadata come from memory. The range was checked against the
@@ -189,7 +228,7 @@ static int refs_bdev_read(struct refs_dev *dev, u64 off, void *buf,
 		struct folio *folio;
 		size_t in, n;
 
-		folio = read_mapping_folio(mapping, off >> PAGE_SHIFT, NULL);
+		folio = refs_bdev_folio(mapping, off >> PAGE_SHIFT);
 		if (IS_ERR(folio))
 			return -EIO;
 		in = offset_in_folio(folio, off);
@@ -225,7 +264,7 @@ static int refs_bdev_write(struct refs_dev *dev, u64 off, const void *buf,
 		struct folio *folio;
 		size_t in, n;
 
-		folio = read_mapping_folio(mapping, off >> PAGE_SHIFT, NULL);
+		folio = refs_bdev_folio(mapping, off >> PAGE_SHIFT);
 		if (IS_ERR(folio))
 			return -EIO;
 		in = offset_in_folio(folio, off);

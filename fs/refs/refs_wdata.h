@@ -76,7 +76,17 @@ struct refs_walloc_ops;
  * @sparse: the file is sparse (F-REC-057): holes stay holes
  * @integrity: the file has integrity streams: copy on write with digests
  *	(F-WR-048)
+ * @rc: the root 6 rows of the clusters the change touches (refs_wrc.c,
+ *	spec 055), NULL when the volume shares none of them: a shared
+ *	cluster is copied on write and its count lowered, a released one
+ *	lowered instead of freed (F-WR-046 writer rules)
+ * @cz: the compressed containers the change was prepared for
+ *	(refs_wcz_prepare(), spec 053 Story 2), or NULL: a written cluster
+ *	there is copied on write to a new plain cluster and its compressed
+ *	one released (F-WR-083 (1)); without @cz such a change is refused
  */
+struct refs_wrc;
+struct refs_wcz;
 struct refs_wdata_ctx {
 	struct refs_dev *dev;
 	const struct refs_vbr *v;
@@ -87,6 +97,8 @@ struct refs_wdata_ctx {
 	u64 size;
 	bool sparse;
 	bool integrity;
+	struct refs_wrc *rc;
+	struct refs_wcz *cz;
 };
 
 int refs_wdata_empty_table(const struct refs_vbr *v, u16 schema,
@@ -98,6 +110,15 @@ int refs_wdata_write(struct refs_wdata_ctx *c, u64 off, const u8 *buf,
 		     u32 len);
 int refs_wdata_extend(struct refs_wdata_ctx *c, u64 size);
 int refs_wdata_truncate(struct refs_wdata_ctx *c, u64 size);
+int refs_wdata_punch(struct refs_wdata_ctx *c, u64 off, u64 len);
+bool refs_wdata_punch_cz(const struct refs_cmap *cmap,
+			 const struct refs_wext_map *m, u32 cs, u64 size,
+			 bool sparse, bool integrity, u64 off, u64 len);
+int refs_wdata_integrity(struct refs_wdata_ctx *c, bool on);
 int refs_wdata_read(struct refs_wdata_ctx *c, u64 off, u8 *buf, u32 len);
+int refs_wdata_efs_mask(struct refs_wdata_ctx *c, u64 off, u16 present,
+			const u8 *data, u64 size);
+int refs_wdata_efs(struct refs_wdata_ctx *c, u64 off, const u8 *data, u32 n,
+		   u64 size);
 
 #endif /* REFS_WDATA_H */

@@ -624,6 +624,11 @@ struct refs_aupg {
  * @clock: the clock of the checkpoint the state was loaded from
  *	(refs_alloc_open(); 0 otherwise): a table 0x21 row made on 3.4 gets
  *	the low bits of @clock + @seq + 1 at +0x16 (H, F-WR-016)
+ * @deny: clusters never handed out: those whose root 6 entry carries a
+ *	deduplication flag (spec 055 FR-008, refs_wrc_deny()); runs of real
+ *	clusters, never released
+ * @deny_free: the clusters of @deny the allocator counts as free; left
+ *	out of the free space reported (refs_alloc_free_data())
  * @data_start: 3.1 to 3.3: the first cluster file data may take (the
  *	summary's u64 +0x40 on 3.1 and 3.2, the start of the class 2 zone on
  *	3.3, F-WR-103); 0 on the other versions
@@ -662,6 +667,8 @@ struct refs_alloc {
 	bool margin_open;
 	struct refs_aupg upg;
 	u64 clock;
+	struct refs_hold deny;
+	u64 deny_free;
 	u64 data_start;
 	bool meta_cont0;
 	bool cslot;
@@ -850,6 +857,7 @@ void refs_alloc_set_margin(struct refs_alloc *al, u64 clusters);
 void refs_alloc_margin_use(struct refs_alloc *al, bool open);
 u64 refs_alloc_free_avail(const struct refs_alloc *al);
 bool refs_alloc_is_free(const struct refs_alloc *al, u64 lcn);
+void refs_alloc_set_deny(struct refs_alloc *al);
 
 /* refs_alloc_hold.c: the hold list */
 int refs_hold_reserve(struct refs_hold *h, u32 more);

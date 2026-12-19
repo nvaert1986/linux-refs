@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-EXTRACT 1 2026-12-09 "linux-refs 2.0.0-beta4" "User Commands"
+.TH REFS-EXTRACT 1 2026-12-09 "linux-refs 2.0.0-beta5" "User Commands"
 .nh
 .SH NAME
 refs-extract \- copy files and directory trees out of a ReFS volume
@@ -70,8 +70,19 @@ rewritten to a relative path inside
 other absolute targets (other drives, network paths, volume GUIDs) as
 stored, so they dangle;
 .IP \(bu 2
+WSL symlinks as Linux symlinks with the target as stored; WSL FIFOs
+with
+.BR mkfifo (3)
+(owner, group and permissions with
+.BR \-\-wsl ;
+Linux allows user xattrs only on files and directories, so with
+.B \-\-xattrs
+a FIFO's extended attributes are reported, not written, and this is not
+a failure);
+.IP \(bu 2
 Windows AF_UNIX sockets are skipped with a message (a socket cannot be
-recreated; counted as skipped, not as a failure);
+recreated; counted as skipped, not as a failure); so are WSL character
+and block devices (refs-extract has no option for device nodes);
 .IP \(bu 2
 other reparse points as ordinary files or directories with their data;
 .IP \(bu 2

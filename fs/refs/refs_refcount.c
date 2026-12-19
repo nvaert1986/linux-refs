@@ -11,9 +11,11 @@
  * 0x400; value 2,080 bytes: the key again, two u32, the u32 sum of the
  * entries, then one u16 per cluster from +0x1C holding the number of
  * references - 1. On the 3.14 deduplicated images entries also carry flag
- * bits (0x8000 with the count, 0x4000 on clusters no file names); the
- * count is the low 14 bits. Layout verified on 3.4, 3.7 and 3.14 only;
- * elsewhere the marker is not offered. Nothing here is used to read data.
+ * bits (0x8000 with the count, 0x4000 never with a count); the count
+ * is the low 14 bits, and a cluster is shared exactly when they are not
+ * 0 (F-WR-046 "Reference counts, checked", V on 35 images). Layout
+ * verified on 3.4, 3.7 and 3.14 only; elsewhere the marker is not
+ * offered. Nothing here is used to read data.
  * Callers hold the volume lock, as for every core call.
  */
 #include "refs_btree.h"
@@ -28,8 +30,7 @@
 #define RC_RANGE	0x400		/* clusters per row, both cluster sizes */
 #define RC_ENTRIES_OFF	0x1C		/* one u16 per cluster */
 #define RC_VAL_SIZE	2080		/* 0x1C + 0x400 x 2 + 4 */
-#define RC_COUNT_MASK	0x3FFF		/* references - 1 */
-#define RC_NO_NAME	0x4000		/* a cluster no file names (3.14 dedup) */
+#define RC_COUNT_MASK	0x3FFF		/* references - 1, whatever the flags */
 
 static u64 rc_min(u64 a, u64 b)
 {
@@ -111,7 +112,8 @@ static int take_row(void *ctx, const struct refs_row *row)
 	for (i = lo; i < hi; i++) {
 		u16 e = refs_le16(row->val + RC_ENTRIES_OFF + 2 * (i - c->start));
 
-		if (!(e & RC_NO_NAME) && (e & RC_COUNT_MASK))
+		/* shared exactly when the low 14 bits are not 0 (055 FR-013) */
+		if (e & RC_COUNT_MASK)
 			c->shared++;
 	}
 	return REFS_ITER_STOP;

@@ -46,6 +46,13 @@ enum refs_wns_rmdir {
  * @resident_empty: a new empty file holds a resident data row (F-WR-095)
  * @case_sensitive: directories can be case-sensitive, +0x24 bit 0x2
  *	(F-NS-024)
+ * @reparse_create: a new file can get a reparse point (F-WR-134)
+ * @rp_two_level: a file's record with a reparse point of any tag is
+ *	two-level, a root over one leaf in the parent folder's table, for a
+ *	new file and a set on an empty one (F-WR-134 R-10, R-11)
+ * @rp_dir_two_level: a folder's own record whose reparse row does not fit
+ *	its root becomes a root over one leaf in the folder's own table
+ *	(F-WR-134 R-12); without it such a folder is refused (-ENOSPC)
  */
 struct refs_wns_policy {
 	u8 minor;
@@ -64,6 +71,9 @@ struct refs_wns_policy {
 	u8 first_file;
 	bool resident_empty;
 	bool case_sensitive;
+	bool reparse_create;
+	bool rp_two_level;
+	bool rp_dir_two_level;
 };
 
 int refs_wns_policy_get(u8 minor, const struct refs_wns_policy **out);
@@ -151,6 +161,63 @@ int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 int refs_wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		    u64 dir_id, const u8 *name, u16 units, u64 time,
 		    struct refs_wns_new *out);
+int refs_wns_create_rp(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		       u64 dir_id, const u8 *name, u16 units, u64 time,
+		       const u8 *rp, u32 rplen, struct refs_wns_new *out);
+struct refs_row;
+
+/**
+ * struct refs_wns_extra - what refs_wns_create_ex() puts into a new file
+ * @attr: the attributes of its standard information
+ * @ea_size: the packed EA size at +0x50 of its standard information
+ *	(3.14, F-REC-020; 0 without EA rows)
+ * @rows: rows for its record, in key order
+ * @nrows: their number (at most 8)
+ * @rp: a reparse buffer set in the same step (as refs_wns_create_rp()),
+ *	or NULL
+ * @rplen: its length
+ * @efs_restore: a raw EFS restore (spec 054): allowed into an encrypted
+ *	folder (F-FEAT-072 F-12)
+ */
+struct refs_wns_extra {
+	u32 attr;
+	u32 ea_size;
+	const struct refs_row *rows;
+	u32 nrows;
+	const u8 *rp;
+	u32 rplen;
+	bool efs_restore;
+};
+
+int refs_wns_create_ex(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		       u64 dir_id, const u8 *name, u16 units, u64 time,
+		       const struct refs_wns_extra *x, struct refs_wns_new *out);
+
+/**
+ * struct refs_wns_dev - a WSL device node (refs_wns_create_dev())
+ * @tag: REFS_TAG_LX_CHR or REFS_TAG_LX_BLK
+ * @uid: $LXUID
+ * @gid: $LXGID
+ * @mode: $LXMOD, the full st_mode (its type must match @tag)
+ * @major: $LXDEV, first u32
+ * @minor: $LXDEV, second u32
+ */
+struct refs_wns_dev {
+	u32 tag;
+	u32 uid;
+	u32 gid;
+	u32 mode;
+	u32 major;
+	u32 minor;
+};
+
+int refs_wns_create_dev(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+			u64 dir_id, const u8 *name, u16 units, u64 time,
+			const struct refs_wns_dev *d, struct refs_wns_new *out);
+struct refs_efsraw;
+int refs_wns_efs_restore(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+			 u64 dir_id, const u8 *name, u16 units, u64 time,
+			 const struct refs_efsraw *r, struct refs_wns_new *out);
 int refs_wns_rename(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		    u64 dir_id, const u8 *old, u16 old_units, const u8 *name,
 		    u16 units, u64 time);
@@ -246,15 +313,32 @@ int refs_wns_stream_write(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 int refs_wns_stream_delete(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			   u64 dir_id, const u8 *name, u16 units,
 			   const u8 *sname, u16 sunits, u64 time);
+struct refs_wea_op;
+int refs_wns_ea_set(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		    u64 dir_id, const u8 *name, u16 units,
+		    const struct refs_wea_op *ops, u32 nops, u64 time);
+int refs_wns_reparse_set(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+			 u64 dir_id, const u8 *name, u16 units, const u8 *buf,
+			 u32 len, u64 time);
 int refs_wns_write(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		   u64 dir_id, const u8 *name, u16 units, u64 off,
 		   const u8 *data, u32 len, u64 time);
 int refs_wns_setsize(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		     u64 dir_id, const u8 *name, u16 units, u64 size, u64 time);
+int refs_wns_integrity(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		       u64 dir_id, const u8 *name, u16 units, bool on, u64 time);
+int refs_wns_punch(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		   u64 dir_id, const u8 *name, u16 units, u64 off, u64 len,
+		   u64 time);
 int refs_wns_journal_written(struct refs_wtx *tx,
 			     const struct refs_wns_ctx *ns, u64 need);
 int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		   struct refs_wids *ids, u64 dir_id, const u8 *name,
 		   u16 units, u64 time, u64 *new_id);
+int refs_wns_efs_restore_dir(struct refs_wtx *tx,
+			     const struct refs_wns_ctx *ns,
+			     struct refs_wids *ids, u64 dir_id,
+			     const u8 *name, u16 units, u64 time,
+			     const struct refs_efsraw *r, u64 *new_id);
 
 #endif /* REFS_WNS_H */

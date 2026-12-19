@@ -64,6 +64,7 @@ test:
 	tests/tools/refs-extract-test.sh $(TESTB)
 	tests/tools/refs-fuse-test.sh $(TESTB)
 	tests/tools/refs-fuse-rw-test.sh $(TESTB)
+	tests/tools/refs-fuse-ea-test.sh $(TESTB)
 	tests/tools/refs-fuse-stale-test.sh $(TESTB)
 	tests/tools/install-test.sh
 	tests/tools/refs-upgrade-man-test.sh userspace/build

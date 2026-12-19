@@ -116,6 +116,8 @@
  * table whose pages changed earlier in the same transaction.
  */
 #include "refs_btree.h"
+#include "refs_compress.h"
+#include "refs_cont.h"
 #include "refs_format.h"
 #include "refs_le.h"
 #include "refs_obj.h"
@@ -123,12 +125,21 @@
 #include "refs_page.h"
 #include "refs_shim.h"
 #include "refs_wext.h"
+#include "refs_wfeat.h"
 #include "refs_wgate.h"
 #include "refs_wdata.h"
+#include "refs_ea.h"
+#include "refs_efsraw.h"
+#include "refs_wea.h"
+#include "refs_wpolicy_feat.h"
+#include "refs_wrc.h"
 #include "refs_stream.h"
 #include "refs_record.h"
+#include "refs_reparse.h"
+#include "refs_upcase.h"
 #include "refs_util.h"
 #include "refs_vbr.h"
+#include "refs_volume.h"
 #include "refs_wbulk.h"
 #include "refs_wconv.h"
 #include "refs_wdirrow.h"
@@ -140,7 +151,9 @@
 #include "refs_wpend.h"
 #include "refs_wpolicy.h"
 #include "refs_wrec.h"
+#include "refs_wrp.h"
 #include "refs_wsd.h"
+#include "refs_wsnap.h"
 #include "refs_wres.h"
 #include "refs_wtree.h"
 #include "refs_wtx_int.h"
@@ -158,7 +171,15 @@
 #define WN_N38_NAME	0x52
 /* Reference value: the four times at +0x10 (F-NS-012) */
 #define WN_REF_TIMES	0x10
+/* Reference value: the EA size at +0x48 on 3.14 (F-NS-017) */
+#define WN_REF_EA	0x48
 #define WN_OBJ_VAL_MAX	256
+/* Extent row flags at +0x08 (F-REC-064); EFS marks (F-FEAT-039, F-FEAT-072) */
+#define WN_EXT_FLAGS		0x08
+#define WN_EXT_EFS		0x850
+#define WN_EXT_EFS_INTEG	0x8D0
+#define WN_EXT_EFS_UNWR		0x840	/* F-FEAT-072 F-13 */
+#define WN_EXT_EFS_MARK		0x800
 
 /* A row found in a directory table: copies of key and value */
 struct wn_row {
@@ -1224,7 +1245,7 @@ struct wn_create {
 	u8 ival[REFS_WDIR_NAMED_MAX];
 	u8 obj[WN_OBJ_VAL_MAX];
 	u8 rec[REFS_WREC_MAX];
-	u8 *nrec;		/* 3.1/3.2: the record over its leaf page */
+	u8 *nrec;		/* the record over its leaf page: 3.1/3.2, R-10 */
 	u32 nrlen;
 };
 
@@ -1299,6 +1320,342 @@ static int dir_number(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	return ret;
 }
 
+/*
+ * A new entry inside an encrypted folder (spec 054 FR-004, spec 034
+ * FR-030, owner 2026-12-02, kept 2026-12-10): Windows makes it encrypted
+ * (F-WR-128 item 9), which needs a key; refused with EACCES, nothing
+ * written. A raw EFS restore (@x->efs_restore) is allowed: Windows
+ * restores into an encrypted folder exactly as into a plain one, the new
+ * entry carrying the stream's $EFS row, no key needed (F-FEAT-072 F-12)
+ */
+static int efs_parent_ok(u32 parent_attr, const struct refs_wns_extra *x)
+{
+	if (!(parent_attr & REFS_WREC_ATTR_EFS) || (x && x->efs_restore))
+		return 0;
+	refs_log_ratelimited(REFS_LOG_WARN,
+			     "refs: write refused: a new entry in an encrypted folder");
+	return -EACCES;
+}
+
+/* One edit of a record's rows: a delete (@row.val NULL) or an insert */
+struct wn_redit {
+	struct refs_row row;
+};
+
+/*
+ * Flag of rec_edit_flags(): a trial through refs_wtree_attach_dry() that
+ * reads through the transaction and changes nothing (3.1/3.2 records,
+ * a 3.4/3.7 symbolic link of create_rp())
+ */
+#define WN_EDIT_DRY	0x100
+
+static int rec_edit_flags(struct refs_wtx *tx, u64 holder, const u8 *rec,
+			  u32 len, u16 rklen, const struct wn_redit *ed, u32 n,
+			  u8 **out, u32 *olen, unsigned int flags);
+static int rec_edit(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len,
+		    u16 rklen, const struct wn_redit *ed, u32 n, u8 **out,
+		    u32 *olen);
+
+/*
+ * A new file with a reparse point (spec 051 FR-011, FR-013; F-WR-134):
+ * 3.4, 3.7 and 3.14 only (the versions F-WR-134 states)
+ */
+#define WN_NEW_RP_PARTS		8	/* as WN_RP_PARTS: a 16 KiB buffer */
+#define WN_NEW_ATTR_RP		0x400	/* F-WR-134 R-1 */
+#define WN_NEW_RP_LINK37	0x10	/* +0x24 of a 3.7 symlink, R-1 */
+#define WN_NEW_RP_LINK314	0x20	/* +0x24 of a 3.14 symlink, R-1 */
+
+static bool create_rp_version(const struct refs_vbr *v)
+{
+	const struct refs_wns_policy *pol;
+
+	return !refs_wns_policy_vbr(v, &pol) && pol->reparse_create;
+}
+
+/*
+ * The standard information of a new file that gets @tag (F-WR-134 R-1):
+ * attribute 0x400 (0x420 with the archive bit of a new file), the tag at
+ * +0x54; on 3.4 and 3.7 the tag's low 16 bits at +0x50 (F-REC-020; 3.14
+ * keeps the EA size there); +0x24: 0x10 (3.7) or 0x20 (3.14) for
+ * 0xA000000C only, every other tag leaves it (3.14 keeps 0x8 of a new
+ * file's resident data, so a symlink is 0x28, F-REC-015)
+ */
+static int create_rp_si(u8 minor, u8 *rec, u32 len, u32 tag)
+{
+	u8 *si = rec + REFS_WREC_SI0;
+	u32 flags;
+	u64 attr;
+	int ret;
+
+	ret = refs_wrec_get_si(rec, len, REFS_WREC_F_ATTR, &attr);
+	if (!ret)
+		ret = refs_wrec_patch_si(rec, len, REFS_WREC_F_ATTR,
+					 attr | WN_NEW_ATTR_RP);
+	if (ret)
+		return ret;
+	refs_put_le32(si + REFS_WREC_SI_REPARSE, tag);
+	if (minor != 14)
+		refs_put_le32(si + REFS_WREC_SI_EA, tag & 0xFFFF);
+	flags = refs_le32(si + REFS_WREC_SI_FLAGS);
+	if (tag == REFS_TAG_SYMLINK && minor == 7)
+		flags |= WN_NEW_RP_LINK37;
+	else if (tag == REFS_TAG_SYMLINK && minor == 14)
+		flags |= WN_NEW_RP_LINK314;
+	refs_put_le32(si + REFS_WREC_SI_FLAGS, flags);
+	return 0;
+}
+
+/*
+ * A new file with a reparse point of any tag on 3.4 and 3.7 (F-WR-134
+ * R-10, R-11, V on EXP-870 and EXP-871 s1): Windows writes its record
+ * two-level, an inner root of one empty-key row (flags 0x2) over a 16 KiB
+ * leaf in the parent folder's table that holds the record's rows. That is
+ * the form the tree writer gives an embedded root that outgrew its fixed
+ * size (all rows to one page below it, F-WR-095, F-WR-114 part 2).
+ */
+static bool create_rp_two(const struct refs_vbr *v)
+{
+	const struct refs_wns_policy *pol;
+
+	return !refs_wns_policy_vbr(v, &pol) && pol->rp_two_level;
+}
+
+/*
+ * The 0xC0 rows of @rp for the new record @rec (FR-003) into @re; @buf
+ * gets their bytes (the caller frees it, also on an error)
+ */
+static int create_rp_rows(const struct refs_vbr *v, const u8 *rec,
+			  const u8 *rp, u32 rplen, struct wn_redit *re,
+			  u32 *n, u8 **buf)
+{
+	struct refs_row rows[WN_NEW_RP_PARTS];
+	u32 need, nr = 0, i;
+	bool simple;
+	int ret;
+
+	*buf = NULL;
+	*n = 0;
+	if (rplen < REFS_WRP_HDR || rplen > REFS_WRP_MAX)
+		return -EINVAL;
+	simple = refs_attr_simple_keys(refs_le32(rec + 0x0C));
+	need = refs_wrp_rows_buf(v, simple, rplen, &nr);
+	if (nr > WN_NEW_RP_PARTS)
+		return -E2BIG;
+	*buf = refs_alloc(need);
+	if (!*buf)
+		return -ENOMEM;
+	ret = refs_wrp_rows(v, simple, rp, rplen, rows, WN_NEW_RP_PARTS, n,
+			    *buf, need);
+	for (i = 0; !ret && i < *n; i++)
+		re[i].row = rows[i];
+	return ret;
+}
+
+/* The new record @rec has EAs (create_extra(), F-WR-134 R-8) */
+static bool create_rp_has_ea(const u8 *rec, u32 len)
+{
+	u64 attr;
+
+	return !refs_wrec_get_si(rec, len, REFS_WREC_F_ATTR, &attr) &&
+	       (attr & REFS_WREC_ATTR_EA);
+}
+
+/*
+ * Put the reparse point @rp into the new file record @rec of name key
+ * length @nkl before it is inserted (FR-011, FR-013): the journal of
+ * F-WR-134 R-3 on the handle of the create (File create with 0x20, File
+ * create | Reparse point change with 0x420, then with Close), the
+ * standard information of R-1 and the 0xC0 rows (FR-003). The record must
+ * stay one level (-E2BIG otherwise), except on 3.4 and 3.7 (R-10, R-11,
+ * create_rp_two()): the rows are only tried here (a trial that puts
+ * nothing) and @two is set; create_rp_fill() moves them into the leaf
+ * page after the operation's first change. Nothing outside @rec and the
+ * journal queue is changed; on an error the queued records are dropped.
+ */
+static int create_rp(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		     u64 dir_id, const u8 *name, u16 units, u16 nkl, u8 *rec,
+		     u32 *rlen, const u8 *rp, u32 rplen, u64 time, bool *two)
+{
+	const struct refs_vbr *v = tx->pc->v;
+	struct wn_redit re[WN_NEW_RP_PARTS];
+	struct refs_wns_ctx hn = *ns;
+	struct refs_wusn_hctx h = {};
+	struct refs_wusn_mark m = {};
+	struct refs_wusn_ent ent;
+	u32 n = 0, olen = 0;
+	u8 *buf = NULL, *out = NULL, *nrec = rec;
+	int ret = 0;
+
+	*two = false;
+	if (!create_rp_version(v)) {
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs: write refused: a reparse point on this version (F-WR-134 covers 3.4, 3.7, 3.14)");
+		return -EOPNOTSUPP;
+	}
+	ret = create_rp_rows(v, rec, rp, rplen, re, &n, &buf);
+	if (ret)
+		goto out;
+	if (!hn.usn_h)
+		hn.usn_h = &h;
+	if (ns->usn)
+		refs_wusn_mark(ns->usn, &m);
+	/*
+	 * R-3: "File create" with the new file's 0x20; EAs put in by
+	 * create_extra() before the reparse point add "EA change" (R-3, R-8:
+	 * 0x100, 0x500, then 0x100500 and Close, attributes 0x20, 0x20,
+	 * 0x420, 0x420)
+	 */
+	if (ns->usn) {
+		ret = usn_ent(dir_id, name, units, rec, *rlen, time, &ent);
+		if (!ret)
+			ret = usn_rec_op(&hn, &ent, rec, *rlen,
+					 REFS_USN_FILE_CREATE);
+		if (!ret && create_rp_has_ea(rec, *rlen))
+			ret = usn_rec_op(&hn, &ent, rec, *rlen,
+					 REFS_USN_EA_CHANGE);
+	}
+	if (!ret)
+		ret = create_rp_si(v->minor, rec, *rlen, refs_le32(rp));
+	if (!ret && create_rp_two(v)) {
+		/* R-10, R-11: a root over one leaf; the trial puts no page */
+		ret = rec_edit_flags(tx, dir_id, rec, *rlen, nkl, re, n, &out,
+				     &olen, WN_EDIT_DRY);
+		if (ret == -EFBIG ||
+		    (!ret && (olen < REFS_REC_IHDR_OFF + REFS_IHDR_SIZE ||
+			      olen > REFS_WREC_MAX ||
+			      out[REFS_REC_IHDR_OFF + REFS_IHDR_LEVEL_OFF] > 1)))
+			ret = -E2BIG;
+		refs_free(out);
+		out = NULL;
+		olen = *rlen;
+		*two = !ret;
+		goto journal;
+	}
+	if (!ret)
+		ret = rec_edit_flags(tx, dir_id, rec, *rlen, nkl, re, n, &out,
+				     &olen, REFS_WTREE_EMB_TRY);
+	if (ret == -EFBIG)
+		ret = -E2BIG;
+	else if (!ret && (olen < REFS_REC_IHDR_OFF + REFS_IHDR_SIZE ||
+			  olen > REFS_WREC_MAX ||
+			  out[REFS_REC_IHDR_OFF + REFS_IHDR_LEVEL_OFF]))
+		ret = -E2BIG;
+	/* it fits in one level: the edit itself puts no page (ea_fits()) */
+	if (!ret) {
+		refs_free(out);
+		out = NULL;
+		ret = rec_edit(tx, dir_id, rec, *rlen, nkl, re, n, &out, &olen);
+	}
+	if (!ret && olen > REFS_WREC_MAX)
+		ret = -E2BIG;
+	if (!ret)
+		nrec = out;
+journal:
+	/* R-3: "File create | Reparse point change" (0x420), then Close */
+	if (!ret && ns->usn) {
+		ret = usn_ent(dir_id, name, units, nrec, olen, time, &ent);
+		if (!ret)
+			ret = usn_rec_op(&hn, &ent, nrec, olen,
+					 REFS_USN_REPARSE);
+		if (!ret && hn.usn_h == &h)
+			ret = refs_wusn_close_handle(ns->usn, &h, &ent);
+		if (!ret && hn.usn_h == &h)
+			ret = usn_patch(&hn, nrec, olen);
+	}
+	if (!ret) {
+		if (nrec != rec)
+			memcpy(rec, nrec, olen);
+		*rlen = olen;
+	} else if (ns->usn) {
+		refs_wusn_rollback(ns->usn, &m);
+	}
+out:
+	refs_free(out);
+	refs_free(buf);
+	return ret;
+}
+
+/*
+ * The two-level record of create_rp_two() (F-WR-134 R-10, R-11): the 0xC0
+ * rows of
+ * @rp go into the record @rec (standard information and journal fields
+ * set by create_rp()), which turns into a root over one leaf page of the
+ * parent folder @dir_id's table; @out gets that record (refs_free()).
+ * After the operation's first change: an error fails the transaction.
+ */
+static int create_rp_fill(struct refs_wtx *tx, u64 dir_id, const u8 *rec,
+			  u32 len, u16 nkl, const u8 *rp, u32 rplen, u8 **out,
+			  u32 *olen)
+{
+	struct wn_redit re[WN_NEW_RP_PARTS];
+	u8 *buf = NULL;
+	u32 n = 0;
+	int ret = create_rp_rows(tx->pc->v, rec, rp, rplen, re, &n, &buf);
+
+	if (!ret)
+		ret = rec_edit(tx, dir_id, rec, len, nkl, re, n, out, olen);
+	if (!ret && *olen > REFS_WREC_MAX) {
+		refs_free(*out);
+		*out = NULL;
+		ret = -E2BIG;
+	}
+	refs_free(buf);
+	return ret;
+}
+
+/*
+ * The attributes and rows of refs_wns_create_ex() put into the new
+ * record @rec before it is inserted: the standard information gets
+ * @x->attr and, when given, the packed EA size @x->ea_size at +0x50
+ * (F-REC-020), the rows go in one level (-E2BIG otherwise, the reparse
+ * rule of create_rp()). Nothing outside @rec changes.
+ */
+static int create_extra(struct refs_wtx *tx, u64 dir_id, u8 *rec, u32 *rlen,
+			u16 nkl, const struct refs_wns_extra *x)
+{
+	struct wn_redit re[WN_NEW_RP_PARTS] = {};
+	u8 *out = NULL;
+	u32 olen = 0, i;
+	int ret;
+
+	if (x->nrows > ARRAY_SIZE(re) || (x->nrows && !x->rows))
+		return -EINVAL;
+	ret = refs_wrec_patch_si(rec, *rlen, REFS_WREC_F_ATTR, x->attr);
+	if (!ret && x->ea_size)
+		refs_put_le32(rec + REFS_WREC_SI0 + REFS_WREC_SI_EA, x->ea_size);
+	if (ret || !x->nrows)
+		return ret;
+	for (i = 0; i < x->nrows; i++)
+		re[i].row = x->rows[i];
+	ret = rec_edit_flags(tx, dir_id, rec, *rlen, nkl, re, x->nrows, &out,
+			     &olen, REFS_WTREE_EMB_TRY);
+	if (ret == -EFBIG)
+		ret = -E2BIG;
+	else if (!ret && (olen < REFS_REC_IHDR_OFF + REFS_IHDR_SIZE ||
+			  olen > REFS_WREC_MAX ||
+			  out[REFS_REC_IHDR_OFF + REFS_IHDR_LEVEL_OFF]))
+		ret = -E2BIG;
+	refs_free(out);
+	out = NULL;
+	if (!ret)
+		ret = rec_edit(tx, dir_id, rec, *rlen, nkl, re, x->nrows, &out,
+			       &olen);
+	if (!ret && olen > REFS_WREC_MAX)
+		ret = -E2BIG;
+	if (!ret) {
+		memcpy(rec, out, olen);
+		*rlen = olen;
+	}
+	refs_free(out);
+	return ret;
+}
+
+/* The create of refs_wns_create(), _rp() and _ex() */
+static int wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		      u64 dir_id, const u8 *name, u16 units, u64 time,
+		      const u8 *rp, u32 rplen, const struct refs_wns_extra *x,
+		      struct refs_wns_new *out);
+
 /**
  * refs_wns_create() - create an empty file (FR-011, FR-013, FR-016,
  *	FR-018)
@@ -1321,13 +1678,183 @@ int refs_wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		    u64 dir_id, const u8 *name, u16 units, u64 time,
 		    struct refs_wns_new *out)
 {
+	return wns_create(tx, ns, dir_id, name, units, time, NULL, 0, NULL,
+			  out);
+}
+
+/**
+ * refs_wns_create_rp() - create a file with a reparse point: a symbolic
+ *	link or a special file (spec 051 FR-011 to FR-013, FR-014, FR-015;
+ *	F-WR-134 R-1, R-3)
+ * @tx: the transaction
+ * @ns: upcase table, pending deletes, journal; a path operation
+ *	(@ns->usn_h NULL) gets the three records of one create handle
+ * @dir_id: the directory's object ID
+ * @name: the new name, UTF-16LE
+ * @units: its length
+ * @time: the operation time (FILETIME)
+ * @rp: the reparse buffer (refs_wrp_build_win_link(),
+ *	refs_wrp_build_lx_link(), refs_wrp_build_special())
+ * @rplen: its length
+ * @out: as refs_wns_create()
+ *
+ * The file of refs_wns_create() (security descriptor and times of any
+ * new file, FR-012) with the reparse point in its record from the start,
+ * in one transaction step. 3.4, 3.7 and 3.14 only.
+ *
+ * On 3.4 and 3.7 the file gets the two-level record of F-WR-134 R-10 and
+ * R-11 for every tag (a root over one leaf page in @dir_id's table).
+ *
+ * Return: as refs_wns_create(); also, with the transaction untouched,
+ * -EOPNOTSUPP on another version and -E2BIG when the record would need
+ * a second level (3.14) or more than one leaf.
+ */
+int refs_wns_create_rp(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		       u64 dir_id, const u8 *name, u16 units, u64 time,
+		       const u8 *rp, u32 rplen, struct refs_wns_new *out)
+{
+	if (!rp)
+		return -EINVAL;
+	return wns_create(tx, ns, dir_id, name, units, time, rp, rplen, NULL,
+			  out);
+}
+
+/**
+ * refs_wns_create_ex() - create a file with given attributes and extra
+ *	record rows (spec 054 T009: the raw EFS restore)
+ * @tx: the transaction
+ * @ns: as refs_wns_create()
+ * @dir_id: the directory's object ID
+ * @name: the new name, UTF-16LE
+ * @units: its length
+ * @time: the operation time (FILETIME)
+ * @x: the attributes of the new file's standard information (they are
+ *	also the attributes of its "File create" journal record) and the
+ *	rows put into its record (keys of the record's own form, in key
+ *	order; for an encrypted file the 0x100 rows of
+ *	refs_efsraw_efs_rows())
+ * @out: as refs_wns_create()
+ *
+ * The file of refs_wns_create() with @x applied before the record is
+ * inserted, in one transaction step. The record must stay one level.
+ * With @x->rp the reparse point follows as in refs_wns_create_rp(),
+ * after the rows (an EA list among them adds the journal's "EA change",
+ * F-WR-134 R-3, R-8).
+ *
+ * Return: as refs_wns_create(); also, with the transaction untouched,
+ * -E2BIG when the record would need a second level.
+ */
+int refs_wns_create_ex(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		       u64 dir_id, const u8 *name, u16 units, u64 time,
+		       const struct refs_wns_extra *x, struct refs_wns_new *out)
+{
+	if (!x || (x->rp && !x->rplen))
+		return -EINVAL;
+	return wns_create(tx, ns, dir_id, name, units, time, x->rp, x->rplen,
+			  x, out);
+}
+
+/* st_mode's file types of a device node (POSIX values, F-FEAT-058) */
+#define WN_DEV_IFMT		0170000
+#define WN_DEV_IFCHR		0020000
+#define WN_DEV_IFBLK		0060000
+/* A device node's attributes before its 0x400 (F-WR-134 R-8: 0x40420) */
+#define WN_DEV_NEW_ATTR		(0x20 | REFS_WREC_ATTR_EA)
+
+/**
+ * refs_wns_create_dev() - create a character or block device node in
+ *	WSL's form (spec 051 FR-013; F-WR-134 R-3, R-8; F-FEAT-058)
+ * @tx: the transaction
+ * @ns: as refs_wns_create_rp()
+ * @dir_id: the directory's object ID
+ * @name: the new name, UTF-16LE
+ * @units: its length
+ * @time: the operation time (FILETIME)
+ * @d: the tag, owner, mode and device numbers
+ * @out: as refs_wns_create()
+ *
+ * The file of refs_wns_create_ex() with the four EAs $LXUID, $LXGID,
+ * $LXMOD and $LXDEV (refs_wea_lx_dev(), the 0xD0 and 0xE0 rows of
+ * spec 050) and the reparse point LX_CHR or LX_BLK without data, in one
+ * transaction step: attributes 0x40420, +0x50 the packed EA size 0x40,
+ * +0x54 the tag, +0x24 0x8 of a new file's resident data; the journal
+ * of one handle 0x100, 0x500, 0x100500, 0x80100500. 3.14 only (3.4 and
+ * 3.7 have no EAs).
+ *
+ * Return: as refs_wns_create(); also, with the transaction untouched,
+ * -EOPNOTSUPP on another version and -EINVAL for another tag or a mode
+ * whose type is not the tag's.
+ */
+int refs_wns_create_dev(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+			u64 dir_id, const u8 *name, u16 units, u64 time,
+			const struct refs_wns_dev *d, struct refs_wns_new *out)
+{
+	struct refs_row rows[WN_NEW_RP_PARTS];
+	struct refs_wns_extra x = { .attr = WN_DEV_NEW_ATTR };
+	u8 info[REFS_WEA_INFO_LEN], rp[REFS_WRP_HDR];
+	struct refs_wea_list l = {};
+	u32 llen, tail, blen, nr = 0, n = 0, rplen = 0, type;
+	u8 *list = NULL, *buf = NULL;
+	int ret;
+
+	if (!tx || !ns || !name || !d || !out)
+		return -EINVAL;
+	type = d->tag == REFS_TAG_LX_CHR ? WN_DEV_IFCHR :
+	       d->tag == REFS_TAG_LX_BLK ? WN_DEV_IFBLK : 0;
+	if (!type || (d->mode & WN_DEV_IFMT) != type)
+		return -EINVAL;
+	if (tx->pc->v->minor != 14)
+		return -EOPNOTSUPP;
+	ret = refs_wrp_build_special(d->tag, rp, sizeof(rp), &rplen);
+	if (!ret)
+		ret = refs_wea_lx_dev(&l, d->uid, d->gid, d->mode, d->major,
+				      d->minor);
+	if (ret)
+		return ret;
+	llen = refs_wea_list_len(&l);
+	tail = refs_wea_tail(llen, refs_wea_pad);
+	blen = refs_wea_rows_buf(tx->pc->v, llen, tail, &nr);
+	list = refs_alloc(llen);
+	buf = list ? refs_alloc(blen) : NULL;
+	if (!buf) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	if (nr > ARRAY_SIZE(rows)) {
+		ret = -E2BIG;
+		goto out;
+	}
+	ret = refs_wea_encode(&l, info, list, llen, &llen);
+	if (!ret)
+		ret = refs_wea_rows(tx->pc->v, info, list, llen, tail, rows,
+				    ARRAY_SIZE(rows), &n, buf, blen);
+	if (ret)
+		goto out;
+	x.ea_size = refs_wea_packed(&l);
+	x.rows = rows;
+	x.nrows = n;
+	x.rp = rp;
+	x.rplen = rplen;
+	ret = refs_wns_create_ex(tx, ns, dir_id, name, units, time, &x, out);
+out:
+	refs_free(buf);
+	refs_free(list);
+	refs_wea_free(&l);
+	return ret;
+}
+
+static int wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		      u64 dir_id, const u8 *name, u16 units, u64 time,
+		      const u8 *rp, u32 rplen, const struct refs_wns_extra *x,
+		      struct refs_wns_new *out)
+{
 	const struct refs_wns_policy *pol;
 	const struct refs_wobj_policy *wp;
 	const struct refs_vbr *v = tx->pc->v;
 	struct wn_create *c;
 	u8 okey[REFS_WDIR_OWN_KEY_LEN];
 	u64 attr = 0, flags = 0, counter = 0;
-	bool has_payload = false, cs;
+	bool has_payload = false, two = false, cs;
 	u32 olen, rlen, ilen;
 	u16 nkl;
 	int ret;
@@ -1339,6 +1866,8 @@ int refs_wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = refs_wobj_policy_get(v->minor, &wp);
 	if (!ret)
 		ret = refs_wname_check(name, units);
+	if (!ret && rp && !pol->reparse_create)
+		ret = -EOPNOTSUPP;
 	if (!ret)
 		ret = conv_prep(tx, ns, dir_id, NULL, 0);
 	if (ret)
@@ -1355,6 +1884,8 @@ int refs_wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!ret)
 		ret = refs_wrec_get_si(c->own.val, c->own.vlen, REFS_WREC_F_ATTR,
 				       &attr);
+	if (!ret)
+		ret = efs_parent_ok((u32)attr, x);
 	if (!ret)
 		flags = refs_le32(c->own.val + REFS_WREC_SI0 +
 				  REFS_WREC_SI_FLAGS);
@@ -1411,8 +1942,15 @@ int refs_wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	ret = refs_wrec_new_file(v, &c->in, c->rec, sizeof(c->rec), &rlen);
 	if (!ret)
 		ret = refs_wdir_id_named(name, units, c->ival, &ilen);
-	/* "File create" (F-WR-032), through the handle or as a path op */
-	if (!ret && ns->usn) {
+	/* attributes and rows before the first journal record (054) */
+	if (!ret && x)
+		ret = create_extra(tx, dir_id, c->rec, &rlen, nkl, x);
+	/* a reparse point from the start, with its own journal (F-WR-134) */
+	if (!ret && rp) {
+		ret = create_rp(tx, ns, dir_id, name, units, nkl, c->rec, &rlen,
+				rp, rplen, time, &two);
+	} else if (!ret && ns->usn) {
+		/* "File create" (F-WR-032), through the handle or a path op */
 		struct refs_wusn_ent ent;
 
 		ret = usn_ent(dir_id, name, units, c->rec, rlen, time, &ent);
@@ -1433,6 +1971,10 @@ int refs_wns_create(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!ret && refs_wver_rf31(v->minor))
 		ret = rec31_fill(tx, dir_id, c->rec, rlen, nkl, &c->nrec,
 				 &c->nrlen);
+	/* 3.4/3.7: the reparse record's rows into a leaf (F-WR-134 R-11) */
+	if (!ret && two)
+		ret = create_rp_fill(tx, dir_id, c->rec, rlen, nkl, rp, rplen,
+				     &c->nrec, &c->nrlen);
 	if (!ret)
 		ret = edit_open(tx, ns, dir_id, &c->ed);
 	if (!ret)
@@ -1465,7 +2007,7 @@ out:
 struct wn_mkdir {
 	struct wn_row own;
 	struct wn_row hit;
-	u8 *nrec;		/* 3.1/3.2: the record over its leaf page */
+	u8 *nrec;		/* the record over its leaf page: 3.1/3.2, R-10 */
 	u32 nrlen;
 	struct wn_edit ed;
 	struct wn_sdrow sd;
@@ -1480,24 +2022,68 @@ struct wn_mkdir {
 	u8 rec[REFS_WREC_MAX];
 };
 
-/**
- * refs_wns_mkdir() - create a directory (FR-014 to FR-016, FR-018; 033
- *	T038)
- * @tx: the transaction
- * @ns: upcase table and pending deletes
- * @ids: the mount's object ID source (033); the caller commits it with the
- *	transaction (refs_wids_commit()) or takes the ID back on an abort
- * @dir_id: the parent's object ID
- * @name: the new name, UTF-16LE
- * @units: its length
- * @time: the operation time (FILETIME)
- * @new_id: set to the new directory's object ID
- *
- * Return: as refs_wns_create().
+/* Room for the journal records of a folder's raw EFS restore (F-2) */
+#define WN_EFS_DIR_USN		8
+
+/*
+ * The journal of a folder restored from its raw EFS stream (spec 054
+ * T010; F-FEAT-072 F-2, refs_efsraw_journal()): one handle's File create
+ * (attributes 0x14), Basic info change (0x10), Encryption change (0x4010)
+ * and its Close (0x80048100, 0x4010) for the folder @sub in @dir_id; then
+ * +0x40/+0x48 in its record @rec. On an error the records are dropped
+ * again. Nothing without a journal.
  */
-int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
-		   struct refs_wids *ids, u64 dir_id, const u8 *name,
-		   u16 units, u64 time, u64 *new_id)
+static int efs_dir_journal(const struct refs_wns_ctx *ns, u64 dir_id,
+			   u64 sub, const u8 *name, u16 units, u8 *rec,
+			   u32 rlen, u64 time)
+{
+	struct refs_efsraw_usn t[WN_EFS_DIR_USN];
+	struct refs_wusn_hctx h = {};
+	struct refs_wusn_ent ent;
+	struct refs_wusn_mark m;
+	u32 n = 0, i;
+	int ret;
+
+	if (!ns->usn)
+		return 0;
+	ret = refs_efsraw_journal(true, false, false, t, ARRAY_SIZE(t), &n);
+	/* the last record is the Close of the reasons before it */
+	if (!ret && (n < 2 || t[n - 1].reason !=
+		     (t[n - 2].reason | REFS_USN_CLOSE)))
+		ret = -EINVAL;
+	if (ret)
+		return ret;
+	refs_wusn_mark(ns->usn, &m);
+	for (i = 0; !ret && i < n; i++) {
+		ret = usn_dir_ent(dir_id, sub, name, units, rec, rlen, time,
+				  &ent);
+		if (ret)
+			break;
+		ent.attributes = t[i].attr & WN_USN_ATTR_MASK;
+		if (i + 1 == n)
+			ret = refs_wusn_close_handle(ns->usn, &h, &ent);
+		else
+			ret = refs_wusn_note(ns->usn, &h, &ent, t[i].reason &
+					     ~(i ? t[i - 1].reason : 0));
+	}
+	if (!ret)
+		ret = usn_patch(ns, rec, rlen);
+	if (ret)
+		refs_wusn_rollback(ns->usn, &m);
+	return ret;
+}
+
+/*
+ * The mkdir of refs_wns_mkdir() and refs_wns_efs_restore_dir(): with @x
+ * the new folder's standard information gets @x->attr and its record the
+ * rows @x->rows before it is inserted (create_extra()), its reference in
+ * the parent @x->attr with the directory bit (F-FEAT-072 F-4) and the
+ * journal the records of a raw EFS restore (efs_dir_journal())
+ */
+static int wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		     struct refs_wids *ids, u64 dir_id, const u8 *name,
+		     u16 units, u64 time, const struct refs_wns_extra *x,
+		     u64 *new_id)
 {
 	const struct refs_wns_policy *pol;
 	const struct refs_wobj_policy *wp;
@@ -1534,6 +2120,15 @@ int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!ret)
 		ret = refs_wrec_get_si(c->own.val, c->own.vlen, REFS_WREC_F_ATTR,
 				       &attr);
+	if (!ret)
+		ret = efs_parent_ok((u32)attr, x);
+	/*
+	 * A restored folder under a parent with integrity or
+	 * not-content-indexed: F-2 and F-4 show neither (not stated)
+	 */
+	if (!ret && x && (attr & (REFS_WREC_ATTR_INTEGRITY |
+				  REFS_WREC_ATTR_NOT_INDEXED)))
+		ret = -EOPNOTSUPP;
 	if (ret)
 		goto out;
 	flags = refs_le32(c->own.val + REFS_WREC_SI0 + REFS_WREC_SI_FLAGS);
@@ -1594,6 +2189,9 @@ int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	c->in.name = name;
 	c->in.name_units = units;
 	ret = refs_wrec_new_dir(v, &c->in, c->rec, sizeof(c->rec), &rlen);
+	/* attributes and rows before the first journal record (054) */
+	if (!ret && x)
+		ret = create_extra(tx, id, c->rec, &rlen, sizeof(okey), x);
 	if (ret)
 		goto out;
 	/* the reference row in the parent (F-NS-010 to F-NS-017) */
@@ -1605,7 +2203,7 @@ int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	c->ref.times[1] = time;
 	c->ref.times[2] = time;
 	c->ref.times[3] = time;
-	c->ref.attr = refs_wrec_inherit((u32)attr, true) |
+	c->ref.attr = (x ? x->attr : refs_wrec_inherit((u32)attr, true)) |
 		      REFS_WREC_ATTR_DIR_FORM;
 	ret = refs_wdir_ref_val(pol->ref_row_len, &c->ref, c->rval);
 	if (!ret)
@@ -1615,7 +2213,10 @@ int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = refs_wobj_lsn(REFS_WLSN_CKPT, NULL, 0, &tx->base,
 				    &c->orow.lsn);
 	/* "File create" and with Close (F-WR-032 "create a directory") */
-	if (!ret && ns->usn) {
+	if (!ret && x) {
+		ret = efs_dir_journal(ns, dir_id, id, name, units, c->rec, rlen,
+				      time);
+	} else if (!ret && ns->usn) {
 		struct refs_wusn_ent ent;
 
 		ret = usn_dir_ent(dir_id, id, name, units, c->rec, rlen, time,
@@ -1692,6 +2293,98 @@ out:
 	return ret;
 }
 
+/**
+ * refs_wns_mkdir() - create a directory (FR-014 to FR-016, FR-018; 033
+ *	T038)
+ * @tx: the transaction
+ * @ns: upcase table and pending deletes
+ * @ids: the mount's object ID source (033); the caller commits it with the
+ *	transaction (refs_wids_commit()) or takes the ID back on an abort
+ * @dir_id: the parent's object ID
+ * @name: the new name, UTF-16LE
+ * @units: its length
+ * @time: the operation time (FILETIME)
+ * @new_id: set to the new directory's object ID
+ *
+ * Return: as refs_wns_create().
+ */
+int refs_wns_mkdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		   struct refs_wids *ids, u64 dir_id, const u8 *name,
+		   u16 units, u64 time, u64 *new_id)
+{
+	return wns_mkdir(tx, ns, ids, dir_id, name, units, time, NULL,
+			 new_id);
+}
+
+/**
+ * refs_wns_efs_restore_dir() - restore an encrypted folder from its raw
+ *	EFS stream (spec 054 T010, FR-010; Windows' OpenEncryptedFileRaw
+ *	with CREATE_FOR_IMPORT | CREATE_FOR_DIR, then WriteEncryptedFileRaw)
+ * @tx: the transaction
+ * @ns: upcase table, pending deletes, the journal (its handle @ns->usn_h
+ *	is not used: the restore is one handle of its own, closed here)
+ * @ids: as refs_wns_mkdir()
+ * @dir_id: the parent's object ID
+ * @name: the new name, UTF-16LE
+ * @units: its length
+ * @time: the operation time (FILETIME)
+ * @r: the checked folder stream (refs_efsraw_parse(),
+ *	refs_efsraw_restore_ok())
+ * @new_id: set to the new folder's object ID
+ *
+ * The new, empty folder of refs_wns_mkdir() with the 0x100 rows of the
+ * stream's $EFS body (refs_efsraw_efs_rows()) in its own record and
+ * attributes 0x4000 in its standard information, 0x10004000 in its
+ * reference in the parent (F-FEAT-072 F-4); the journal of one handle
+ * 0x100 (0x14), 0x8100 (0x10), 0x48100 (0x4010) and 0x80048100 (0x4010)
+ * (F-2). A folder stream is the header, the "10 19" name record and the
+ * metadata record only (F-FEAT-071): no child and no data is restored.
+ * One transaction step; no key is read or needed.
+ *
+ * Return: as refs_wns_mkdir() (-EEXIST for a name the parent has,
+ * -EACCES in an encrypted parent); also, with the transaction untouched,
+ * -EOPNOTSUPP for another version, a file stream, a parent with integrity
+ * or not-content-indexed (not stated by F-2 and F-4), -E2BIG for a $EFS
+ * body whose rows do not fit the folder record's one level.
+ */
+int refs_wns_efs_restore_dir(struct refs_wtx *tx,
+			     const struct refs_wns_ctx *ns,
+			     struct refs_wids *ids, u64 dir_id,
+			     const u8 *name, u16 units, u64 time,
+			     const struct refs_efsraw *r, u64 *new_id)
+{
+	struct refs_row rows[WN_NEW_RP_PARTS];
+	struct refs_wns_extra x = { .attr = REFS_WREC_ATTR_EFS,
+				    .efs_restore = true };
+	u32 part, need, n = 0;
+	u8 *buf;
+	int ret;
+
+	if (!tx || !ns || !ids || !name || !r || !new_id)
+		return -EINVAL;
+	if (tx->pc->v->minor != 14 || r->kind != REFS_EFSRAW_FOLDER)
+		return -EOPNOTSUPP;
+	ret = refs_efsraw_restore_ok(r, tx->pc->v->cluster_size);
+	if (ret)
+		return ret == -EINVAL ? -EOPNOTSUPP : ret;
+	part = refs_wres_part_len(tx->pc->v, 16);
+	need = refs_efsraw_efs_rows_buf(r->body_len, part, &n);
+	if (!need || n > ARRAY_SIZE(rows))
+		return -E2BIG;
+	buf = refs_alloc(need);
+	if (!buf)
+		return -ENOMEM;
+	ret = refs_efsraw_efs_rows(r->body, r->body_len, part, rows,
+				   ARRAY_SIZE(rows), &n, buf, need);
+	x.rows = rows;
+	x.nrows = n;
+	if (!ret)
+		ret = wns_mkdir(tx, ns, ids, dir_id, name, units, time, &x,
+				new_id);
+	refs_free(buf);
+	return ret;
+}
+
 /*
  * Freeing a file's data (F-WR-045 delete: the clusters go back to the
  * allocator, F-WR-019): read before the first change, freed after it.
@@ -1717,15 +2410,32 @@ struct wn_data {
 	u32 nds;
 	u8 *tval;		/* the data's stream table, when it has pages */
 	u32 tvlen;
+	struct refs_wrc rc;	/* root 6 rows of its clusters (spec 055) */
+	bool snaps;		/* the version writes snapshotted files (052) */
+	bool layered;		/* a file with stream snapshots */
+	struct refs_wsnap_iv *iv;	/* a layered file: the union (FR-013) */
+	u32 niv;
+	struct refs_wext_map lm;	/* its live element's rows (root 6) */
+	bool lm_loaded;
+	/* every element's rows root 6 counts, repeats kept (snap_names()) */
+	struct refs_wsnap_iv *cn;
+	u32 ncn;
+	u32 ccn;
+	struct refs_wcz cz;	/* compressed containers it releases (053) */
+	bool efs;		/* an encrypted file: extents only (054) */
 };
 
-/* Snapshots refuse; non-resident named streams are noted to be freed */
+/*
+ * Snapshots refuse where the version does not write them (spec 052:
+ * their rows go with the record); non-resident named streams are noted
+ * to be freed
+ */
 static int data_stream_chk(void *ctx, const struct refs_stream_ent *se)
 {
 	struct wn_data *d = ctx;
 
 	if (se->snapshot)
-		return -EOPNOTSUPP;
+		return d->snaps ? 0 : -EOPNOTSUPP;
 	if (se->resident)
 		return 0;
 	if (d->nds >= WN_DSTREAMS || !se->name_len || se->name_len > 255)
@@ -1741,21 +2451,28 @@ static int data_stream_chk(void *ctx, const struct refs_stream_ent *se)
 }
 
 static int data_ext_row(void *ctx, const struct refs_row *row);
+static int data_ext_row_efs(void *ctx, const struct refs_row *row);
 
-/* A named stream's extent map; -EOPNOTSUPP for a multi-level table */
+/*
+ * A named stream's extent map; -EOPNOTSUPP for a multi-level table. The
+ * named streams of an encrypted file are never resident and carry the
+ * EFS marks (F-FEAT-072 F-5): opened for their extents only
+ */
 static int dstream_map(struct refs_wns_ctx const *ns, struct wn_data *d,
 		       const struct wn_dstream *ds, struct refs_wext_map *m,
 		       struct refs_stream_info *si)
 {
 	struct refs_stream *st = NULL;
 	struct refs_tree_info ti;
-	int ret = refs_stream_open_rec(ns->vol, &d->rv, REFS_S_NAMED, ds->name,
-				       ds->units, &st);
+	int ret = refs_stream_open_rec(ns->vol, &d->rv, d->efs ?
+				       REFS_S_NAMED_EXT : REFS_S_NAMED,
+				       ds->name, ds->units, &st);
 
 	if (ret)
 		return ret;
 	refs_stream_stat(st, si);
-	ret = refs_stream_rows_info(st, data_ext_row, m, &ti);
+	ret = refs_stream_rows_info(st, d->efs ? data_ext_row_efs :
+				    data_ext_row, m, &ti);
 	refs_stream_close(st);
 	if (!ret && ti.root_level)
 		ret = -EOPNOTSUPP;
@@ -1767,14 +2484,76 @@ static int data_ext_row(void *ctx, const struct refs_row *row)
 	return refs_wext_load_row(ctx, row->val, row->val_len);
 }
 
-static int any_row_cb(void *ctx, const struct refs_row *row)
+/*
+ * A row of an encrypted file for the delete (spec 054): 0x850, 0x8D0 and
+ * 0x840 (F-FEAT-039, F-FEAT-072 F-3, F-13) own their clusters as 0x50,
+ * 0xD0 and 0x40 do, and the 0x40 rows of a restored sparse file (F-9,
+ * F-13) as they are; the map is only freed, never stored, so the mark is
+ * dropped from a copy
+ */
+static int data_ext_row_efs(void *ctx, const struct refs_row *row)
 {
-	*(bool *)ctx = true;
-	return REFS_ITER_STOP;
+	u16 flags;
+	u8 *v;
+	int ret;
+
+	if (row->val_len < REFS_WEXT_ROW_LEN)
+		return -REFS_EFSCORRUPTED;
+	flags = refs_le16(row->val + WN_EXT_FLAGS);
+	if (flags == REFS_WEXT_UNWRITTEN)
+		return refs_wext_load_row(ctx, row->val, row->val_len);
+	if (flags != WN_EXT_EFS && flags != WN_EXT_EFS_INTEG &&
+	    flags != WN_EXT_EFS_UNWR)
+		return -EOPNOTSUPP;
+	v = refs_alloc(row->val_len);
+	if (!v)
+		return -ENOMEM;
+	memcpy(v, row->val, row->val_len);
+	refs_put_le16(v + WN_EXT_FLAGS, flags & ~WN_EXT_EFS_MARK);
+	ret = refs_wext_load_row(ctx, v, row->val_len);
+	refs_free(v);
+	return ret;
 }
 
-/* The root 6 index of the global roots (F-CKPT-035, F-WR-046) */
-#define WN_ROOT_BLOCKREF	6
+/*
+ * Shared clusters (spec 055, 035 T030 to T033): the root 6 rows of the
+ * clusters of @m inside [@vcn, @end) are loaded into @rc and checked
+ * before any change; clusters with flag bits refuse (FR-005), shared ones
+ * are copied on write or lowered by the data writer (refs_wdata_ctx.rc)
+ */
+static int rc_prepare(struct refs_wtx *tx, struct refs_wrc *rc,
+		      const struct refs_wext_map *m, u64 vcn, u64 end)
+{
+	int ret;
+
+	if (!m->n || vcn >= end)
+		return 0;
+	ret = refs_wrc_load(rc, tx, m, vcn, end);
+	return ret ? ret : refs_wrc_check(rc, m, vcn, end);
+}
+
+/* Largest run of one rc_range() step (a run counts clusters in a u32) */
+#define WN_RC_STEP	0x40000000u
+
+/*
+ * rc_prepare() for the clusters [@vlcn, @vlcn + @n) of a run of kind
+ * @flags: the clusters a layered file releases (spec 052 with 055's rules)
+ */
+static int rc_range(struct refs_wtx *tx, struct refs_wrc *rc, u64 vlcn,
+		    u64 n, u16 flags)
+{
+	struct refs_wext e = { .vlcn = vlcn, .flags = flags };
+	struct refs_wext_map m = { .r = &e, .n = 1 };
+	int ret = 0;
+
+	while (!ret && n) {
+		e.n = n > WN_RC_STEP ? WN_RC_STEP : (u32)n;
+		ret = rc_prepare(tx, rc, &m, 0, U64_MAX);
+		e.vlcn += e.n;
+		n -= e.n;
+	}
+	return ret;
+}
 
 static void data_release(struct wn_data *d)
 {
@@ -1784,11 +2563,205 @@ static void data_release(struct wn_data *d)
 		refs_wext_free(&d->m);
 	refs_free(d->ds);
 	refs_free(d->tval);
+	refs_wrc_free(&d->rc);
+	refs_wcz_free(&d->cz);
+	refs_free(d->iv);
+	refs_free(d->cn);
+	if (d->lm_loaded)
+		refs_wext_free(&d->lm);
 	memset(d, 0, sizeof(*d));
 }
 
+/*
+ * The rows of one element that root 6 counts as names of their clusters
+ * (F-WR-046 count rule: every extent row but those with 0x08 or 0x400,
+ * in snapshot layers too; 0x60 rows name none): 0x50, checksummed and
+ * 0x40 rows, appended to @d->cn with repeats
+ */
+static int snap_names(struct wn_data *d, const struct refs_wext_map *m)
+{
+	u32 i;
+
+	for (i = 0; i < m->n; i++) {
+		if (!refs_wsnap_own_row(m->r[i].flags))
+			continue;
+		if (d->ncn == d->ccn) {
+			u32 nc = d->ccn ? 2 * d->ccn : 16;
+			struct refs_wsnap_iv *x;
+
+			if (nc < d->ccn)
+				return -ENOMEM;
+			x = refs_alloc((size_t)nc * sizeof(*x));
+			if (!x)
+				return -ENOMEM;
+			if (d->cn)
+				memcpy(x, d->cn, (size_t)d->ncn * sizeof(*x));
+			refs_free(d->cn);
+			d->cn = x;
+			d->ccn = nc;
+		}
+		d->cn[d->ncn].start = m->r[i].vlcn;
+		d->cn[d->ncn++].n = m->r[i].n;
+	}
+	return 0;
+}
+
+/*
+ * The delete of a file with stream snapshots (spec 052 FR-013): the union
+ * of the clusters the owning rows of all elements name (0x50, 0xD0,
+ * 0x150, 0x40, 0x450; not 0x48, 0x58 or 0x60), each once (F-WR-035; a
+ * 0x58 row names another layer's clusters, counted with that layer, or
+ * freed own ones, F-FEAT-073 S-3 (b): it adds none); no
+ * element may have data in a compressed container (FR-002) and every
+ * element's table must be unchanged in this transaction (its pages go
+ * with the file, drop_below())
+ */
 static int rec_clean_any(struct refs_wtx *tx, u64 holder, const u8 *val,
 			 u32 len);
+static int drop_below(struct refs_wtx *tx, u64 holder, const u8 *val,
+		      u32 len);
+
+static int data_layers(struct refs_wtx *tx, struct wn_data *d,
+		       const struct refs_wext_geom *g0)
+{
+	struct refs_wext_geom g = *g0;
+	u32 nl = refs_stream_layers(d->s), cap = 0, i;
+	int ret = 0;
+
+	g.layered = 1;
+	d->layered = true;
+	for (i = 0; !ret && i < nl; i++) {
+		struct refs_wext_map m;
+		const u8 *val;
+		u64 elem, parent;
+		u32 len;
+
+		ret = refs_stream_layer(d->s, i, &elem, &parent, &val, &len);
+		if (ret)
+			break;
+		refs_wext_init(&m, &g);
+		ret = refs_stream_layer_rows(d->s, i, data_ext_row, &m, NULL);
+		if (!ret)
+			ret = refs_wcz_map(tx->cmap, &m);
+		if (!ret)
+			ret = refs_wsnap_union(&d->iv, &d->niv, &cap, &m);
+		if (!ret)
+			ret = snap_names(d, &m);
+		/* the live element's rows stay for root 6 (snap_rc_union()) */
+		if (elem == REFS_WSNAP_LIVE && !d->lm_loaded) {
+			d->lm = m;
+			d->lm_loaded = true;
+		} else {
+			refs_wext_free(&m);
+		}
+		if (!ret)
+			ret = rec_clean_any(tx, d->rv.holder, val, len);
+	}
+	if (!ret)
+		ret = refs_wsnap_union_done(d->iv, &d->niv);
+	return ret;
+}
+
+/*
+ * Root 6 of a layered file's delete (spec 052 FR-013 with spec 055's
+ * rules), before any change: the rows of the live element's own rows and
+ * of every cluster of the union, checked as written data
+ * (refs_wrc_check(): flag bits refuse). The count rule counts every
+ * element's rows but tombstones and weak copies (F-WR-046,
+ * snap_rc_release()).
+ */
+static int snap_rc_union(struct refs_wtx *tx, struct wn_data *d)
+{
+	const struct refs_wext *r;
+	int ret = 0;
+	u32 i;
+
+	/*
+	 * every name of the file goes, so a counted 0x40 row (Windows' rows
+	 * that alias lower clusters) is no "shared unwritten" case: the
+	 * count drops by the file's names (snap_rc_release())
+	 */
+	for (i = 0; !ret && d->lm_loaded && i < d->lm.n; i++) {
+		r = &d->lm.r[i];
+		if (refs_wsnap_own_row(r->flags))
+			ret = rc_range(tx, &d->rc, r->vlcn, r->n,
+				       REFS_WEXT_WRITTEN);
+	}
+	for (i = 0; !ret && i < d->niv; i++)
+		ret = rc_range(tx, &d->rc, d->iv[i].start, d->iv[i].n,
+			       REFS_WEXT_WRITTEN);
+	return ret;
+}
+
+/*
+ * One cluster of a layered file's union goes (FR-013, F-WR-046 count
+ * rule): with count E in its root 6 entry (names on the volume - 1) and L
+ * names among the rows of all the file's elements that root 6 counts
+ * (snap_names(): rows of snapshot layers count too, only rows with 0x08
+ * or 0x400 do not; Windows' 0x40 rows that alias lower clusters make
+ * such clusters shared, lab EXP-875 to EXP-878), the delete takes L
+ * references. E >= L leaves other counted names: the count drops by L and
+ * the cluster stays (@keep). E < L means the file held every counted
+ * name: the count drops to 0 and the cluster is freed. No row or E = 0:
+ * freed (one name at most, the file's).
+ */
+static int snap_rc_release(struct wn_data *d, u64 vlcn, bool *keep)
+{
+	u16 e = refs_wrc_entry(&d->rc, vlcn);
+	u64 cnt = e & REFS_WRC_COUNT, l = 0, k;
+	int ret = 0;
+	u32 i;
+
+	*keep = false;
+	if (refs_wrc_cls_of(&d->rc, e) == REFS_WRC_FLAGGED)
+		return -EOPNOTSUPP;	/* refused before any change */
+	if (!cnt)
+		return 0;
+	for (i = 0; i < d->ncn; i++)
+		if (vlcn >= d->cn[i].start && vlcn - d->cn[i].start < d->cn[i].n)
+			l++;
+	*keep = cnt >= l;
+	for (k = 0; !ret && k < l && k < cnt; k++)
+		ret = refs_wrc_dec(&d->rc, vlcn);
+	return ret;
+}
+
+/*
+ * data_free() of a layered file: the union, root 6 counts lowered where
+ * shared (snap_rc_release()), then every table's pages
+ */
+static int data_free_layers(struct refs_wtx *tx, struct wn_data *d)
+{
+	u32 nl = refs_stream_layers(d->s), i;
+	int ret = 0;
+
+	for (i = 0; !ret && i < d->niv; i++) {
+		u64 k, lcn;
+		bool keep;
+
+		for (k = 0; !ret && k < d->iv[i].n; k++) {
+			ret = snap_rc_release(d, d->iv[i].start + k, &keep);
+			if (ret || keep)
+				continue;
+			ret = refs_vlcn_to_lcn(tx->cmap, d->iv[i].start + k,
+					       &lcn);
+			if (!ret)
+				ret = tx->al->free_at(tx->al_ctx, REFS_WA_DATA,
+						      lcn, 1);
+		}
+	}
+	for (i = 0; !ret && i < nl; i++) {
+		const u8 *val;
+		u64 elem, parent;
+		u32 len;
+
+		ret = refs_stream_layer(d->s, i, &elem, &parent, &val, &len);
+		if (!ret)
+			ret = drop_below(tx, d->rv.holder, val, len);
+	}
+	return ret;
+}
+
 static int rec_clean(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len);
 static u16 rec_row_type(const struct refs_row *row);
 
@@ -1927,24 +2900,34 @@ static int data_prepare(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 {
 	struct refs_tree_info ti;
 	struct refs_wext_geom g;
-	struct refs_wtx_tbl tbl;
-	struct refs_tree t;
-	bool shared = false;
-	u32 i, runs;
+	bool integ;
+	u32 i;
 	int ret;
 
 	memset(d, 0, sizeof(*d));
 	if (!ns->vol)
 		return -EOPNOTSUPP;
+	{
+		const struct refs_wpolicy_feat *fp;
+
+		d->snaps = !refs_wpolicy_feat_get(tx->pc->v->minor, &fp) &&
+			   fp->snap_write;
+	}
 	d->rv.val = rec;
 	d->rv.len = len;
 	d->rv.holder = holder;
 	ret = refs_record_parse(rec, len, REFS_REC_FILE, &d->rv.rec);
+	/*
+	 * an encrypted file (054, F-FEAT-072 F-7): its clusters are freed
+	 * by the plain rules; the streams open for their extents only
+	 */
+	d->efs = !ret && (d->rv.rec.attributes_raw & REFS_ATTR_ENCRYPTED);
 	if (!ret)
 		ret = refs_stream_list_rec(ns->vol, &d->rv, data_stream_chk, d);
 	if (!ret)
-		ret = refs_stream_open_rec(ns->vol, &d->rv, REFS_S_DATA_RAW, NULL,
-					   0, &d->s);
+		ret = refs_stream_open_rec(ns->vol, &d->rv, d->efs ?
+					   REFS_S_DATA_EXT : REFS_S_DATA_RAW,
+					   NULL, 0, &d->s);
 	if (!ret)
 		ret = refs_wext_geom_ck(tx->pc->v, tx->base.flags, &g);
 	if (ret)
@@ -1952,7 +2935,13 @@ static int data_prepare(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	refs_stream_stat(d->s, &d->info);
 	refs_wext_init(&d->m, &g);
 	d->loaded = true;
-	ret = refs_stream_rows_info(d->s, data_ext_row, &d->m, &ti);
+	if (!d->info.resident && refs_stream_layers(d->s) > 1) {
+		memset(&ti, 0, sizeof(ti));
+		ret = d->snaps ? data_layers(tx, d, &g) : -EOPNOTSUPP;
+	} else {
+		ret = refs_stream_rows_info(d->s, d->efs ? data_ext_row_efs :
+					    data_ext_row, &d->m, &ti);
+	}
 	/*
 	 * pages below the record's or the table's root go with the file, at
 	 * any depth (data_free(), drop_below(); F-WR-045)
@@ -1961,30 +2950,34 @@ static int data_prepare(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = rec_clean(tx, holder, rec, len);
 	if (!ret && ti.root_level)
 		ret = data_tval(tx, holder, d->rv.val, d->rv.len, d);
-	/* the named streams' maps load (and count) as the data's does */
-	runs = d->m.n;
+	/*
+	 * the named streams' maps load as the data's does; every cluster is
+	 * released: the root 6 rows of the data's and the named streams'
+	 * clusters, checked before any change (spec 055), and the compressed
+	 * ones prepared for F-WR-083 (1) (spec 053 Story 2)
+	 */
+	integ = d->rv.rec.attributes_raw & REFS_WREC_ATTR_INTEGRITY;
+	if (!ret)
+		ret = rc_prepare(tx, &d->rc, &d->m, 0, U64_MAX);
+	if (!ret && !d->layered)
+		ret = refs_wcz_prepare(&d->cz, tx, &d->m, 0, U64_MAX,
+				       d->rc.n ? &d->rc : NULL, integ);
 	for (i = 0; !ret && i < d->nds; i++) {
 		struct refs_wext_map sm;
 		struct refs_stream_info si;
 
 		refs_wext_init(&sm, &g);
 		ret = dstream_map(ns, d, &d->ds[i], &sm, &si);
-		runs += sm.n;
+		if (!ret)
+			ret = rc_prepare(tx, &d->rc, &sm, 0, U64_MAX);
+		if (!ret)
+			ret = refs_wcz_prepare(&d->cz, tx, &sm, 0, U64_MAX,
+					       d->rc.n ? &d->rc : NULL, integ);
 		refs_wext_free(&sm);
 	}
-	/*
-	 * clusters to free while the volume has shared ones (root 6 not
-	 * empty, F-WR-046): which of them are shared is not looked up yet
-	 */
-	if (!ret && runs) {
-		ret = base_tree(tx, WN_ROOT_BLOCKREF, &tbl, &t);
-		if (!ret)
-			ret = refs_tree_iter(&t, any_row_cb, &shared, NULL);
-		if (ret > 0)
-			ret = 0;
-		if (!ret && shared)
-			ret = -EOPNOTSUPP;
-	}
+	/* a layered file: root 6 for its union (snap_rc_union()) */
+	if (!ret && d->layered)
+		ret = snap_rc_union(tx, d);
 	if (!ret)
 		return 0;
 fail:
@@ -2001,6 +2994,8 @@ static int data_free(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		.al_ctx = tx->al_ctx, .m = &d->m, .size = d->info.size,
 		.sparse = d->info.sparse,
 		.integrity = d->rv.rec.attributes_raw & REFS_WREC_ATTR_INTEGRITY,
+		.rc = d->rc.n ? &d->rc : NULL,
+		.cz = d->cz.n ? &d->cz : NULL,
 	};
 	struct refs_wext_geom g;
 	u32 i;
@@ -2008,6 +3003,8 @@ static int data_free(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 
 	if (!d->info.resident && d->m.n)
 		ret = refs_wdata_truncate(&c, 0);
+	if (!ret && d->layered)
+		ret = data_free_layers(tx, d);
 	/* the pages below the table's and the record's roots (F-WR-045) */
 	if (!ret && d->tval)
 		ret = drop_below(tx, d->rv.holder, d->tval, d->tvlen);
@@ -2030,6 +3027,12 @@ static int data_free(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		}
 		refs_wext_free(&sm);
 	}
+	/* the lowered counts of shared clusters (F-WR-046 "Delete") */
+	if (!ret)
+		ret = refs_wrc_store(&d->rc, tx);
+	/* the released compressed clusters (F-WR-083 (1), spec 053) */
+	if (!ret)
+		ret = refs_wcz_store(&d->cz, tx);
 	return ret;
 }
 
@@ -2763,27 +3766,24 @@ int refs_wns_stat_dir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	return ret;
 }
 
-/* Reparse tags whose delete F-WR-114 states (F-REC-021) */
-#define WN_TAG_SYMLINK	0xA000000C
-#define WN_TAG_JUNCTION	0xA0000003
-
 /*
- * May an entry with this record be deleted: no reparse point, a symlink
- * file (an ordinary delete, F-WR-114 part q103b) or a junction folder
- * (rmdir, F-WR-114); every other tag (folder symlinks, the WSL tags) is
- * not stated: -EOPNOTSUPP
+ * What the 2.4 entry gate lets a namespace change meet (refs_wgate_entry()):
+ *  - WN_GATE_DEL, the delete of a name (unlink, rmdir, the target of a
+ *    replacing rename): reparse points of every tag (spec 051 FR-001; the
+ *    record goes whole, nothing tag-specific stays: F-WR-114 junction and
+ *    symlink deletes, F-WR-074 no reparse index, F-USN-008) and encrypted
+ *    entries (054 FR-002; F-WR-084, F-WR-045); a deduplicated file stays
+ *    refused (F-WR-081: its data is in the chunk store);
+ *  - WN_GATE_REN, a rename in place and a folder move: the same and the
+ *    deduplicated file (051 FR-001, F-WR-081); a folder's reference row is
+ *    carried byte for byte, its tag (+0x44, F-NS-016) and attributes
+ *    (+0x40) included;
+ *  - times and attributes: encrypted entries only (054 FR-002; on
+ *    reparse entries gap R-7).
+ * REFS_WGATE_F_EFS counts only where EFS entries are written (3.14).
  */
-static int reparse_del_ok(const u8 *rec, u32 len, bool dir)
-{
-	u32 tag;
-
-	if (len < REFS_REC_IHDR_OFF)
-		return -REFS_EFSCORRUPTED;
-	tag = refs_le32(rec + REFS_WREC_SI0 + REFS_WREC_SI_REPARSE);
-	if (!tag || tag == (dir ? WN_TAG_JUNCTION : WN_TAG_SYMLINK))
-		return 0;
-	return -EOPNOTSUPP;
-}
+#define WN_GATE_DEL	(REFS_WGATE_F_REPARSE | REFS_WGATE_F_EFS)
+#define WN_GATE_REN	(WN_GATE_DEL | REFS_WGATE_F_DEDUPTAG)
 
 struct wn_del;
 
@@ -2871,9 +3871,7 @@ static int wns_unlink(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		goto out;
 	}
 	ret = entry_gate(tx, dir_id, c->src.val, c->src.vlen, false,
-			 REFS_WGATE_F_REPARSE);
-	if (!ret)
-		ret = reparse_del_ok(c->src.val, c->src.vlen, false);
+			 WN_GATE_DEL);
 	if (!ret)
 		ret = id_row_check(tx, ns, dir_id, &c->src, c->ikey, &c->idr);
 	if (!ret)
@@ -3012,15 +4010,13 @@ int refs_wns_rmdir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = count_refused(tx, ns, sub);
 	if (ret)
 		goto out;
-	/* a junction goes as a folder does (F-WR-114); other tags: refused */
+	/* a reparse folder of any tag goes as a folder does (F-WR-114) */
 	refs_wdir_own_key(okey);
 	ret = dir_find(tx, ns, sub, refs_ns_key_cmp, okey, sizeof(okey), false,
 		       &c->drec);
 	if (!ret)
 		ret = entry_gate(tx, sub, c->drec.val, c->drec.vlen, true,
-				 REFS_WGATE_F_REPARSE);
-	if (!ret)
-		ret = reparse_del_ok(c->drec.val, c->drec.vlen, true);
+				 WN_GATE_DEL);
 	/*
 	 * a multi-level own record: its pages (the directory's ID, F-REC-008)
 	 * go with the table (drop_below())
@@ -3476,11 +4472,6 @@ static int rec_keys_known(struct refs_wtx *tx, u64 holder, const u8 *rec,
 	return k.bad ? -EOPNOTSUPP : 0;
 }
 
-/* One edit of a record's rows: a delete (@row.val NULL) or an insert */
-struct wn_redit {
-	struct refs_row row;
-};
-
 /*
  * F-WR-129 "After the conversion, a write": a write to a 3.14 record whose
  * rows lie in a leaf page brings them back into the record when they fit
@@ -3540,12 +4531,6 @@ static int rec_unspill(struct refs_wtx *tx, u64 holder, const u8 *rec,
  * when they fit (rec_unspill(), F-WR-129 "After the conversion, a
  * write"); its old pages go back to the allocator once the edit is done.
  */
-/*
- * Flag of rec_edit_flags(): a trial through refs_wtree_attach_dry() that
- * reads through the transaction and changes nothing (3.1/3.2 records)
- */
-#define WN_EDIT_DRY	0x100
-
 static int rec_edit_flags(struct refs_wtx *tx, u64 holder, const u8 *rec,
 			  u32 len, u16 rklen, const struct wn_redit *ed, u32 n,
 			  u8 **out, u32 *olen, unsigned int flags)
@@ -3826,7 +4811,7 @@ static int rec_slots(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
  */
 #define WN_NAMES_MAX	8192
 
-static int fmove_rec_check(const u8 *rec, u32 len);
+static int fmove_rec_check(u8 minor, const u8 *rec, u32 len, bool rp);
 
 struct wn_name {
 	u64 parent;
@@ -4064,6 +5049,8 @@ static int ref_of_rec(const struct refs_wns_policy *pol, const u8 *rec,
 	if (ret)
 		return ret;
 	r.attr = (u32)v64;
+	/* every name's reference carries the tag (F-WR-134 R-6, F-NS-016) */
+	r.reparse = refs_le32(rec + REFS_WREC_SI0 + REFS_WREC_SI_REPARSE);
 	return refs_wdir_ref_val(pol->ref_row_len, &r, val);
 }
 
@@ -4091,6 +5078,9 @@ struct wn_link {
 	u32 rlen;
 	u8 *nrec;	/* the record after the row edits */
 	u32 nrlen;
+	bool ea_set;	/* names_sync() puts @ea_size at +0x48 (spec 050) */
+	u16 ea_size;
+	bool rp;	/* the operation takes a reparse file (link_rp()) */
 };
 
 /* Another name of @nm than @skip is held by a pending delete (037) */
@@ -4158,6 +5148,21 @@ static int link_load_id(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			u64 holder, u64 number, struct wn_link *l);
 
 /*
+ * Reparse files in the 0x40 record form (spec 051 FR-001, FR-016;
+ * F-WR-134 R-6, R-7): on 3.7 and 3.14 a hard link or a move makes it,
+ * every name's reference row carrying the attributes (0x420) and the tag
+ * (ref_of_rec()). The operations that set wn_link.rp take such a file: a
+ * new name, unlink, rename, move, times and attributes, the journal's
+ * close; data, named streams and EAs through a 0x40 record do not (not
+ * stated for this form), nor does any operation on 3.4 (no 0x40 records
+ * there: hard links are refused, F-WR-055, the record moves whole).
+ */
+static bool link_rp(u8 minor)
+{
+	return minor == 7 || minor == 14;
+}
+
+/*
  * The 0x40 record a reference row (@src, in @dir_id) names: its row in
  * the holding directory, a working copy, its names; the reference must
  * be one of them. @holder and @number get the file's ID.
@@ -4191,8 +5196,15 @@ static int link_load_id(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		       sizeof(l->rkey), false, &l->r40);
 	if (ret == -ENOENT)
 		ret = -REFS_EFSCORRUPTED;
+	/*
+	 * the namespace operations (@rp set) take encrypted files' names
+	 * as plain ones (054, F-FEAT-072 F-6, F-7); data changes do not
+	 */
 	if (!ret)
-		ret = entry_gate(tx, holder, l->r40.val, l->r40.vlen, false, 0);
+		ret = entry_gate(tx, holder, l->r40.val, l->r40.vlen, false,
+				 (l->rp ? REFS_WGATE_F_EFS : 0) |
+				 (l->rp && link_rp(tx->pc->v->minor) ?
+				  REFS_WGATE_F_REPARSE : 0));
 	if (!ret)
 		ret = rec_keys_known(tx, holder, l->r40.val, l->r40.vlen, &low);
 	if (!ret)
@@ -4237,10 +5249,31 @@ static u16 ref_flags(const struct refs_wns_policy *pol, u16 flags)
 }
 
 /*
+ * The twelve bytes after +0x48 of a 3.14 reference row written in @rval:
+ * those of @from as found (F-NS-017; Q-117 E-4, V: every name of a file
+ * with EAs holds the same packed size at +0x48 and +0x4C to +0x53 are 0,
+ * while the meaning of +0x4A is open, so it is kept, spec 050 FR-003);
+ * zero for a 72-byte row of the old form, which has no such bytes
+ */
+static void ref_ea_copy(const struct refs_wns_policy *pol, u8 *rval,
+			const struct wn_row *from)
+{
+	if (pol->ref_row_len <= WN_REF_EA)
+		return;
+	if (from->vlen >= pol->ref_row_len)
+		memcpy(rval + WN_REF_EA, from->val + WN_REF_EA,
+		       pol->ref_row_len - WN_REF_EA);
+	else
+		memset(rval + WN_REF_EA, 0, pol->ref_row_len - WN_REF_EA);
+}
+
+/*
  * Every listed name but @skip (-1 for none) gets its reference row in its
  * parent rewritten from the record @rec (the copies of F-NS-012 to
- * F-NS-015); a reference row that does not name (@number, @holder) is
- * corruption. After the first change: errors fail the transaction.
+ * F-NS-015), the EA bytes as found (ref_ea_copy()) or, after an EA change
+ * (@l->ea_set), +0x48 the file's new packed EA size; a reference row that
+ * does not name (@number, @holder) is corruption. After the first change:
+ * errors fail the transaction.
  */
 static int names_sync(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		      const struct refs_wns_policy *pol, struct wn_link *l,
@@ -4267,6 +5300,10 @@ static int names_sync(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		if (!ret)
 			ret = ref_of_rec(pol, l->nrec, l->nrlen, number, holder,
 					 l->rval);
+		if (!ret)
+			ref_ea_copy(pol, l->rval, &l->ref);
+		if (!ret && l->ea_set && pol->ref_row_len > WN_REF_EA)
+			refs_put_le16(l->rval + WN_REF_EA, l->ea_size);
 		if (!ret)
 			ret = edit_open(tx, ns, n->parent, &l->ed);
 		if (!ret)
@@ -4362,6 +5399,7 @@ int refs_wns_link(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = -ENOMEM;
 		goto out;
 	}
+	l->rp = true;
 	ret = entry_find(tx, ns, dir_id, name, units, c);
 	if (!ret)
 		ret = count_refused(tx, ns, to);
@@ -4369,10 +5407,21 @@ int refs_wns_link(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		goto out;
 	first = refs_le16(c->src.key + 2) == REFS_WDIR_SUB_RECORD;
 	if (first) {
+		u8 minor = tx->pc->v->minor;
+
+		/* reparse files: 3.7 and 3.14 (F-WR-134 R-6), not dedup */
 		holder = dir_id;
-		ret = entry_gate(tx, dir_id, c->src.val, c->src.vlen, false, 0);
+		/*
+		 * encrypted files on 3.14 (054, F-FEAT-072 F-6): every name's
+		 * reference carries the record's attributes, the 0x100 row
+		 * goes with the record untouched
+		 */
+		ret = entry_gate(tx, dir_id, c->src.val, c->src.vlen, false,
+				 REFS_WGATE_F_EFS |
+				 (link_rp(minor) ? REFS_WGATE_F_REPARSE : 0));
 		if (!ret)
-			ret = fmove_rec_check(c->src.val, c->src.vlen);
+			ret = fmove_rec_check(minor, c->src.val, c->src.vlen,
+					      link_rp(minor));
 		if (!ret)
 			ret = rec_keys_known(tx, dir_id, c->src.val, c->src.vlen,
 					     &low);
@@ -4505,6 +5554,17 @@ int refs_wns_link(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = edit_close(&l->ed);
 	if (!ret && !first)
 		ret = names_sync(tx, ns, pol, l, -1, number, holder);
+	/*
+	 * the new name's row: the EA bytes of the name it was made from
+	 * (every name holds the same, Q-117 E-4); a first link has none,
+	 * fmove_rec_check() refused a file with EAs
+	 */
+	if (!ret && !first) {
+		ret = ref_of_rec(pol, l->nrec, l->nrlen, number, holder,
+				 l->rval);
+		if (!ret)
+			ref_ea_copy(pol, l->rval, &c->src);
+	}
 	if (!ret)
 		ret = edit_open(tx, ns, to, &l->ed);
 	if (!ret)
@@ -4770,6 +5830,7 @@ static int unlink_ref(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 
 	if (!l)
 		return -ENOMEM;
+	l->rp = true;
 	if (ns->usn)
 		refs_wusn_mark(ns->usn, &um);
 	ret = refs_wns_policy_vbr(tx->pc->v, &pol);
@@ -4910,6 +5971,7 @@ static int rename_ref(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 
 	if (!l)
 		return -ENOMEM;
+	l->rp = true;
 	ret = refs_wns_policy_vbr(tx->pc->v, &pol);
 	if (!ret)
 		ret = link_load(tx, ns, from, src, l, &holder, &number);
@@ -4964,6 +6026,12 @@ static int rename_ref(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = edit_close(&l->ed);
 	if (!ret)
 		ret = names_sync(tx, ns, pol, l, k, number, holder);
+	/* the moved name's row keeps its EA bytes (Q-117 E-4) */
+	if (!ret)
+		ret = ref_of_rec(pol, l->nrec, l->nrlen, number, holder,
+				 l->rval);
+	if (!ret)
+		ref_ea_copy(pol, l->rval, src);
 	if (!ret)
 		ret = edit_open(tx, ns, from, &l->ed);
 	if (!ret)
@@ -5100,8 +6168,13 @@ static int setinfo(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (ret)
 		goto out;
 	if (refs_le16(c->src.key + 2) == REFS_WDIR_SUB_RECORD) {
-		/* a file whose record is its name row */
-		ret = entry_gate(tx, dir_id, c->src.val, c->src.vlen, false, 0);
+		/*
+		 * a file whose record is its name row (054 FR-002: EFS too;
+		 * 051: reparse files, F-WR-134 R-7: only the times change,
+		 * 0x400 is kept by setinfo_rec(), "Basic info change")
+		 */
+		ret = entry_gate(tx, dir_id, c->src.val, c->src.vlen, false,
+				 REFS_WGATE_F_EFS | REFS_WGATE_F_REPARSE);
 		if (!ret && si->set_attr && (si->attr & ~(WN_ATTR_KEEP |
 						WN_ATTR_TEMP | WN_ATTR_IGNORED)))
 			ret = -EINVAL;
@@ -5139,9 +6212,13 @@ static int setinfo(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		refs_wdir_own_key(okey);
 		ret = dir_find(tx, ns, sub, refs_ns_key_cmp, okey, sizeof(okey),
 			       false, &c->drec);
+		/*
+		 * reparse folders too (F-WR-134 R-7): the reference follows,
+		 * 0x10000400 | the asked bits, its tag at +0x44 kept
+		 */
 		if (!ret)
 			ret = entry_gate(tx, sub, c->drec.val, c->drec.vlen, true,
-					 0);
+					 REFS_WGATE_F_EFS | REFS_WGATE_F_REPARSE);
 		if (!ret)
 			ret = setinfo_rec(c->drec.val, c->drec.vlen, si, true, time);
 		if (!ret)
@@ -5149,6 +6226,11 @@ static int setinfo(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		if (!ret)
 			ret = refs_wrec_get_si(c->drec.val, c->drec.vlen,
 					       REFS_WREC_F_ATTR, &attr);
+		/*
+		 * 054 FR-002: an encrypted folder's reference is written as a
+		 * plain folder's, its attributes with the directory bit
+		 * (F-FEAT-072 F-4: 0x10004000, 0x10004002 after +h)
+		 */
 		/* "Basic info change" (F-WR-060); +0x40 in its own record */
 		if (!ret && ns->usn) {
 			struct refs_wusn_ent ent;
@@ -5198,6 +6280,8 @@ static int setinfo(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	l = ret ? NULL : refs_zalloc(sizeof(*l));
 	if (!ret && !l)
 		ret = -ENOMEM;
+	if (l)
+		l->rp = true;	/* F-WR-134 R-7 */
 	if (!ret)
 		ret = link_load(tx, ns, dir_id, &c->src, l, &holder, &number);
 	if (!ret)
@@ -5280,6 +6364,7 @@ static int usn_close_id(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 
 	if (!l)
 		return -ENOMEM;
+	l->rp = true;
 	ret = refs_wns_policy_vbr(tx->pc->v, &pol);
 	if (!ret)
 		ret = link_load_id(tx, ns, holder, number, l);
@@ -5348,6 +6433,7 @@ static int usn_entry40(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 
 	if (!l)
 		return -ENOMEM;
+	l->rp = true;
 	ret = refs_wns_policy_get(minor, &pol);
 	if (!ret)
 		ret = link_load(tx, ns, dir_id, &c->src, l, &holder, &number);
@@ -5885,11 +6971,15 @@ int refs_wns_chown_ok(u32 uid, u32 gid, u32 nuid, u32 ngid)
  * the file's size stays (it counts the unnamed data only, F-WR-064).
  */
 #define WN_SPARTS	40	/* parts of a 131,072-byte stream at 4 KiB: 33 */
+#define WN_SNAP_FLAGS	0x1C000000	/* a snapshot row (F-FEAT-016) */
+#define WN_SNAP_SPARSE	0x80000000	/* of a sparse file (F-FEAT-062) */
 #define WN_SI_STREAM_ID	0x74	/* the last stream ID given (F-REC-025) */
 
 struct wn_sfind {
 	const u8 *name;
 	u16 units;
+	const u16 *upcase;	/* names compared with snapshots' (052) */
+	bool snap;		/* a snapshot has the name */
 	u32 n;
 	bool ref;		/* a 3.14 reference (non-resident) */
 	u32 id;			/* its stream ID (F-STRM-017) */
@@ -5922,7 +7012,22 @@ static int sfind_cb(void *ctx, const struct refs_row *row)
 	u16 units;
 
 	nm = srow_name(row, &units);
-	if (!nm || units != f->units || memcmp(nm, f->name, 2u * units))
+	if (!nm)
+		return 0;
+	/*
+	 * A snapshot row (F-FEAT-016, F-FEAT-062, flags 0x1C000000 or
+	 * 0x9C000000) is never a stream of this function: snapshots and
+	 * streams share one name space (F-FEAT-062), a create of that name
+	 * fails (spec 052 FR-012; compared case-insensitively, ours)
+	 */
+	if (row->val_len >= 4 &&
+	    (refs_le32(row->val) & ~WN_SNAP_SPARSE) == WN_SNAP_FLAGS) {
+		if (f->upcase && refs_name_eq_nocase(f->upcase, nm, units,
+						     f->name, f->units))
+			f->snap = true;
+		return 0;
+	}
+	if (units != f->units || memcmp(nm, f->name, 2u * units))
 		return 0;
 	if (f->n >= WN_SPARTS) {
 		f->bad = true;
@@ -6017,6 +7122,37 @@ static int rec_stream_find(struct refs_wtx *tx, u64 holder, const u8 *rec,
 	return ret;
 }
 
+/*
+ * The old bytes of a compressed cluster for a partial overwrite (spec 053
+ * Story 2): through the reader's decompression (F-FEAT-037), never
+ * changed by the writer, so the volume as found is read
+ */
+static int wn_cz_read(void *rctx, u64 vlcn, u8 *cl)
+{
+	struct refs_volume *vol = rctx;
+	u64 lcn, got;
+	u32 ci;
+	int ret;
+
+	ret = refs_vlcn_map(&vol->cmap, vlcn, 1, &lcn, &got, &ci);
+	if (ret != REFS_XLAT_COMPRESSED)
+		return ret ? ret : -EINVAL;
+	ret = refs_cz_check(vol, ci);
+	return ret ? ret : refs_cz_read(vol, ci, lcn, 0, cl,
+					vol->vbr.cluster_size);
+}
+
+#define WN_EFS_USN_MAX		8
+/* the summary area of a stream table value (refs_wres_table_summary()) */
+#define WN_TBL_SUM		0x28
+
+static int efs_clusters(struct refs_wdata_ctx *c, const struct refs_efsraw *r);
+static int efs_named_journal(const struct refs_wns_ctx *ns, u64 dir_id,
+			     const u8 *name, u16 units, u8 *rec, u32 rlen,
+			     u64 time);
+static int efs_table(struct refs_wtx *tx, const struct refs_efsraw *r,
+		     u8 *tbl, u32 max, u32 *len);
+
 /* Everything a stream operation needs, off the stack */
 struct wn_sop {
 	struct wn_del *c;
@@ -6027,6 +7163,8 @@ struct wn_sop {
 	struct refs_recval rv;
 	struct refs_wext_map m;
 	bool loaded;
+	struct refs_wrc rc;	/* root 6 rows of its clusters (spec 055) */
+	struct refs_wcz cz;	/* compressed containers it releases (053) */
 	u8 tbl[REFS_WREC_MAX];
 	u8 *buf;
 };
@@ -6040,7 +7178,8 @@ struct wn_sop {
  */
 static int sref_fits(struct refs_wtx *tx, u64 holder, const u8 *rec,
 		     u32 rlen, u16 rklen, struct wn_sop *o, u32 ne,
-		     const u8 *sname, u16 sunits, u32 sid, u32 size)
+		     const u8 *sname, u16 sunits, u32 sid, u32 size,
+		     const struct refs_efsraw *efs)
 {
 	const struct refs_vbr *v = tx->pc->v;
 	struct refs_wext e = { .vlcn = 1, .flags = REFS_WEXT_WRITTEN };
@@ -6054,13 +7193,18 @@ static int sref_fits(struct refs_wtx *tx, u64 holder, const u8 *rec,
 	ret = refs_wext_geom_ck(v, tx->base.flags, &g);
 	if (ret)
 		return ret;
-	refs_wext_init(&m, &g);
-	e.n = (size + v->cluster_size - 1) / v->cluster_size;
-	ret = refs_wext_add(&m, &e);
-	if (!ret)
-		ret = refs_wres_table(v, &m, size, false, false, o->tbl,
-				      sizeof(o->tbl), &tlen);
-	refs_wext_free(&m);
+	if (efs) {
+		/* the rows of efs_clusters() (F-FEAT-072 F-9) */
+		ret = efs_table(tx, efs, o->tbl, sizeof(o->tbl), &tlen);
+	} else {
+		refs_wext_init(&m, &g);
+		e.n = (size + v->cluster_size - 1) / v->cluster_size;
+		ret = refs_wext_add(&m, &e);
+		if (!ret)
+			ret = refs_wres_table(v, &m, size, false, false, o->tbl,
+					      sizeof(o->tbl), &tlen);
+		refs_wext_free(&m);
+	}
 	if (!ret)
 		ret = refs_wres_stream_ref(v, sname, sunits, sid, size, false,
 					   o->tbl, tlen, o->rows, o->buf,
@@ -6192,7 +7336,8 @@ static int usn_stream(const struct refs_wns_ctx *ns, u64 dir_id,
  */
 static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		     u64 dir_id, const u8 *name, u16 units, const u8 *sname,
-		     u16 sunits, const u8 *data, u32 size, u64 time)
+		     u16 sunits, const u8 *data, u32 size, u64 time,
+		     const struct refs_efsraw *efs)
 {
 	const struct refs_wdata_policy *dp;
 	const struct refs_wns_policy *pol;
@@ -6206,7 +7351,7 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	int ret;
 
 	if (!tx || !ns || !name || !sname || !sunits || sunits > 255 ||
-	    (!del && size && !data))
+	    (!del && size && !data && !efs) || (efs && (del || !size)))
 		return -EINVAL;
 	ret = refs_wns_policy_vbr(tx->pc->v, &pol);
 	if (!ret)
@@ -6246,7 +7391,9 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		rec = o->c->src.val;
 		rlen = o->c->src.vlen;
 		rklen = o->c->src.klen;
-		ret = entry_gate(tx, dir_id, rec, rlen, false, 0);
+		/* the restore's own new file carries its $EFS row (054) */
+		ret = entry_gate(tx, dir_id, rec, rlen, false,
+				 efs ? REFS_WGATE_F_EFS : 0);
 		if (ret)
 			goto out;
 	}
@@ -6259,8 +7406,20 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		goto out;
 	o->f.name = sname;
 	o->f.units = sunits;
+	o->f.upcase = ns->upcase;
 	ret = rec_stream_find(tx, holder, rec, rlen, &o->f);
 	if (ret)
+		goto out;
+	/* a raw EFS restore adds the one named stream to its new file */
+	ret = -EOPNOTSUPP;
+	if (efs && (file40 || o->f.n || o->f.snap || o->f.ref || !ns->vol))
+		goto out;
+	/*
+	 * a snapshot's name (spec 052): a create fails with EEXIST (FR-012),
+	 * a delete with EOPNOTSUPP (FR-003: snapshots are never deleted)
+	 */
+	ret = del ? -EOPNOTSUPP : -EEXIST;
+	if (!o->f.n && o->f.snap)
 		goto out;
 	ret = -ENOENT;
 	if (del && !o->f.n)
@@ -6277,7 +7436,7 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		if (o->f.n && !(attr & REFS_WREC_ATTR_ARCHIVE))
 			goto out;
 		/* a reference stays one at any size (F-STRM-018) */
-		ret = o->f.ref ? -E2BIG :
+		ret = o->f.ref || efs ? -E2BIG :
 		      refs_wres_stream_rows(tx->pc->v, sname, sunits, data, size,
 					    attr & REFS_WREC_ATTR_INTEGRITY,
 					    o->rows, WN_SPARTS, &n, o->buf,
@@ -6287,7 +7446,11 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			rewrite = true;
 			ret = 0;
 		} else if (ret == -E2BIG) {
-			/* 3.14 from 2,048 bytes: a reference (below) */
+			/*
+			 * 3.14 from 2,048 bytes, and a named stream of an
+			 * encrypted file at any size (F-FEAT-072 F-5): a
+			 * reference (below)
+			 */
 			n = 0;
 			nonres = true;
 			ret = refs_wres_next_stream_id(refs_le32(rec +
@@ -6320,20 +7483,16 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		refs_stream_close(st);
 		if (!ret && ti.root_level)
 			ret = -EOPNOTSUPP;
-		if (!ret && o->m.n) {
-			/* shared clusters on the volume (F-WR-046) */
-			struct refs_wtx_tbl tbl;
-			struct refs_tree t;
-			bool shared = false;
-
-			ret = base_tree(tx, WN_ROOT_BLOCKREF, &tbl, &t);
-			if (!ret)
-				ret = refs_tree_iter(&t, any_row_cb, &shared, NULL);
-			if (ret > 0)
-				ret = 0;
-			if (!ret && shared)
-				ret = -EOPNOTSUPP;
-		}
+		/*
+		 * every cluster is rewritten or released (spec 055); the
+		 * compressed ones by F-WR-083 (1) (spec 053 Story 2)
+		 */
+		if (!ret)
+			ret = rc_prepare(tx, &o->rc, &o->m, 0, U64_MAX);
+		if (!ret)
+			ret = refs_wcz_prepare(&o->cz, tx, &o->m, 0, U64_MAX,
+					       o->rc.n ? &o->rc : NULL,
+					       attr & REFS_WREC_ATTR_INTEGRITY);
 		if (ret)
 			goto out;
 	}
@@ -6349,9 +7508,11 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	/* a resident stream's rows are known: the record must hold them */
 	if (!nonres && !o->f.ref)
 		ret = rec_fits(tx, holder, rec, rlen, rklen, o->re, ne);
+	else if (nonres && efs && (attr & REFS_WREC_ATTR_INTEGRITY))
+		ret = -EOPNOTSUPP;	/* F-3: 0x8D0 rows are not built */
 	else if (nonres && !(attr & REFS_WREC_ATTR_INTEGRITY))
 		ret = sref_fits(tx, holder, rec, rlen, rklen, o, ne, sname,
-				sunits, sid, size);
+				sunits, sid, size, efs);
 	if (ret)
 		goto out;
 	/*
@@ -6368,7 +7529,10 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!ret && !del)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_ATTR,
 					 attr | REFS_WREC_ATTR_ARCHIVE);
-	if (!ret && ns->usn)
+	if (!ret && ns->usn && efs)
+		ret = efs_named_journal(ns, dir_id, name, units, rec, rlen,
+					time);
+	else if (!ret && ns->usn)
 		ret = usn_stream(ns, dir_id, &o->c->src, rec, rlen, holder,
 				 file40 ? o->l : NULL, number, o->f.n, del,
 				 size, sname, sunits, time);
@@ -6382,16 +7546,58 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			.dev = tx->pc->dev, .v = tx->pc->v, .cmap = tx->cmap,
 			.al = tx->al, .al_ctx = tx->al_ctx,
 			.integrity = attr & REFS_WREC_ATTR_INTEGRITY,
+			.rc = o->rc.n ? &o->rc : NULL,
+			.cz = o->cz.n ? &o->cz : NULL,
 		};
 		u32 tlen = 0;
 
+		o->cz.read = wn_cz_read;
+		o->cz.rctx = ns->vol;
+
 		ret = refs_wext_geom_ck(tx->pc->v, tx->base.flags, &g);
 		if (!ret && !o->loaded) {
+			/* a raw EFS restore: an efs map, 0x850 rows only */
+			if (efs)
+				g.efs = 1;
 			refs_wext_init(&o->m, &g);
 			o->loaded = true;
 		}
 		dc.m = &o->m;
-		if (!ret && nonres) {
+		if (!ret && nonres && efs) {
+			/*
+			 * the named stream of a raw EFS restore (F-FEAT-072
+			 * F-5): its chunks as raw clusters in 0x850 rows
+			 * (F-1 (c), F-9), a table with the marks of
+			 * F-FEAT-039 (c) to (e), the reference with the
+			 * encrypted bit (REFS_VAL_EFS_BIT)
+			 */
+			ret = efs_clusters(&dc, efs);
+			if (!ret)
+				ret = refs_wres_table(tx->pc->v, &o->m, dc.size,
+						      false, false, o->tbl,
+						      sizeof(o->tbl), &tlen);
+			if (!ret)
+				ret = tlen > WN_TBL_SUM ?
+				      refs_efsraw_sum_marks(o->tbl + WN_TBL_SUM,
+							    tlen - WN_TBL_SUM) :
+				      -EIO;
+			if (!ret)
+				ret = refs_wres_stream_ref(tx->pc->v, sname, sunits,
+							   sid, size, false,
+							   o->tbl, tlen, o->rows,
+							   o->buf, 160 * 1024);
+			if (!ret) {
+				u8 *val = (u8 *)o->rows[0].val;
+
+				refs_put_le32(val, refs_le32(val) |
+					      REFS_VAL_EFS_BIT);
+			}
+			for (i = 0; !ret && i < 3; i++)
+				o->re[ne++].row = o->rows[i];
+			if (!ret)
+				refs_put_le32(rec + REFS_WREC_SI0 + WN_SI_STREAM_ID,
+					      sid);
+		} else if (!ret && nonres) {
 			/*
 			 * a new reference: the data into new clusters, the
 			 * stream table, the reference and its 0x200 pair, the
@@ -6444,6 +7650,10 @@ static int stream_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 				ret = refs_wdata_truncate(&dc, 0);
 			}
 		}
+		if (!ret)
+			ret = refs_wrc_store(&o->rc, tx);
+		if (!ret)
+			ret = refs_wcz_store(&o->cz, tx);
 		if (ret)
 			goto fail;
 	}
@@ -6486,6 +7696,8 @@ out:
 	refs_free(nrec);
 	if (o->loaded)
 		refs_wext_free(&o->m);
+	refs_wrc_free(&o->rc);
+	refs_wcz_free(&o->cz);
 	sfind_free(&o->f);
 	if (o->l)
 		link_free(o->l);
@@ -6538,7 +7750,7 @@ int refs_wns_stream_write(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (size == U32_MAX)
 		return -EFBIG;
 	return stream_op(tx, ns, dir_id, name, units, sname, sunits, data,
-			 size, time);
+			 size, time, NULL);
 }
 
 /**
@@ -6567,7 +7779,955 @@ int refs_wns_stream_delete(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			   const u8 *sname, u16 sunits, u64 time)
 {
 	return stream_op(tx, ns, dir_id, name, units, sname, sunits, NULL,
-			 U32_MAX, time);
+			 U32_MAX, time, NULL);
+}
+
+/*
+ * Extended attributes (spec 050 part C, T008, T009): the record's 0xD0 and
+ * 0xE0 rows are taken out and written again from the changed list
+ * (refs_wea.c), the standard information gets attribute 0x40000 and the
+ * packed size at +0x50 (F-REC-020), a directory's reference row the same
+ * size at +0x48 and the attributes with 0x40000 (F-NS-017), and with the
+ * journal on one "EA change" pair (F-USN-007). Times stay (FR-016, gap
+ * E-2). A file kept as a 0x40 record (hard links) changes its record and
+ * every name's reference row: +0x48 the new packed size, +0x4A to +0x53
+ * as found (Q-117 E-4, V: all names hold the same size, +0x4C to +0x53
+ * are 0; the meaning of +0x4A is open). Refused, writing nothing: 3.4 and
+ * 3.7 (F-WR-080); on a 0x40 record the first EA and the removal of the
+ * last one (Windows sets +0x4A then: no value stated, gap E-4) and a
+ * 72-byte reference row of the old form; a record with more than one
+ * level and a change that would make the record spill (gap E-3, FR-008:
+ * -ENOSPC).
+ */
+#define WN_EA_PARTS	40	/* the rows of a 0xE0 value of 131,086 bytes: 33 */
+#define WN_EA_OPS	4	/* changes of one call ($LXMOD, $LXUID, $LXGID) */
+
+struct wn_eafind {
+	u32 n;
+	int err;
+	u8 *keys[WN_EA_PARTS];
+	u16 klen[WN_EA_PARTS];
+	u8 *val[2];		/* 0xD0, 0xE0 joined */
+	u32 total[2];
+	u32 have[2];
+};
+
+static int eafind_cb(void *ctx, const struct refs_row *row)
+{
+	struct wn_eafind *f = ctx;
+	const u8 *lk = row->key + WN_PREFIX;
+	u16 t = rec_row_type(row);
+	u32 tot, off;
+	int i;
+
+	if (t != REFS_ATTR_EA_INFO && t != REFS_ATTR_EA_LIST)
+		return 0;
+	i = t == REFS_ATTR_EA_LIST;
+	/* the compact key of one sub-key (F-FEAT-054); another is not ours */
+	if (row->key_len != WN_PREFIX + 8 || refs_le16(lk) != 1 ||
+	    refs_le16(lk + 6) || f->n >= WN_EA_PARTS) {
+		f->err = -EOPNOTSUPP;
+		return f->err;
+	}
+	tot = refs_le32(row->key);
+	off = refs_le32(row->key + 4);
+	if (!tot || tot > 2 * REFS_EA_PACKED_MAX + 64 ||
+	    (f->val[i] && f->total[i] != tot) ||
+	    !refs_in_bounds(tot, off, row->val_len)) {
+		f->err = -REFS_EFSCORRUPTED;
+		return f->err;
+	}
+	if (!f->val[i]) {
+		f->val[i] = refs_zalloc(tot);
+		if (!f->val[i]) {
+			f->err = -ENOMEM;
+			return f->err;
+		}
+		f->total[i] = tot;
+	}
+	memcpy(f->val[i] + off, row->val, row->val_len);
+	f->have[i] += row->val_len;
+	f->keys[f->n] = refs_alloc(row->key_len);
+	if (!f->keys[f->n]) {
+		f->err = -ENOMEM;
+		return f->err;
+	}
+	memcpy(f->keys[f->n], row->key, row->key_len);
+	f->klen[f->n++] = row->key_len;
+	return 0;
+}
+
+static void eafind_free(struct wn_eafind *f)
+{
+	u32 i;
+
+	for (i = 0; i < f->n; i++)
+		refs_free(f->keys[i]);
+	refs_free(f->val[0]);
+	refs_free(f->val[1]);
+	memset(f, 0, sizeof(*f));
+}
+
+/*
+ * The EAs of record @rec (held by @holder) through its own rows, checked
+ * by the reader's rules (refs_ea_parse(), F-FEAT-057) and against the
+ * standard information (attribute 0x40000 and +0x50, F-REC-020)
+ */
+static int ea_load(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len,
+		   struct wn_eafind *f, struct refs_wea_list *l)
+{
+	struct refs_ea_set set = {};
+	struct refs_tree t = {};
+	u64 attr;
+	u32 size;
+	int ret;
+
+	t.pc = tx->pc;
+	t.cmap = tx->cmap;
+	t.table_id = holder;
+	t.emb = rec;
+	t.emb_len = len;
+	ret = refs_tree_iter(&t, eafind_cb, f, NULL);
+	if (f->err)
+		return f->err;
+	if (ret < 0)
+		return ret;
+	ret = refs_wrec_get_si(rec, len, REFS_WREC_F_ATTR, &attr);
+	if (ret)
+		return ret;
+	size = refs_le32(rec + REFS_WREC_SI0 + REFS_WREC_SI_EA);
+	if (!f->val[0] && !f->val[1]) {
+		memset(l, 0, sizeof(*l));
+		return (attr & REFS_WREC_ATTR_EA) || size ?
+		       -REFS_EFSCORRUPTED : 0;
+	}
+	if (!f->val[0] || !f->val[1] || f->have[0] != f->total[0] ||
+	    f->have[1] != f->total[1] || !(attr & REFS_WREC_ATTR_EA))
+		return -REFS_EFSCORRUPTED;
+	ret = refs_ea_parse(f->val[0], f->total[0], f->val[1], f->total[1],
+			    &set);
+	if (ret)
+		return ret;
+	ret = set.packed == size ? refs_wea_load(l, &set) : -REFS_EFSCORRUPTED;
+	refs_ea_free(&set);
+	return ret;
+}
+
+/* Everything an EA change needs, off the stack */
+struct wn_eaop {
+	struct wn_del *c;
+	struct wn_link *lk;	/* a file with hard links: its 0x40 record */
+	struct wn_eafind f;
+	struct refs_wea_list l;
+	struct wn_redit re[2 * WN_EA_PARTS];
+	struct refs_row rows[WN_EA_PARTS];
+	u8 info[REFS_WEA_INFO_LEN];
+	u8 names[WN_EA_OPS][REFS_WEA_NAME_MAX];
+	u8 *list;
+	u8 *buf;
+};
+
+static void eaop_free(struct wn_eaop *o)
+{
+	eafind_free(&o->f);
+	refs_wea_free(&o->l);
+	refs_free(o->list);
+	refs_free(o->buf);
+	if (o->c)
+		del_free(o->c);
+	if (o->lk)
+		link_free(o->lk);
+	refs_free(o);
+}
+
+/*
+ * The row edits of the new list (none for an empty one) and the standard
+ * information of @rec: attribute 0x40000 and +0x50 (FR-014, FR-015)
+ */
+static int ea_edits(struct refs_wtx *tx, struct wn_eaop *o, u8 *rec, u32 len,
+		    u32 *ne, u32 *packed)
+{
+	u32 i, n = 0, llen = 0, blen, nr, tail;
+	u64 attr;
+	int ret;
+
+	*ne = 0;
+	for (i = 0; i < o->f.n; i++)
+		o->re[(*ne)++].row = (struct refs_row){
+			.key = o->f.keys[i], .key_len = o->f.klen[i] };
+	*packed = refs_wea_packed(&o->l);
+	if (o->l.n) {
+		llen = refs_wea_list_len(&o->l);
+		tail = refs_wea_tail(llen, refs_wea_pad);
+		o->list = refs_alloc(llen);
+		blen = refs_wea_rows_buf(tx->pc->v, llen, tail, &nr);
+		o->buf = o->list ? refs_alloc(blen) : NULL;
+		if (!o->buf)
+			return -ENOMEM;
+		if (nr > WN_EA_PARTS)
+			return -ENOSPC;
+		ret = refs_wea_encode(&o->l, o->info, o->list, llen, &llen);
+		if (!ret)
+			ret = refs_wea_rows(tx->pc->v, o->info, o->list, llen,
+					    tail, o->rows, WN_EA_PARTS, &n,
+					    o->buf, blen);
+		if (ret)
+			return ret;
+		for (i = 0; i < n; i++)
+			o->re[(*ne)++].row = o->rows[i];
+	}
+	ret = refs_wrec_get_si(rec, len, REFS_WREC_F_ATTR, &attr);
+	if (ret)
+		return ret;
+	attr = o->l.n ? attr | REFS_WREC_ATTR_EA : attr & ~REFS_WREC_ATTR_EA;
+	ret = refs_wrec_patch_si(rec, len, REFS_WREC_F_ATTR, attr);
+	if (!ret)
+		refs_put_le32(rec + REFS_WREC_SI0 + REFS_WREC_SI_EA, *packed);
+	return ret;
+}
+
+/*
+ * The new record of @rec with @ne edits, tried first: the record stays
+ * one embedded level (FR-008, gap E-3: a spill is -ENOSPC). A dry trial:
+ * it puts no page, so a refused spill leaves no page behind when the
+ * transaction commits other changes
+ */
+static int ea_fits(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len,
+		   u16 rklen, const struct wn_redit *re, u32 ne)
+{
+	u8 *trial = NULL;
+	u32 tlen = 0;
+	int ret;
+
+	ret = rec_edit_flags(tx, holder, rec, len, rklen, re, ne, &trial,
+			     &tlen, REFS_WTREE_EMB_TRY | WN_EDIT_DRY);
+	if (ret == -EFBIG)
+		ret = -ENOSPC;
+	else if (!ret && (tlen < REFS_REC_IHDR_OFF + REFS_IHDR_SIZE ||
+			  trial[REFS_REC_IHDR_OFF + REFS_IHDR_LEVEL_OFF]))
+		ret = -ENOSPC;
+	refs_free(trial);
+	return ret;
+}
+
+/*
+ * Apply @ops to the EAs of the entry @name in @dir_id in one transaction
+ * step (FR-018); see refs_wns_ea_set()
+ */
+static int ea_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		 u64 dir_id, const u8 *name, u16 units,
+		 const struct refs_wea_op *ops, u32 nops, u64 time)
+{
+	const struct refs_wpolicy_feat *fp;
+	u8 okey[REFS_WDIR_OWN_KEY_LEN];
+	struct wn_eaop *o;
+	const struct refs_wns_policy *pol;
+	u8 *rec, *nrec = NULL;
+	u32 rlen, nrlen = 0, ne = 0, packed = 0, i;
+	u64 holder, number = 0, attr = 0;
+	bool dir = false;
+	u16 low = 0, rklen;
+	int ret;
+
+	if (!tx || !ns || !name || !ops || !nops || nops > WN_EA_OPS)
+		return -EINVAL;
+	ret = refs_wpolicy_feat_get(tx->pc->v->minor, &fp);
+	if (!ret && !fp->ea_write)
+		ret = -EOPNOTSUPP;	/* 3.4, 3.7: F-WR-080 */
+	if (!ret)
+		ret = refs_wns_policy_vbr(tx->pc->v, &pol);
+	if (ret)
+		return ret;
+	o = refs_zalloc(sizeof(*o));
+	if (!o)
+		return -ENOMEM;
+	for (i = 0; !ret && i < nops; i++)
+		ret = refs_wea_name(ops[i].name, ops[i].nlen, o->names[i]);
+	if (!ret)
+		ret = conv_prep(tx, ns, dir_id, name, units);
+	if (ret)
+		goto out;
+	o->c = refs_zalloc(sizeof(*o->c));
+	ret = o->c ? entry_find(tx, ns, dir_id, name, units, o->c) : -ENOMEM;
+	if (ret)
+		goto out;
+	if (refs_le16(o->c->src.key + 2) == REFS_WDIR_SUB_RECORD) {
+		holder = dir_id;
+		rec = o->c->src.val;
+		rlen = o->c->src.vlen;
+		rklen = o->c->src.klen;
+	} else if (o->c->src.vlen < WN_REF_EA + 12) {
+		/* a 72-byte row of the old form: no EA bytes (F-NS-017) */
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs: write refused: extended attributes of an entry with an old-form reference row");
+		ret = -EOPNOTSUPP;
+		goto out;
+	} else if (!refs_le64(o->c->src.val)) {
+		/* a directory: its own record, then its reference row */
+		dir = true;
+		holder = refs_le64(o->c->src.val + 8);
+		refs_wdir_own_key(okey);
+		rklen = sizeof(okey);
+		ret = dir_find(tx, ns, holder, refs_ns_key_cmp, okey,
+			       sizeof(okey), false, &o->c->drec);
+		if (ret)
+			goto out;
+		rec = o->c->drec.val;
+		rlen = o->c->drec.vlen;
+	} else {
+		/* a file with hard links: its 0x40 record (Q-117 E-4) */
+		o->lk = refs_zalloc(sizeof(*o->lk));
+		ret = o->lk ? link_load(tx, ns, dir_id, &o->c->src, o->lk,
+					&holder, &number) : -ENOMEM;
+		if (ret)
+			goto out;
+		rec = o->lk->rec;
+		rlen = o->lk->rlen;
+		rklen = o->lk->r40.klen;
+	}
+	ret = o->lk ? 0 : entry_gate(tx, holder, rec, rlen, dir, 0);
+	if (!ret)
+		ret = rec_keys_known(tx, holder, rec, rlen, &low);
+	if (!ret && rec[REFS_REC_IHDR_OFF + REFS_IHDR_LEVEL_OFF]) {
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs: write refused: extended attributes of a record with more than one level (gap E-3)");
+		ret = -EOPNOTSUPP;
+	}
+	if (!ret)
+		ret = ea_load(tx, holder, rec, rlen, &o->f, &o->l);
+	for (i = 0; !ret && i < nops; i++)
+		ret = refs_wea_apply(&o->l, o->names[i], (u8)ops[i].nlen,
+				     ops[i].val, ops[i].val ? ops[i].vlen : 0,
+				     ops[i].xflags);
+	if (!ret)
+		ret = ea_edits(tx, o, rec, rlen, &ne, &packed);
+	/*
+	 * the names of a 0x40 record: +0x48 takes the new size, +0x4A stays;
+	 * a first EA or the removal of the last needs a +0x4A value no fact
+	 * gives (gap E-4)
+	 */
+	if (!ret && o->lk) {
+		ret = refs_wea_ref_ok(o->c->src.val, o->c->src.vlen, packed);
+		if (ret)
+			refs_log_ratelimited(REFS_LOG_WARN,
+					     "refs: write refused: the first or last extended attribute of a file with hard links (gap E-4, +0x4A)");
+		o->lk->ea_set = true;
+		o->lk->ea_size = (u16)packed;
+	}
+	if (!ret)
+		ret = ea_fits(tx, holder, rec, rlen, rklen, o->re, ne);
+	if (!ret)
+		ret = refs_wrec_get_si(rec, rlen, REFS_WREC_F_ATTR, &attr);
+	/* "EA change", then with Close (F-USN-007, F-WR-128) */
+	if (!ret && ns->usn && o->lk) {
+		struct refs_wusn_ent ent;
+
+		ret = usn_link_ent(o->lk, number, holder, rec, rlen, time,
+				   &ent);
+		if (!ret)
+			ret = usn_rec_op(ns, &ent, rec, rlen,
+					 REFS_USN_EA_CHANGE);
+	} else if (!ret && ns->usn && !dir) {
+		ret = usn_file_op(ns, dir_id, o->c->src.key + 4,
+				  (o->c->src.klen - 4) / 2, rec, rlen,
+				  REFS_USN_EA_CHANGE, time);
+	} else if (!ret && ns->usn) {
+		struct refs_wusn_ent ent;
+
+		ret = usn_dir_ent(dir_id, holder, o->c->src.key + 4,
+				  (o->c->src.klen - 4) / 2, rec, rlen, time,
+				  &ent);
+		if (!ret)
+			ret = usn_rec_op(ns, &ent, rec, rlen,
+					 REFS_USN_EA_CHANGE);
+	}
+	if (ret)
+		goto out;
+
+	/* from here on an error fails the transaction */
+	ret = rec_edit(tx, holder, rec, rlen, rklen, o->re, ne, &nrec, &nrlen);
+	if (!ret && o->lk) {
+		struct wn_link *l = o->lk;
+
+		ret = edit_open(tx, ns, holder, &l->ed);
+		if (!ret)
+			ret = refs_wtree_update(&l->ed.wt, l->rkey,
+						sizeof(l->rkey), nrec, nrlen,
+						l->r40.flags);
+		if (!ret)
+			ret = edit_close(&l->ed);
+		l->nrec = nrec;
+		l->nrlen = nrlen;
+		nrec = NULL;
+		if (!ret)
+			ret = names_sync(tx, ns, pol, l, -1, number, holder);
+		if (!ret)
+			ret = rec_slots(tx, ns, holder, holder, l->rkey,
+					sizeof(l->rkey), l->nrec, l->nrlen);
+	} else if (!ret && !dir) {
+		ret = edit_open(tx, ns, dir_id, &o->c->ed);
+		if (!ret)
+			ret = refs_wtree_update(&o->c->ed.wt, o->c->src.key,
+						o->c->src.klen, nrec, nrlen,
+						o->c->src.flags);
+		if (!ret)
+			ret = edit_close(&o->c->ed);
+		if (!ret)
+			ret = rec_slots(tx, ns, dir_id, dir_id, o->c->src.key,
+					o->c->src.klen, nrec, nrlen);
+	} else if (!ret) {
+		/* the copies in the reference row (F-NS-015, F-NS-017) */
+		refs_put_le32(o->c->src.val + 0x40,
+			      (u32)attr | REFS_WREC_ATTR_DIR_FORM);
+		refs_put_le16(o->c->src.val + WN_REF_EA, (u16)packed);
+		ret = edit_open(tx, ns, holder, &o->c->ed);
+		if (!ret)
+			ret = refs_wtree_update(&o->c->ed.wt, okey, sizeof(okey),
+						nrec, nrlen, o->c->drec.flags);
+		if (!ret)
+			ret = edit_close(&o->c->ed);
+		if (!ret)
+			ret = edit_open(tx, ns, dir_id, &o->c->ed);
+		if (!ret)
+			ret = refs_wtree_update(&o->c->ed.wt, o->c->src.key,
+						o->c->src.klen, o->c->src.val,
+						o->c->src.vlen, o->c->src.flags);
+		if (!ret)
+			ret = edit_close(&o->c->ed);
+	}
+	if (ret)
+		ret = refs_wtx_fail(tx, ret);
+out:
+	refs_free(nrec);
+	eaop_free(o);
+	return ret;
+}
+
+/**
+ * refs_wns_ea_set() - set, change or remove extended attributes of a file
+ *	or directory (spec 050 FR-001 to FR-018)
+ * @tx: the transaction
+ * @ns: upcase table, journal
+ * @dir_id: the directory
+ * @name: the entry's name, UTF-16LE
+ * @units: its length
+ * @ops: the changes, applied in order (a value of length 0 removes)
+ * @nops: their number, 1 to 4
+ * @time: the operation time (journal records only: no time changes,
+ *	FR-016)
+ *
+ * The EAs are kept as Windows keeps them (F-WR-080): set order, a new or
+ * changed EA appended, 0xD0 rewritten, both rows and attribute 0x40000
+ * gone with the last EA. One call writes one "EA change" pair when the
+ * journal is on.
+ *
+ * Return: 0; with the transaction untouched: -EINVAL (name bytes, gap E-1;
+ * an empty value with REFS_WEA_CREATE), -ERANGE (a name above 254 bytes),
+ * -EEXIST, -ENODATA, -E2BIG (packed size above 0xFFFB), -ENOSPC (the
+ * record would spill, gap E-3), -ENOENT, -EOPNOTSUPP (3.4 and 3.7, a file
+ * with hard links (gap E-4), a spilled record, the entry's other
+ * features), -REFS_EFSCORRUPTED (a damaged EA pair); after the first
+ * change any error, with the transaction failed.
+ */
+int refs_wns_ea_set(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		    u64 dir_id, const u8 *name, u16 units,
+		    const struct refs_wea_op *ops, u32 nops, u64 time)
+{
+	return ea_op(tx, ns, dir_id, name, units, ops, nops, time);
+}
+
+/*
+ * Reparse points through the raw interface (spec 051 FR-008, FR-009,
+ * FR-014): the record's 0xC0 rows, its standard information and a
+ * folder's reference row. All V: F-WR-074 (change: a new buffer replaces
+ * the 0xC0 value and nothing else; delete: the 0xC0 attribute, the tag and
+ * 0x400 go and nothing else, 3.14 folders keep 0), F-REC-077 and F-REC-090
+ * (the rows, refs_wrp_rows()), F-NS-016 (a folder's reference +0x44),
+ * F-USN-007 and F-USN-008 (the pair 0x00100000, 0x80100000). F-WR-134
+ * R-1 (b'): a delete never clears the ReFS flags at +0x24 (F-REC-015, on
+ * files and folders, every version; corrects F-WR-074) and on 3.4 and
+ * 3.7 sets +0x50, the tag's low 16 bits there, back to 0 (F-REC-020). A
+ * set on an entry without a reparse point waits for its own task (FR-007;
+ * a new file with one: create_rp()).
+ */
+#define WN_RP_PARTS	8	/* 16,396 value bytes at 4,080 a row: 5 */
+#define WN_ATTR_RP	0x400
+
+struct wn_rpfind {
+	u32 n;
+	int err;
+	bool has_guid;
+	u8 guid[REFS_WRP_GUID];
+	u8 *keys[WN_RP_PARTS];
+	u16 klen[WN_RP_PARTS];
+};
+
+static int rpfind_cb(void *ctx, const struct refs_row *row)
+{
+	struct wn_rpfind *f = ctx;
+
+	if (rec_row_type(row) != REFS_ATTR_REPARSE)
+		return 0;
+	if (f->n >= WN_RP_PARTS) {
+		f->err = -EOPNOTSUPP;
+		return f->err;
+	}
+	f->keys[f->n] = refs_alloc(row->key_len);
+	if (!f->keys[f->n]) {
+		f->err = -ENOMEM;
+		return f->err;
+	}
+	memcpy(f->keys[f->n], row->key, row->key_len);
+	f->klen[f->n++] = row->key_len;
+	/* the first part: the value header, then the buffer (F-REC-090) */
+	if (!refs_le32(row->key + 4) &&
+	    row->val_len >= REFS_WRP_VAL_HDR + REFS_WRP_HDR + REFS_WRP_GUID) {
+		memcpy(f->guid, row->val + REFS_WRP_VAL_HDR + REFS_WRP_HDR,
+		       REFS_WRP_GUID);
+		f->has_guid = true;
+	}
+	return 0;
+}
+
+/* Everything a reparse change needs, off the stack */
+struct wn_rpop {
+	struct wn_del *c;
+	struct wn_link *lk;	/* a file with hard links: its 0x40 record */
+	struct wn_rpfind f;
+	struct wn_redit re[2 * WN_RP_PARTS];
+	struct refs_row rows[WN_RP_PARTS];
+	u8 *buf;
+};
+
+static void rpop_free(struct wn_rpop *o)
+{
+	u32 i;
+
+	for (i = 0; i < o->f.n; i++)
+		refs_free(o->f.keys[i]);
+	refs_free(o->buf);
+	if (o->c)
+		del_free(o->c);
+	if (o->lk)
+		link_free(o->lk);
+	refs_free(o);
+}
+
+/*
+ * The edits of a change (@buf) or a delete (@buf NULL) and, for a delete,
+ * the standard information of @rec (FR-008, FR-009)
+ */
+static int rp_edits(struct refs_wtx *tx, struct wn_rpop *o, u8 *rec, u32 len,
+		    bool dir, const u8 *buf, u32 blen, u32 *ne)
+{
+	u8 *si = rec + REFS_WREC_SI0;
+	u32 i, n = 0, nr, need, tag;
+	u64 attr;
+	int ret;
+
+	*ne = 0;
+	for (i = 0; i < o->f.n; i++)
+		o->re[(*ne)++].row = (struct refs_row){
+			.key = o->f.keys[i], .key_len = o->f.klen[i] };
+	if (buf) {
+		bool simple = refs_attr_simple_keys(refs_le32(rec + 0x0C));
+
+		need = refs_wrp_rows_buf(tx->pc->v, simple, blen, &nr);
+		if (nr > WN_RP_PARTS)
+			return -ENOSPC;
+		o->buf = refs_alloc(need);
+		if (!o->buf)
+			return -ENOMEM;
+		ret = refs_wrp_rows(tx->pc->v, simple, buf, blen, o->rows,
+				    WN_RP_PARTS, &n, o->buf, need);
+		if (ret)
+			return ret;
+		for (i = 0; i < n; i++)
+			o->re[(*ne)++].row = o->rows[i];
+		/* a change keeps the standard information (F-WR-074) */
+		if (o->f.n)
+			return 0;
+	}
+	ret = refs_wrec_get_si(rec, len, REFS_WREC_F_ATTR, &attr);
+	if (ret)
+		return ret;
+	if (buf) {
+		/*
+		 * a new reparse point (F-WR-134 R-1): attribute 0x400, on a
+		 * 3.4 or 3.7 folder in place of 0x10000000; +0x54 the tag; on
+		 * 3.4 and 3.7 +0x50 its low 16 bits (3.14: the EA size, kept);
+		 * +0x24 stays for every tag but the two links, refused here
+		 */
+		tag = refs_le32(buf);
+		if (dir && tx->pc->v->minor != 14)
+			attr &= ~(u64)REFS_WREC_ATTR_DIR_FORM;
+		ret = refs_wrec_patch_si(rec, len, REFS_WREC_F_ATTR,
+					 attr | WN_ATTR_RP);
+		if (ret)
+			return ret;
+		refs_put_le32(si + REFS_WREC_SI_REPARSE, tag);
+		if (tx->pc->v->minor != 14)
+			refs_put_le32(si + REFS_WREC_SI_EA, tag & 0xFFFF);
+		return 0;
+	}
+	ret = refs_wrec_patch_si(rec, len, REFS_WREC_F_ATTR,
+				 attr & ~(u64)WN_ATTR_RP);
+	if (ret)
+		return ret;
+	refs_put_le32(si + REFS_WREC_SI_REPARSE, 0);
+	/* 3.4, 3.7: the tag's copy at +0x50 back to 0 (F-WR-134 R-1 (b')) */
+	if (tx->pc->v->minor != 14)
+		refs_put_le32(si + REFS_WREC_SI_EA, 0);
+	return 0;
+}
+
+/*
+ * R-9 of F-WR-134: a reparse point goes only on an empty folder (Windows
+ * refuses others with 145, the directory is not empty). -ENOTEMPTY for a
+ * folder with a name, -EOPNOTSUPP for one with other rows than its own
+ * record (moved-out records: not traced), -EAGAIN when its table changed
+ * in this transaction (the reader counts the last commit).
+ */
+static int rp_dir_empty(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+			u64 sub)
+{
+	struct wn_count cnt = {};
+	struct refs_object ob;
+	struct refs_tree t;
+	struct refs_tree_info ti;
+	struct refs_pageref root;
+	int ret = dir_root(tx, sub, &root);
+
+	if (!ret)
+		ret = base_dir(tx, ns, sub, &ob, &t);
+	if (ret)
+		return ret;
+	if (root.lcn[0] != ob.root.lcn[0])
+		return -EAGAIN;
+	cnt.fwd1 = refs_wns_rules34(tx->pc->v);
+	ret = refs_tree_iter(&t, count_cb, &cnt, &ti);
+	if (ret < 0)
+		return ret;
+	if (cnt.names)
+		return -ENOTEMPTY;
+	return cnt.other || cnt.moved ? -EOPNOTSUPP : 0;
+}
+
+/*
+ * F-WR-134 R-11 (V on EXP-870 and EXP-871 s1, the `r\` files): a new
+ * reparse point on an empty file of 3.4 or 3.7 makes its record the
+ * two-level form of a new one (create_rp_two()): tried here, the edit
+ * itself puts the leaf. A file with data keeps the one-level rule
+ * (ea_fits(), -ENOSPC): no trace sets a reparse point there. R-12 (V on
+ * EXP-870 s1 `m\`): an empty folder's own record on 3.4 the same way, the
+ * leaf in the folder's own table; it stays one level while the row fits.
+ */
+static int rp_two_fits(struct refs_wtx *tx, u64 holder, const u8 *rec,
+		       u32 len, u16 rklen, const struct wn_redit *re, u32 ne)
+{
+	u8 *trial = NULL;
+	u64 size, alloc;
+	u32 tlen = 0;
+	int ret;
+
+	ret = refs_wrec_get_si(rec, len, REFS_WREC_F_SIZE, &size);
+	if (!ret)
+		ret = refs_wrec_get_si(rec, len, REFS_WREC_F_ALLOC, &alloc);
+	if (ret)
+		return ret;
+	if (size || alloc)
+		return ea_fits(tx, holder, rec, len, rklen, re, ne);
+	ret = rec_edit_flags(tx, holder, rec, len, rklen, re, ne, &trial,
+			     &tlen, WN_EDIT_DRY);
+	if (ret == -EFBIG)
+		ret = -ENOSPC;
+	else if (!ret && (tlen < REFS_REC_IHDR_OFF + REFS_IHDR_SIZE ||
+			  tlen > REFS_WREC_MAX ||
+			  trial[REFS_REC_IHDR_OFF + REFS_IHDR_LEVEL_OFF] > 1))
+		ret = -ENOSPC;
+	refs_free(trial);
+	return ret;
+}
+
+static int rp_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		 u64 dir_id, const u8 *name, u16 units, const u8 *buf,
+		 u32 blen, u64 time)
+{
+	const struct refs_wpolicy_feat *fp;
+	u8 okey[REFS_WDIR_OWN_KEY_LEN];
+	const struct refs_wns_policy *pol;
+	struct wn_rpop *o;
+	struct refs_tree t = {};
+	u8 *rec, *nrec = NULL;
+	u32 rlen, nrlen = 0, ne = 0, tag = 0, ntag = 0;
+	u64 holder, number = 0, attr = 0;
+	bool dir = false;
+	u16 low = 0, rklen;
+	int ret;
+
+	if (!tx || !ns || !name)
+		return -EINVAL;
+	ret = buf ? refs_wrp_check(buf, blen, &ntag) : 0;
+	/* links and junctions: not through this interface (FR-010) */
+	if (!ret && (ntag == REFS_TAG_SYMLINK || ntag == REFS_TAG_JUNCTION))
+		ret = -EOPNOTSUPP;
+	if (!ret)
+		ret = refs_wns_policy_vbr(tx->pc->v, &pol);
+	if (!ret)
+		ret = refs_wpolicy_feat_get(tx->pc->v->minor, &fp);
+	if (!ret && !buf && !fp->rp_delete) {
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs: write refused: removing a reparse point on this version (gap R-1)");
+		ret = -EOPNOTSUPP;
+	}
+	if (!ret)
+		ret = conv_prep(tx, ns, dir_id, name, units);
+	if (ret)
+		return ret;
+	o = refs_zalloc(sizeof(*o));
+	if (!o)
+		return -ENOMEM;
+	o->c = refs_zalloc(sizeof(*o->c));
+	ret = o->c ? entry_find(tx, ns, dir_id, name, units, o->c) : -ENOMEM;
+	if (ret)
+		goto out;
+	if (refs_le16(o->c->src.key + 2) == REFS_WDIR_SUB_RECORD) {
+		holder = dir_id;
+		rec = o->c->src.val;
+		rlen = o->c->src.vlen;
+		rklen = o->c->src.klen;
+	} else if (o->c->src.vlen >= 0x48 && !refs_le64(o->c->src.val)) {
+		/* a directory: its own record, then its reference row */
+		dir = true;
+		holder = refs_le64(o->c->src.val + 8);
+		refs_wdir_own_key(okey);
+		rklen = sizeof(okey);
+		ret = dir_find(tx, ns, holder, refs_ns_key_cmp, okey,
+			       sizeof(okey), false, &o->c->drec);
+		if (ret)
+			goto out;
+		rec = o->c->drec.val;
+		rlen = o->c->drec.vlen;
+	} else {
+		/*
+		 * a file with hard links (3.7, 3.14): its 0x40 record, and
+		 * every name's reference row follows, +0x40 the attributes and
+		 * +0x44 the tag (F-WR-134 R-6, names_sync())
+		 */
+		o->lk = refs_zalloc(sizeof(*o->lk));
+		if (o->lk)
+			o->lk->rp = true;
+		ret = o->lk ? link_load(tx, ns, dir_id, &o->c->src, o->lk,
+					&holder, &number) : -ENOMEM;
+		if (ret)
+			goto out;
+		rec = o->lk->rec;
+		rlen = o->lk->rlen;
+		rklen = o->lk->r40.klen;
+	}
+	/* link_load() let encrypted names through: refused here as before */
+	ret = entry_gate(tx, holder, rec, rlen, dir, REFS_WGATE_F_REPARSE);
+	if (!ret)
+		tag = refs_le32(rec + REFS_WREC_SI0 + REFS_WREC_SI_REPARSE);
+	if (!ret && !tag && !buf)
+		ret = -ENODATA;
+	/*
+	 * a new reparse point on a file with hard links: no trace sets one
+	 * there (R-6 links files that already have one)
+	 */
+	if (!ret && !tag && o->lk) {
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs: write refused: a new reparse point on a file with hard links (not traced)");
+		ret = -EOPNOTSUPP;
+	}
+	/* a new reparse point on a folder: only an empty one (R-9) */
+	if (!ret && !tag && dir)
+		ret = rp_dir_empty(tx, ns, holder);
+	/* links and junctions: not through this interface (FR-010) */
+	if (!ret && (tag == REFS_TAG_SYMLINK || tag == REFS_TAG_JUNCTION))
+		ret = -EOPNOTSUPP;
+	/* another tag over an existing reparse point (FR-008, gap R-5) */
+	if (!ret && buf && tag && ntag != tag)
+		ret = -EINVAL;
+	if (!ret)
+		ret = rec_keys_known(tx, holder, rec, rlen, &low);
+	if (!ret && rec[REFS_REC_IHDR_OFF + REFS_IHDR_LEVEL_OFF]) {
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs: write refused: the reparse point of a record with more than one level");
+		ret = -EOPNOTSUPP;
+	}
+	if (!ret) {
+		t.pc = tx->pc;
+		t.cmap = tx->cmap;
+		t.table_id = holder;
+		t.emb = rec;
+		t.emb_len = rlen;
+		ret = refs_tree_iter(&t, rpfind_cb, &o->f, NULL);
+		if (o->f.err)
+			ret = o->f.err;
+		else if (ret > 0)
+			ret = 0;
+		/* a tag without rows, or rows without a tag */
+		if (!ret && !o->f.n != !tag)
+			ret = -REFS_EFSCORRUPTED;
+	}
+	/*
+	 * a non-Microsoft tag keeps its GUID (ours: no change of it was
+	 * traced, gap R-5)
+	 */
+	if (!ret && buf && tag && !(tag & REFS_TAG_MICROSOFT) &&
+	    (!o->f.has_guid ||
+	     memcmp(o->f.guid, buf + REFS_WRP_HDR, REFS_WRP_GUID)))
+		ret = -EINVAL;
+	if (!ret)
+		ret = rp_edits(tx, o, rec, rlen, dir, buf, blen, &ne);
+	/*
+	 * a new one on a 3.4/3.7 file: two-level when empty (R-11); on a
+	 * 3.4 folder its own record goes two-level when the row does not fit
+	 * the root, the leaf in the folder's own table @holder (R-12; 3.7:
+	 * never seen, refused beyond the root)
+	 */
+	if (!ret && buf && !tag && !o->lk &&
+	    (dir ? pol->rp_dir_two_level : pol->rp_two_level))
+		ret = rp_two_fits(tx, holder, rec, rlen, rklen, o->re, ne);
+	else if (!ret)
+		ret = ea_fits(tx, holder, rec, rlen, rklen, o->re, ne);
+	if (!ret)
+		ret = refs_wrec_get_si(rec, rlen, REFS_WREC_F_ATTR, &attr);
+	/*
+	 * "Reparse point change", then with Close (F-USN-007, F-USN-008);
+	 * the attributes after the change (R-3: 0x410 on a folder). A file
+	 * with hard links: under its first name (R-6)
+	 */
+	if (!ret && ns->usn && o->lk) {
+		struct refs_wusn_ent ent;
+
+		ret = usn_link_ent(o->lk, number, holder, rec, rlen, time,
+				   &ent);
+		if (!ret)
+			ret = usn_rec_op(ns, &ent, rec, rlen, REFS_USN_REPARSE);
+	} else if (!ret && ns->usn && !dir) {
+		ret = usn_file_op(ns, dir_id, o->c->src.key + 4,
+				  (o->c->src.klen - 4) / 2, rec, rlen,
+				  REFS_USN_REPARSE, time);
+	} else if (!ret && ns->usn) {
+		struct refs_wusn_ent ent;
+
+		ret = usn_dir_ent(dir_id, holder, o->c->src.key + 4,
+				  (o->c->src.klen - 4) / 2, rec, rlen, time,
+				  &ent);
+		if (!ret)
+			ret = usn_rec_op(ns, &ent, rec, rlen, REFS_USN_REPARSE);
+	}
+	if (ret)
+		goto out;
+
+	/* from here on an error fails the transaction */
+	ret = rec_edit(tx, holder, rec, rlen, rklen, o->re, ne, &nrec, &nrlen);
+	if (!ret && o->lk) {
+		struct wn_link *l = o->lk;
+
+		ret = edit_open(tx, ns, holder, &l->ed);
+		if (!ret)
+			ret = refs_wtree_update(&l->ed.wt, l->rkey,
+						sizeof(l->rkey), nrec, nrlen,
+						l->r40.flags);
+		if (!ret)
+			ret = edit_close(&l->ed);
+		l->nrec = nrec;
+		l->nrlen = nrlen;
+		nrec = NULL;
+		if (!ret)
+			ret = names_sync(tx, ns, pol, l, -1, number, holder);
+		if (!ret)
+			ret = rec_slots(tx, ns, holder, holder, l->rkey,
+					sizeof(l->rkey), l->nrec, l->nrlen);
+	} else if (!ret && !dir) {
+		ret = edit_open(tx, ns, dir_id, &o->c->ed);
+		if (!ret)
+			ret = refs_wtree_update(&o->c->ed.wt, o->c->src.key,
+						o->c->src.klen, nrec, nrlen,
+						o->c->src.flags);
+		if (!ret)
+			ret = edit_close(&o->c->ed);
+		if (!ret)
+			ret = rec_slots(tx, ns, dir_id, dir_id, o->c->src.key,
+					o->c->src.klen, nrec, nrlen);
+	} else if (!ret) {
+		/*
+		 * a delete or a new reparse point: the reference row's tag
+		 * (F-NS-016) and the folder's attributes, 0x10000400 with one
+		 * (F-NS-015, F-WR-134 R-1); a change keeps the row
+		 */
+		bool ref = !buf || !tag;
+
+		if (ref) {
+			refs_put_le32(o->c->src.val + 0x40,
+				      (u32)attr | REFS_WREC_ATTR_DIR_FORM);
+			refs_put_le32(o->c->src.val + 0x44, buf ? ntag : 0);
+		}
+		ret = edit_open(tx, ns, holder, &o->c->ed);
+		if (!ret)
+			ret = refs_wtree_update(&o->c->ed.wt, okey, sizeof(okey),
+						nrec, nrlen, o->c->drec.flags);
+		if (!ret)
+			ret = edit_close(&o->c->ed);
+		/* a two-level record's leaf digest (R-12, rec_slots()) */
+		if (!ret)
+			ret = rec_slots(tx, ns, holder, holder, okey,
+					sizeof(okey), nrec, nrlen);
+		if (!ret && ref)
+			ret = edit_open(tx, ns, dir_id, &o->c->ed);
+		if (!ret && ref)
+			ret = refs_wtree_update(&o->c->ed.wt, o->c->src.key,
+						o->c->src.klen, o->c->src.val,
+						o->c->src.vlen, o->c->src.flags);
+		if (!ret && ref)
+			ret = edit_close(&o->c->ed);
+	}
+	if (ret)
+		ret = refs_wtx_fail(tx, ret);
+out:
+	refs_free(nrec);
+	rpop_free(o);
+	return ret;
+}
+
+/**
+ * refs_wns_reparse_set() - change or remove the reparse point of a file or
+ *	directory through the raw interface (spec 051 FR-004, FR-005,
+ *	FR-008 to FR-010, FR-014, FR-015)
+ * @tx: the transaction
+ * @ns: upcase table, journal
+ * @dir_id: the directory
+ * @name: the entry's name, UTF-16LE
+ * @units: its length
+ * @buf: the new reparse buffer (refs_wrp_check()), NULL to remove
+ * @len: its length
+ * @time: the operation time (journal records only: no time changes,
+ *	F-WR-074)
+ *
+ * A change takes a buffer of the entry's own tag; a removal works on 3.4,
+ * 3.7 and 3.14 (policy rp_delete, F-WR-134 R-1 (b')). Links and junctions
+ * are refused (FR-010), so is a reparse point on an entry that has none
+ * (not built yet). One call writes one "Reparse point change" pair when
+ * the journal is on.
+ *
+ * Return: 0; with the transaction untouched: -EINVAL (a refused buffer, a
+ * tag change), -E2BIG (above 16,384 bytes), -ENODATA (removal where there
+ * is no reparse point), -ENOSPC (the record would spill; a new reparse
+ * point on an empty file of 3.4 or 3.7 makes it two-level instead,
+ * F-WR-134 R-11), -ENOENT,
+ * -EOPNOTSUPP (a new reparse point, a link, a file with hard links, a
+ * record of more than one level, the entry's other features), -EACCES
+ * (an encrypted entry); after the first change any error, with the
+ * transaction failed.
+ */
+int refs_wns_reparse_set(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+			 u64 dir_id, const u8 *name, u16 units, const u8 *buf,
+			 u32 len, u64 time)
+{
+	return rp_op(tx, ns, dir_id, name, units, buf, len, time);
 }
 
 /*
@@ -6588,6 +8748,8 @@ struct wn_dfind {
 	u8 *tval;		/* that table's value, as stored */
 	u32 tvlen;
 	u16 tklen;		/* its row's key length (F-WR-114 part 2) */
+	u8 rval[64];		/* a short first row's value (3.14 resident) */
+	u32 rvlen;
 };
 
 static int dfind_cb(void *ctx, const struct refs_row *row)
@@ -6596,6 +8758,11 @@ static int dfind_cb(void *ctx, const struct refs_row *row)
 	const u8 *lk = row->key + WN_PREFIX;
 
 	if (rec_row_type(row) != 0x80)
+		return 0;
+	/* the rows of the other elements of a stream set (spec 052 FR-003) */
+	if (row->key_len == WN_PREFIX + 32 &&
+	    refs_le64(lk + 8) != REFS_WSNAP_LIVE &&
+	    refs_le64(lk + 8) != REFS_WSNAP_NONE)
 		return 0;
 	if (f->n >= 2) {
 		f->bad = true;
@@ -6614,6 +8781,10 @@ static int dfind_cb(void *ctx, const struct refs_row *row)
 	f->table[f->n] = refs_le16(lk) == 0x80 ||
 			 (row->key_len == WN_PREFIX + 32 &&
 			  refs_le64(lk + 8) == 0x1000);
+	if (!f->n && !f->table[0] && row->val_len <= sizeof(f->rval)) {
+		memcpy(f->rval, row->val, row->val_len);
+		f->rvlen = row->val_len;
+	}
 	if (f->table[f->n] && !f->tval) {
 		f->tval = refs_alloc(row->val_len ? row->val_len : 1);
 		if (!f->tval) {
@@ -6640,13 +8811,17 @@ struct wn_dop {
 	struct refs_stream_info info;
 	struct refs_wext_map m;
 	struct refs_wext_map om;	/* the map as loaded, for refs_wext_store() */
-	bool loaded, om_loaded, ml;
+	struct refs_wsnap ws;	/* the other elements of a layered file (052) */
+	bool loaded, om_loaded, ml, layered;
 	u32 tlen;		/* the stream table in @tbl (non-resident data) */
 	u8 res[WN_RES_MAX + 0x40];
 	u8 rbuf[WN_RES_MAX + 0x80];
 	u8 key34[WN_PREFIX + 16];
+	u8 lkey[WN_PREFIX + 32];	/* the live element's key (052) */
 	u8 tbl[REFS_WREC_MAX];
 	u8 sbuf[256];
+	struct refs_wrc rc;	/* root 6 rows of the touched clusters (055) */
+	struct refs_wcz cz;	/* compressed containers it releases (053) */
 };
 
 /*
@@ -7007,7 +9182,7 @@ static int runs_after(struct refs_wext_map *m, u32 cs, bool integ,
  */
 static int table_fits(struct refs_wtx *tx, u64 holder, const u8 *rec,
 		      u32 rlen, u16 rklen, struct wn_dop *o, u64 size,
-		      bool integ, const u8 *data, u64 off, u32 len)
+		      bool integ, const u8 *data, u64 off, u32 len, u64 punch)
 {
 	const struct refs_vbr *v = tx->pc->v;
 	struct refs_wext_map m;
@@ -7029,6 +9204,12 @@ static int table_fits(struct refs_wtx *tx, u64 holder, const u8 *rec,
 		return ret;
 	ret = runs_after(&m, v->cluster_size, integ, data, off, len,
 			 size > o->info.size, &extra);
+	/*
+	 * a punch splits at most one row and may copy its two edge clusters
+	 * on write (refs_wdata_punch())
+	 */
+	if (punch)
+		extra += 3;
 	if (!ret && !extra && m.n <= o->m.n) {
 		/* no more runs: the record does not grow */
 		refs_wext_free(&m);
@@ -7075,14 +9256,542 @@ static int table_fits(struct refs_wtx *tx, u64 holder, const u8 *rec,
 }
 
 /*
+ * Files with stream snapshots (spec 052): the live element's rows go into
+ * @o->m (a layered map), every other element into @o->ws. Refused here,
+ * before anything changes: a version without snapshot writes (FR-001),
+ * data in a compressed container in any element (FR-002, ours: never
+ * seen), plain written rows in an integrity file (gap S-6), a chain the
+ * layer rules refuse (F-FEAT-016).
+ */
+static int snap_load(struct refs_wtx *tx, struct wn_dop *o, bool integ)
+{
+	const struct refs_wpolicy_feat *fp;
+	struct refs_tree_info ti;
+	u64 elem, parent, live_parent = 0;
+	u32 nl = refs_stream_layers(o->s), i, k;
+	bool live = false;
+	int ret = refs_wpolicy_feat_get(tx->pc->v->minor, &fp);
+
+	if (!ret && !fp->snap_write)
+		ret = -EOPNOTSUPP;
+	for (i = 0; !ret && i < nl; i++) {
+		ret = refs_stream_layer(o->s, i, &elem, &parent, NULL, NULL);
+		if (!ret && elem == REFS_WSNAP_LIVE) {
+			live = true;
+			live_parent = parent;
+		}
+	}
+	if (!ret && !live)
+		ret = -REFS_EFSCORRUPTED;
+	if (ret)
+		return ret;
+	refs_wsnap_init(&o->ws, &o->m, live_parent, fp);
+	o->layered = true;
+	for (i = 0; !ret && i < nl; i++) {
+		struct refs_wext_map m;
+
+		ret = refs_stream_layer(o->s, i, &elem, &parent, NULL, NULL);
+		if (ret)
+			break;
+		if (elem == REFS_WSNAP_LIVE) {
+			ret = refs_stream_layer_rows(o->s, i, data_ext_row, &o->m,
+						     &ti);
+			/* a multi-level table stays a tree (table_tree()) */
+			o->ml = ti.root_level;
+			continue;
+		}
+		refs_wext_init(&m, &o->m.g);
+		ret = refs_stream_layer_rows(o->s, i, data_ext_row, &m, NULL);
+		if (!ret)
+			ret = refs_wsnap_add(&o->ws, elem, parent, &m);
+		refs_wext_free(&m);
+	}
+	if (!ret)
+		ret = refs_wsnap_finish(&o->ws);
+	/* FR-002: a layered file with compressed data is not written */
+	if (!ret)
+		ret = refs_wcz_map(tx->cmap, &o->m);
+	for (i = 0; !ret && i < o->ws.nlay; i++)
+		ret = refs_wcz_map(tx->cmap, &o->ws.lay[i].m);
+	/* S-6: an integrity file whose rows are not all checksummed */
+	for (i = 0; !ret && integ && i <= o->ws.nlay; i++) {
+		const struct refs_wext_map *m = i < o->ws.nlay ?
+						&o->ws.lay[i].m : &o->m;
+
+		for (k = 0; k < m->n; k++)
+			if (m->r[k].flags == REFS_WEXT_WRITTEN ||
+			    m->r[k].flags == REFS_WEXT_WEAK)
+				ret = -EOPNOTSUPP;
+	}
+	return ret;
+}
+
+/* The file's bytes before the change, through the reader's layer walk */
+static int snap_read(void *ctx, u64 off, u8 *buf, u32 len)
+{
+	u32 done = 0;
+	int ret = refs_stream_read(ctx, off, buf, len, &done);
+
+	return ret ? ret : done == len ? 0 : -EIO;
+}
+
+/* One change of a layered file (refs_wsnap_*()) */
+static int snap_run(struct refs_wsnap_op *x, const u8 *data, u64 off,
+		    u32 len, u64 size, u64 punch)
+{
+	if (punch)
+		return refs_wsnap_punch(x, off, punch);
+	if (data)
+		return refs_wsnap_write(x, off, data, len);
+	if (size > x->c->size)
+		return refs_wsnap_extend(x, size);
+	return refs_wsnap_truncate(x, size);
+}
+
+/*
+ * The clusters a change of a layered file releases (the dry run of
+ * snap_fits()): their root 6 rows join the operation's set and are
+ * checked by spec 055's rules before any change (refs_wrc_check(): flag
+ * bits refuse, so do shared unwritten clusters). The real run lowers a
+ * shared cluster's count instead of freeing it (refs_wsnap.c, F-WR-046
+ * count rule: the live element's rows count, those of snapshot layers do
+ * not).
+ */
+struct wn_snaprc {
+	struct refs_wtx *tx;
+	struct refs_wrc *rc;
+};
+
+static int snap_rc_load(void *ctx, u64 vlcn, u64 n, u16 flags)
+{
+	struct wn_snaprc *sr = ctx;
+
+	return rc_range(sr->tx, sr->rc, vlcn, n, flags);
+}
+
+/*
+ * The plan of a change of a layered file, before anything changes: the
+ * change is run on a copy of the live map without touching anything
+ * (refs_wsnap_op @dry, new clusters as runs of their own), which makes
+ * every refusal of the real run and loads the root 6 rows of each
+ * cluster it would free, keep as 0x40 or write in place (snap_rc_load(),
+ * F-FEAT-073 S-4, S-5); on 3.14, with the live table
+ * embedded in the record, the record must hold the table that leaves
+ * (rec_fits(), as table_fits() for plain files: new clusters that come
+ * in more pieces than one per request may still fail after the first
+ * change).
+ */
+static int snap_fits(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		     u64 holder, const u8 *rec, u32 rlen, u16 rklen,
+		     struct wn_dop *o, struct refs_wdata_ctx *c, bool integ,
+		     const u8 *data, u64 off, u32 len, u64 size, u64 punch)
+{
+	const struct refs_vbr *v = tx->pc->v;
+	struct refs_wdata_ctx dc = *c;
+	struct refs_wsnap ds = o->ws;
+	struct wn_snaprc sr = { .tx = tx, .rc = &o->rc };
+	struct refs_wsnap_op x = { .c = &dc, .s = &ds, .dry = true,
+				   .fake = REFS_WSNAP_FAKE,
+				   .check = snap_rc_load, .cctx = &sr };
+	struct wn_redit re[2] = {};
+	struct refs_row rows[2] = {};
+	struct refs_wext_map m;
+	u32 tlen = 0, k;
+	bool fits;
+	int ret;
+
+	for (k = 0; k < o->f.n && !o->f.table[k]; k++)
+		;
+	fits = v->minor == 14 && !o->ml && k < o->f.n;
+	ret = refs_wext_clone(&m, &o->m);
+	if (ret)
+		return ret;
+	ds.live = &m;
+	dc.m = &m;
+	/* the rows snap_rc_load() loads decide in-place writes (S-5) */
+	dc.rc = &o->rc;
+	ret = snap_run(&x, data, off, len, size, punch);
+	if (!ret && fits)
+		ret = refs_wres_table(v, &m, dc.size, integ, dc.sparse, o->tbl,
+				      sizeof(o->tbl), &tlen);
+	refs_wext_free(&m);
+	/* a table past one level becomes a tree: not this check */
+	if (ret == -E2BIG || (!ret && !fits))
+		return 0;
+	if (!ret)
+		ret = refs_wres_data_set(o->tbl, tlen, rows, o->sbuf,
+					 sizeof(o->sbuf));
+	if (ret)
+		return ret;
+	re[0].row = (struct refs_row){ .key = o->f.keys[k],
+				       .key_len = o->f.klen[k] };
+	re[1].row = rows[1];
+	return rec_fits(tx, holder, rec, rlen, rklen, re, 2);
+}
+
+/*
+ * A raw EFS restore (spec 054 T009, F-FEAT-072): the new file has the
+ * system bit (F-2: created with 0x24), ends with 0x4020
+ */
+#define WN_EFS_SYSTEM		0x4
+#define WN_EFS_NEW_ATTR		0x24
+#define WN_EFS_ATTR(a)		(((u32)(a) & ~WN_EFS_SYSTEM) | \
+				 REFS_WREC_ATTR_EFS | REFS_WREC_ATTR_ARCHIVE)
+
+/*
+ * The journal of a raw EFS restore between its "File create" and its
+ * Close (F-FEAT-072 F-2, refs_efsraw_journal()): Basic info change with
+ * 0x20, Encryption change with 0x4020, Data extend with 0x4020, each
+ * through the handle @ns->usn_h with the reasons gathered so far
+ */
+static int efs_journal(const struct refs_wns_ctx *ns, u64 dir_id,
+		       const u8 *name, u16 units, const u8 *rec, u32 rlen,
+		       u64 time, bool sparse)
+{
+	struct refs_efsraw_usn t[WN_EFS_USN_MAX];
+	struct refs_wusn_ent ent;
+	u32 n = 0, i;
+	int ret;
+
+	if (!ns->usn_h)
+		return -EINVAL;
+	ret = refs_efsraw_journal(false, sparse, false, t, ARRAY_SIZE(t), &n);
+	if (!ret && n < 3)
+		ret = -EINVAL;
+	for (i = 1; !ret && i + 1 < n; i++) {
+		ret = usn_ent(dir_id, name, units, rec, rlen, time, &ent);
+		ent.attributes = t[i].attr & WN_USN_ATTR_MASK;
+		if (!ret)
+			ret = usn_rec_op(ns, &ent, NULL, 0,
+					 t[i].reason & ~t[i - 1].reason);
+	}
+	return ret;
+}
+
+/*
+ * The journal of the named stream of a raw EFS restore (F-FEAT-072 F-2,
+ * spec 054 F-8): Stream change (0x248102) and Named data extend
+ * (0x248122) with 0x4020 through the handle @ns->usn_h after the Data
+ * extend, before the Close (0x80248122); then +0x40/+0x48 in @rec
+ */
+static int efs_named_journal(const struct refs_wns_ctx *ns, u64 dir_id,
+			     const u8 *name, u16 units, u8 *rec, u32 rlen,
+			     u64 time)
+{
+	struct refs_efsraw_usn t[WN_EFS_USN_MAX];
+	struct refs_wusn_ent ent;
+	u32 n = 0, i, first;
+	int ret;
+
+	if (!ns->usn_h)
+		return -EINVAL;
+	ret = refs_efsraw_journal(false, false, true, t, ARRAY_SIZE(t), &n);
+	/* the records from the first Stream change on, without the Close */
+	for (first = 0; first < n &&
+	     !(t[first].reason & REFS_USN_STREAM_CHANGE); first++)
+		;
+	if (!ret && (!first || first + 1 >= n))
+		ret = -EINVAL;
+	for (i = first; !ret && i + 1 < n; i++) {
+		ret = usn_ent(dir_id, name, units, rec, rlen, time, &ent);
+		ent.attributes = t[i].attr & WN_USN_ATTR_MASK;
+		if (!ret)
+			ret = usn_rec_op(ns, &ent, i + 2 == n ? rec : NULL,
+					 rlen, t[i].reason & ~t[i - 1].reason);
+	}
+	return ret;
+}
+
+/*
+ * The data of a raw EFS restore: every chunk of @r as whole clusters,
+ * the ciphertext then zeros (F-FEAT-072 F-1 (c)), in 0x850 rows; a chunk
+ * with a cluster without data (a hole of a sparse file, an unwritten
+ * cluster of one that is not, F-11) cluster by cluster, every cluster
+ * without data an unwritten row of its own: 0x40 in a sparse file (F-9),
+ * else 0x840 (F-13; refs_wdata_efs_mask())
+ */
+static int efs_clusters(struct refs_wdata_ctx *c, const struct refs_efsraw *r)
+{
+	struct refs_efsraw_iter it = {};
+	struct refs_efsraw_chunk ch;
+	u32 cs = c->v->cluster_size, len = 0, i, nclu;
+	u8 *buf;
+	int ret = 0;
+
+	buf = refs_alloc(REFS_EFSRAW_CHUNK);
+	if (!buf)
+		return -ENOMEM;
+	for (i = 0; !ret && i < r->nchunks; i++) {
+		ret = refs_efsraw_next(r, &it, &ch);
+		if (!ret)
+			ret = refs_efsraw_clusters(&ch, cs, buf,
+						   REFS_EFSRAW_CHUNK, &len);
+		if (ret)
+			break;
+		nclu = (ch.real + cs - 1) / cs;
+		if (!r->sparse && ch.present == (1u << nclu) - 1)
+			ret = refs_wdata_efs(c, ch.off, buf, len / cs,
+					     ch.off + ch.real);
+		else
+			ret = refs_wdata_efs_mask(c, ch.off, ch.present,
+						  len ? buf : NULL,
+						  ch.off + ch.real);
+	}
+	if (!ret && c->size != r->size)
+		ret = -REFS_EFSCORRUPTED;
+	refs_free(buf);
+	return ret;
+}
+
+/* One run of efs_fits(): VCN 0 a row of its own (F-FEAT-072 F-9) */
+static int efs_run(struct refs_wext_map *m, u64 vcn, u32 n, u16 flags)
+{
+	struct refs_wext e = { .vcn = vcn, .vlcn = vcn + 1, .n = n,
+			       .flags = flags };
+	int ret = 0;
+
+	if (!vcn && n > 1) {
+		e.n = 1;
+		ret = refs_wext_add(m, &e);
+		e.vcn = 1;
+		e.vlcn = 2;
+		e.n = n - 1;
+	}
+	return ret ? ret : refs_wext_add(m, &e);
+}
+
+/*
+ * The stream table of @r's restore in one embedded level (the conversion
+ * builds no table pages, refs_wres_table()): the runs of efs_clusters()
+ * at placeholder clusters, into @tbl (@max bytes), its length in @len.
+ * Return: 0, -EOPNOTSUPP when they do not fit, or another error.
+ */
+static int efs_table(struct refs_wtx *tx, const struct refs_efsraw *r,
+		     u8 *tbl, u32 max, u32 *len)
+{
+	const struct refs_vbr *v = tx->pc->v;
+	struct refs_efsraw_iter it = {};
+	struct refs_efsraw_chunk ch;
+	struct refs_wext_geom g;
+	struct refs_wext_map m;
+	u32 cs = v->cluster_size, nclu, i, j, k;
+	int ret = refs_wext_geom_ck(v, tx->base.flags, &g);
+
+	if (ret)
+		return ret;
+	g.efs = 1;
+	refs_wext_init(&m, &g);
+	for (i = 0; !ret && i < r->nchunks; i++) {
+		u64 vcn;
+
+		ret = refs_efsraw_next(r, &it, &ch);
+		if (ret)
+			break;
+		vcn = ch.off / cs;
+		nclu = (ch.real + cs - 1) / cs;
+		for (j = 0; !ret && j < nclu; j = k) {
+			bool d = ch.present & (1u << j);
+
+			for (k = j + 1; d && k < nclu &&
+			     (ch.present & (1u << k)); k++)
+				;
+			ret = efs_run(&m, vcn + j, k - j, d ? REFS_WEXT_EFS :
+				      r->sparse ? REFS_WEXT_UNWRITTEN :
+				      REFS_WEXT_EFS_UNWR);
+		}
+	}
+	if (!ret)
+		ret = refs_wres_table(v, &m, r->size, false, r->sparse, tbl,
+				      max, len);
+	if (ret == -E2BIG)
+		ret = -EOPNOTSUPP;
+	refs_wext_free(&m);
+	return ret;
+}
+
+/*
+ * Do the rows of @r's restore, and of its named stream, fit one embedded
+ * stream table level each (efs_table()), checked before any change.
+ * Return: 0, -EOPNOTSUPP when they do not fit, or another error.
+ */
+static int efs_fits(struct refs_wtx *tx, const struct refs_efsraw *r)
+{
+	struct refs_efsraw nsr;
+	u8 *tbl = refs_alloc(REFS_WREC_MAX);
+	u32 len;
+	int ret;
+
+	if (!tbl)
+		return -ENOMEM;
+	ret = efs_table(tx, r, tbl, REFS_WREC_MAX, &len);
+	if (!ret && r->named) {
+		ret = refs_efsraw_named(r, &nsr);
+		/* stream_op() takes a u32 size, U32_MAX meaning a delete */
+		if (!ret && nsr.size >= U32_MAX)
+			ret = -EOPNOTSUPP;
+		if (!ret)
+			ret = efs_table(tx, &nsr, tbl, REFS_WREC_MAX, &len);
+	}
+	refs_free(tbl);
+	return ret;
+}
+
+static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		   u64 dir_id, const u8 *name, u16 units, u64 off,
+		   const u8 *data, u32 len, u64 size, u64 punch, u64 time,
+		   bool jrn, const struct refs_efsraw *efs);
+
+/**
+ * refs_wns_efs_restore() - restore an encrypted file from its raw EFS
+ *	stream (spec 054 T009, FR-009; Windows' WriteEncryptedFileRaw)
+ * @tx: the transaction
+ * @ns: upcase table, the volume, the journal; a path operation
+ *	(@ns->usn_h NULL) gets the records of one handle
+ * @dir_id: the directory
+ * @name: the new name, UTF-16LE
+ * @units: its length
+ * @time: the operation time (FILETIME)
+ * @r: the checked stream (refs_efsraw_parse(), refs_efsraw_restore_ok())
+ * @out: as refs_wns_create()
+ *
+ * The file of refs_wns_create_ex() with attributes 0x24 and the 0x100
+ * row of the stream's $EFS body, then its data as a stream table with
+ * the marks of F-FEAT-039 (c) to (e): never resident, every chunk as
+ * whole clusters in 0x850 rows in Windows' form (F-FEAT-072 F-9), size
+ * and valid data length the stream's size; final attributes 0x4020; the
+ * journal of F-FEAT-072 F-2. A sparse stream gives a sparse file: summary
+ * flags 0xC0000001 (F-FEAT-039 (d)), a 0x40 row per cluster without data
+ * (F-9), the summary's allocated size in the standard information (F-10),
+ * attributes 0x4220 from the Data extend record on (F-2). One named
+ * stream (F-5) is added in the same transaction: never resident, a 0xB0
+ * reference with the encrypted bit (stream ID from 0xF000) and its own
+ * stream table with the same marks and 0x850 rows, the journal's Stream
+ * change and Named data extend before the Close (F-2, F-8). No key is
+ * read or needed.
+ *
+ * Return: as refs_wns_create(); -EOPNOTSUPP for another version, a
+ * folder, more than one, an empty or a sparse named stream (refused by
+ * the parser), more rows than one
+ * embedded table level holds (a 4 KiB sparse file of 2 MiB: 511 rows;
+ * the table pages are not built for a restore), a
+ * cluster size other than the stream's, an integrity folder; after the
+ * first change any error, with the transaction failed.
+ */
+int refs_wns_efs_restore(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+			 u64 dir_id, const u8 *name, u16 units, u64 time,
+			 const struct refs_efsraw *r, struct refs_wns_new *out)
+{
+	struct refs_row rows[WN_NEW_RP_PARTS];
+	struct refs_wns_extra x = { .attr = WN_EFS_NEW_ATTR,
+				    .efs_restore = true };
+	struct refs_wns_ctx hn;
+	struct refs_wusn_hctx h = {};
+	u32 part, need, n = 0;
+	u8 *buf;
+	int ret;
+
+	if (!tx || !ns || !name || !r || !out)
+		return -EINVAL;
+	/* a folder stream: refs_wns_efs_restore_dir() */
+	if (tx->pc->v->minor != 14 || r->kind != REFS_EFSRAW_FILE)
+		return -EOPNOTSUPP;
+	ret = refs_efsraw_restore_ok(r, tx->pc->v->cluster_size);
+	if (ret == -EINVAL)
+		ret = -EOPNOTSUPP;
+	if (!ret)
+		ret = efs_fits(tx, r);
+	if (ret)
+		return ret;
+	part = refs_wres_part_len(tx->pc->v, 16);
+	need = refs_efsraw_efs_rows_buf(r->body_len, part, &n);
+	if (!need || n > ARRAY_SIZE(rows))
+		return -E2BIG;
+	buf = refs_alloc(need);
+	if (!buf)
+		return -ENOMEM;
+	ret = refs_efsraw_efs_rows(r->body, r->body_len, part, rows,
+				   ARRAY_SIZE(rows), &n, buf, need);
+	x.rows = rows;
+	x.nrows = n;
+	hn = *ns;
+	if (!hn.usn_h)
+		hn.usn_h = &h;
+	if (!ret)
+		ret = refs_wns_create_ex(tx, &hn, dir_id, name, units, time, &x,
+					 out);
+	refs_free(buf);
+	if (ret)
+		return ret;
+	/* the file exists in the transaction: an error fails it */
+	ret = data_op(tx, &hn, dir_id, name, units, 0, NULL, 0, 0, 0, time,
+		      false, r);
+	if (!ret && r->named) {
+		struct refs_efsraw nsr;
+
+		/* the one named stream (F-FEAT-072 F-5), same transaction */
+		ret = refs_efsraw_named(r, &nsr);
+		if (!ret)
+			ret = stream_op(tx, &hn, dir_id, name, units, r->ns_name,
+					r->ns_units, NULL, (u32)nsr.size, time,
+					&nsr);
+	}
+	if (!ret && hn.usn_h == &h)
+		ret = refs_wns_usn_close(tx, &hn, dir_id, name, units, time);
+	if (ret)
+		ret = refs_wtx_fail(tx, ret);
+	return ret;
+}
+
+/*
  * @data with @len at @off (a write), or the size @size (@data NULL: a
  * SetLength, up or down) for the file @name; see refs_wns_write(). @jrn:
  * the 3.1/3.2 change journal's stream gets @size written clusters from
  * VCN 0 (refs_wns_journal_written()), nothing else of the record changes
  */
-static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
-		   u64 dir_id, const u8 *name, u16 units, u64 off,
-		   const u8 *data, u32 len, u64 size, u64 time, bool jrn)
+/* The integrity switch of data_op_i() (system.refs_integrity) */
+#define WN_IOP_ON	1
+#define WN_IOP_OFF	2
+/* Not stated for the switch: sparse, reparse, compressed, encrypted */
+#define WN_IOP_REFUSED	(0x200 | 0x400 | 0x800 | REFS_WREC_ATTR_EFS)
+
+/*
+ * The integrity switch (F-WR-075) on 3.14 data that is resident: an empty
+ * file only, its value as refs_wdata_empty_rows() builds it with the old
+ * state, rebuilt with the new one (+0x3A the checksum type or 0)
+ */
+static int iop_resident(struct refs_wtx *tx, u64 holder, const u8 *rec,
+			u32 rlen, u16 rklen, struct wn_dop *o, bool on, u32 *ne)
+{
+	const struct refs_vbr *v = tx->pc->v;
+	u32 n = 0;
+	int ret;
+
+	if (v->minor != 14 || o->info.size || o->f.n != 1 || o->f.table[0])
+		return -EOPNOTSUPP;
+	ret = refs_wdata_empty_rows(v, !on, o->rows, 2, &n, o->rbuf,
+				    sizeof(o->rbuf));
+	if (ret)
+		return ret == -EINVAL ? -EOPNOTSUPP : ret;
+	/* another form (enforcement off, F-WR-075 +0x10): not stated */
+	if (n != 1 || o->rows[0].val_len != o->f.rvlen ||
+	    memcmp(o->rows[0].val, o->f.rval, o->f.rvlen) ||
+	    o->rows[0].key_len != o->f.klen[0] ||
+	    memcmp(o->rows[0].key, o->f.keys[0], o->f.klen[0]))
+		return -EOPNOTSUPP;
+	ret = refs_wdata_empty_rows(v, on, o->rows, 2, &n, o->rbuf,
+				    sizeof(o->rbuf));
+	if (ret)
+		return ret;
+	o->re[(*ne)++].row = (struct refs_row){ .key = o->f.keys[0],
+						 .key_len = o->f.klen[0] };
+	o->re[(*ne)++].row = o->rows[0];
+	return rec_fits(tx, holder, rec, rlen, rklen, o->re, *ne);
+}
+
+static int data_op_i(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		     u64 dir_id, const u8 *name, u16 units, u64 off,
+		     const u8 *data, u32 len, u64 size, u64 punch, u64 time,
+		     bool jrn, const struct refs_efsraw *efs, int iop)
 {
 	const struct refs_wdata_policy *dp;
 	const struct refs_wns_policy *pol;
@@ -7091,7 +9800,7 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	struct refs_wext_geom g;
 	struct refs_tree_info ti;
 	struct wn_dop *o;
-	bool file40, integ, exact = true, shared = false, same = false;
+	bool file40, integ, exact = true, same = false, keep_res;
 	u64 holder, number = 0, attr, nsize, alloc = 0;
 	u8 *rec, *nrec = NULL;
 	u32 rlen, nrlen = 0, ne = 0, i, tlen = 0;
@@ -7109,8 +9818,11 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = refs_wext_geom_ck(v, tx->base.flags, &g);
 	if (ret)
 		return ret;
-	if (!ns->vol)
+	if (!ns->vol || (efs && (data || jrn || punch)))
 		return -EOPNOTSUPP;
+	/* a raw EFS restore: an efs map, 0x850 rows only (spec 054) */
+	if (efs)
+		g.efs = 1;
 	ret = conv_prep(tx, ns, dir_id, name, units);
 	if (ret)
 		return ret;
@@ -7142,7 +9854,9 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		rec = o->c->src.val;
 		rlen = o->c->src.vlen;
 		rklen = o->c->src.klen;
-		ret = entry_gate(tx, dir_id, rec, rlen, false, 0);
+		/* the restore's own new file carries its $EFS row (054) */
+		ret = entry_gate(tx, dir_id, rec, rlen, false,
+				 efs ? REFS_WGATE_F_EFS : 0);
 		if (ret)
 			goto out;
 	}
@@ -7156,6 +9870,17 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (ret)
 		goto out;
 	integ = attr & REFS_WREC_ATTR_INTEGRITY;
+	if (iop) {
+		/* already so: nothing changes, nothing is journaled */
+		ret = 0;
+		if (iop == (integ ? WN_IOP_ON : WN_IOP_OFF))
+			goto out;
+		/* F-WR-075 names plain files with one record (no hard link) */
+		ret = -EOPNOTSUPP;
+		if (data || punch || jrn || efs || file40 ||
+		    (attr & WN_IOP_REFUSED))
+			goto out;
+	}
 	/*
 	 * A data table whose pages changed earlier in this transaction (the
 	 * reader would read them from the device with provisional
@@ -7173,35 +9898,93 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (ret)
 		goto out;
 	refs_stream_stat(o->s, &o->info);
-	ret = -EOPNOTSUPP;	/* stream snapshots: 2.4 */
-	if (o->info.layers > 1)
+	/* stream snapshots (spec 052): the live element's rows, layered */
+	if (!o->info.resident && refs_stream_layers(o->s) > 1)
+		g.layered = 1;
+	/*
+	 * A punch: files with stream snapshots (052 FR-009, S-4), and
+	 * uncompressed files with or without sparse and integrity streams
+	 * (F-WR-135, C-6 (a) to (d); refs_wdata_punch()), compressed ones
+	 * whole clusters at a time or with integrity streams (C-6 (f),
+	 * below); not resident data (no fact)
+	 */
+	ret = -EOPNOTSUPP;
+	if (punch && !g.layered && o->info.resident)
+		goto out;
+	/* the switch: not stream snapshots (no fact), nor a sparse stream */
+	if (iop && (g.layered || o->info.sparse))
+		goto out;
+	/* a raw EFS restore goes into a new, empty, plain file only */
+	if (efs && (!o->info.resident || o->info.size || g.layered || integ ||
+		    !(attr & WN_EFS_SYSTEM)))
 		goto out;
 	refs_wext_init(&o->m, &g);
 	o->loaded = true;
-	if (!o->info.resident) {
+	if (g.layered) {
+		ret = snap_load(tx, o, integ);
+		if (ret)
+			goto out;
+	} else if (!o->info.resident) {
 		ret = refs_stream_rows_info(o->s, data_ext_row, &o->m, &ti);
 		if (ret)
 			goto out;
 		/* a multi-level table stays a tree (table_tree()) */
 		o->ml = ti.root_level;
 	}
-	/* a cluster written in place may be shared (F-WR-046): not looked up */
+	nsize = data ? (off + len > o->info.size ? off + len : o->info.size) :
+		punch || iop ? o->info.size : efs ? efs->size : size;
+	/* 3.14 resident data that stays resident (never an encrypted file) */
+	keep_res = !efs && !iop && o->info.resident &&
+		   refs_wres_stays_resident(v, false, integ, false, nsize);
+	/*
+	 * the clusters the change may touch (the written ones, the old last
+	 * cluster a growth zeroes, the ones a truncate cuts or rewrites) are
+	 * looked up first: spec 055, their root 6 rows decide copy on write
+	 * and decrements (F-WR-046), a SetLength's from the new or old end
+	 * on; spec 053 Story 2, the compressed ones are copied on write and
+	 * released by F-WR-083 (1) (refs_wcz_prepare()), except in a layered
+	 * file (052 FR-002). A layered file never writes in place and loads
+	 * the rows of the clusters it releases (snap_fits()).
+	 */
 	if (o->m.n) {
-		struct refs_wtx_tbl tbl;
-		struct refs_tree t;
+		u64 cs = v->cluster_size, lo, hi;
 
-		ret = base_tree(tx, WN_ROOT_BLOCKREF, &tbl, &t);
-		if (!ret)
-			ret = refs_tree_iter(&t, any_row_cb, &shared, NULL);
-		if (ret > 0)
-			ret = 0;
-		if (!ret && shared)
+		if (data) {
+			lo = (off < o->info.size ? off : o->info.size) / cs;
+			hi = (off + len + cs - 1) / cs;
+		} else if (size > o->info.size) {
+			lo = o->info.size / cs;
+			hi = lo + 1;
+		} else {
+			lo = size / cs;
+			hi = U64_MAX;
+		}
+		if (!data)
+			hi = U64_MAX;
+		ret = o->layered ? refs_wcz_range(tx->cmap, &o->m, lo, hi - lo) :
+		      rc_prepare(tx, &o->rc, &o->m, lo, hi);
+		if (!ret && !o->layered)
+			ret = refs_wcz_prepare(&o->cz, tx, &o->m, lo, hi,
+					       o->rc.n ? &o->rc : NULL, integ);
+		/*
+		 * zeroing a compressed file (F-FEAT-074 C-6 (f)): whole
+		 * clusters in place, a cluster covered in part copied on
+		 * write with integrity streams; the cases not stated are
+		 * refused before the first change
+		 */
+		if (!ret && punch && !g.layered && o->cz.n &&
+		    refs_wdata_punch_cz(tx->cmap, &o->m, cs, o->info.size,
+					o->info.sparse, integ, off, punch))
+			ret = -EOPNOTSUPP;
+		/*
+		 * the switch flips compressed rows in place (C-3, C-6 (f));
+		 * on shared clusters it is not stated
+		 */
+		if (!ret && iop && o->rc.n)
 			ret = -EOPNOTSUPP;
 		if (ret)
 			goto out;
 	}
-	nsize = data ? (off + len > o->info.size ? off + len : o->info.size) :
-		size;
 	o->f.n = 0;
 	{
 		struct refs_tree t = {};
@@ -7232,14 +10015,18 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	c.al_ctx = tx->al_ctx;
 	c.m = &o->m;
 	c.size = o->info.size;
-	c.sparse = o->info.sparse;
+	/* a sparse raw EFS stream gives a sparse file (F-FEAT-071 restore) */
+	c.sparse = o->info.sparse || (efs && efs->sparse);
 	c.integrity = integ;
 	if (jrn && (o->info.resident || o->ml)) {
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
-	if (o->info.resident &&
-	    refs_wres_stays_resident(v, false, integ, false, nsize)) {
+	c.rc = o->rc.n ? &o->rc : NULL;
+	o->cz.read = wn_cz_read;
+	o->cz.rctx = ns->vol;
+	c.cz = o->cz.n ? &o->cz : NULL;
+	if (keep_res) {
 		/* 3.14 resident data stays resident: the new value */
 		u32 done = 0;
 
@@ -7270,8 +10057,7 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	 * 3.14 resident data that stays resident: its new row, built before
 	 * any change, and the record must hold it (rec_fits())
 	 */
-	if (o->info.resident &&
-	    refs_wres_stays_resident(v, false, integ, false, nsize)) {
+	if (keep_res) {
 		ret = refs_wres_data_row(v, o->res, (u32)nsize, exact, &o->rows[0],
 					 o->rbuf, sizeof(o->rbuf));
 		if (!ret) {
@@ -7283,11 +10069,49 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		}
 		if (ret)
 			goto out;
-	} else if (!o->info.resident && v->minor == 14) {
-		ret = table_fits(tx, holder, rec, rlen, rklen, o, nsize, integ,
-				 data, off, len);
+	} else if (o->layered) {
+		ret = snap_fits(tx, ns, holder, rec, rlen, rklen, o, &c, integ,
+				data, off, len, size, punch);
 		if (ret)
 			goto out;
+		/* the rows the dry run loaded (snap_rc_load()) */
+		c.rc = o->rc.n ? &o->rc : NULL;
+	} else if (!o->info.resident && v->minor == 14) {
+		ret = table_fits(tx, holder, rec, rlen, rklen, o, nsize, integ,
+				 data, off, len, punch);
+		if (ret)
+			goto out;
+	}
+	/*
+	 * The integrity switch (F-WR-075): the runs flip in the map (only
+	 * reads), the table is built to see that it stays one embedded level;
+	 * from here on integ and attr are the new state
+	 */
+	if (iop && o->info.resident) {
+		ret = iop_resident(tx, holder, rec, rlen, rklen, o,
+				   iop == WN_IOP_ON, &ne);
+	} else if (iop) {
+		/*
+		 * not enforced (F-WR-075: bit 0x2 of the table root's u32
+		 * +0x08): what the switch does with it is not stated
+		 */
+		ret = o->ml || !o->f.tval || o->f.tvlen < 12 ||
+		      (refs_le32(o->f.tval + 8) & 0x2) ? -EOPNOTSUPP : 0;
+		if (!ret)
+			ret = refs_wdata_integrity(&c, iop == WN_IOP_ON);
+		if (!ret)
+			ret = refs_wres_table(v, &o->m, c.size, c.integrity,
+					      c.sparse, o->tbl, sizeof(o->tbl),
+					      &tlen);
+		if (ret == -E2BIG)
+			ret = -EOPNOTSUPP;
+	}
+	if (ret)
+		goto out;
+	if (iop) {
+		integ = iop == WN_IOP_ON;
+		attr = integ ? attr | REFS_WREC_ATTR_INTEGRITY :
+		       attr & ~(u64)REFS_WREC_ATTR_INTEGRITY;
 	}
 	/*
 	 * The journal (036): "Data overwrite" for bytes below the old size,
@@ -7299,15 +10123,27 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	 * writes no record (F-USN-010); a file kept as a 0x40 record is named
 	 * as usn_link_ent() says (F-USN-010).
 	 */
-	if (ns->usn && !jrn) {
+	if (ns->usn && efs) {
+		ret = efs_journal(ns, dir_id, o->c->src.key + 4,
+				  (o->c->src.klen - 4) / 2, rec, rlen, time,
+				  efs->sparse);
+		if (ret)
+			goto out;
+	} else if (ns->usn && !jrn) {
 		struct refs_wusn_ent ent;
 		u32 r = 0;
 
-		if (data) {
+		if (iop) {
+			/* 0x800000, in the first record already (F-WR-128) */
+			r = REFS_USN_INTEGRITY;
+		} else if (data) {
 			if (off < o->info.size)
 				r |= REFS_USN_DATA_OVERWRITE;
 			if (off + len > o->info.size)
 				r |= REFS_USN_DATA_EXTEND;
+		} else if (punch) {
+			/* zeroing a range: 0x1 alone (F-WR-128 item 1) */
+			r = REFS_USN_DATA_OVERWRITE;
 		} else if (nsize > o->info.size) {
 			r = REFS_USN_DATA_EXTEND;
 		} else if (nsize < o->info.size) {
@@ -7322,7 +10158,8 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			ret = usn_ent(dir_id, o->c->src.key + 4,
 				      (o->c->src.klen - 4) / 2, rec, rlen, time,
 				      &ent);
-		ent.attributes = (u32)(attr | REFS_WREC_ATTR_ARCHIVE) &
+		ent.attributes = (u32)(iop ? attr :
+				       attr | REFS_WREC_ATTR_ARCHIVE) &
 				 WN_USN_ATTR_MASK;
 		if (!ret && r)
 			ret = usn_rec_op(ns, &ent, NULL, 0, r);
@@ -7331,8 +10168,7 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		same = !r;
 	}
 	/* from here on 035 writes clusters: an error fails the transaction */
-	if (o->info.resident &&
-	    refs_wres_stays_resident(v, false, integ, false, nsize)) {
+	if (keep_res || (iop && o->info.resident)) {
 		/* its rows are in o->re already */
 	} else if (o->info.resident) {
 		/* the conversion (F-WR-057, F-WR-053): the bytes so far, then */
@@ -7353,7 +10189,9 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			wend = nsize;
 		c.size = 0;
 		/* the bytes kept, then a write past them, or a SetLength up */
-		if (!ret && wend)
+		if (!ret && efs)
+			ret = efs_clusters(&c, efs);
+		else if (!ret && wend)
 			ret = refs_wres_convert(&c, buf, (u32)wend,
 						!data && nsize > wend ? nsize :
 						wend, o->tbl, sizeof(o->tbl),
@@ -7368,6 +10206,11 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		if (!ret)
 			ret = refs_wres_table(v, &o->m, c.size, integ, c.sparse,
 					      o->tbl, sizeof(o->tbl), &tlen);
+		/* F-FEAT-039 (c), (d): summary word 4, flags 0x40000001 */
+		if (!ret && efs)
+			ret = tlen > WN_TBL_SUM ?
+			      refs_efsraw_sum_marks(o->tbl + WN_TBL_SUM,
+						    tlen - WN_TBL_SUM) : -EIO;
 		if (!ret)
 			ret = refs_wres_data_set(o->tbl, tlen, o->rows, o->sbuf,
 						 sizeof(o->sbuf));
@@ -7378,14 +10221,31 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	} else {
 		ret = refs_wext_clone(&o->om, &o->m);
 		o->om_loaded = !ret;
-		if (!ret && jrn)
+		if (!ret && iop) {
+			/* the runs were switched before the journal */
+		} else if (!ret && jrn) {
 			ret = refs_wusn_split31(&o->m, size);
-		else if (!ret && data)
+		} else if (!ret && o->layered) {
+			struct refs_wsnap_op x = { .c = &c, .s = &o->ws,
+						   .read = snap_read,
+						   .rctx = o->s };
+
+			ret = snap_run(&x, data, off, len, size, punch);
+		} else if (!ret && data) {
 			ret = refs_wdata_write(&c, off, data, len);
-		else if (!ret && size > c.size)
+		} else if (!ret && punch) {
+			ret = refs_wdata_punch(&c, off, punch);
+		} else if (!ret && size > c.size) {
 			ret = refs_wdata_extend(&c, size);
-		else if (!ret && size < c.size)
+		} else if (!ret && size < c.size) {
 			ret = refs_wdata_truncate(&c, size);
+		}
+		/* lowered counts of shared clusters (F-WR-046, spec 055) */
+		if (!ret)
+			ret = refs_wrc_store(&o->rc, tx);
+		/* the released compressed clusters (F-WR-083 (1), spec 053) */
+		if (!ret)
+			ret = refs_wcz_store(&o->cz, tx);
 		if (!ret && !o->ml)
 			ret = refs_wres_table(v, &o->m, c.size, integ, c.sparse,
 					      o->tbl, sizeof(o->tbl), &tlen);
@@ -7424,6 +10284,22 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			ret = refs_wres_data_set(o->tbl, tlen, o->rows + 0,
 						 o->sbuf, sizeof(o->sbuf));
 			o->rows[0] = o->rows[1];
+			/*
+			 * a layered file: the live element keeps its key, its
+			 * parent included (spec 052 FR-003); the prefix's
+			 * total length is the new table's (F-REC-028)
+			 */
+			if (!ret && o->layered) {
+				ret = o->f.klen[i] == sizeof(o->lkey) ? 0 :
+				      -REFS_EFSCORRUPTED;
+				if (!ret) {
+					memcpy(o->lkey, o->f.keys[i],
+					       sizeof(o->lkey));
+					refs_put_le32(o->lkey, tlen);
+					o->rows[0].key = o->lkey;
+					o->rows[0].key_len = sizeof(o->lkey);
+				}
+			}
 		}
 		if (!ret) {
 			o->re[ne++].row = (struct refs_row){
@@ -7433,8 +10309,19 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	}
 	if (ret)
 		goto fail;
-	if (!o->info.resident || !refs_wres_stays_resident(v, false, integ,
-							   false, nsize))
+	/*
+	 * A layered file (FR-011): every size change (an extend, an append,
+	 * a write past the end, a truncate) and a punch set the standard
+	 * information's allocated size to the live element's bytes actually
+	 * allocated (Q-117 S-1, V: recomputed on every size change, never by
+	 * a snapshot; F-WR-128 item 4 for the punch; F-FEAT-064); a write
+	 * that keeps the size leaves it (F-WR-128 a-snap-write)
+	 */
+	if (o->layered && (punch || nsize != o->info.size))
+		alloc = refs_wsnap_bytes(&o->m, v->cluster_size);
+	else if (o->layered)
+		ret = refs_wrec_get_si(rec, rlen, REFS_WREC_F_ALLOC, &alloc);
+	else if (!keep_res)
 		for (i = 0, alloc = 0; i < o->m.n; i++)
 			alloc += (u64)o->m.r[i].n * v->cluster_size;
 	/*
@@ -7443,25 +10330,30 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	 * last write and change time (3.14 also last access, F-WR-028), the
 	 * archive bit (F-WR-063)
 	 */
-	if (!jrn)
+	/* the switch: the attribute alone (F-WR-075; no time is stated) */
+	if (!ret && iop)
+		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_ATTR, attr);
+	else if (!ret && !jrn)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_SIZE, nsize);
-	if (!ret && !jrn)
+	if (!ret && !jrn && !iop)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_ALLOC, alloc);
-	if (!ret && !jrn)
+	if (!ret && !jrn && !iop)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_WTIME, time);
-	if (!ret && !jrn)
+	if (!ret && !jrn && !iop)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_CHTIME, time);
-	if (!ret && !jrn && dp->last_access_on_write)
+	if (!ret && !jrn && !iop && dp->last_access_on_write)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_ATIME, time);
-	if (!ret && !jrn)
+	if (!ret && !jrn && !iop)
 		ret = refs_wrec_patch_si(rec, rlen, REFS_WREC_F_ATTR,
+					 efs ? WN_EFS_ATTR(attr) |
+					 (efs->sparse ? REFS_EFSRAW_ATTR_SPARSE :
+					  0) :
 					 attr | REFS_WREC_ATTR_ARCHIVE);
 	/* +0x40/+0x48: the record queued above (F-REC-019) */
 	if (!ret && !same && !jrn)
 		ret = usn_patch(ns, rec, rlen);
 	/* 3.14: flag 0x8 marks a file with resident data (F-REC-015) */
-	if (!ret && o->info.resident &&
-	    !refs_wres_stays_resident(v, false, integ, false, nsize)) {
+	if (!ret && o->info.resident && !keep_res && !iop) {
 		u8 *fl = rec + REFS_WREC_SI0 + REFS_WREC_SI_FLAGS;
 
 		refs_put_le32(fl, refs_le32(fl) & ~REFS_WREC_FLAG_RESIDENT);
@@ -7520,12 +10412,67 @@ out:
 		refs_wext_free(&o->m);
 	if (o->om_loaded)
 		refs_wext_free(&o->om);
+	refs_wrc_free(&o->rc);
+	refs_wcz_free(&o->cz);
+	if (o->layered)
+		refs_wsnap_free(&o->ws);
 	if (o->l)
 		link_free(o->l);
 	if (o->c)
 		del_free(o->c);
 	refs_free(o);
 	return ret;
+}
+
+static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		   u64 dir_id, const u8 *name, u16 units, u64 off,
+		   const u8 *data, u32 len, u64 size, u64 punch, u64 time,
+		   bool jrn, const struct refs_efsraw *efs)
+{
+	return data_op_i(tx, ns, dir_id, name, units, off, data, len, size,
+			 punch, time, jrn, efs, 0);
+}
+
+/**
+ * refs_wns_integrity() - turn a file's integrity streams on or off
+ *	(Set-FileIntegrity; the xattr system.refs_integrity)
+ * @tx: the transaction
+ * @ns: upcase table, the volume, the journal
+ * @dir_id: the directory
+ * @name: the file's name, UTF-16LE
+ * @units: its length
+ * @on: true: on, false: off
+ * @time: the operation time (FILETIME; no time of the record changes)
+ *
+ * F-WR-075 (V; EXP-382 to EXP-384, EXP-489 to EXP-491): attribute 0x8000
+ * set or cleared and the checksum type in the stream table root's u16
+ * +0x16 (3.14 empty resident data: value +0x3A) set or cleared; on a file
+ * with data the extents stay in place, written rows go from 0x50 to 0xD0
+ * with the digests of their clusters (refs_wdata_integrity()) or back,
+ * the digests dropped; 0x40 rows stay without digests (F-WR-048). The
+ * journal gets Integrity change 0x800000 with the attributes after the
+ * change (F-WR-128). A file already in the state: 0, nothing changes.
+ * Rows in a compressed container flip in place and stay there, with the
+ * digests of the decompressed data; the container row, root 10 and the
+ * container table's counters stay (F-FEAT-074 C-3, C-6 (f), V).
+ *
+ * Return: 0; with the transaction untouched: -ENOENT, -EISDIR (folders:
+ * not built), -EOPNOTSUPP for what the facts do not state (sparse,
+ * encrypted, reparse and hard-linked files, stream snapshots,
+ * shared clusters, a stream table of more than one embedded level, 3.14
+ * resident data that is not empty, a checksummed row flag other than
+ * 0xD0) and for 3.1/3.2; after the first change any error, with the
+ * transaction failed.
+ */
+int refs_wns_integrity(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		       u64 dir_id, const u8 *name, u16 units, bool on, u64 time)
+{
+	if (!tx)
+		return -EINVAL;
+	if (refs_wver_rf31(tx->pc->v->minor))
+		return -EOPNOTSUPP;
+	return data_op_i(tx, ns, dir_id, name, units, 0, NULL, 0, 0, 0, time,
+			 false, NULL, on ? WN_IOP_ON : WN_IOP_OFF);
 }
 
 /**
@@ -7561,8 +10508,8 @@ int refs_wns_write(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 {
 	if (!data)
 		return -EINVAL;
-	return data_op(tx, ns, dir_id, name, units, off, data, len, 0, time,
-		       false);
+	return data_op(tx, ns, dir_id, name, units, off, data, len, 0, 0, time,
+		       false, NULL);
 }
 
 /**
@@ -7586,8 +10533,61 @@ int refs_wns_write(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 int refs_wns_setsize(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		     u64 dir_id, const u8 *name, u16 units, u64 size, u64 time)
 {
-	return data_op(tx, ns, dir_id, name, units, 0, NULL, 0, size, time,
-		       false);
+	return data_op(tx, ns, dir_id, name, units, 0, NULL, 0, size, 0, time,
+		       false, NULL);
+}
+
+/**
+ * refs_wns_punch() - punch a hole into a file that has stream snapshots
+ *	(fallocate PUNCH_HOLE with KEEP_SIZE; spec 052 FR-009)
+ * @tx: the transaction
+ * @ns: upcase table, the volume
+ * @dir_id: the directory
+ * @name: the file's name, UTF-16LE
+ * @units: its length
+ * @off: the first byte
+ * @len: bytes, ending at most at the end of the last cluster
+ * @time: the operation time
+ *
+ * Built only for a file with stream snapshots, in the forms Windows'
+ * FSCTL_SET_ZERO_DATA leaves (F-WR-128 item 4, F-FEAT-073 S-4): per row
+ * piece of the range a tombstone (sparse file) or a 0x40 row (not
+ * sparse; own rows kept in place as 0x40), a weak copy of the rest of the
+ * last lower row, clusters covered in part copied; the size stays, the
+ * standard information's allocated size becomes the live element's bytes
+ * actually allocated; the journal gets "Data overwrite" (F-WR-128 item 1,
+ * F-FEAT-073 S-7).
+ *
+ * Any other uncompressed file (2.4: F-WR-135, F-WR-031, F-WR-058,
+ * F-WR-075; refs_wdata_punch()): in a sparse file the whole clusters of
+ * the range are freed and their rows removed, a row split around the
+ * hole, no tombstone, and the allocated size becomes the mapped clusters;
+ * in a file that is not sparse they stay allocated at the same LCNs as
+ * 0x40 rows (0xC0 keeping the old digests with integrity streams) and the
+ * allocated size stays; the bytes of clusters covered in part are written
+ * as zeros (in place, or copy on write with integrity streams); the
+ * journal gets "Data overwrite" alone (F-WR-128 item 1, F-WR-135). The
+ * part of the range past the size is ignored. Linux fallocate PUNCH_HOLE
+ * on a file that is not sparse gets this zeroing (it reads as zeros, the
+ * size stays) and does not make the file sparse.
+ *
+ * Compressed clusters (F-FEAT-074 C-6 (f), V): whole ones are zeroed in
+ * place in the compressed container (0x40, or 0xC0 with the old digests),
+ * which keeps them counted as used; only the file's stream table changes.
+ *
+ * Return: as refs_wns_write(); -EOPNOTSUPP for a compressed cluster the
+ * range covers in part in a file without integrity streams or compressed
+ * clusters in a sparse file (C-6 (f): not stated), resident data, and in
+ * a file with stream snapshots a range past the last cluster.
+ */
+int refs_wns_punch(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		   u64 dir_id, const u8 *name, u16 units, u64 off, u64 len,
+		   u64 time)
+{
+	if (!len)
+		return -EINVAL;
+	return data_op(tx, ns, dir_id, name, units, off, NULL, 0, 0, len,
+		       time, false, NULL);
 }
 
 /**
@@ -7620,7 +10620,7 @@ int refs_wns_journal_written(struct refs_wtx *tx,
 	}
 	/* the journal file is in object 0x520 (F-USN-001) */
 	return data_op(tx, ns, 0x520, uname, sizeof(cj) - 1, 0, NULL, 0,
-		       need, 0, true);
+		       need, 0, 0, true, NULL);
 }
 
 /* Everything a file move needs, off the stack */
@@ -7657,23 +10657,32 @@ struct wn_fmove {
 static int entry_gate(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len,
 		      bool dir, unsigned int allow)
 {
+	const struct refs_wpolicy_feat *fp;
 	const char *feat = NULL;
 	int ret = rec_clean(tx, holder, rec, len);
 
 	if (ret)
 		return ret;
+	/*
+	 * Files with stream snapshots are written on 3.7 and 3.14 (spec 052
+	 * FR-002): every operation keeps the snapshot rows and the other
+	 * elements; the data paths check the layers themselves
+	 */
+	if (!refs_wpolicy_feat_get(tx->pc->v->minor, &fp) && fp->snap_write)
+		allow |= REFS_WGATE_F_SNAPSHOT;
 	ret = refs_wgate_entry(tx->pc, tx->cmap, holder, rec, len, dir, allow,
 			       &feat);
 
-	if (ret == -EOPNOTSUPP && feat)
+	if ((ret == -EOPNOTSUPP || ret == -EACCES) && feat)
 		refs_log_ratelimited(REFS_LOG_WARN,
 				     "refs: write refused: the entry has %s",
 				     feat);
 	return ret;
 }
 
-static int fmove_rec_check(const u8 *rec, u32 len)
+static int fmove_rec_check(u8 minor, const u8 *rec, u32 len, bool rp)
 {
+	u32 tag;
 	u64 links;
 	int ret;
 
@@ -7683,11 +10692,25 @@ static int fmove_rec_check(const u8 *rec, u32 len)
 	ret = refs_wrec_get_si(rec, len, REFS_WREC_F_LINKS, &links);
 	if (ret)
 		return ret;
-	/* +0x50: the EA size on 3.14, part of the reparse tag on 3.4/3.7 */
-	if (links != 1 ||
-	    refs_le32(rec + REFS_WREC_SI0 + REFS_WREC_SI_REPARSE) ||
-	    refs_le32(rec + REFS_WREC_SI0 + REFS_WREC_SI_EA))
+	tag = refs_le32(rec + REFS_WREC_SI0 + REFS_WREC_SI_REPARSE);
+	if (links != 1 || (tag && !rp))
 		return -EOPNOTSUPP;
+	/*
+	 * +0x50: the EA size on 3.14, part of the reparse tag on 3.4/3.7. A
+	 * file with EAs that becomes a 0x40 record gets reference rows whose
+	 * u16 +0x4A Windows sets to a value of open meaning (Q-117 E-4). @rp
+	 * (a 3.4 move, spec 051 FR-001): the record moves whole, +0x50 with
+	 * it (F-REC-020, F-WR-026)
+	 */
+	if (tag && rp && minor != 14)
+		return 0;
+	if (refs_le32(rec + REFS_WREC_SI0 + REFS_WREC_SI_EA)) {
+		if (minor != 14)
+			return -EOPNOTSUPP;
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs: write refused: a new reference row of a file with extended attributes (gap E-4, +0x4A)");
+		return -EOPNOTSUPP;
+	}
 	return 0;
 }
 
@@ -7752,6 +10775,9 @@ static int move_file_40(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 				       &v64);
 	if (!ret) {
 		f->ref.attr = (u32)v64;
+		/* the tag of a reparse file (F-WR-134 R-6, F-NS-016) */
+		f->ref.reparse = refs_le32(c->src.val + REFS_WREC_SI0 +
+					   REFS_WREC_SI_REPARSE);
 		ret = refs_wdir_ref_val(pol->ref_row_len, &f->ref, f->rval);
 	}
 	if (ret)
@@ -8337,6 +11363,7 @@ static int move_ref_check(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 
 	if (!l)
 		return -ENOMEM;
+	l->rp = true;
 	ret = link_load(tx, ns, from, src, l, &holder, &number);
 	link_free(l);
 	return ret;
@@ -8387,14 +11414,24 @@ static int move_file(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		     u64 from, struct wn_del *c, struct wn_del *t, u64 to,
 		     const u8 *nname, u16 nunits, u64 time)
 {
+	const struct refs_wpolicy_feat *fp;
 	const struct refs_wns_policy *pol;
-	bool replaced = false;
+	bool replaced = false, rp;
 	int ret = refs_wns_policy_vbr(tx->pc->v, &pol);
 
+	/*
+	 * spec 051 FR-001: a reparse file moves where its record moves whole
+	 * (3.4); encrypted files move on 3.14 (054 FR-002, F-WR-084)
+	 */
+	rp = !refs_wpolicy_feat_get(tx->pc->v->minor, &fp) && fp->rp_file_move;
 	if (!ret)
-		ret = entry_gate(tx, from, c->src.val, c->src.vlen, false, 0);
+		ret = entry_gate(tx, from, c->src.val, c->src.vlen, false,
+				 REFS_WGATE_F_EFS |
+				 (rp ? REFS_WGATE_F_REPARSE |
+				  REFS_WGATE_F_DEDUPTAG : 0));
 	if (!ret)
-		ret = fmove_rec_check(c->src.val, c->src.vlen);
+		ret = fmove_rec_check(tx->pc->v->minor, c->src.val,
+				      c->src.vlen, rp);
 	if (ret)
 		return ret;
 	/*
@@ -8570,8 +11607,7 @@ int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		       wn_rename_drec(r));
 	if (!ret)
 		ret = entry_gate(tx, sub, wn_rename_drec(r)->val,
-				 wn_rename_drec(r)->vlen, true,
-				 REFS_WGATE_F_REPARSE);
+				 wn_rename_drec(r)->vlen, true, WN_GATE_REN);
 	if (!ret)
 		ret = dir_rec_renamed(tx, sub, to, r, nname, nunits, NULL,
 				      &rlen);
@@ -8937,7 +11973,7 @@ static int rename_dir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		       &c->drec);
 	if (!ret)
 		ret = entry_gate(tx, sub, c->drec.val, c->drec.vlen, true,
-				 REFS_WGATE_F_REPARSE);
+				 WN_GATE_REN);
 	/*
 	 * On 3.14 the change time goes into the folder's own record and its
 	 * reference row alike (F-WR-113, F-WR-129); on 3.4 and 3.7 neither
@@ -8999,7 +12035,7 @@ static int rename_file(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	int ret;
 
 	ret = entry_gate(tx, dir_id, c->src.val, c->src.vlen, false,
-			 REFS_WGATE_F_REPARSE);
+			 WN_GATE_REN);
 	/* the file's 0x20 row must name it (F-NS-036, F-NS-042, Q-109) */
 	if (!ret)
 		ret = id_row_check(tx, ns, dir_id, &c->src, c->ikey, &c->idr);
@@ -9055,12 +12091,10 @@ static int rename_over(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	    memcmp(c->hit.key + 4, name, 2u * units))
 		return -EOPNOTSUPP;
 	ret = entry_gate(tx, dir_id, c->src.val, c->src.vlen, false,
-			 REFS_WGATE_F_REPARSE);
+			 WN_GATE_REN);
 	if (!ret)
 		ret = entry_gate(tx, dir_id, c->hit.val, c->hit.vlen, false,
-				 REFS_WGATE_F_REPARSE);
-	if (!ret)
-		ret = reparse_del_ok(c->hit.val, c->hit.vlen, false);
+				 WN_GATE_DEL);
 	if (!ret)
 		ret = id_row_check(tx, ns, dir_id, &c->src, c->ikey, &c->idr);
 	if (!ret)

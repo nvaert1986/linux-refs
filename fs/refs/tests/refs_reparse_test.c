@@ -9,6 +9,7 @@
 #include <kunit/test.h>
 
 #include "../refs_reparse.h"
+#include "../refs_wrp.h"	/* the LX tags only (refs_wrp.o is the writer's) */
 #include "../refs_le.h"
 #include "../refs_util.h"
 #include "refs_build.h"
@@ -407,6 +408,17 @@ static void entry_ftypes(struct kunit *test)
 		{ 0, 0, false, REFS_FT_REG },
 		{ 0, 0, true, REFS_FT_DIR },
 		{ 0x9000001A, REFS_TAG_AF_UNIX, false, REFS_FT_REG },
+		/* WSL's tags (FR-001, F-FEAT-058): on files only */
+		{ REFS_TAG_LX_SYMLINK, 0, false, REFS_FT_LXLINK },
+		{ 0, REFS_TAG_LX_SYMLINK, false, REFS_FT_LXLINK },
+		{ REFS_TAG_LX_SYMLINK, 0, true, REFS_FT_DIR },
+		{ REFS_TAG_LX_FIFO, 0, false, REFS_FT_FIFO },
+		{ REFS_TAG_LX_CHR, 0, false, REFS_FT_CHR },
+		{ REFS_TAG_LX_BLK, 0, false, REFS_FT_BLK },
+		{ 0, REFS_TAG_LX_BLK, false, REFS_FT_BLK },
+		{ REFS_TAG_LX_FIFO, 0, true, REFS_FT_DIR },
+		{ REFS_TAG_LX_CHR, 0, true, REFS_FT_DIR },
+		{ 0x80000027, 0, false, REFS_FT_REG },	/* next tag: as 1.0 */
 	};
 	unsigned int i;
 
@@ -423,6 +435,112 @@ static void entry_ftypes(struct kunit *test)
 	}
 }
 
+/*
+ * The type a tag gives (refs_tag_ftype()): the kernel sets a new reparse
+ * point on a live inode only when it keeps the type (spec 051, F-WR-134
+ * R-1): any tag on a directory, a regular-file tag on a file
+ */
+static void tag_ftypes(struct kunit *test)
+{
+	static const u32 reg[] = { 0, 0x80001234U, 0x00001234U, 0x8000001BU,
+				   0x80000018U, 0x9000001AU };
+	static const u32 other[] = { REFS_TAG_AF_UNIX, REFS_TAG_LX_SYMLINK,
+				     REFS_TAG_LX_FIFO, REFS_TAG_LX_CHR,
+				     REFS_TAG_LX_BLK };
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(reg); i++) {
+		KUNIT_EXPECT_EQ(test, refs_tag_ftype(reg[i], false),
+				REFS_FT_REG);
+		KUNIT_EXPECT_EQ(test, refs_tag_ftype(reg[i], true),
+				REFS_FT_DIR);
+	}
+	for (i = 0; i < ARRAY_SIZE(other); i++) {
+		KUNIT_EXPECT_NE(test, refs_tag_ftype(other[i], false),
+				REFS_FT_REG);
+		KUNIT_EXPECT_EQ(test, refs_tag_ftype(other[i], true),
+				REFS_FT_DIR);
+	}
+	KUNIT_EXPECT_EQ(test, refs_tag_ftype(REFS_TAG_SYMLINK, true),
+			REFS_FT_LINK);
+	KUNIT_EXPECT_EQ(test, refs_tag_ftype(REFS_TAG_JUNCTION, false),
+			REFS_FT_LINK);
+}
+
+/* Which types have no data and which are Linux symlinks (spec 018) */
+static void ftype_classes(struct kunit *test)
+{
+	KUNIT_EXPECT_FALSE(test, refs_ftype_special(REFS_FT_REG));
+	KUNIT_EXPECT_FALSE(test, refs_ftype_special(REFS_FT_DIR));
+	KUNIT_EXPECT_FALSE(test, refs_ftype_special(REFS_FT_LINK));
+	KUNIT_EXPECT_FALSE(test, refs_ftype_special(REFS_FT_LXLINK));
+	KUNIT_EXPECT_TRUE(test, refs_ftype_special(REFS_FT_SOCK));
+	KUNIT_EXPECT_TRUE(test, refs_ftype_special(REFS_FT_FIFO));
+	KUNIT_EXPECT_TRUE(test, refs_ftype_special(REFS_FT_CHR));
+	KUNIT_EXPECT_TRUE(test, refs_ftype_special(REFS_FT_BLK));
+	KUNIT_EXPECT_TRUE(test, refs_ftype_symlink(REFS_FT_LINK));
+	KUNIT_EXPECT_TRUE(test, refs_ftype_symlink(REFS_FT_LXLINK));
+	KUNIT_EXPECT_FALSE(test, refs_ftype_symlink(REFS_FT_REG));
+	KUNIT_EXPECT_FALSE(test, refs_ftype_symlink(REFS_FT_SOCK));
+}
+
+/* An LX_SYMLINK buffer: header, u32 @ver, then @tlen bytes of @t */
+static u32 lx_buf(u8 *b, u32 ver, const char *t, u32 tlen)
+{
+	refs_put_le32(b, REFS_TAG_LX_SYMLINK);
+	refs_put_le16(b + 4, 4 + tlen);
+	refs_put_le16(b + 6, 0);
+	refs_put_le32(b + 8, ver);
+	memcpy(b + 12, t, tlen);
+	return 12 + tlen;
+}
+
+/*
+ * LX_SYMLINK's target (FR-001, F-FEAT-058: u32 version 2, UTF-8 without a
+ * terminator): absolute, relative, non-ASCII and non-UTF-8 bytes are
+ * passed on; another version, an empty target, a NUL byte, a short buffer
+ * and another tag are refused
+ */
+static void lx_targets(struct kunit *test)
+{
+	static const char *const ok[] = {
+		"/etc/passwd", "../a/b", "x", "a\\b", "caf\xc3\xa9", "\xff\xfe",
+	};
+	struct refs_reparse r;
+	const u8 *t;
+	u8 b[64];
+	u32 len, n, i;
+
+	for (i = 0; i < ARRAY_SIZE(ok); i++) {
+		n = lx_buf(b, 2, ok[i], strlen(ok[i]));
+		KUNIT_ASSERT_EQ(test, refs_reparse_parse(b, n, &r), 0);
+		KUNIT_ASSERT_EQ(test, refs_reparse_lx_target(&r, &t, &len), 0);
+		KUNIT_EXPECT_EQ(test, len, (u32)strlen(ok[i]));
+		KUNIT_EXPECT_EQ(test, memcmp(t, ok[i], len), 0);
+	}
+	n = lx_buf(b, 1, "/a", 2);		/* another version */
+	KUNIT_ASSERT_EQ(test, refs_reparse_parse(b, n, &r), 0);
+	KUNIT_EXPECT_EQ(test, refs_reparse_lx_target(&r, &t, &len),
+			-EUCLEAN);
+	n = lx_buf(b, 2, "", 0);		/* no target */
+	KUNIT_ASSERT_EQ(test, refs_reparse_parse(b, n, &r), 0);
+	KUNIT_EXPECT_EQ(test, refs_reparse_lx_target(&r, &t, &len),
+			-EUCLEAN);
+	n = lx_buf(b, 2, "a\0b", 3);		/* a NUL byte */
+	KUNIT_ASSERT_EQ(test, refs_reparse_parse(b, n, &r), 0);
+	KUNIT_EXPECT_EQ(test, refs_reparse_lx_target(&r, &t, &len),
+			-EUCLEAN);
+	n = lx_buf(b, 2, "/a", 2);		/* data shorter than the version */
+	refs_put_le16(b + 4, 3);
+	KUNIT_ASSERT_EQ(test, refs_reparse_parse(b, n, &r), 0);
+	KUNIT_EXPECT_EQ(test, refs_reparse_lx_target(&r, &t, &len),
+			-EUCLEAN);
+	n = lx_buf(b, 2, "/a", 2);		/* another tag */
+	refs_put_le32(b, REFS_TAG_LX_FIFO);
+	KUNIT_ASSERT_EQ(test, refs_reparse_parse(b, n, &r), 0);
+	KUNIT_EXPECT_EQ(test, refs_reparse_lx_target(&r, &t, &len), -EINVAL);
+}
+
 static struct kunit_case refs_reparse_test_cases[] = {
 	KUNIT_CASE(parse_links),
 	KUNIT_CASE(parse_other_tags),
@@ -430,6 +548,9 @@ static struct kunit_case refs_reparse_test_cases[] = {
 	KUNIT_CASE(link_targets),
 	KUNIT_CASE(read_records),
 	KUNIT_CASE(entry_ftypes),
+	KUNIT_CASE(ftype_classes),
+	KUNIT_CASE(tag_ftypes),
+	KUNIT_CASE(lx_targets),
 	{}
 };
 

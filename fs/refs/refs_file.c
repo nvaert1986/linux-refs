@@ -25,6 +25,7 @@
 #include "refs_name.h"
 #include "refs_refcount.h"
 #include "refs_reparse.h"
+#include "refs_wrp.h"
 #include "refs_util.h"
 
 #define LINK_UNITS	4096	/* longest target, in UTF-16 code units */
@@ -1069,15 +1070,41 @@ const struct inode_operations refs_file_iops = {
 
 /* ---------- links (FR-013) ---------- */
 
+/*
+ * WSL's LX_SYMLINK (spec 018 FR-001): its UTF-8 target as stored
+ * (refs_reparse_lx_target()); one Linux cannot follow (PATH_MAX and
+ * longer) is ENAMETOOLONG, as for a Windows link
+ */
+static int refs_lx_target(const struct refs_reparse *rp, char **out)
+{
+	const u8 *t;
+	char *s;
+	u32 len;
+	int ret;
+
+	ret = refs_reparse_lx_target(rp, &t, &len);
+	if (ret)
+		return ret;
+	if (len >= PATH_MAX)
+		return -ENAMETOOLONG;
+	s = kmemdup_nul((const char *)t, len, GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	*out = s;
+	return len;
+}
+
 /**
- * refs_link_target() - the Linux target of a symlink or junction
+ * refs_link_target() - the Linux target of a symlink, junction or WSL
+ *	symlink
  * @inode: the link
  * @depth: how many directories it sits below the volume root
  * @out: set to the target (kmalloc'd, NUL-terminated)
  *
  * The core's rule (refs_reparse_target(), spec 006 FR-023) with the
  * mount's drive letter, as UTF-8 with the stored backslashes kept single,
- * as refs-fuse shows it. The caller holds the volume lock.
+ * as refs-fuse shows it; LX_SYMLINK's target as stored. The caller holds
+ * the volume lock.
  *
  * Return: the target's length, or a negative errno.
  */
@@ -1101,6 +1128,11 @@ int refs_link_target(struct inode *inode, u32 depth, char **out)
 	ret = refs_reparse_read(sbi->ns, &REFS_I(inode)->e, &rp);
 	if (ret)
 		goto out;
+	if (rp.tag == REFS_TAG_LX_SYMLINK) {
+		ret = refs_lx_target(&rp, out);
+		refs_reparse_free(&rp);
+		goto out;
+	}
 	ret = refs_reparse_target(&rp, sbi->opts.drive, depth, t16, LINK_UNITS,
 				  &units);
 	refs_reparse_free(&rp);

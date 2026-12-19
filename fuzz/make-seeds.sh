@@ -198,6 +198,85 @@ put("fuzz_efs", "rsa4096", efs_value(keylen=0x200))
 put("fuzz_efs", "drf", efs_value(drf=0x54))
 put("fuzz_efs", "cred-type", efs_value(ctype=2))
 put("fuzz_efs", "v2-three", open(os.path.join(tmp, "efs2"), "rb").read())
+
+# fuzz_efsraw (spec 054 T013): raw EFS streams in the layout of F-FEAT-071
+# (header, the 10 19 name record, the metadata record, ::$DATA and 64 KiB
+# data records), with the invented $EFS body of efs_value()
+def raw_name(name):
+    return struct.pack("<I", 28 + len(name)) + "NTFS".encode("utf-16-le") + \
+        bytes(12) + struct.pack("<I", len(name)) + name
+
+def log2_up(n):
+    l = 0
+    while (1 << l) < n:
+        l += 1
+    return l
+
+# a data record header by F-FEAT-072 F-1; sparse: present = cluster bits
+def raw_hdr(i, real, cl, sparse, present):
+    cs = 1 << cl
+    hdr = bytearray(0x200)
+    hdr[4:12] = "GURE".encode("utf-16-le")
+    struct.pack_into("<QI", hdr, 0x10, i * 65536, 0x1F0)
+    hdr[0x28] = cl
+    if not sparse:
+        ents = [(real + 511) & ~511]
+        hdr[0x26] = hdr[0x27] = log2_up(real)
+        hdr[0x29] = 1
+        flag = 0
+    else:
+        real = 65536
+        n = 16 if cl == 0x0C else 1
+        ents = [cs if present & (1 << k) else 0 for k in range(n)]
+        hdr[0x26] = hdr[0x27] = cl
+        hdr[0x29] = 3 if cl == 0x0C else 1
+        flag = 5 if cl == 0x0C else 1
+    struct.pack_into("<II", hdr, 0x1C, real, real)
+    hdr[0x2A] = len(ents)
+    at = 0x2C
+    for e in ents:
+        struct.pack_into("<I", hdr, at, e)
+        at += 4
+    hdr[at:at + 4] = b"EXTD"
+    struct.pack_into("<II", hdr, at + 4, 0x10, flag)
+    struct.pack_into("<I", hdr, 0, 0x200 + sum(ents))
+    return bytes(hdr) + bytes((j * 7) & 0xFF for j in range(sum(ents)))
+
+# @sizes: covered bytes per chunk; @present: per chunk cluster bits (sparse)
+def raw_stream(sizes, present=None, cl=0x0C, folder=False):
+    body = efs_value()[12:]
+    s = struct.pack("<I", 0x100) + "ROBS".encode("utf-16-le") + bytes(8)
+    s += raw_name(b"\x10\x19")
+    s += struct.pack("<I", 16 + len(body)) + "GURE".encode("utf-16-le") + bytes(4) + body
+    if folder:
+        return s
+    s += raw_name("::$DATA".encode("utf-16-le"))
+    if present is not None:
+        for i, bits in enumerate(present):
+            s += raw_hdr(i, 65536, cl, True, bits)
+        return s
+    for i, real in enumerate(sizes):
+        s += raw_hdr(i, real, cl, False, 0)
+    return s
+
+
+put("fuzz_efsraw", "folder", raw_stream([], folder=True))
+put("fuzz_efsraw", "empty", raw_stream([]))
+put("fuzz_efsraw", "f513", raw_stream([513]))
+put("fuzz_efsraw", "f65537", raw_stream([65536, 1]))
+put("fuzz_efsraw", "sparse", raw_stream([], present=[0xFFFF, 0, 0x9]))
+put("fuzz_efsraw", "sparse64k", raw_stream([], present=[1, 0], cl=0x10))
+put("fuzz_efsraw", "c64k", raw_stream([4097], cl=0x10))
+
+# fuzz_wrp (spec 051 T015): reparse buffers of FR-004 (accepted) and of
+# FR-005 (refused), and symlink targets
+put("fuzz_wrp", "af-unix", struct.pack("<IHH", 0x80000023, 0, 0) + bytes(16))
+put("fuzz_wrp", "lx-fifo", struct.pack("<IHH", 0x80000024, 0, 0))
+put("fuzz_wrp", "lx-link", struct.pack("<IHHI", 0xA000001D, 4 + 10, 0, 2) + b"../a/b.txt")
+put("fuzz_wrp", "guid", struct.pack("<IHH", 0xABCD, 5, 0) + bytes(range(16)) + b"datas")
+put("fuzz_wrp", "ms-data", struct.pack("<IHH", 0x80001234, 300, 0) + bytes(300))
+put("fuzz_wrp", "symlink", struct.pack("<IHH", 0xA000000C, 12, 0) + bytes(12))
+put("fuzz_wrp", "target", b"../data/file.txt")
 put("fuzz_efs", "v4", open(os.path.join(tmp, "efs4"), "rb").read())
 put("fuzz_efs", "fek", struct.pack("<IIII", 32, 32, 0x6610, 0) + bytes(range(32)))
 

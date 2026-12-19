@@ -15,6 +15,7 @@
  * (F-REC-087), which is checked.
  */
 #include "refs_reparse.h"
+#include "refs_wrp.h"
 #include "refs_le.h"
 #include "refs_util.h"
 
@@ -309,21 +310,79 @@ u32 refs_entry_tag(const struct refs_entry *e)
  * @e: the entry
  *
  * From the tag alone, without reading the reparse buffer: symlinks and
- * junctions are links (F-REC-087); a file with Windows' AF_UNIX tag is a
- * socket (F-REC-088, F-REC-090: no data, a 24-byte buffer); every other
- * tag leaves the entry a plain file or directory, as in 1.0.
+ * junctions are links (F-REC-087); on a file, the AF_UNIX tag is a socket
+ * (F-REC-088, F-REC-090: no data, a 24-byte buffer) and WSL's tags are
+ * their Linux types (FR-001, F-FEAT-058: LX_SYMLINK a symlink with a
+ * UTF-8 target, LX_FIFO, LX_CHR and LX_BLK without data). Every other
+ * tag, and every tag on a directory, leaves the entry a plain file or
+ * directory, as in 1.0.
  *
  * Return: the type.
  */
 enum refs_ftype refs_entry_ftype(const struct refs_entry *e)
 {
-	u32 tag = refs_entry_tag(e);
+	return refs_tag_ftype(refs_entry_tag(e), e->is_dir);
+}
 
+/**
+ * refs_tag_ftype() - the Linux file type a reparse tag gives (spec 018)
+ * @tag: the tag, 0 for none
+ * @dir: the entry is a directory
+ *
+ * Return: as refs_entry_ftype().
+ */
+enum refs_ftype refs_tag_ftype(u32 tag, bool dir)
+{
 	if (tag == REFS_TAG_SYMLINK || tag == REFS_TAG_JUNCTION)
 		return REFS_FT_LINK;
-	if (e->is_dir)
+	if (dir)
 		return REFS_FT_DIR;
-	if (tag == REFS_TAG_AF_UNIX)
+	switch (tag) {
+	case REFS_TAG_AF_UNIX:
 		return REFS_FT_SOCK;
-	return REFS_FT_REG;
+	case REFS_TAG_LX_SYMLINK:
+		return REFS_FT_LXLINK;
+	case REFS_TAG_LX_FIFO:
+		return REFS_FT_FIFO;
+	case REFS_TAG_LX_CHR:
+		return REFS_FT_CHR;
+	case REFS_TAG_LX_BLK:
+		return REFS_FT_BLK;
+	default:
+		return REFS_FT_REG;
+	}
+}
+
+/**
+ * refs_reparse_lx_target() - the target of WSL's LX_SYMLINK (FR-001)
+ * @r: a parsed buffer of tag REFS_TAG_LX_SYMLINK
+ * @target: set to the target inside @r's buffer (not NUL-terminated)
+ * @len: set to its length in bytes
+ *
+ * F-FEAT-058: the data is a u32 version 2, then the target in UTF-8
+ * without a terminator (data length 4 + target length). The target is
+ * passed on as its bytes, as Linux keeps a symlink target.
+ *
+ * Return: 0; -EINVAL for another tag; -EUCLEAN for another version, an
+ * empty target or one holding a NUL byte (no Linux target has one).
+ */
+int refs_reparse_lx_target(const struct refs_reparse *r, const u8 **target,
+			   u32 *len)
+{
+	const u8 *t;
+	u32 n;
+
+	if (r->tag != REFS_TAG_LX_SYMLINK)
+		return -EINVAL;
+	if (r->data_len <= 4)
+		return rp_bad("LX_SYMLINK without a target");
+	if (refs_le32(r->data) != REFS_WRP_LX_VERSION)
+		return rp_bad("LX_SYMLINK version not 2");
+	t = r->data + 4;
+	n = r->data_len - 4;
+	if (memchr(t, 0, n))
+		return rp_bad("LX_SYMLINK target with a NUL byte");
+	*target = t;
+	*len = n;
+	return 0;
 }

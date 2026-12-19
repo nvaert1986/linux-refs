@@ -34,7 +34,8 @@
 #define VAL_BODY_OFF_OFF	0x08
 #define VAL_DATA_OFF_OFF	0x0C	/* F-REC-047: 0x30 */
 #define VAL_DATA_OFF		0x30
-#define VAL_ZERO_OFF		0x10	/* F-REC-048 */
+#define VAL_IFLAGS_OFF		0x10	/* F-REC-048: integrity flags */
+#define VAL_IFLAG_NOENF		0x1	/* checksum enforcement off */
 #define VAL_ALLOC_OFF		0x18	/* F-REC-049 */
 #define VAL_SIZE_OFF		0x20	/* F-REC-050 */
 #define VAL_VDL_OFF		0x28	/* F-REC-051 */
@@ -450,29 +451,9 @@ static int val_bad(const char *what)
 	return -REFS_EFSCORRUPTED;
 }
 
-/**
- * refs_attr_value() - read a value that is not an embedded table
- * @a: an attribute of type 0x80 (resident data) or 0xB0
- * @data_csum: the volume's resolved data checksum type (1 or 2,
- *	F-FEAT-031), which a resident integrity file carries in the high
- *	half of +0x38 (F-REC-053); 0 when unknown
- * @v: result; @v->data points into @a->val
- *
- * Header (F-REC-043, F-REC-079): body offset 0x0C, body inside the value,
- * slack after it ignored. Flags (F-FEAT-026): 0x80 only 0; 0xB0 0
- * (resident), 0x10000000 (reference, body length exactly 0x68, stream ID
- * at +0x3C, F-STRM-016) or 0x1C000000 (snapshot: element ID +0x44, time
- * +0x4C, F-FEAT-016; 0x9C000000 for a snapshot of a sparse file,
- * F-FEAT-062). Resident and reference values have the data offset
- * 0x30 (F-REC-047, F-STRM-006); resident data must fit the body; resident
- * 0x80 values also have F-REC-048 zero and at +0x38 the low half 2 and the
- * high half 0 or @data_csum (F-REC-053).
- *
- * Return: 0, -EOPNOTSUPP for other flags, -REFS_EFSCORRUPTED, or -EINVAL
- * for another attribute type.
- */
-int refs_attr_value(const struct refs_attr *a, u16 data_csum,
-		    struct refs_value *v)
+/* refs_attr_value(), with @efs_ok refs_attr_value_efs() */
+static int value_parse(const struct refs_attr *a, u16 data_csum,
+		       struct refs_value *v, bool efs_ok)
 {
 	const u8 *p = a->val;
 	u32 body, unk;
@@ -486,6 +467,11 @@ int refs_attr_value(const struct refs_attr *a, u16 data_csum,
 	if (v->flags == REFS_VAL_SNAP_SPARSE && a->type == REFS_ATTR_STREAM) {
 		v->flags = REFS_VAL_SNAPSHOT;
 		v->snap_sparse = true;
+	}
+	if (efs_ok && a->type == REFS_ATTR_STREAM &&
+	    v->flags == (REFS_VAL_REFERENCE | REFS_VAL_EFS_BIT)) {
+		v->flags = REFS_VAL_REFERENCE;
+		v->efs = true;
 	}
 	body = refs_le32(p + VAL_BODY_LEN_OFF);
 	if (refs_le16(p + VAL_BODY_OFF_OFF) != VAL_HDR ||
@@ -524,11 +510,64 @@ int refs_attr_value(const struct refs_attr *a, u16 data_csum,
 	if (v->size > body - (VAL_DATA - VAL_HDR))
 		return val_bad("resident data outside the body");
 	if (a->type == REFS_ATTR_DATA) {
+		u64 iflags = refs_le64(p + VAL_IFLAGS_OFF);
+
 		unk = refs_le32(p + VAL_UNKNOWN_OFF);
-		if (refs_le64(p + VAL_ZERO_OFF) || (unk & 0xFFFF) != 2 ||
+		/* F-REC-048: bit 0x1 (enforcement off) only with a type */
+		if (iflags > VAL_IFLAG_NOENF ||
+		    (iflags && !(unk >> 16)) || (unk & 0xFFFF) != 2 ||
 		    ((unk >> 16) && (unk >> 16) != data_csum))
 			return val_bad("resident data header");
 	}
 	v->data = p + VAL_DATA;
 	return 0;
+}
+
+/**
+ * refs_attr_value() - read a value that is not an embedded table
+ * @a: an attribute of type 0x80 (resident data) or 0xB0
+ * @data_csum: the volume's resolved data checksum type (1 or 2,
+ *	F-FEAT-031), which a resident integrity file carries in the high
+ *	half of +0x38 (F-REC-053); 0 when unknown
+ * @v: result; @v->data points into @a->val
+ *
+ * Header (F-REC-043, F-REC-079): body offset 0x0C, body inside the value,
+ * slack after it ignored. Flags (F-FEAT-026): 0x80 only 0; 0xB0 0
+ * (resident), 0x10000000 (reference, body length exactly 0x68, stream ID
+ * at +0x3C, F-STRM-016) or 0x1C000000 (snapshot: element ID +0x44, time
+ * +0x4C, F-FEAT-016; 0x9C000000 for a snapshot of a sparse file,
+ * F-FEAT-062). Resident and reference values have the data offset
+ * 0x30 (F-REC-047, F-STRM-006); resident data must fit the body; resident
+ * 0x80 values also have the integrity flags (F-REC-048) 0, or 1
+ * (enforcement off) with a checksum type, and at +0x38 the low half 2 and
+ * the high half 0 or @data_csum (F-REC-053).
+ *
+ * Return: 0, -EOPNOTSUPP for other flags, -REFS_EFSCORRUPTED, or -EINVAL
+ * for another attribute type.
+ */
+int refs_attr_value(const struct refs_attr *a, u16 data_csum,
+		    struct refs_value *v)
+{
+	return value_parse(a, data_csum, v, false);
+}
+
+/**
+ * refs_attr_value_efs() - refs_attr_value() for a record that is
+ *	encrypted (spec 054)
+ * @a: as refs_attr_value()
+ * @data_csum: as refs_attr_value()
+ * @v: as refs_attr_value()
+ *
+ * Also takes the 0xB0 reference of a named stream of an encrypted file,
+ * which carries the encrypted bit (0x50000000; never resident, its own
+ * stream table, F-FEAT-072 F-5), as REFS_VAL_REFERENCE with @v->efs set.
+ * Callers use it only for records that are encrypted, and the stream's
+ * data stays refused (refs_stream_open_rec()).
+ *
+ * Return: as refs_attr_value().
+ */
+int refs_attr_value_efs(const struct refs_attr *a, u16 data_csum,
+			struct refs_value *v)
+{
+	return value_parse(a, data_csum, v, true);
 }

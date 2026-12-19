@@ -65,7 +65,7 @@ fuse_check() {
 	fi
 	# the mount shows stream snapshots (spec 014): checked as such
 	python3 -I tests/lab/extract-check.py --driveletter D --snapshots \
-		--sockets shown \
+		--sockets shown --wsl-types shown \
 		"$man" "$m" >"$tmp/fc" 2>&1
 	local ok=$?
 	# spec 009: the stream folder and the xattrs

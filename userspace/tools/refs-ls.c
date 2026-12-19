@@ -167,6 +167,10 @@ struct details {
 	struct refs_ea_set eas;	/* extended attributes (spec 015 T005) */
 	bool link;		/* a symlink or junction with a target */
 	struct refs_reparse rp;
+	const u8 *lxt;		/* WSL's LX_SYMLINK target, in @rp (spec 018) */
+	u32 lxt_len;
+	bool dev;		/* a WSL device node with usable numbers */
+	struct refs_ea_wsl wsl;	/* its $LXDEV */
 	char subst[3 * 2 * REFS_NS_NAME_MAX + 8];
 	char print[3 * 2 * REFS_NS_NAME_MAX + 8];
 	u32 nstreams;
@@ -211,14 +215,40 @@ static int count_stream(void *ctx, const struct refs_stream_ent *se)
 	return 0;
 }
 
-/* "dir", "file", or "sock" for Windows' AF_UNIX sockets (spec 018) */
+/*
+ * "dir", "file", or "sock" for Windows' AF_UNIX sockets (spec 018); WSL's
+ * types (spec 018 FR-001) as the letters of ls -l in text ("l", "p", "c",
+ * "b"), as "lxlink", "fifo", "chardev" and "blockdev" in JSON
+ */
 static const char *kind_word(const struct refs_entry *e, bool in_json)
 {
 	if (e->is_dir)
 		return "dir";
-	if (!e->rec_err && refs_entry_ftype(e) == REFS_FT_SOCK)
+	if (e->rec_err)
+		return "file";
+	switch (refs_entry_ftype(e)) {
+	case REFS_FT_SOCK:
 		return in_json ? "socket" : "sock";
-	return "file";
+	case REFS_FT_LXLINK:
+		return in_json ? "lxlink" : "l";
+	case REFS_FT_FIFO:
+		return in_json ? "fifo" : "p";
+	case REFS_FT_CHR:
+		return in_json ? "chardev" : "c";
+	case REFS_FT_BLK:
+		return in_json ? "blockdev" : "b";
+	default:
+		return "file";
+	}
+}
+
+/* A WSL type shown as its Linux type (no raw reparse= in -l) */
+static bool wsl_type(const struct refs_entry *e)
+{
+	enum refs_ftype ft = e->rec_err ? REFS_FT_REG : refs_entry_ftype(e);
+
+	return ft == REFS_FT_LXLINK || ft == REFS_FT_FIFO ||
+	       ft == REFS_FT_CHR || ft == REFS_FT_BLK;
 }
 
 static void get_details(const char *path, const struct refs_entry *e,
@@ -241,6 +271,16 @@ static void get_details(const char *path, const struct refs_entry *e,
 					      d->subst, sizeof(d->subst));
 			refs_utf16_to_display(d->rp.print, d->rp.print_len,
 					      d->print, sizeof(d->print));
+		} else if (refs_entry_ftype(e) == REFS_FT_LXLINK) {
+			/* WSL's symlink: its UTF-8 target as stored */
+			ret = refs_reparse_lx_target(&d->rp, &d->lxt,
+						     &d->lxt_len);
+			if (ret) {
+				fprintf(stderr, "refs-ls: %s: WSL symlink target: %s (%d)\n",
+					path, refs_tool_errtext(ret), ret);
+				status = 1;
+				d->lxt = NULL;
+			}
 		}
 	}
 	ret = refs_stream_list(gns, e, count_stream, d);
@@ -254,6 +294,29 @@ static void get_details(const char *path, const struct refs_entry *e,
 		fprintf(stderr, "refs-ls: %s: extended attributes: %s (%d)\n",
 			path, refs_tool_errtext(ret), ret);
 		status = 1;
+		return;
+	}
+	/*
+	 * a WSL device node: the numbers of $LXDEV (F-FEAT-058), shown 0,0
+	 * when missing or too large for Linux, as the drivers do
+	 */
+	if (refs_entry_ftype(e) == REFS_FT_CHR ||
+	    refs_entry_ftype(e) == REFS_FT_BLK) {
+		refs_ea_wsl(&d->eas, &d->wsl);
+		d->dev = refs_ea_wsl_dev_ok(&d->wsl);
+	}
+}
+
+/* A WSL symlink's target for text output, control bytes escaped */
+static void put_lx_target(const u8 *t, u32 len)
+{
+	u32 i;
+
+	for (i = 0; i < len; i++) {
+		if (t[i] < 0x20 || t[i] == 0x7f)
+			printf("\\x%02x", t[i]);
+		else
+			putchar(t[i]);
 	}
 }
 
@@ -417,6 +480,15 @@ static void print_entry(const char *path, const char *spath,
 			putchar('}');
 			printf(",\"attributes_text\":");
 			json_str(at);
+			if (d.lxt) {
+				printf(",\"lx_target\":");
+				json_bytes(d.lxt, d.lxt_len);
+			}
+			if (refs_entry_ftype(e) == REFS_FT_CHR ||
+			    refs_entry_ftype(e) == REFS_FT_BLK)
+				printf(",\"rdev\":{\"major\":%u,\"minor\":%u}",
+				       d.dev ? d.wsl.dev_major : 0,
+				       d.dev ? d.wsl.dev_minor : 0);
 			if (d.link) {
 				printf(",\"reparse\":{\"tag\":%u", d.rp.tag);
 				printf(",\"relative\":%s,\"substitute\":",
@@ -450,11 +522,22 @@ static void print_entry(const char *path, const char *spath,
 	filetime(r->t.write, t[1], sizeof(t[1]));
 	filetime(r->t.change, t[2], sizeof(t[2]));
 	filetime(r->t.access, t[3], sizeof(t[3]));
-	printf("%-4s %12" PRIu64 " %s %-6s %c links=%u id=%016" PRIx64
-	       "%016" PRIx64, kind_word(e, false), r->size, t[1], at,
+	/* a device node: "major, minor" where the size goes, as ls -l */
+	if (refs_entry_ftype(e) == REFS_FT_CHR ||
+	    refs_entry_ftype(e) == REFS_FT_BLK) {
+		char nums[32];
+
+		snprintf(nums, sizeof(nums), "%u, %u",
+			 d.dev ? d.wsl.dev_major : 0,
+			 d.dev ? d.wsl.dev_minor : 0);
+		printf("%-4s %12s", kind_word(e, false), nums);
+	} else {
+		printf("%-4s %12" PRIu64, kind_word(e, false), r->size);
+	}
+	printf(" %s %-6s %c links=%u id=%016" PRIx64 "%016" PRIx64, t[1], at,
 	       d.nstreams || d.nsnaps ? 's' : '-', r->link_count, id.dir,
 	       id.number);
-	if ((r->reparse_tag || e->ref_reparse_tag) && !d.link)
+	if ((r->reparse_tag || e->ref_reparse_tag) && !d.link && !wsl_type(e))
 		printf(" reparse=0x%08x",
 		       r->reparse_tag ? r->reparse_tag : e->ref_reparse_tag);
 	if (d.eas.n)
@@ -463,6 +546,9 @@ static void print_entry(const char *path, const char *spath,
 	if (d.link) {
 		fputs(" -> ", stdout);
 		put_target(d.subst);
+	} else if (d.lxt) {
+		fputs(" -> ", stdout);
+		put_lx_target(d.lxt, d.lxt_len);
 	}
 	putchar('\n');
 	(void)t[0];

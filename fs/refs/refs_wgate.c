@@ -44,6 +44,7 @@
 #include "refs_wconv.h"
 #include "refs_wgate.h"
 #include "refs_wns.h"
+#include "refs_wpolicy_feat.h"
 #include "refs_wtx.h"
 #include "refs_wver.h"
 
@@ -340,6 +341,9 @@ static const struct {
 	{ 7, 0x26, 0x2, WG_LOG_ANY },		/* F-WR-010, F-WR-022 */
 	{ 14, 0x66, 0x2682, WG_LOG_ANY },	/* F-WR-010, F-WR-022 */
 	{ 14, 0x66, 0x26C2, WG_LOG_ANY },	/* Dev Drive, F-WR-072 */
+	/* deduplicated by Server 2025; 0x20 cleared by our commit (F-CKPT-055) */
+	{ 14, 0x66, 0x27B2, WG_LOG_ANY },
+	{ 14, 0x66, 0x2792, WG_LOG_ANY },
 	/* 3.4 (or 3.3) upgraded to 3.7 by Server 2022 (F-WR-125) */
 	{ 7, 0x06, 0x2, WG_LOG_ANY },
 	/* 3.4 (or 3.3) upgraded to 3.14 by Server 2025 (F-WR-125) */
@@ -791,7 +795,8 @@ int refs_wgate_check(const struct refs_wgate *g)
  * stream snapshots as stream table rows of other elements than 0x1000
  * and a set header other than (0x1001, 1) (F-FEAT-011 to F-FEAT-013) or
  * snapshot values (flags 0x1C000000, 0x9C000000, F-FEAT-016); the record's
- * schema (FR-002, F-REC-003, F-REC-004).
+ * schema (FR-002, F-REC-003, F-REC-004); the deduplication tag
+ * 0x80000013 at +0x54 (F-WR-081, spec 051 FR-001).
  */
 #define WG_ATTR_REPARSE		0x400
 #define WG_ATTR_EFS		0x4000
@@ -804,6 +809,7 @@ int refs_wgate_check(const struct refs_wgate *g)
 #define WG_PREFIX		8
 #define WG_SCHEMA_FILE31	0x110
 #define WG_SCHEMA_DIR31		0x170
+#define WG_TAG_DEDUP		0x80000013U
 
 struct wg_entry {
 	unsigned int found;
@@ -893,6 +899,8 @@ const char *refs_wgate_feature(unsigned int bit)
 		return "stream snapshots";
 	case REFS_WGATE_F_SCHEMA:
 		return "a record of another version";
+	case REFS_WGATE_F_DEDUPTAG:
+		return "a deduplicated file";
 	default:
 		return "an unknown feature";
 	}
@@ -907,20 +915,27 @@ const char *refs_wgate_feature(unsigned int bit)
  * @len: its length
  * @dir: a directory's own record
  * @allow: REFS_WGATE_F_* bits the operation may meet (a rename of a
- *	reparse point, FR-030's owner exceptions)
+ *	reparse point, FR-030's owner exceptions; 2.4: specs 051 and 054)
  * @feature: set to the first refused bit's name (refs_wgate_feature())
  *
+ * REFS_WGATE_F_EFS in @allow counts only where EFS entries are written
+ * (refs_wpolicy_feat_get(): 3.14, spec 054 FR-001); there an operation
+ * that may not meet an encrypted entry needs its key (054 FR-004).
+ *
  * Return: 0 when the entry may be changed; -EOPNOTSUPP with @feature for
- * a feature the operation does not allow; a reader error.
+ * a feature the operation does not allow; -EACCES with @feature when that
+ * feature is EFS on a version that writes EFS entries; a reader error.
  */
 int refs_wgate_entry(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 		     u64 holder, const u8 *rec, u32 len, bool dir,
 		     unsigned int allow, const char **feature)
 {
+	const struct refs_wpolicy_feat *fp;
 	const struct refs_wns_policy *pol;
 	struct refs_tree t = {};
 	struct wg_entry g = {};
 	u32 attr, bit, fs, ds;
+	bool efs = false;
 	int ret;
 
 	*feature = NULL;
@@ -942,6 +957,8 @@ int refs_wgate_entry(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 	attr = refs_le32(rec + WG_SI0 + WG_SI_ATTR);
 	if ((attr & WG_ATTR_REPARSE) || refs_le32(rec + WG_SI0 + WG_SI_REPARSE))
 		g.found |= REFS_WGATE_F_REPARSE;
+	if (refs_le32(rec + WG_SI0 + WG_SI_REPARSE) == WG_TAG_DEDUP)
+		g.found |= REFS_WGATE_F_DEDUPTAG;
 	if ((attr & WG_ATTR_EA) ||
 	    (pc->v->minor == 14 && refs_le32(rec + WG_SI0 + WG_SI_EA)))
 		g.found |= REFS_WGATE_F_EA;
@@ -955,11 +972,30 @@ int refs_wgate_entry(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 	ret = refs_tree_iter(&t, wg_row_cb, &g, NULL);
 	if (ret < 0)
 		return ret;
+	/*
+	 * 2.4 (spec 050 FR-002): entries with EAs are changed like others
+	 * where EAs are written (refs_wpolicy_feat_get(): 3.14, F-WR-080);
+	 * a record of another schema keeps its refusal (F-WR-129: old-form
+	 * records with EAs are not covered)
+	 */
+	if (!refs_wpolicy_feat_get(pc->v->minor, &fp)) {
+		if (fp->ea_write && !(g.found & REFS_WGATE_F_SCHEMA))
+			g.found &= ~REFS_WGATE_F_EA;
+		efs = fp->efs_write;
+	}
+	/*
+	 * 2.4 (spec 054 FR-001): encrypted entries take the operations of
+	 * FR-002 and FR-003 where EFS exists (3.14, F-FEAT-038, F-WR-084);
+	 * elsewhere 0x4000 stays a refused feature
+	 */
+	if (!efs)
+		allow &= ~REFS_WGATE_F_EFS;
 	g.found &= ~allow;
-	for (bit = 1; bit <= REFS_WGATE_F_SCHEMA; bit <<= 1)
+	for (bit = 1; bit <= REFS_WGATE_F_LAST; bit <<= 1)
 		if (g.found & bit) {
 			*feature = refs_wgate_feature(bit);
-			return -EOPNOTSUPP;
+			return bit == REFS_WGATE_F_EFS && efs ? -EACCES :
+			       -EOPNOTSUPP;
 		}
 	return 0;
 }

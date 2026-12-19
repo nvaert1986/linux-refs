@@ -36,9 +36,9 @@ static void rct_set(struct rct_row *r, u32 i, u16 e)
 
 /*
  * Row A from 0x800: clusters 0 to 15 at count 1 (two names), 16 flagged
- * "no name" (0x4001, not shared), 17 a deduplicated cluster of three names
- * (0x8002), 18 a deduplicated cluster of one name (0x8000). Row B from
- * 0xC00: clusters 0x100 to 0x104 at count 2.
+ * 0x4000 (never with a count: not shared, 055 FR-013), 17 a deduplicated
+ * cluster of three names (0x8002), 18 a deduplicated cluster of one name
+ * (0x8000). Row B from 0xC00: clusters 0x100 to 0x104 at count 2.
  */
 static void rct_rows(struct rct_row *rr, struct rb_row *rows)
 {
@@ -47,7 +47,7 @@ static void rct_rows(struct rct_row *rr, struct rb_row *rows)
 	rct_row(&rr[0], 0x800);
 	for (i = 0; i < 16; i++)
 		rct_set(&rr[0], i, 1);
-	rct_set(&rr[0], 16, 0x4001);
+	rct_set(&rr[0], 16, 0x4000);
 	rct_set(&rr[0], 17, 0x8002);
 	rct_set(&rr[0], 18, 0x8000);
 	rct_row(&rr[1], 0xC00);

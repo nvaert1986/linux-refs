@@ -1,0 +1,22 @@
+trunc	/u/t-multi.bin	102400
+trunc	/u/t-own.bin	524288
+trunc	/u/t-ownmid.bin	131072
+trunc	/u/t-nomap.bin	32768
+delete	/u/d-file.bin
+punch	/u/p-multi-sparse.bin	98304	327680
+punch	/u/p-multi-plain.bin	98304	327680
+punch	/u/p-own-sparse.bin	196608	196608
+punch	/u/p-own-plain.bin	196608	196608
+write	/u/w2-plain.bin	0	65536	l1
+write	/u/w2-shared.bin	0	65536	l2
+write	/u/w2-zero.bin	262144	65536	l3
+write	/u/w2-integ.bin	0	65536	l4
+write	/u/w2-nosnap.bin	0	65536	l5
+trunc	/u/e-grow.bin	2097152
+write	/u/x-far.bin	33554432	65536	l6
+write	/u/x-far.bin	50331648	4096	l7
+commit
+write	/u/w2-plain.bin	8192	4096	l8
+trunc	/u/e-grow.bin	524288
+trunc	/u/x-far.bin	41943040
+commit

@@ -33,7 +33,9 @@
 #include "refs_cont.h"
 #include "refs_walloc.h"
 #include "refs_wext.h"
+#include "refs_wfeat.h"
 #include "refs_wintg.h"
+#include "refs_wrc.h"
 #include "refs_wver.h"
 
 /* Attribute type of data (F-REC-037) */
@@ -52,6 +54,8 @@
 #define WD_RES_LOW		2
 /* Layout of @buf: keys at 0, values from 128 */
 #define WD_KEYS_LEN		128
+/* A raw EFS stream is cut in 64 KiB chunks (F-FEAT-071) */
+#define WD_EFS_CHUNK		65536u
 
 static void prefix(u8 *k, u32 vlen)
 {
@@ -206,7 +210,7 @@ int refs_wdata_empty_rows(const struct refs_vbr *v, bool integrity,
  *    cluster is read, changed, written whole to a new cluster with new
  *    digests, and the old one goes to the allocator's hold (copy on write,
  *    F-WR-048 (3), (4), (6)); a truncate inside a cluster rewrites the kept
- *    cluster the same way (F-WR-048 (4), F-WR-099);
+ *    cluster the same way (F-WR-048 (4), F-WR-099, F-WR-136);
  *  - a write into an unwritten (0x40) run goes in place and that part
  *    becomes checksummed; unwritten runs carry no digests, an extend adds
  *    one (F-WR-048, unwritten ranges); a hole or a cluster past the
@@ -217,7 +221,12 @@ int refs_wdata_empty_rows(const struct refs_vbr *v, bool integrity,
  *    is checked against its digest; a mismatch fails the call with -EIO
  *    before anything changed (F-WR-052);
  *  - a plain written (0x50) run in an integrity file is refused: Windows
- *    keeps a file's rows all checksummed or all plain (F-WR-048 (5)).
+ *    keeps a file's rows all checksummed or all plain (F-WR-048 (5));
+ *  - a checksummed cluster in a compressed container (053 C-3, F-FEAT-074,
+ *    V) is read through the decompression and checked against its
+ *    digests, which are those of the uncompressed data; it is rewritten to
+ *    a new plain cluster as 0xD0 and released from its container
+ *    (F-WR-083 (1)); the rest of its rows stays 0xD0 as found.
  *
  * Writer choices, not format facts:
  *  - the units a call overwrites whole or zeroes are not checked (their
@@ -263,6 +272,34 @@ static u64 clusters_of(const struct refs_wdata_ctx *c, u64 bytes)
 	return (bytes + c->v->cluster_size - 1) / c->v->cluster_size;
 }
 
+/* Does run @e lie in a compressed or compacted container (053) */
+static bool cz_cluster(const struct refs_wdata_ctx *c,
+		       const struct refs_wext *e)
+{
+	return refs_wcz_run(c->cmap, e);
+}
+
+/*
+ * The old bytes of written cluster @vcn of run @e: from the device, or a
+ * compressed cluster through the reader's decompression (F-FEAT-037;
+ * refs_wcz @read)
+ */
+static int read_written(struct refs_wdata_ctx *c, const struct refs_wext *e,
+			u64 vcn, u8 *cl)
+{
+	u64 lcn;
+	int ret;
+
+	if (cz_cluster(c, e)) {
+		if (!c->cz || !c->cz->read)
+			return -EOPNOTSUPP;
+		return c->cz->read(c->cz->rctx, e->vlcn + (vcn - e->vcn), cl);
+	}
+	ret = real_of(c, e, vcn - e->vcn, &lcn);
+	return ret ? ret : refs_dev_read(c->dev, lcn * c->v->cluster_size, cl,
+					 c->v->cluster_size);
+}
+
 /*
  * One cluster of new content into @cl: the old bytes (written data), or
  * zeros (unwritten, hole, new), then the caller's bytes at @off
@@ -275,21 +312,19 @@ static int fill_cluster(struct refs_wdata_ctx *c, int ri, u64 vcn, u8 *cl,
 
 	memset(cl, 0, cs);
 	if (ri >= 0 && c->m->r[ri].flags == REFS_WEXT_WRITTEN &&
-	    (off || len < cs)) {
-		u64 lcn;
-
-		ret = real_of(c, &c->m->r[ri], vcn - c->m->r[ri].vcn, &lcn);
-		if (!ret)
-			ret = refs_dev_read(c->dev, lcn * cs, cl, cs);
-	}
+	    (off || len < cs))
+		ret = read_written(c, &c->m->r[ri], vcn, cl);
 	if (!ret)
 		memcpy(cl + off, buf, len);
 	return ret;
 }
 
-/* New clusters for [vcn, vcn + n) holding @data (n clusters), as 0x50 runs */
-static int write_new(struct refs_wdata_ctx *c, u64 vcn, u64 n, const u8 *data,
-		     u16 flags)
+/*
+ * New clusters for [vcn, vcn + n) holding @data (n clusters), as runs of
+ * @flags; with @cut every allocation stays a row of its own
+ */
+static int write_new_rows(struct refs_wdata_ctx *c, u64 vcn, u64 n,
+			  const u8 *data, u16 flags, bool cut)
 {
 	u32 cs = c->v->cluster_size;
 
@@ -318,6 +353,7 @@ static int write_new(struct refs_wdata_ctx *c, u64 vcn, u64 n, const u8 *data,
 		e.vlcn = pl.vlcn;
 		e.n = want;
 		e.flags = flags;
+		e.cut = cut;
 		ret = refs_wext_replace(c->m, vcn, want, &e, 1, NULL, NULL);
 		if (ret)
 			return ret;
@@ -327,7 +363,21 @@ static int write_new(struct refs_wdata_ctx *c, u64 vcn, u64 n, const u8 *data,
 	return 0;
 }
 
-/* The freed runs back to the allocator, held until durable (F-WR-051) */
+/* New clusters for [vcn, vcn + n) holding @data (n clusters), merged runs */
+static int write_new(struct refs_wdata_ctx *c, u64 vcn, u64 n, const u8 *data,
+		     u16 flags)
+{
+	return write_new_rows(c, vcn, n, data, flags, false);
+}
+
+/*
+ * The freed runs back to the allocator, held until durable (F-WR-051); a
+ * cluster root 6 counts as shared loses one reference instead (F-WR-046:
+ * "decrement instead of freeing while the entry is not 0"), one with flag
+ * bits is not released (055 FR-005, checked before any change); a cluster
+ * of a compressed container goes out of its type 5 bitmap and counts
+ * (F-WR-083 (1), refs_wcz_release())
+ */
 static int free_runs(struct refs_wdata_ctx *c, struct refs_wext *d, u32 nd)
 {
 	u32 i;
@@ -339,6 +389,22 @@ static int free_runs(struct refs_wdata_ctx *c, struct refs_wext *d, u32 nd)
 		if (d[i].flags == REFS_WEXT_NODATA)
 			continue;	/* maps no clusters (F-REC-070) */
 		for (k = 0; k < d[i].n && !ret; k++) {
+			u16 e = refs_wrc_entry(c->rc, d[i].vlcn + k);
+
+			/* a compressed cluster: its bit, no allocator row */
+			if (cz_cluster(c, &d[i])) {
+				ret = refs_wcz_release(c->cz, c->cmap,
+						       d[i].vlcn + k);
+				continue;
+			}
+			if (refs_wrc_cls_of(c->rc, e) == REFS_WRC_FLAGGED) {
+				ret = -EOPNOTSUPP;
+				break;
+			}
+			if (refs_wrc_cls_of(c->rc, e) == REFS_WRC_SHARED) {
+				ret = refs_wrc_dec(c->rc, d[i].vlcn + k);
+				continue;
+			}
 			ret = real_of(c, &d[i], k, &lcn);
 			if (!ret)
 				ret = c->al->free_at(c->al_ctx, REFS_WA_DATA, lcn, 1);
@@ -349,13 +415,46 @@ static int free_runs(struct refs_wdata_ctx *c, struct refs_wext *d, u32 nd)
 }
 
 /*
+ * Written cluster @vcn of run @ri gets the content @cl: in place
+ * (F-WR-027 (3)), or, when root 6 counts it as shared, in a new cluster
+ * with the old one's count lowered (F-WR-046: copy on write; the partners
+ * keep their data), or, in a compressed container, in a new plain cluster
+ * with the compressed one released (F-WR-083 (1)). A cluster with flag
+ * bits is not written (055 FR-005).
+ */
+static int put_written(struct refs_wdata_ctx *c, int ri, u64 vcn,
+		       const u8 *cl)
+{
+	const struct refs_wext *e = &c->m->r[ri];
+	u64 vlcn = e->vlcn + (vcn - e->vcn), lcn;
+	u16 en = refs_wrc_entry(c->rc, vlcn);
+	int ret;
+
+	if (refs_wrc_cls_of(c->rc, en) == REFS_WRC_FLAGGED)
+		return -EOPNOTSUPP;
+	/* compressed data: copy on write to a plain cluster (F-WR-083 (1)) */
+	if (cz_cluster(c, e)) {
+		if (!c->cz)
+			return -EOPNOTSUPP;
+		ret = write_new(c, vcn, 1, cl, REFS_WEXT_WRITTEN);
+		return ret ? ret : refs_wcz_release(c->cz, c->cmap, vlcn);
+	}
+	if (refs_wrc_cls_of(c->rc, en) == REFS_WRC_SHARED) {
+		ret = write_new(c, vcn, 1, cl, REFS_WEXT_WRITTEN);
+		return ret ? ret : refs_wrc_dec(c->rc, vlcn);
+	}
+	ret = real_of(c, e, vcn - e->vcn, &lcn);
+	return ret ? ret : refs_dev_write_clusters(c->dev, c->v, lcn, cl, 1);
+}
+
+/*
  * The bytes from @c->size to the end of its cluster read as zeros once the
  * file grows past them (F-REC-071, F-REC-086)
  */
 static int zero_tail(struct refs_wdata_ctx *c)
 {
 	u32 cs = c->v->cluster_size, off = c->size % cs;
-	u64 vcn = c->size / cs, lcn;
+	u64 vcn = c->size / cs;
 	int ri, ret;
 	u8 *cl;
 
@@ -367,12 +466,10 @@ static int zero_tail(struct refs_wdata_ctx *c)
 	cl = refs_alloc(cs);
 	if (!cl)
 		return -ENOMEM;
-	ret = real_of(c, &c->m->r[ri], vcn - c->m->r[ri].vcn, &lcn);
-	if (!ret)
-		ret = refs_dev_read(c->dev, lcn * cs, cl, cs);
+	ret = read_written(c, &c->m->r[ri], vcn, cl);
 	if (!ret) {
 		memset(cl + off, 0, cs - off);
-		ret = refs_dev_write_clusters(c->dev, c->v, lcn, cl, 1);
+		ret = put_written(c, ri, vcn, cl);
 	}
 	refs_free(cl);
 	return ret;
@@ -419,15 +516,12 @@ static int read_checked(struct refs_wdata_ctx *c, int ri, u64 vcn, u8 *cl,
 			u32 drop_lo, u32 drop_hi)
 {
 	const struct refs_wext *e = &c->m->r[ri];
-	u64 lcn;
 	int ret;
 
 	if (e->flags != c->m->g.csum_flag || !e->dig)
 		return -EOPNOTSUPP;	/* plain rows in an integrity file */
-	ret = real_of(c, e, vcn - e->vcn, &lcn);
-	if (!ret)
-		ret = refs_dev_read(c->dev, lcn * c->v->cluster_size, cl,
-				    c->v->cluster_size);
+	/* a compressed cluster: its digests are of the data (F-FEAT-074) */
+	ret = read_written(c, e, vcn, cl);
 	if (!ret)
 		ret = check_units(c, cl, e->dig + (vcn - e->vcn) * cl_dig(c),
 				  drop_lo, drop_hi);
@@ -453,11 +547,16 @@ static int store_checked(struct refs_wdata_ctx *c, u64 vcn, const u8 *cl)
 	ret = refs_wintg_digests(&c->m->g, cl, 1, dig);
 	if (ret)
 		return ret;
+	/* a zeroed (0xC0) cluster goes to a new one, freed (F-WR-135 (d)) */
 	if (ri >= 0 && c->m->r[ri].flags != REFS_WEXT_UNWRITTEN &&
-	    c->m->r[ri].flags != c->m->g.csum_flag)
+	    c->m->r[ri].flags != c->m->g.csum_flag &&
+	    c->m->r[ri].flags != REFS_WEXT_ZEROED)
 		return -EOPNOTSUPP;	/* a 0x60 or a plain run */
-	if (ri >= 0 && c->m->r[ri].flags == REFS_WEXT_UNWRITTEN) {
+	if (ri >= 0 && c->m->r[ri].flags == REFS_WEXT_UNWRITTEN &&
+	    !cz_cluster(c, &c->m->r[ri])) {
 		e = c->m->r[ri];
+		if (refs_wrc_entry(c->rc, e.vlcn + (vcn - e.vcn)))
+			return -EOPNOTSUPP;	/* shared unwritten: not stated */
 		ret = real_of(c, &e, vcn - e.vcn, &lcn);
 		if (!ret)
 			ret = refs_dev_write_clusters(c->dev, c->v, lcn, cl, 1);
@@ -481,15 +580,41 @@ static int store_checked(struct refs_wdata_ctx *c, u64 vcn, const u8 *cl)
 	ret = refs_wext_replace(c->m, vcn, 1, &e, 1, &d, &nd);
 	if (ret)
 		return ret;
-	/* an unwritten cluster stays in use; an old written one is freed */
-	if (nd && d[0].flags == REFS_WEXT_UNWRITTEN) {
+	/*
+	 * an unwritten cluster stays in use; an old written one is freed, as
+	 * is a compressed one of any kind (F-WR-083 (1) W-2)
+	 */
+	if (nd && d[0].flags == REFS_WEXT_UNWRITTEN && !cz_cluster(c, &d[0])) {
 		refs_wext_free_runs(d, nd);
 		return 0;
 	}
 	return free_runs(c, d, nd);
 }
 
-/* Every written run of an integrity file must be checksummed */
+/*
+ * A zeroed run (0xC0, F-WR-135) belongs to an integrity file; in a file
+ * without integrity streams the plain paths below do not handle it
+ */
+static int runs_plain(const struct refs_wdata_ctx *c)
+{
+	u32 i;
+
+	for (i = 0; i < c->m->n; i++)
+		if (c->m->r[i].flags == REFS_WEXT_ZEROED)
+			return -EOPNOTSUPP;
+	return 0;
+}
+
+/* Reads cluster run @e as zeros: unwritten, or zeroed (F-WR-135) */
+static bool zero_run(const struct refs_wext *e)
+{
+	return e->flags == REFS_WEXT_UNWRITTEN || e->flags == REFS_WEXT_ZEROED;
+}
+
+/*
+ * Every written run of an integrity file must be checksummed; zeroed runs
+ * (0xC0) read as zeros and are written to new clusters (F-WR-135)
+ */
 static int runs_checked(const struct refs_wdata_ctx *c)
 {
 	u32 i;
@@ -497,7 +622,7 @@ static int runs_checked(const struct refs_wdata_ctx *c)
 	if (!c->m->g.unit || !c->m->g.csum_flag)
 		return -EOPNOTSUPP;
 	for (i = 0; i < c->m->n; i++)
-		if (c->m->r[i].flags != REFS_WEXT_UNWRITTEN &&
+		if (!zero_run(&c->m->r[i]) &&
 		    c->m->r[i].flags != c->m->g.csum_flag)
 			return -EOPNOTSUPP;
 	return 0;
@@ -522,7 +647,7 @@ static int precheck(struct refs_wdata_ctx *c, u64 off, u64 end, u8 *cl)
 
 		if (i && ends[1] == ends[0])
 			break;
-		if (ri < 0 || c->m->r[ri].flags == REFS_WEXT_UNWRITTEN)
+		if (ri < 0 || zero_run(&c->m->r[ri]))
 			continue;
 		/*
 		 * A unit the file ends in counts as partly overwritten even
@@ -550,7 +675,7 @@ static int zero_tail_checked(struct refs_wdata_ctx *c, u8 *cl)
 	if (!off)
 		return 0;
 	ri = run_at(c->m, vcn);
-	if (ri < 0 || c->m->r[ri].flags == REFS_WEXT_UNWRITTEN)
+	if (ri < 0 || zero_run(&c->m->r[ri]))
 		return 0;
 	/* units wholly past the end of file would be zeroed: not carried */
 	ret = read_checked(c, ri, vcn, cl, (off + c->m->g.unit - 1) /
@@ -623,7 +748,7 @@ static int truncate_checked(struct refs_wdata_ctx *c, u64 size)
 	if (ret || !off || size == c->size)
 		return ret;
 	ri = run_at(c->m, vcn);
-	if (ri < 0 || c->m->r[ri].flags == REFS_WEXT_UNWRITTEN)
+	if (ri < 0 || zero_run(&c->m->r[ri]))
 		return 0;
 	cl = refs_alloc(cs);
 	if (!cl)
@@ -633,6 +758,40 @@ static int truncate_checked(struct refs_wdata_ctx *c, u64 size)
 	if (!ret) {
 		memset(cl + off, 0, cs - off);
 		ret = store_checked(c, vcn, cl);
+	}
+	refs_free(cl);
+	return ret;
+}
+
+/*
+ * A truncate to @size inside a written cluster zeroes the bytes from @size
+ * to the end of that cluster at once (F-WR-136, V): in place
+ * (put_written(): a shared cluster is copied, a compressed one goes to a
+ * new plain cluster, F-WR-083 (1)); a tail that is zero already is not
+ * written again. Holes and unwritten clusters read as zeros.
+ */
+static int truncate_plain(struct refs_wdata_ctx *c, u64 size)
+{
+	u32 cs = c->v->cluster_size, off = size % cs, i;
+	u64 vcn = size / cs;
+	int ri, ret;
+	u8 *cl;
+
+	ret = runs_plain(c);
+	if (ret || !off || size == c->size)
+		return ret;
+	ri = run_at(c->m, vcn);
+	if (ri < 0 || c->m->r[ri].flags != REFS_WEXT_WRITTEN)
+		return 0;
+	cl = refs_alloc(cs);
+	if (!cl)
+		return -ENOMEM;
+	ret = read_written(c, &c->m->r[ri], vcn, cl);
+	for (i = off; !ret && i < cs && !cl[i]; i++)
+		;
+	if (!ret && i < cs) {
+		memset(cl + off, 0, cs - off);
+		ret = put_written(c, ri, vcn, cl);
 	}
 	refs_free(cl);
 	return ret;
@@ -675,7 +834,9 @@ int refs_wdata_extend(struct refs_wdata_ctx *c, u64 size)
 		ret = zero_tail_checked(c, cl);
 		refs_free(cl);
 	} else {
-		ret = zero_tail(c);
+		ret = runs_plain(c);
+		if (!ret)
+			ret = zero_tail(c);
 	}
 	if (ret)
 		return ret;
@@ -697,11 +858,12 @@ int refs_wdata_extend(struct refs_wdata_ctx *c, u64 size)
  *
  * The runs past the new last cluster go (refs_wext_replace()) and their
  * clusters back to the allocator, held until the checkpoint after the one
- * that frees them is durable (F-WR-051, F-WR-021); the bytes after the new
- * end in its last cluster are not zeroed now: a later growth zeroes them
- * (F-REC-071, F-REC-086). In an integrity file the kept last cluster is
- * rewritten with zeros after the new end and new digests (copy on write,
- * F-WR-048 (4), F-WR-099) before the rest goes.
+ * that frees them is durable (F-WR-051, F-WR-021). The bytes after the new
+ * end in its last cluster are zeroed at the truncate (F-WR-136, V): in
+ * place in a plain file; in an integrity file the kept last cluster is
+ * rewritten with zeros after the new end and new digests over the whole
+ * cluster (copy on write to a new cluster, F-WR-048 (4), F-WR-099,
+ * F-WR-136). Both happen before the rest goes.
  *
  * Return: 0, -EINVAL, -EIO for a digest mismatch in the kept part,
  * -EOPNOTSUPP for a cut 0x60 run or plain rows in an integrity file, or
@@ -716,11 +878,10 @@ int refs_wdata_truncate(struct refs_wdata_ctx *c, u64 size)
 
 	if (!c || size > c->size)
 		return -EINVAL;
-	if (c->integrity) {
-		ret = truncate_checked(c, size);
-		if (ret)
-			return ret;
-	}
+	ret = c->integrity ? truncate_checked(c, size) :
+	      truncate_plain(c, size);
+	if (ret)
+		return ret;
 	keep = clusters_of(c, size);
 	top = c->m->n ? c->m->r[c->m->n - 1].vcn + c->m->r[c->m->n - 1].n : 0;
 	if (top > keep) {
@@ -732,6 +893,343 @@ int refs_wdata_truncate(struct refs_wdata_ctx *c, u64 size)
 			return ret;
 	}
 	c->size = size;
+	return 0;
+}
+
+/*
+ * Zeros over [off, end) of written cluster @vcn: in place without
+ * integrity, copy on write to a new 0xD0 cluster with it (F-WR-135 (b));
+ * holes, 0x40 and 0xC0 stay
+ */
+static int punch_edge(struct refs_wdata_ctx *c, u64 off, u64 end)
+{
+	int ri = run_at(c->m, off / c->v->cluster_size);
+	u8 *z;
+	int ret;
+
+	if (off >= end || ri < 0 ||
+	    c->m->r[ri].flags != (c->integrity ? c->m->g.csum_flag :
+				  REFS_WEXT_WRITTEN))
+		return 0;
+	z = refs_zalloc(end - off);
+	if (!z)
+		return -ENOMEM;
+	ret = refs_wdata_write(c, off, z, (u32)(end - off));
+	refs_free(z);
+	return ret;
+}
+
+/* The checksummed row flag the facts state for the switch (F-WR-075) */
+#define WD_ROW_CSUM	0xD0
+
+/*
+ * Whole clusters [fc, lc) of a file that is not sparse (F-WR-135 (a)):
+ * written runs become unwritten at the same LCNs (0x50 to 0x40; 0xD0 to
+ * 0xC0 keeping the digests of the old data), split at the range ends;
+ * nothing is freed, the allocated size stays. 0x40 and 0xC0 runs and
+ * holes stay. Checked whole before anything changes: a 0x60 run, a shared
+ * or flagged cluster (not stated) refuse.
+ */
+static int zero_whole(struct refs_wdata_ctx *c, u64 fc, u64 lc)
+{
+	u32 dl = c->integrity ? cl_dig(c) : 0, i;
+	u64 vcn;
+	int ret = 0;
+
+	/* 0xC0 is the zeroed form of 0xD0 only (F-WR-135) */
+	if (c->integrity && c->m->g.csum_flag != WD_ROW_CSUM)
+		return -EOPNOTSUPP;
+
+	for (i = 0; i < c->m->n; i++) {
+		const struct refs_wext *e = &c->m->r[i];
+		u64 lo = e->vcn > fc ? e->vcn : fc, k;
+		u64 hi = e->vcn + e->n < lc ? e->vcn + e->n : lc;
+
+		if (lo >= hi || zero_run(e))
+			continue;
+		if (e->flags != (c->integrity ? c->m->g.csum_flag :
+				 REFS_WEXT_WRITTEN))
+			return -EOPNOTSUPP;
+		for (k = lo; k < hi; k++)
+			if (refs_wrc_entry(c->rc, e->vlcn + (k - e->vcn)))
+				return -EOPNOTSUPP;
+	}
+	/* by VCN: a replace splits and merges runs, the indexes move */
+	for (vcn = fc; !ret && vcn < lc; ) {
+		struct refs_wext n, *d = NULL;
+		int ri = run_at(c->m, vcn);
+		u64 hi;
+		u32 nd = 0;
+
+		if (ri < 0) {
+			/* a hole: on to the next run, if any before @lc */
+			for (i = 0; i < c->m->n && c->m->r[i].vcn <= vcn; i++)
+				;
+			vcn = i < c->m->n ? c->m->r[i].vcn : lc;
+			continue;
+		}
+		n = c->m->r[ri];
+		hi = n.vcn + n.n < lc ? n.vcn + n.n : lc;
+		if (zero_run(&n)) {
+			vcn = hi;
+			continue;
+		}
+		n.dig = NULL;
+		if (c->integrity) {
+			/* the old digests, copied before the old run goes */
+			n.dig = refs_alloc((size_t)(hi - vcn) * dl);
+			if (!n.dig)
+				return -ENOMEM;
+			memcpy(n.dig, c->m->r[ri].dig + (vcn - n.vcn) * dl,
+			       (size_t)(hi - vcn) * dl);
+		}
+		n.vlcn += vcn - n.vcn;
+		n.vcn = vcn;
+		n.n = (u32)(hi - vcn);
+		n.flags = c->integrity ? REFS_WEXT_ZEROED : REFS_WEXT_UNWRITTEN;
+		n.cut = 0;
+		ret = refs_wext_replace(c->m, vcn, hi - vcn, &n, 1, &d, &nd);
+		refs_free(n.dig);
+		refs_wext_free_runs(d, nd);
+		vcn = hi;
+	}
+	return ret;
+}
+
+/* Does [@off, @end) cover cluster @vcn of run @e only in part */
+static bool cz_part(const struct refs_wext *e, u64 cs, u64 size, u64 off,
+		    u64 end, u64 vcn)
+{
+	u64 lo = vcn * cs, hi = lo + cs;
+
+	if (vcn < e->vcn || vcn >= e->vcn + e->n)
+		return false;
+	return off > lo || (end < hi && end < size);
+}
+
+/**
+ * refs_wdata_punch_cz() - would a zeroing touch compressed clusters in a
+ *	way the facts do not state
+ * @cmap: the container map
+ * @m: the stream's runs
+ * @cs: the cluster size
+ * @size: the stream's size
+ * @sparse: the file is sparse
+ * @integrity: the file has integrity streams
+ * @off: the first byte
+ * @len: bytes
+ *
+ * F-FEAT-074 C-6 (f) (V, EXP-893) states whole compressed clusters zeroed
+ * in place; C-3 and F-WR-135 (b) a cluster covered in part in a file with
+ * integrity streams (copy on write to a new plain cluster). A compressed
+ * cluster covered in part without them (Windows zeroes in place in an
+ * uncompressed file) and compressed clusters in a sparse file (freed) are
+ * not stated. The cluster holding the end of the file is whole when the
+ * range reaches the size. Callers check this before the first change.
+ *
+ * Return: true when the zeroing must be refused.
+ */
+bool refs_wdata_punch_cz(const struct refs_cmap *cmap,
+			 const struct refs_wext_map *m, u32 cs, u64 size,
+			 bool sparse, bool integrity, u64 off, u64 len)
+{
+	u64 end = off + len < size ? off + len : size;
+	u32 i;
+
+	if (!cs || off >= end)
+		return false;
+	for (i = 0; i < m->n; i++) {
+		const struct refs_wext *e = &m->r[i];
+
+		if (e->vcn > (end - 1) / cs || e->vcn + e->n <= off / cs ||
+		    !refs_wcz_run(cmap, e))
+			continue;
+		if (sparse)
+			return true;
+		if (!integrity &&
+		    (cz_part(e, cs, size, off, end, off / cs) ||
+		     cz_part(e, cs, size, off, end, (end - 1) / cs)))
+			return true;
+	}
+	return false;
+}
+
+/**
+ * refs_wdata_punch() - zero a range of a file (fallocate PUNCH_HOLE or
+ *	ZERO_RANGE; FSCTL_SET_ZERO_DATA)
+ * @c: the stream
+ * @off: the first byte
+ * @len: bytes; the part past the size is ignored
+ *
+ * F-WR-135 (C-6), F-WR-031, F-WR-058, F-WR-075, whole clusters: a sparse
+ * file (with or without integrity streams) loses their rows and the
+ * clusters are freed, a row split around the hole, no tombstone; the
+ * allocated size is the clusters still mapped (the caller's sum). A file
+ * that is not sparse keeps the clusters at the same LCNs as unwritten
+ * runs: 0x40, or 0xC0 with the old digests when it has integrity streams
+ * (zero_whole()). The bytes of a cluster the range covers in part are
+ * written as zeros through the write path: in place without integrity,
+ * copy on write to a new cluster with it (a hole, 0x40 or 0xC0 cluster
+ * reads as zeros already and stays); the cluster holding the end of the
+ * file is whole when the range reaches the size.
+ *
+ * Compressed clusters (F-FEAT-074 C-6 (f), C-3, V, EXP-893): whole ones
+ * become 0x40 or 0xC0 in place in the compressed container, as above,
+ * and stay counted as used there; a cluster covered in part in a file
+ * with integrity streams is copied on write to a new plain cluster (C-3,
+ * F-WR-135 (b)) and released (F-WR-083 (1)). What Windows does with a
+ * compressed cluster covered in part in a file without them, and with
+ * compressed clusters in a sparse file, is not stated: refused.
+ *
+ * Return: 0, -EINVAL, -EOPNOTSUPP for a compressed run in a sparse file or
+ * covered in part without integrity streams (C-6 (f)), a cut 0x60 run,
+ * plain rows in an integrity file, a shared cluster, or the errors of
+ * refs_wdata_write() and the allocator.
+ */
+int refs_wdata_punch(struct refs_wdata_ctx *c, u64 off, u64 len)
+{
+	u64 cs, end, fc, lc, vcn;
+	struct refs_wext *d = NULL;
+	u32 nd = 0;
+	int ret;
+
+	if (!c || !len || off > U64_MAX - len)
+		return -EINVAL;
+	ret = c->integrity ? runs_checked(c) : runs_plain(c);
+	if (ret)
+		return ret;
+	cs = c->v->cluster_size;
+	end = off + len < c->size ? off + len : c->size;
+	if (off >= end)
+		return 0;
+	fc = (off + cs - 1) / cs;
+	lc = end == c->size ? clusters_of(c, end) : end / cs;
+	if (refs_wdata_punch_cz(c->cmap, c->m, c->v->cluster_size, c->size,
+				c->sparse, c->integrity, off, len))
+		return -EOPNOTSUPP;
+	if (fc >= lc) {
+		/* inside one cluster, or across one edge without a whole one */
+		vcn = off / cs;
+		ret = punch_edge(c, off, end < (vcn + 1) * cs ? end :
+				 (vcn + 1) * cs);
+		if (!ret && end > (vcn + 1) * cs && end < c->size)
+			ret = punch_edge(c, (vcn + 1) * cs, end);
+		return ret;
+	}
+	ret = punch_edge(c, off, fc * cs);
+	if (!ret && lc * cs < end)
+		ret = punch_edge(c, lc * cs, end);
+	if (ret)
+		return ret;
+	if (!c->sparse)
+		return zero_whole(c, fc, lc);
+	ret = refs_wext_replace(c->m, fc, lc - fc, NULL, 0, &d, &nd);
+	return ret ? ret : free_runs(c, d, nd);
+}
+
+/* The digests of the @e->n clusters of written run @e, as they are */
+static int run_digests(struct refs_wdata_ctx *c, const struct refs_wext *e,
+		       u8 **out)
+{
+	u32 cs = c->v->cluster_size, dl = cl_dig(c), k;
+	u8 *cl, *dig;
+	int ret = 0;
+
+	cl = refs_alloc(cs);
+	dig = refs_alloc((size_t)e->n * dl);
+	if (!cl || !dig) {
+		refs_free(cl);
+		refs_free(dig);
+		return -ENOMEM;
+	}
+	for (k = 0; !ret && k < e->n; k++) {
+		ret = read_written(c, e, e->vcn + k, cl);
+		if (!ret)
+			ret = refs_wintg_digests(&c->m->g, cl, 1, dig + k * dl);
+	}
+	refs_free(cl);
+	if (ret) {
+		refs_free(dig);
+		return ret;
+	}
+	*out = dig;
+	return 0;
+}
+
+/**
+ * refs_wdata_integrity() - turn the integrity streams of a file's data on
+ *	or off (Set-FileIntegrity; system.refs_integrity)
+ * @c: the stream: not resident, not sparse
+ * @on: true: on; false: off
+ *
+ * F-WR-075 (V, EXP-382 to EXP-384, EXP-489 to EXP-491): the extents stay
+ * where they are, the data is not copied. On: every written run goes from
+ * 0x50 to 0xD0 with the digests of its clusters as they are; off: from 0xD0
+ * to 0x50, the digests dropped. Unwritten 0x40 runs carry no digests and
+ * stay (F-WR-048). Only the map changes: no cluster is written, so an
+ * error leaves the device as it was. Rows in a compressed container flip
+ * in place the same way and stay there, the digests those of the
+ * decompressed data, read through the reader (F-FEAT-074 C-3, C-6 (f),
+ * V; read_written()).
+ *
+ * Return: 0, -EINVAL, -EOPNOTSUPP for a volume whose checksummed row flag
+ * is not 0xD0 (the facts state 0x50 and 0xD0 only), a run of another form
+ * (0x60, a cut row, a checksummed run when turning on or a plain one when
+ * turning off), -ENOMEM, or the device's errors.
+ */
+int refs_wdata_integrity(struct refs_wdata_ctx *c, bool on)
+{
+	u16 from = on ? REFS_WEXT_WRITTEN : WD_ROW_CSUM;
+	u32 i;
+	int ret;
+
+	if (!c || !c->m || !c->v)
+		return -EINVAL;
+	if (!c->m->g.unit || c->m->g.csum_flag != WD_ROW_CSUM ||
+	    !c->m->g.dsize || cl_dig(c) > 64)
+		return -EOPNOTSUPP;
+	for (i = 0; i < c->m->n; i++) {
+		const struct refs_wext *e = &c->m->r[i];
+
+		if (e->cut ||
+		    (e->flags != REFS_WEXT_UNWRITTEN && e->flags != from))
+			return -EOPNOTSUPP;
+		if (on && e->flags == from && e->dig)
+			return -EOPNOTSUPP;
+	}
+	/* the digests first: a read error changes nothing */
+	for (i = 0; on && i < c->m->n; i++) {
+		struct refs_wext *e = &c->m->r[i];
+		u8 *dig = NULL;
+
+		if (e->flags != from)
+			continue;
+		ret = run_digests(c, e, &dig);
+		if (ret) {
+			for (; i-- > 0;) {
+				if (c->m->r[i].flags != from)
+					continue;
+				refs_free(c->m->r[i].dig);
+				c->m->r[i].dig = NULL;
+			}
+			return ret;
+		}
+		e->dig = dig;
+	}
+	for (i = 0; i < c->m->n; i++) {
+		struct refs_wext *e = &c->m->r[i];
+
+		if (e->flags != from)
+			continue;
+		e->flags = on ? WD_ROW_CSUM : REFS_WEXT_WRITTEN;
+		e->xlen = 0;
+		if (!on) {
+			refs_free(e->dig);
+			e->dig = NULL;
+		}
+	}
+	c->m->dirty = true;
+	c->integrity = on;
 	return 0;
 }
 
@@ -774,6 +1272,9 @@ int refs_wdata_write(struct refs_wdata_ctx *c, u64 off, const u8 *buf,
 		return -EFBIG;
 	if (c->integrity)
 		return write_checked(c, off, buf, len);
+	ret = runs_plain(c);
+	if (ret)
+		return ret;
 	cs = c->v->cluster_size;
 	if (off > c->size) {
 		ret = refs_wdata_extend(c, off);
@@ -801,16 +1302,30 @@ int refs_wdata_write(struct refs_wdata_ctx *c, u64 off, const u8 *buf,
 			break;
 		buf += clen;
 		if (ri >= 0 && c->m->r[ri].flags == REFS_WEXT_WRITTEN) {
-			/* in place (F-WR-027 (3)) */
-			ret = real_of(c, &c->m->r[ri], vcn - c->m->r[ri].vcn,
-				      &lcn);
+			/* in place (F-WR-027 (3)), or copy on write if shared */
+			ret = put_written(c, ri, vcn, cl);
+		} else if (ri >= 0 && c->m->r[ri].flags == REFS_WEXT_UNWRITTEN &&
+			   cz_cluster(c, &c->m->r[ri])) {
+			/*
+			 * zeros in a compressed container: the data to a new
+			 * plain cluster, the zeroed one released (F-WR-083
+			 * (1) W-2, V on EXP-900)
+			 */
+			u64 vlcn = c->m->r[ri].vlcn + (vcn - c->m->r[ri].vcn);
+
+			ret = c->cz ? write_new(c, vcn, 1, cl,
+						REFS_WEXT_WRITTEN) :
+			      -EOPNOTSUPP;
 			if (!ret)
-				ret = refs_dev_write_clusters(c->dev, c->v, lcn,
-							      cl, 1);
+				ret = refs_wcz_release(c->cz, c->cmap, vlcn);
 		} else if (ri >= 0 && c->m->r[ri].flags == REFS_WEXT_UNWRITTEN) {
 			/* in place, then named written (F-WR-058) */
 			struct refs_wext e = c->m->r[ri];
 
+			if (refs_wrc_entry(c->rc, e.vlcn + (vcn - e.vcn))) {
+				ret = -EOPNOTSUPP;	/* not stated */
+				break;
+			}
 			ret = real_of(c, &e, vcn - e.vcn, &lcn);
 			if (!ret)
 				ret = refs_dev_write_clusters(c->dev, c->v, lcn,
@@ -835,6 +1350,129 @@ int refs_wdata_write(struct refs_wdata_ctx *c, u64 off, const u8 *buf,
 	refs_free(cl);
 	if (!ret && end > c->size)
 		c->size = end;
+	return ret;
+}
+
+/**
+ * refs_wdata_efs() - append raw EFS clusters to an encrypted file (spec
+ *	054 T009, F-FEAT-072 F-1 (c), F-FEAT-039 (e))
+ * @c: the context; its map's geometry is marked efs, the file is neither
+ *	sparse nor checksummed
+ * @off: the chunk's offset in the stream, a multiple of the cluster size,
+ *	at or after the end of the clusters already mapped
+ * @data: @n whole clusters: the ciphertext, then zeros to the end of the
+ *	last cluster (refs_efsraw_clusters())
+ * @n: the number of clusters, at least 1
+ * @size: the file size after this chunk (the plaintext size, F-FEAT-040),
+ *	inside its last cluster
+ *
+ * The clusters go to newly allocated clusters as 0x850 rows in Windows'
+ * form (F-FEAT-072 F-9): every chunk its own rows, never merged with a
+ * neighbour; in the first chunk VCN 0 is a row of its own, allocated
+ * after the chunk's other clusters. Nothing is ever resident and nothing
+ * is read back or decrypted.
+ *
+ * Return: 0, -EINVAL for a bad argument or a map that is not efs,
+ * -EOPNOTSUPP for a sparse or checksummed file, -ENOSPC, or the device's
+ * errors.
+ */
+int refs_wdata_efs(struct refs_wdata_ctx *c, u64 off, const u8 *data, u32 n,
+		   u64 size)
+{
+	u32 cs;
+	u64 vcn;
+	int ret;
+
+	if (!c || !c->m || !data || !n || !c->m->g.efs)
+		return -EINVAL;
+	if (c->sparse || c->integrity)
+		return -EOPNOTSUPP;
+	cs = c->v->cluster_size;
+	vcn = off / cs;
+	if (off % cs || vcn < clusters_of(c, c->size) ||
+	    size > (vcn + n) * (u64)cs || size <= (vcn + n - 1) * (u64)cs)
+		return -EINVAL;
+	if (!vcn && n > 1) {
+		/* the rest of the first chunk, then cluster 0 after it */
+		ret = write_new_rows(c, 1, n - 1, data + cs, REFS_WEXT_EFS,
+				     true);
+		if (!ret)
+			ret = write_new_rows(c, 0, 1, data, REFS_WEXT_EFS,
+					     true);
+	} else {
+		ret = write_new_rows(c, vcn, n, data, REFS_WEXT_EFS, true);
+	}
+	if (!ret)
+		c->size = size;
+	return ret;
+}
+
+/**
+ * refs_wdata_efs_mask() - append one chunk of a raw EFS stream cluster by
+ *	cluster (spec 054, F-FEAT-072 F-1, F-9 and F-11, F-FEAT-071 restore)
+ * @c: the context; its map's geometry is marked efs, the file is not
+ *	checksummed
+ * @off: the chunk's offset in the stream, a multiple of 64 KiB at the end
+ *	of the clusters already mapped
+ * @present: bit i set when cluster i of the chunk holds data (F-11)
+ * @data: the clusters holding data, whole and in order
+ *	(refs_efsraw_clusters()); NULL when @present is 0
+ * @size: the file size after this chunk, above @off and at most 64 KiB
+ *	past it: the chunk covers the clusters up to it
+ *
+ * Windows' restore maps every cluster (F-9, F-11): a cluster holding data
+ * goes to a new cluster in a 0x850 row, the clusters of one chunk that
+ * follow on in one row (VCN 0 a row of its own, written after the rest of
+ * its chunk, as refs_wdata_efs()); every other cluster gets an allocated,
+ * unwritten cluster in a row of its own (F-REC-085: it reads as zeros):
+ * a hole of a sparse file a 0x40 row, an unwritten cluster of one that
+ * is not a 0x840 row (F-FEAT-072 F-13).
+ *
+ * Return: 0, -EINVAL for a bad argument or a map that is not efs, -ENOSPC,
+ * or the device's errors.
+ */
+int refs_wdata_efs_mask(struct refs_wdata_ctx *c, u64 off, u16 present,
+			const u8 *data, u64 size)
+{
+	u32 cs, n, i, j;
+	u16 unwr;
+	u64 vcn;
+	int ret = 0;
+
+	if (!c || !c->m || !c->m->g.efs || c->integrity ||
+	    (present && !data))
+		return -EINVAL;
+	cs = c->v->cluster_size;
+	vcn = off / cs;
+	if (off % WD_EFS_CHUNK || size <= off || size - off > WD_EFS_CHUNK ||
+	    vcn != clusters_of(c, c->size))
+		return -EINVAL;
+	n = (u32)((size - off + cs - 1) / cs);
+	if (n < 16 && present >> n)
+		return -EINVAL;
+	unwr = c->sparse ? REFS_WEXT_UNWRITTEN : REFS_WEXT_EFS_UNWR;
+	for (i = 0; !ret && i < n; i = j) {
+		if (!(present & (1u << i))) {
+			j = i + 1;
+			ret = write_new_rows(c, vcn + i, 1, NULL, unwr, true);
+			continue;
+		}
+		for (j = i + 1; j < n && (present & (1u << j)); j++)
+			;
+		if (!vcn && !i && j > 1) {
+			ret = write_new_rows(c, 1, j - 1, data + cs,
+					     REFS_WEXT_EFS, true);
+			if (!ret)
+				ret = write_new_rows(c, 0, 1, data,
+						     REFS_WEXT_EFS, true);
+		} else {
+			ret = write_new_rows(c, vcn + i, j - i, data,
+					     REFS_WEXT_EFS, true);
+		}
+		data += (u64)(j - i) * cs;
+	}
+	if (!ret)
+		c->size = size;
 	return ret;
 }
 

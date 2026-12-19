@@ -179,12 +179,14 @@ class RefusalTests(unittest.TestCase):
         "busy_hidden": {"op": "create", "path": "/p", "size": 1,
                         "pattern": "lab", "seed": 1},
         "busy_open": {"op": "rename", "path": "/g", "dst": "/h"},
-        "special": {"op": "symlink", "path": "/x/s"},
-        "punch": {"op": "falloc", "path": "/g", "size": 4096, "punch": 1},
         "nodata": {"op": "delete", "path": "/g", "stream": "none"},
     }
 
+    CASES["special"] = ({"op": "symlink", "path": "/x/s"}, "3.3")
+
     def check(self, rule, op, version="3.14"):
+        if isinstance(op, tuple):
+            op, version = op
         m = model_of(self.START, version)
         before = snapshot(m)
         self.assertEqual(m.refusal(op), steplib.REFUSALS[rule][0], rule)
@@ -216,6 +218,56 @@ class RefusalTests(unittest.TestCase):
                          "EEXIST")
         self.assertIsNone(m.refusal({"op": "move", "path": "/g",
                                      "dst": "/x/g2"}))
+
+    def test_rename_onto_an_ancestor(self):
+        """the VFS: ENOTEMPTY for a target that is an ancestor of the
+        source, a file's too (not EISDIR)"""
+        m = model_of(self.START)
+        self.assertEqual(m.refusal({"op": "rename", "path": "/d/f",
+                                    "dst": "/d"}), "ENOTEMPTY")
+        self.assertEqual(m.refusal({"op": "rename", "path": "/d/e",
+                                    "dst": "/d"}), "ENOTEMPTY")
+
+    def test_rename_resolves_both_parents_first(self):
+        """the VFS: a file in the target's path is ENOTDIR, also when the
+        source is missing"""
+        m = model_of(self.START)
+        self.assertEqual(m.refusal({"op": "move", "path": "/nope",
+                                    "dst": "/g/x", "exchange": 1}),
+                         "ENOTDIR")
+        self.assertEqual(m.refusal({"op": "rename", "path": "/nope",
+                                    "dst": "/d/y"}), "ENOENT")
+
+    def test_punch_reads_as_zeros_and_keeps_the_size(self):
+        """2.4, F-WR-135: punch from 0, the part past the end ignored"""
+        for size, zeros in ((4096, 5), (3, 3)):
+            m = model_of(self.START)
+            g = m.lookup("/g")
+            old = bytes(g.blob.buf)
+            m.apply({"op": "falloc", "path": "/g", "size": size,
+                     "punch": 1})
+            self.assertEqual(bytes(g.blob.buf), bytes(zeros) + old[zeros:])
+        m = model_of(self.START)     # /r is read-only
+        self.assertEqual(m.refusal({"op": "falloc", "path": "/r",
+                                    "size": 1, "punch": 1}), "EPERM")
+
+    def test_symlink_and_mknod_make_other_entries(self):
+        """spec 051: 3.4, 3.7 and 3.14 list them as the scanner does"""
+        for version in ("3.4", "3.7", "3.14", "3.7u", "3.14u"):
+            m = model_of(self.START, version)
+            m.apply({"op": "symlink", "path": "/x/s"})
+            m.apply({"op": "mknod", "path": "/x/n"})
+            ents = {e["path"]: e for e in m.manifest()["entries"]}
+            for p in ("x/s", "x/n"):
+                self.assertEqual(ents[p]["type"], "other", (version, p))
+            self.assertEqual(m.refusal({"op": "mknod", "path": "/x/s"}),
+                             "EEXIST")
+            self.assertEqual(m.refusal({"op": "rmdir", "path": "/x"}),
+                             "ENOTEMPTY")
+        for version in ("3.1", "3.2", "3.3"):
+            m = model_of(self.START, version)
+            self.assertEqual(m.refusal({"op": "symlink", "path": "/x/s"}),
+                             "EOPNOTSUPP", version)
 
     def test_valid_ops_are_not_refused(self):
         m = model_of(self.START)

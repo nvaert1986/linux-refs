@@ -28,6 +28,7 @@ import json
 import os
 import re
 import stat
+import struct
 import sys
 
 FILETIME_UNIX = 116444736000000000
@@ -54,18 +55,36 @@ def want_target(path, sub, relative, drive):
 
 
 AF_UNIX = 0x80000023   # F-REC-088, F-REC-090
+# WSL's tags on files (spec 018 FR-001, F-FEAT-058)
+LX_TYPES = {0xA000001D: "lxlink", 0x80000024: "fifo",
+            0x80000025: "chardev", 0x80000026: "blockdev"}
 
 
-def normalize(entries):
+def lx_target(buf_hex):
+    """LX_SYMLINK's target: u32 version 2, then UTF-8 (F-FEAT-058)"""
+    b = bytes.fromhex(buf_hex or "")
+    if len(b) < 13 or struct.unpack_from("<I", b, 8)[0] != 2:
+        return None
+    dlen = struct.unpack_from("<H", b, 4)[0]
+    return b[12:8 + dlen].decode("utf-8", "surrogateescape")
+
+
+def normalize(entries, wsl_types=True):
     """Type "reparse" (reparse points other than links) as file or dir"""
     for e in entries:
         if e["type"] == "reparse":
             kind = e.get("reparse_kind") or \
                 ("dir" if "directory" in (e.get("attributes") or []) else "file")
             e["type"] = "dir" if kind == "dir" else "file"
+            tag = int(str(e.get("reparse_tag") or 0), 0)
             # Windows' AF_UNIX sockets are Linux sockets (spec 018)
-            if kind != "dir" and int(str(e.get("reparse_tag") or 0), 0) == AF_UNIX:
+            if kind != "dir" and tag == AF_UNIX:
                 e["type"] = "socket"
+            # and WSL's types (FR-001), where the reader shows them
+            elif kind != "dir" and tag in LX_TYPES and wsl_types:
+                e["type"] = LX_TYPES[tag]
+                if e["type"] == "lxlink":
+                    e["lx_target"] = lx_target(e.get("reparse_buffer"))
             e["raw_reparse"] = e.get("reparse_buffer")
     return entries
 
@@ -76,6 +95,11 @@ def main():
     # spec 018: refs-extract skips sockets; a mount shows them
     ap.add_argument("--sockets", choices=("skipped", "shown"),
                     default="skipped")
+    # spec 018 FR-001: WSL's types as their Linux types (a mount), as
+    # refs-extract makes them (T013: symlinks and FIFOs made, device nodes
+    # skipped), or as plain files (refs-extract before 2.4)
+    ap.add_argument("--wsl-types", choices=("files", "extracted", "shown"),
+                    default="extracted")
     ap.add_argument("--streams", action="store_true")
     ap.add_argument("--snapshots", action="store_true")
     ap.add_argument("--eas")
@@ -86,7 +110,8 @@ def main():
     man = json.load(open(a.manifest, encoding="utf-8-sig"))
     excl = set(man.get("excluded", []))
     entries = normalize([e for e in man["entries"]
-                         if e["path"].split("/")[0] not in excl])
+                         if e["path"].split("/")[0] not in excl],
+                        a.wsl_types != "files")
     diffs = {}
     groups = {}
 
@@ -99,6 +124,11 @@ def main():
             if os.path.lexists(p):
                 diff("socket", e["path"], "extracted, should be skipped")
             continue
+        if e["type"] in ("chardev", "blockdev") and \
+                a.wsl_types == "extracted":
+            if os.path.lexists(p):
+                diff("device", e["path"], "extracted, should be skipped")
+            continue
         try:
             st = os.lstat(p)
         except OSError as err:
@@ -109,7 +139,34 @@ def main():
             if not stat.S_ISSOCK(st.st_mode):
                 diff("type", e["path"], "not a socket")
             continue
-        if t in ("symlink", "junction"):
+        if t in ("fifo", "chardev", "blockdev"):
+            want_fmt = {"fifo": stat.S_IFIFO, "chardev": stat.S_IFCHR,
+                        "blockdev": stat.S_IFBLK}[t]
+            if stat.S_IFMT(st.st_mode) != want_fmt:
+                diff("type", e["path"], f"not a {t}")
+                continue
+            # the numbers of $LXDEV (FR-005), 0 without it
+            lx = {x["name"].upper(): bytes.fromhex(x["value"])
+                  for x in e.get("eas") or []}
+            dev = lx.get("$LXDEV", b"")
+            wmaj, wmin = struct.unpack("<II", dev) if len(dev) == 8 \
+                else (0, 0)
+            if wmaj > 0xFFF or wmin > 0xFFFFF:
+                wmaj, wmin = 0, 0
+            if t != "fifo" and (os.major(st.st_rdev),
+                                os.minor(st.st_rdev)) != (wmaj, wmin):
+                diff("rdev", e["path"], f"want {wmaj}:{wmin}, got "
+                     f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}")
+            continue
+        if t == "lxlink":
+            if not stat.S_ISLNK(st.st_mode):
+                diff("type", e["path"], "not a symlink")
+                continue
+            got = os.readlink(p)
+            if got != e.get("lx_target"):
+                diff("link", e["path"],
+                     f"want {e.get('lx_target')!r}, got {got!r}")
+        elif t in ("symlink", "junction"):
             if not stat.S_ISLNK(st.st_mode):
                 diff("type", e["path"], "not a symlink")
                 continue
@@ -140,6 +197,12 @@ def main():
         if a.eas:
             want = {x["name"].upper(): bytes.fromhex(x["value"])
                     for x in e.get("eas") or []}
+            # Linux allows user xattrs only on files and directories: a
+            # symlink or FIFO refs-extract made carries none (it reports
+            # the EAs it could not keep)
+            if a.eas.startswith("user.") and \
+                    (stat.S_ISLNK(st.st_mode) or stat.S_ISFIFO(st.st_mode)):
+                want = {}
             try:
                 names = [n for n in os.listxattr(p, follow_symlinks=False)
                          if n.startswith(a.eas)]

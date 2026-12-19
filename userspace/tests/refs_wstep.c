@@ -28,6 +28,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "refs_le.h"
 #include "refs_map.h"
 #include "refs_mlog.h"
 #include "refs_name.h"
@@ -35,6 +36,9 @@
 #include "refs_stream.h"
 #include "refs_strict.h"
 #include "tests/refs_wstep.h"
+#include "refs_wea.h"
+#include "refs_reparse.h"
+#include "refs_wrp.h"
 
 extern char **environ;
 
@@ -1008,6 +1012,52 @@ static int op_size(struct ws *s, const struct ws_op *op)
 	return ret;
 }
 
+/* fallocate(2) PUNCH_HOLE | KEEP_SIZE by path (spec 052 FR-009) */
+static int op_punch(struct ws *s, const struct ws_op *op)
+{
+	u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_ctx c;
+	struct refs_entry e;
+	struct ws_path p;
+	int ret = ws_get(s, op->path, &p, &e, stored);
+
+	if (!ret && e.is_dir)
+		ret = -EISDIR;
+	if (!ret)
+		ret = ws_ro(&e);
+	if (ret)
+		return ret;
+	do {
+		ws_ctx(s, &c, NULL);
+		ret = refs_wns_punch(s->w.tx, &c, p.pdir, p.n16, p.units,
+				     op->a, op->b, s->now);
+	} while (ws_again(s, ret));
+	return ws_post(s, ret, 0);
+}
+
+/* system.refs_integrity by path (2.4, F-WR-075) */
+static int op_integ(struct ws *s, const struct ws_op *op)
+{
+	u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_ctx c;
+	struct refs_entry e;
+	struct ws_path p;
+	int ret = ws_get(s, op->path, &p, &e, stored);
+
+	if (!ret && e.is_dir)
+		ret = -EISDIR;
+	if (!ret && op->a > 1)
+		ret = -EINVAL;
+	if (ret)
+		return ret;
+	do {
+		ws_ctx(s, &c, NULL);
+		ret = refs_wns_integrity(s->w.tx, &c, p.pdir, p.n16, p.units,
+					 op->a == 1, s->now);
+	} while (ws_again(s, ret));
+	return ws_post(s, ret, 0);
+}
+
 static int op_sparse(struct ws *s, const struct ws_op *op)
 {
 	u8 stored[2 * REFS_NS_NAME_MAX];
@@ -1058,15 +1108,20 @@ static int op_rename(struct ws *s, const struct ws_op *op)
 	struct ws_path p, np;
 	bool target;
 	u32 i;
-	int ret = ws_get(s, op->path, &p, &e, so);
+	/*
+	 * the order of the VFS (do_renameat2()): both parents first
+	 * (filename_parentat()), then "/" at either end, then the source
+	 */
+	int ret = ws_parent(s, op->path, &p);
 
-	if (!ret && p.root)
-		ret = -EBUSY;
 	if (ret)
 		return ret;
 	ret = ws_parent(s, op->dst, &np);
-	if (!ret && np.root)
-		ret = -EBUSY;
+	if (ret)
+		return ret;
+	if (p.root || np.root)
+		return -EBUSY;
+	ret = ws_lookup(s, p.pdir, p.n16, p.units, &e, so, false);
 	if (ret)
 		return ret;
 	if (op->a & WS_EXCHANGE) {
@@ -1105,6 +1160,10 @@ static int op_rename(struct ws *s, const struct ws_op *op)
 		    a.moved == b.moved)
 			return 0;
 	}
+	/* a target that is an ancestor of the source: lock_rename()'s trap */
+	if (target && !strncmp(op->path, op->dst, strlen(op->dst)) &&
+	    op->path[strlen(op->dst)] == '/')
+		return -ENOTEMPTY;
 	if (target && e.is_dir && !t.is_dir)
 		return -ENOTDIR;
 	if (target && !e.is_dir && t.is_dir)
@@ -1363,6 +1422,54 @@ static int op_xattr(struct ws *s, const struct ws_op *op)
 	return ret == -ENOENT && op->kind == WS_XDEL ? -ENODATA : ret;
 }
 
+/*
+ * system.refs_ea.<NAME> (spec 050): setxattr of SIZE content bytes (0:
+ * an empty value, which removes) with the flags in @op->c, or
+ * removexattr, as refs-fuse makes them
+ */
+static int op_ea(struct ws *s, const struct ws_op *op)
+{
+	u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_wea_op eo = {};
+	struct refs_wns_ctx c;
+	struct refs_entry e;
+	struct ws_path p;
+	char key[1024];
+	u8 *data = NULL;
+	int ret = ws_get(s, op->path, &p, &e, stored);
+
+	if (!ret && p.root)
+		ret = -EPERM;
+	if (!ret && (!op->stream || !*op->stream))
+		ret = -EINVAL;
+	if (!ret && op->kind == WS_EASET && op->a > REFS_WEA_VAL_MAX)
+		ret = -E2BIG;
+	if (!ret && op->kind == WS_EASET)
+		ret = key_of(op->path, op->stream, key, sizeof(key));
+	if (!ret && op->kind == WS_EASET)
+		ret = ws_space(s, op->a);
+	if (ret)
+		return ret;
+	if (op->kind == WS_EASET && op->a) {
+		data = malloc(op->a);
+		if (!data)
+			return -ENOMEM;
+		s->content(op->seed, key, 0, data, op->a);
+	}
+	eo.name = (const u8 *)op->stream;
+	eo.nlen = strlen(op->stream);
+	eo.val = data;
+	eo.vlen = data ? (u32)op->a : 0;
+	eo.xflags = op->kind == WS_EASET ? (unsigned int)op->c : 0;
+	do {
+		ws_ctx(s, &c, NULL);
+		ret = refs_wns_ea_set(s->w.tx, &c, p.pdir, p.n16, p.units, &eo,
+				      1, s->now);
+	} while (ws_again(s, ret));
+	free(data);
+	return ws_post(s, ret, op->kind == WS_EASET ? op->a : 0);
+}
+
 static int op_hold(struct ws *s, const struct ws_op *op)
 {
 	u8 stored[2 * REFS_NS_NAME_MAX];
@@ -1389,6 +1496,211 @@ static int op_hold(struct ws *s, const struct ws_op *op)
 		return -EMFILE;
 	}
 	return 0;
+}
+
+/*
+ * system.refs_reparse (spec 051): rpset writes a buffer of the entry's own
+ * tag (its GUID kept for a non-Microsoft tag) with SIZE content bytes as
+ * its data, on an entry without one a new reparse point of GUID-form tag
+ * 0x80001234 with a zero GUID (F-WR-134 R-1); rpdel removes the reparse
+ * point, as refs-fuse makes them
+ */
+#define WS_RP_NEW_TAG	0x80001234u
+
+static int op_rp(struct ws *s, const struct ws_op *op)
+{
+	u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_reparse rp = {};
+	struct refs_wns_ctx c;
+	struct refs_entry e;
+	struct ws_path p;
+	u32 hdr = REFS_WRP_HDR, len = 0;
+	u8 *buf = NULL;
+	int ret = ws_get(s, op->path, &p, &e, stored);
+
+	if (!ret && p.root)
+		ret = -EPERM;
+	if (ret)
+		return ret;
+	if (op->kind == WS_RPSET) {
+		ret = refs_reparse_read(s->w.ns, &e, &rp);
+		if (ret == -ENODATA) {
+			rp.tag = WS_RP_NEW_TAG;	/* a new reparse point: R-1 */
+			ret = 0;
+		}
+		if (!ret && !(rp.tag & REFS_TAG_MICROSOFT))
+			hdr += REFS_WRP_GUID;
+		if (!ret && (op->a > 0xFFFF || hdr + op->a > REFS_WRP_MAX))
+			ret = -E2BIG;
+		if (!ret) {
+			len = hdr + (u32)op->a;
+			buf = calloc(1, len);
+			if (!buf)
+				ret = -ENOMEM;
+		}
+		if (ret) {
+			refs_reparse_free(&rp);
+			return ret;
+		}
+		refs_put_le32(buf, rp.tag);
+		refs_put_le16(buf + 4, (u16)op->a);
+		if (rp.guid)
+			memcpy(buf + REFS_WRP_HDR, rp.guid, REFS_WRP_GUID);
+		s->content(op->seed, op->path + 1, 0, buf + hdr, op->a);
+		refs_reparse_free(&rp);
+	}
+	ret = ws_space(s, len);
+	if (ret) {
+		free(buf);
+		return ret;
+	}
+	do {
+		ws_ctx(s, &c, NULL);
+		ret = refs_wns_reparse_set(s->w.tx, &c, p.pdir, p.n16, p.units,
+					   buf, len, s->now);
+	} while (ws_again(s, ret));
+	free(buf);
+	return ws_post(s, ret, 0);
+}
+
+/*
+ * slink P TARGET: symlink(2) as the kernel's refs_kns_symlink() writes it
+ * (spec 051 FR-011): a relative target of Windows' name rules is a
+ * Windows symbolic link, every other target LX_SYMLINK
+ */
+static int op_slink(struct ws *s, const struct ws_op *op)
+{
+	u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_new nw = {};
+	size_t len = strlen(op->dst);
+	struct refs_wns_ctx c;
+	struct refs_entry e;
+	struct ws_path p;
+	u32 blen = 0, tag;
+	u8 *buf;
+	int ret;
+
+	if (!len)
+		return -ENOENT;
+	if (len > REFS_WRP_LX_TARGET_MAX)
+		return -ENAMETOOLONG;
+	tag = refs_wrp_link_form((const u8 *)op->dst, len);
+	if (!tag)
+		return -EINVAL;
+	ret = ws_parent(s, op->path, &p);
+	if (!ret && p.root)
+		ret = -EEXIST;
+	if (!ret)
+		ret = ws_lookup(s, p.pdir, p.n16, p.units, &e, stored, false);
+	if (!ret)
+		return -EEXIST;
+	if (ret != -ENOENT)
+		return ret;
+	ret = ws_space(s, 0);
+	if (ret)
+		return ret;
+	buf = malloc(REFS_WRP_MAX);
+	if (!buf)
+		return -ENOMEM;
+	if (tag == REFS_TAG_SYMLINK)
+		ret = refs_wrp_build_win_link((const u8 *)op->dst, len, buf,
+					      REFS_WRP_MAX, &blen);
+	else
+		ret = refs_wrp_build_lx_link((const u8 *)op->dst, len, buf,
+					     REFS_WRP_MAX, &blen);
+	if (!ret) {
+		do {
+			ws_ctx(s, &c, NULL);
+			ret = refs_wns_create_rp(s->w.tx, &c, p.pdir, p.n16,
+						 p.units, s->now, buf, blen,
+						 &nw);
+		} while (ws_again(s, ret));
+		ret = ws_post(s, ret, 0);
+	}
+	free(buf);
+	return ret == -E2BIG ? -ENAMETOOLONG : ret;
+}
+
+/*
+ * A FIFO or a socket as the kernel's refs_kns_mknod() writes it (spec 051
+ * FR-013): LX_FIFO or AF_UNIX without data through refs_wns_create_rp()
+ */
+static int op_mkspecial(struct ws *s, const struct ws_path *p, u32 tag)
+{
+	u8 buf[REFS_WRP_AF_UNIX_LEN];
+	struct refs_wns_new nw = {};
+	struct refs_wns_ctx c;
+	u32 blen = 0;
+	int ret = refs_wrp_build_special(tag, buf, sizeof(buf), &blen);
+
+	if (!ret)
+		ret = ws_space(s, 0);
+	if (ret)
+		return ret;
+	do {
+		ws_ctx(s, &c, NULL);
+		ret = refs_wns_create_rp(s->w.tx, &c, p->pdir, p->n16,
+					 p->units, s->now, buf, blen, &nw);
+	} while (ws_again(s, ret));
+	ret = ws_post(s, ret, 0);
+	return ret == -E2BIG ? -ENOSPC : ret;
+}
+
+/*
+ * A device node through refs_wns_create_dev() (WS_MKDEV): the mode,
+ * numbers and owner of @op; a FIFO or a socket of the mode through
+ * op_mkspecial()
+ */
+static int op_mkdev(struct ws *s, const struct ws_op *op)
+{
+	u8 stored[2 * REFS_NS_NAME_MAX];
+	struct refs_wns_new nw = {};
+	struct refs_wns_dev d = {
+		.mode = (u32)op->a, .major = (u32)(op->b >> 32),
+		.minor = (u32)op->b, .uid = (u32)op->c,
+		.gid = (u32)(op->c >> 32),
+	};
+	struct refs_wns_ctx c;
+	struct refs_entry e;
+	struct ws_path p;
+	int ret;
+
+	switch (op->a & 0170000) {
+	case 0020000:
+		d.tag = REFS_TAG_LX_CHR;
+		break;
+	case 0060000:
+		d.tag = REFS_TAG_LX_BLK;
+		break;
+	case 0010000:
+		d.tag = REFS_TAG_LX_FIFO;
+		break;
+	case 0140000:
+		d.tag = REFS_TAG_AF_UNIX;
+		break;
+	default:
+		return -EINVAL;
+	}
+	ret = ws_parent(s, op->path, &p);
+	if (!ret && p.root)
+		ret = -EEXIST;
+	if (!ret)
+		ret = ws_lookup(s, p.pdir, p.n16, p.units, &e, stored, false);
+	if (!ret)
+		return -EEXIST;
+	if (ret != -ENOENT)
+		return ret;
+	if (d.tag == REFS_TAG_LX_FIFO || d.tag == REFS_TAG_AF_UNIX)
+		return op_mkspecial(s, &p, d.tag);
+	ret = ws_space(s, 0);
+	if (ret)
+		return ret;
+	do {
+		ws_ctx(s, &c, NULL);
+		ret = refs_wns_create_dev(s->w.tx, &c, p.pdir, p.n16, p.units,
+					  s->now, &d, &nw);
+	} while (ws_again(s, ret));
+	return ws_post(s, ret, 0);
 }
 
 /* symlink(2), mknod(2) of a device: the name checked, then refused (2.4) */
@@ -1455,6 +1767,12 @@ int ws_do(struct ws *s, const struct ws_op *op)
 	case WS_FALLOC:
 		ret = op_size(s, op);
 		break;
+	case WS_PUNCH:
+		ret = op_punch(s, op);
+		break;
+	case WS_INTEG:
+		ret = op_integ(s, op);
+		break;
 	case WS_RENAME:
 		ret = op_rename(s, op);
 		break;
@@ -1495,8 +1813,22 @@ int ws_do(struct ws *s, const struct ws_op *op)
 	case WS_XDEL:
 		ret = op_xattr(s, op);
 		break;
+	case WS_EASET:
+	case WS_EADEL:
+		ret = op_ea(s, op);
+		break;
 	case WS_HOLD:
 		ret = op_hold(s, op);
+		break;
+	case WS_RPSET:
+	case WS_RPDEL:
+		ret = op_rp(s, op);
+		break;
+	case WS_SLINK:
+		ret = op_slink(s, op);
+		break;
+	case WS_MKDEV:
+		ret = op_mkdev(s, op);
 		break;
 	case WS_SYMLINK:
 	case WS_MKNOD:

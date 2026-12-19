@@ -572,6 +572,33 @@ static void alloc_cls_busy(struct kunit *test)
 	refs_alloc_release(alp);
 }
 
+/*
+ * The deny set (spec 055 FR-008): clusters with deduplication flags are
+ * never found or taken, and their free ones leave the free space
+ */
+static void alloc_cls_deny(struct kunit *test)
+{
+	struct refs_alloc *alp = fx_new(test);
+	struct refs_walloc_place pl;
+	u64 lcn, first, free0;
+
+	KUNIT_ASSERT_EQ(test, cv_volume(alp, 14), 0);
+	KUNIT_ASSERT_EQ(test, refs_alloc_find(alp, REFS_WA_DATA, 4, &first), 0);
+	free0 = refs_alloc_free_data(alp);
+	KUNIT_ASSERT_EQ(test, refs_hold_reserve(&alp->deny, 1), 0);
+	KUNIT_ASSERT_EQ(test, refs_hold_insert(&alp->deny, first, 6, 0), 0);
+	refs_alloc_set_deny(alp);
+	KUNIT_EXPECT_EQ(test, alp->deny_free, 6);
+	KUNIT_EXPECT_EQ(test, refs_alloc_free_data(alp), free0 - 6);
+	KUNIT_ASSERT_EQ(test, refs_alloc_find(alp, REFS_WA_DATA, 4, &lcn), 0);
+	KUNIT_EXPECT_TRUE(test, lcn >= first + 6);
+	KUNIT_EXPECT_EQ(test, refs_alloc_take_at(alp, REFS_WA_DATA, first + 2, 1,
+						 &pl), -EBUSY);
+	KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_DATA, 1, &pl), 0);
+	KUNIT_EXPECT_TRUE(test, pl.lcn < first || pl.lcn >= first + 6);
+	refs_alloc_release(alp);
+}
+
 /* The reserve is untouchable for pages and data (F-WR-042, F-WR-096) */
 static void alloc_cls_reserve(struct kunit *test)
 {
@@ -1291,6 +1318,19 @@ static void alloc_cls_long_row(struct kunit *test)
 			c[i].alloc = i ? 0 : refs_alloc_cont_alloc(alp, 0, CV_CONT);
 		}
 		KUNIT_ASSERT_EQ(test, refs_alloc_set_conts(alp, c, 8), 0);
+		/*
+		 * a row beyond the volume's containers (F-CONT-017) is never
+		 * a source (spec 053 FR-004), whatever its state
+		 */
+		{
+			struct refs_acont b = alp->cont[3];
+
+			KUNIT_EXPECT_EQ(test, refs_alloc_class(alp, &b),
+					REFS_ACLS_DATA);
+			b.id = 2 + (CV_CLUSTERS + CV_CONT - 1) / CV_CONT;
+			KUNIT_EXPECT_EQ(test, refs_alloc_class(alp, &b),
+					REFS_ACLS_RESERVED);
+		}
 		/* data: the first data container, split out of the long row */
 		KUNIT_ASSERT_EQ(test, refs_alloc_find(alp, REFS_WA_DATA, 4, &lcn), 0);
 		KUNIT_EXPECT_EQ(test, lcn, CV_CONT);
@@ -1698,6 +1738,7 @@ static struct kunit_case refs_alloc_cls_test_cases[] = {
 	KUNIT_CASE(alloc_cls_virt_volume),
 	KUNIT_CASE(alloc_cls_guards),
 	KUNIT_CASE(alloc_cls_busy),
+	KUNIT_CASE(alloc_cls_deny),
 	KUNIT_CASE(alloc_cls_reserve),
 	KUNIT_CASE(alloc_cls_held_used),
 	KUNIT_CASE(alloc_cls_old_is_free),

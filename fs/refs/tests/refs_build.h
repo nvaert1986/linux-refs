@@ -134,6 +134,10 @@ u32 rb_stream_table(u8 *out, const struct refs_bparams *bp, bool form34,
 u32 rb_stream_table_vol(u8 *out, const struct refs_bparams *bp, bool form34,
 			const struct rb_ext *e, u32 n, const struct rb_sum *sum,
 			const u8 *vol);
+u32 rb_stream_table_extra(u8 *out, const struct refs_bparams *bp, bool form34,
+			  const struct rb_ext *e, u32 n,
+			  const struct rb_sum *sum, const u8 *vol,
+			  const u32 *extra);
 u64 rb_vlcn_real(const struct refs_bparams *bp, u64 vlcn);
 u8 *rb_data_volume(const struct refs_bparams *bp);
 u32 rb_seed_record(u8 *out, const struct refs_bparams *bp, int kind,

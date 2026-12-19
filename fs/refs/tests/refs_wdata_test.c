@@ -180,10 +180,67 @@ static void wdata_rows(struct kunit *test)
 	/* the length field must say the bytes there are */
 	KUNIT_EXPECT_EQ(test, refs_wext_row_parse(&g, row, len - 8, &back),
 			-REFS_EFSCORRUPTED);
-	/* a checksummed row with the digests of another count */
+	/*
+	 * more groups than the count: 3.14's leftovers after a cut, the
+	 * run keeps the count's (F-FEAT-025, Q-119); fewer refused
+	 */
 	refs_put_le32(row + 0x14, 2);
+	KUNIT_ASSERT_EQ(test, refs_wext_row_parse(&g, row, len, &back), 0);
+	KUNIT_EXPECT_EQ(test, back.n, 2);
+	KUNIT_EXPECT_EQ(test, back.xlen, 4 * 8);
+	KUNIT_EXPECT_EQ(test, refs_wext_row_len(&g, &back), len);
+	KUNIT_EXPECT_MEMEQ(test, back.dig, dig, 2 * 4 * 8);
+	refs_put_le32(row + 0x14, 4);
 	KUNIT_EXPECT_EQ(test, refs_wext_row_parse(&g, row, len, &back),
 			-REFS_EFSCORRUPTED);
+	/* not whole groups (one digest of a group of four) */
+	refs_put_le32(row + 0x14, 2);
+	refs_put_le16(row + 0x0A, len - 8);
+	KUNIT_EXPECT_EQ(test, refs_wext_row_parse(&g, row, len - 8, &back),
+			-REFS_EFSCORRUPTED);
+	refs_put_le16(row + 0x0A, len);
+	/*
+	 * loaded into a map: the run is the count's clusters; unchanged (and
+	 * in a clone) it is written back as it was, leftovers included; cut,
+	 * each part is written exact
+	 */
+	refs_wext_init(&m, &g);
+	KUNIT_ASSERT_EQ(test, refs_wext_load_row(&m, row, len), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 1);
+	KUNIT_EXPECT_EQ(test, m.r[0].n, 2);
+	KUNIT_EXPECT_EQ(test, m.r[0].xlen, 4 * 8);
+	KUNIT_EXPECT_MEMEQ(test, m.r[0].dig, dig, 2 * 4 * 8);
+	{
+		struct refs_wext_map cm;
+		struct refs_wext *dr = NULL;
+		u8 out[sizeof(row)];
+		u32 olen, nd = 0;
+
+		KUNIT_ASSERT_EQ(test, refs_wext_clone(&cm, &m), 0);
+		KUNIT_ASSERT_EQ(test, refs_wext_row_build(&g, &cm.r[0], out,
+							  sizeof(out), &olen),
+				0);
+		KUNIT_EXPECT_EQ(test, olen, len);
+		KUNIT_EXPECT_MEMEQ(test, out, row, len);
+		refs_wext_free(&cm);
+		/* VCN 11 cut away: VCN 10 alone, digest group 0, exact */
+		KUNIT_ASSERT_EQ(test, refs_wext_replace(&m, 11, 1, NULL, 0, &dr,
+							&nd), 0);
+		refs_wext_free_runs(dr, nd);
+		KUNIT_ASSERT_EQ(test, m.n, 1);
+		KUNIT_EXPECT_EQ(test, m.r[0].xlen, 0);
+		KUNIT_ASSERT_EQ(test, refs_wext_row_build(&g, &m.r[0], out,
+							  sizeof(out), &olen),
+				0);
+		KUNIT_EXPECT_EQ(test, olen, 0x18 + 4 * 8);
+		KUNIT_EXPECT_MEMEQ(test, out + 0x18, dig, 4 * 8);
+	}
+	refs_wext_free(&m);
+	/* back to three clusters, the whole row again */
+	refs_put_le32(row + 0x14, 3);
+	refs_put_le16(row + 0x0A, 0x18 + 3 * 4 * 8);
+	memcpy(row + 0x18, dig, sizeof(dig));
+	len = 0x18 + 3 * 4 * 8;
 	/* zero clusters, a run past the end of the VCN space */
 	refs_put_le32(row + 0x14, 0);
 	KUNIT_EXPECT_EQ(test, refs_wext_row_parse(&g, row, len, &back),
@@ -203,6 +260,23 @@ static void wdata_rows(struct kunit *test)
 	refs_put_le16(row + 0x08, 0x250);
 	KUNIT_EXPECT_EQ(test, refs_wext_row_parse(&g, row, len, &back),
 			-EOPNOTSUPP);
+	/* a zeroed row keeps its digests (0xC0, F-WR-135) */
+	refs_put_le16(row + 0x08, 0xC0);
+	KUNIT_ASSERT_EQ(test, refs_wext_row_parse(&g, row, len, &back), 0);
+	KUNIT_EXPECT_EQ(test, back.flags, 0xC0);
+	KUNIT_EXPECT_MEMEQ(test, back.dig, dig, 3 * 4 * 8);
+	KUNIT_EXPECT_EQ(test, refs_wext_row_len(&g, &back), len);
+	KUNIT_EXPECT_EQ(test, refs_wext_row_parse(&g, row, 0x18, &back),
+			-REFS_EFSCORRUPTED);
+	/* not beside 0x150 (no fact), not in a layered map */
+	g.csum_flag = 0x150;
+	KUNIT_EXPECT_EQ(test, refs_wext_row_parse(&g, row, len, &back),
+			-EOPNOTSUPP);
+	g.csum_flag = 0xD0;
+	g.layered = 1;
+	KUNIT_EXPECT_EQ(test, refs_wext_row_parse(&g, row, len, &back),
+			-EOPNOTSUPP);
+	g.layered = 0;
 	/* a plain row with digests behind it */
 	refs_put_le16(row + 0x08, 0x50);
 	KUNIT_EXPECT_EQ(test, refs_wext_row_parse(&g, row, len, &back),
@@ -489,8 +563,71 @@ static void dm_check(struct kunit *test, struct wfx *w,
 	KUNIT_ASSERT_EQ(test, used_clusters(w) - base_used, mapped);
 }
 
+/*
+ * 2.4, F-WR-075: integrity on keeps every run in place, written runs get
+ * 0xD0 and the digests of their clusters, 0x40 runs stay (F-WR-048); a
+ * write then copies on write; off goes back to 0x50 without digests
+ */
+static void wdata_integ_switch(struct kunit *test, struct wfx *w,
+			       struct refs_wdata_ctx *c, u8 *model, u8 *back,
+			       u8 *buf, u32 base_used)
+{
+	struct refs_wext_map before;
+	u32 i, k, cdig = c->m->g.units_per_cluster * c->m->g.dsize;
+
+	KUNIT_ASSERT_EQ(test, refs_wext_clone(&before, c->m), 0);
+	KUNIT_ASSERT_EQ(test, refs_wdata_integrity(c, true), 0);
+	KUNIT_EXPECT_TRUE(test, c->integrity);
+	KUNIT_ASSERT_EQ(test, c->m->n, before.n);
+	for (i = 0; i < c->m->n; i++) {
+		const struct refs_wext *e = &c->m->r[i];
+
+		KUNIT_EXPECT_EQ(test, e->vlcn, before.r[i].vlcn);
+		KUNIT_EXPECT_EQ(test, e->n, before.r[i].n);
+		if (before.r[i].flags == REFS_WEXT_UNWRITTEN) {
+			KUNIT_EXPECT_EQ(test, e->flags, REFS_WEXT_UNWRITTEN);
+			KUNIT_EXPECT_TRUE(test, !e->dig);
+			continue;
+		}
+		KUNIT_EXPECT_EQ(test, e->flags, 0xD0);
+		KUNIT_ASSERT_TRUE(test, e->dig);
+		for (k = 0; k < e->n; k++) {
+			u64 vcn = e->vcn + k;
+
+			if ((vcn + 1) * 4096 > c->size)
+				break;
+			KUNIT_ASSERT_EQ(test, refs_wdata_read(c, vcn * 4096, back,
+							      4096), 0);
+			KUNIT_EXPECT_EQ(test, refs_wintg_verify(&c->m->g, back, 1,
+								e->dig + k * cdig),
+					0);
+		}
+	}
+	/* a second on: the runs are checksummed already */
+	KUNIT_EXPECT_EQ(test, refs_wdata_integrity(c, true), -EOPNOTSUPP);
+	dm_check(test, w, c, model, back, base_used);
+	/* a write into the integrity file: copy on write (F-WR-048) */
+	if (c->size) {
+		memset(buf, 0x5A, 10);
+		KUNIT_ASSERT_EQ(test, refs_wdata_write(c, 0, buf, 10), 0);
+		memcpy(model, buf, 10);
+		wfx_alloc_ops.durable(&w->al, 0);
+		wfx_alloc_ops.durable(&w->al, 0);
+		dm_check(test, w, c, model, back, base_used);
+	}
+	KUNIT_ASSERT_EQ(test, refs_wdata_integrity(c, false), 0);
+	KUNIT_EXPECT_FALSE(test, c->integrity);
+	for (i = 0; i < c->m->n; i++) {
+		KUNIT_EXPECT_NE(test, c->m->r[i].flags, 0xD0);
+		KUNIT_EXPECT_TRUE(test, !c->m->r[i].dig);
+	}
+	dm_check(test, w, c, model, back, base_used);
+	refs_wext_free(&before);
+}
+
 static void wdata_paths_model(struct kunit *test)
 {
+	u32 switched = 0;
 	int l;
 
 	for (l = 0; l < 3; l++) {
@@ -502,7 +639,7 @@ static void wdata_paths_model(struct kunit *test)
 		u8 *back = kunit_kzalloc(test, DM_MAX, GFP_KERNEL);
 		u8 *buf = kunit_kzalloc(test, 3 * 4096, GFP_KERNEL);
 		u64 rng = 0x2545F4914F6CDD1DULL + l;
-		u32 base_used, step, k, writes = 0, maxsize = 0;
+		u32 base_used, step, k, writes = 0, maxsize = 0, punches = 0;
 
 		KUNIT_ASSERT_TRUE(test, model && back && buf);
 		wfx_mem(w);
@@ -541,6 +678,19 @@ static void wdata_paths_model(struct kunit *test)
 				if (off > DM_MAX)
 					continue;
 				KUNIT_ASSERT_EQ(test, refs_wdata_extend(&c, off), 0);
+			} else if (op == 7 && c.size) {
+				/*
+				 * zeroing (F-WR-031, F-WR-075, F-WR-135): holes,
+				 * or 0x40 rows at the same LCNs when not sparse
+				 */
+				off = (rng >> 8) % c.size;
+				len = 1 + (u32)((rng >> 24) % (6 * 4096));
+				KUNIT_ASSERT_EQ(test, refs_wdata_punch(&c, off, len),
+						0);
+				if (off + len > c.size)
+					len = (u32)(c.size - off);
+				memset(model + off, 0, len);
+				punches++;
 			} else {
 				off = c.size ? (rng >> 8) % (c.size + 1) : 0;
 				KUNIT_ASSERT_EQ(test, refs_wdata_truncate(&c, off),
@@ -557,12 +707,20 @@ static void wdata_paths_model(struct kunit *test)
 			}
 		}
 		KUNIT_EXPECT_GT(test, writes, 250);
+		KUNIT_EXPECT_GT(test, punches, 20);
 		KUNIT_EXPECT_GT(test, maxsize, 8 * 4096);
 		/* the writes merged runs where they followed on (F-WR-054) */
 		KUNIT_EXPECT_LT(test, m.n, 200);
+		if (!c.sparse && g.csum_flag == 0xD0) {
+			wdata_integ_switch(test, w, &c, model, back, buf,
+					   base_used);
+			switched++;
+		}
 		/* plain rows in an integrity file: refused (F-WR-048 (5)) */
 		c.integrity = true;
 		if (c.size > 4096 && m.n && m.r[0].flags == REFS_WEXT_WRITTEN) {
+			KUNIT_EXPECT_EQ(test, refs_wdata_punch(&c, 0, 1),
+					-EOPNOTSUPP);
 			KUNIT_EXPECT_EQ(test, refs_wdata_write(&c, 0, buf, 10),
 					-EOPNOTSUPP);
 			KUNIT_EXPECT_EQ(test, refs_wdata_extend(&c, c.size + 1),
@@ -573,6 +731,8 @@ static void wdata_paths_model(struct kunit *test)
 		refs_wext_free(&m);
 		wfx_free(w);
 	}
+	/* the integrity switch ran on the plain files (2.4) */
+	KUNIT_EXPECT_GT(test, switched, 0);
 }
 
 /* F-WR-058: a write into an unwritten range splits it in three */
@@ -618,6 +778,218 @@ static void wdata_unwritten_split(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, refs_wdata_truncate(&c, 100), 0);
 	KUNIT_ASSERT_EQ(test, refs_wdata_write(&c, 10 * 4096, b, sizeof(b)), 0);
 	KUNIT_EXPECT_EQ(test, c.size, 10 * 4096 + 100);
+	refs_wext_free(&m);
+	wfx_free(w);
+}
+
+/*
+ * A raw EFS restore cluster by cluster (refs_wdata_efs_mask(), F-FEAT-072
+ * F-9, F-11): a 0x40 row per cluster without data, the clusters holding
+ * data of one chunk in one 0x850 row (VCN 0 apart, after the rest), the
+ * size the one given; a present bit past the covered clusters is refused;
+ * a short last chunk maps only its clusters
+ */
+static void wdata_efs_sparse(struct kunit *test)
+{
+	struct wfx *w = wfx_make(test, 1);
+	struct refs_wext_map m;
+	struct refs_wext_geom g;
+	struct refs_wdata_ctx c = {};
+	u8 *b = kunit_kzalloc(test, 3 * 4096, GFP_KERNEL);
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	wfx_mem(w);
+	wfx_open(w);
+	KUNIT_ASSERT_EQ(test, refs_wext_geom_get(&w->vol->vbr, &g), 0);
+	KUNIT_ASSERT_EQ(test, w->vol->vbr.cluster_size, 4096U);
+	g.efs = 1;
+	refs_wext_init(&m, &g);
+	c.dev = w->mem;
+	c.v = &w->vol->vbr;
+	c.cmap = &w->vol->cmap;
+	c.al = &wfx_alloc_ops;
+	c.al_ctx = &w->al;
+	c.m = &m;
+	memset(b, 0xC3, 3 * 4096);
+	/* not a chunk's offset, data missing, not at the mapped end */
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs_mask(&c, 4096, 0x7, b, 65536),
+			-EINVAL);
+	c.sparse = true;
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs_mask(&c, 0, 0x7, NULL, 65536),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs_mask(&c, 65536, 0, NULL, 131072),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs_mask(&c, 0, 0x7, b, 4096 * 2),
+			-EINVAL);
+	/* clusters 0 to 2 hold data, 3 to 15 are holes */
+	KUNIT_ASSERT_EQ(test, refs_wdata_efs_mask(&c, 0, 0x7, b, 65536), 0);
+	KUNIT_EXPECT_EQ(test, c.size, 65536ULL);
+	KUNIT_ASSERT_EQ(test, m.n, 15U);
+	KUNIT_EXPECT_EQ(test, m.r[0].vcn, 0ULL);
+	KUNIT_EXPECT_EQ(test, m.r[0].n, 1U);
+	KUNIT_EXPECT_EQ(test, m.r[0].flags, REFS_WEXT_EFS);
+	KUNIT_EXPECT_EQ(test, m.r[1].vcn, 1ULL);
+	KUNIT_EXPECT_EQ(test, m.r[1].n, 2U);
+	KUNIT_EXPECT_EQ(test, m.r[1].flags, REFS_WEXT_EFS);
+	KUNIT_EXPECT_EQ(test, m.r[0].vlcn, m.r[1].vlcn + 2);
+	for (i = 2; i < 15; i++) {
+		KUNIT_EXPECT_EQ(test, m.r[i].vcn, (u64)i + 1);
+		KUNIT_EXPECT_EQ(test, m.r[i].n, 1U);
+		KUNIT_EXPECT_EQ(test, m.r[i].flags, REFS_WEXT_UNWRITTEN);
+	}
+	/* a hole chunk: 16 rows of 0x40 */
+	KUNIT_ASSERT_EQ(test, refs_wdata_efs_mask(&c, 65536, 0, NULL, 131072),
+			0);
+	KUNIT_EXPECT_EQ(test, m.n, 31U);
+	KUNIT_EXPECT_EQ(test, c.size, 131072ULL);
+	/* a chunk with data in clusters 15 and 0 of it */
+	KUNIT_ASSERT_EQ(test, refs_wdata_efs_mask(&c, 131072, 0x8001, b,
+						  196608), 0);
+	KUNIT_EXPECT_EQ(test, m.n, 47U);
+	KUNIT_EXPECT_EQ(test, m.r[31].flags, REFS_WEXT_EFS);
+	KUNIT_EXPECT_EQ(test, m.r[46].flags, REFS_WEXT_EFS);
+	KUNIT_EXPECT_EQ(test, m.r[46].vcn, 47ULL);
+	/* a last chunk of 4,464 bytes: two clusters, the second unwritten */
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs_mask(&c, 196608, 0x4, b,
+						  196608 + 4464), -EINVAL);
+	KUNIT_ASSERT_EQ(test, refs_wdata_efs_mask(&c, 196608, 0x1, b,
+						  196608 + 4464), 0);
+	KUNIT_EXPECT_EQ(test, m.n, 49U);
+	KUNIT_EXPECT_EQ(test, m.r[47].flags, REFS_WEXT_EFS);
+	KUNIT_EXPECT_EQ(test, m.r[48].flags, REFS_WEXT_UNWRITTEN);
+	KUNIT_EXPECT_EQ(test, m.r[48].vcn, 49ULL);
+	KUNIT_EXPECT_EQ(test, c.size, 196608ULL + 4464);
+	refs_wext_free(&m);
+	wfx_free(w);
+}
+
+/*
+ * The same for a file that is not sparse (F-FEAT-072 F-13): every cluster
+ * without data an 0x840 row of its own, the data in 0x850 rows
+ */
+static void wdata_efs_unwritten(struct kunit *test)
+{
+	struct wfx *w = wfx_make(test, 1);
+	struct refs_wext_map m;
+	struct refs_wext_geom g;
+	struct refs_wdata_ctx c = {};
+	u8 *b = kunit_kzalloc(test, 2 * 4096, GFP_KERNEL);
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	wfx_mem(w);
+	wfx_open(w);
+	KUNIT_ASSERT_EQ(test, refs_wext_geom_get(&w->vol->vbr, &g), 0);
+	KUNIT_ASSERT_EQ(test, w->vol->vbr.cluster_size, 4096U);
+	g.efs = 1;
+	refs_wext_init(&m, &g);
+	c.dev = w->mem;
+	c.v = &w->vol->vbr;
+	c.cmap = &w->vol->cmap;
+	c.al = &wfx_alloc_ops;
+	c.al_ctx = &w->al;
+	c.m = &m;
+	memset(b, 0xC3, 2 * 4096);
+	/* clusters 0 and 1 hold data, 2 to 15 are unwritten */
+	KUNIT_ASSERT_EQ(test, refs_wdata_efs_mask(&c, 0, 0x3, b, 65536), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 16U);
+	KUNIT_EXPECT_EQ(test, m.r[0].flags, REFS_WEXT_EFS);
+	KUNIT_EXPECT_EQ(test, m.r[1].vcn, 1ULL);
+	KUNIT_EXPECT_EQ(test, m.r[1].flags, REFS_WEXT_EFS);
+	for (i = 2; i < 16; i++) {
+		KUNIT_EXPECT_EQ(test, m.r[i].vcn, (u64)i);
+		KUNIT_EXPECT_EQ(test, m.r[i].n, 1U);
+		KUNIT_EXPECT_EQ(test, m.r[i].flags, REFS_WEXT_EFS_UNWR);
+	}
+	/* a chunk without data: 16 rows of 0x840 */
+	KUNIT_ASSERT_EQ(test, refs_wdata_efs_mask(&c, 65536, 0, NULL, 131072),
+			0);
+	KUNIT_ASSERT_EQ(test, m.n, 32U);
+	for (i = 16; i < 32; i++)
+		KUNIT_EXPECT_EQ(test, m.r[i].flags, REFS_WEXT_EFS_UNWR);
+	KUNIT_EXPECT_EQ(test, c.size, 131072ULL);
+	refs_wext_free(&m);
+	wfx_free(w);
+}
+
+/*
+ * Spec 054 T009: a raw EFS restore's clusters (refs_wdata_efs()): whole
+ * clusters as 0x850 rows in an efs map only, never in a plain map, and
+ * an efs map takes no other row flags
+ */
+static void wdata_efs(struct kunit *test)
+{
+	struct wfx *w = wfx_make(test, 1);
+	struct refs_wext_map m;
+	struct refs_wext_geom g;
+	struct refs_wdata_ctx c = {};
+	struct refs_wext e = {};
+	u8 row[0x18];
+	u32 len;
+	u8 *b = kunit_kzalloc(test, 3 * 4096, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	wfx_mem(w);
+	wfx_open(w);
+	KUNIT_ASSERT_EQ(test, refs_wext_geom_get(&w->vol->vbr, &g), 0);
+	refs_wext_init(&m, &g);
+	c.dev = w->mem;
+	c.v = &w->vol->vbr;
+	c.cmap = &w->vol->cmap;
+	c.al = &wfx_alloc_ops;
+	c.al_ctx = &w->al;
+	c.m = &m;
+	memset(b, 0xC3, 3 * 4096);
+	/* a plain map refuses */
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs(&c, 0, b, 3, 10004), -EINVAL);
+	refs_wext_free(&m);
+	g.efs = 1;
+	refs_wext_init(&m, &g);
+	/* the size must end in the last cluster */
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs(&c, 0, b, 3, 3 * 4096 + 1),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs(&c, 0, b, 3, 2 * 4096), -EINVAL);
+	KUNIT_ASSERT_EQ(test, refs_wdata_efs(&c, 0, b, 3, 10004), 0);
+	KUNIT_EXPECT_EQ(test, c.size, 10004);
+	/* F-FEAT-072 F-9: VCN 0 a row of its own, after the chunk's rest */
+	KUNIT_ASSERT_EQ(test, m.n, 2);
+	KUNIT_EXPECT_EQ(test, m.r[0].flags, REFS_WEXT_EFS);
+	KUNIT_EXPECT_EQ(test, m.r[0].vcn, 0);
+	KUNIT_EXPECT_EQ(test, m.r[0].n, 1);
+	KUNIT_EXPECT_EQ(test, m.r[1].vcn, 1);
+	KUNIT_EXPECT_EQ(test, m.r[1].n, 2);
+	KUNIT_EXPECT_EQ(test, m.r[0].vlcn, m.r[1].vlcn + 2);
+	/* the next chunk follows on but stays a row of its own */
+	KUNIT_ASSERT_EQ(test, refs_wdata_efs(&c, 3 * 4096, b, 2, 5 * 4096), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 3);
+	KUNIT_EXPECT_EQ(test, m.r[2].vcn, 3);
+	KUNIT_EXPECT_EQ(test, m.r[2].n, 2);
+	KUNIT_EXPECT_EQ(test, m.r[2].vlcn, m.r[0].vlcn + 1);
+	/* a chunk that starts before the mapped end, a sparse file */
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs(&c, 2 * 4096, b, 1, 3 * 4096),
+			-EINVAL);
+	c.sparse = true;
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs(&c, 3 * 4096, b, 1, 4 * 4096),
+			-EOPNOTSUPP);
+	c.sparse = false;
+	/* the cluster form starts at a chunk boundary only */
+	KUNIT_EXPECT_EQ(test, refs_wdata_efs_mask(&c, 5 * 4096, 1, b,
+						  6 * 4096), -EINVAL);
+	/* rows: 0x850 builds in the efs map, 0x50 does not */
+	e.vcn = 0;
+	e.vlcn = 0x1000;
+	e.n = 1;
+	e.flags = REFS_WEXT_EFS;
+	KUNIT_EXPECT_EQ(test, refs_wext_row_build(&m.g, &e, row, sizeof(row),
+						  &len), 0);
+	e.flags = REFS_WEXT_WRITTEN;
+	KUNIT_EXPECT_EQ(test, refs_wext_row_build(&m.g, &e, row, sizeof(row),
+						  &len), -EINVAL);
+	g.efs = 0;
+	e.flags = REFS_WEXT_EFS;
+	KUNIT_EXPECT_EQ(test, refs_wext_row_build(&g, &e, row, sizeof(row),
+						  &len), -EINVAL);
 	refs_wext_free(&m);
 	wfx_free(w);
 }
@@ -973,7 +1345,9 @@ static void im_check_digests(struct kunit *test, struct wfx *w,
 			KUNIT_ASSERT_TRUE(test, !e->dig);
 			continue;
 		}
-		KUNIT_ASSERT_EQ(test, e->flags, g->csum_flag);
+		/* 0xC0: the old data's digests, the clusters as they were */
+		if (e->flags != REFS_WEXT_ZEROED)
+			KUNIT_ASSERT_EQ(test, e->flags, g->csum_flag);
 		for (k = 0; k < e->n; k++) {
 			u64 lcn;
 
@@ -985,7 +1359,8 @@ static void im_check_digests(struct kunit *test, struct wfx *w,
 								(u64)k * g->units_per_cluster *
 								g->dsize), 0);
 			/* zeros after the end of file (F-WR-048 (1)) */
-			if ((e->vcn + k + 1) * cs > c->size &&
+			if (e->flags != REFS_WEXT_ZEROED &&
+			    (e->vcn + k + 1) * cs > c->size &&
 			    (e->vcn + k) * cs < c->size) {
 				u32 z, off = (u32)(c->size - (e->vcn + k) * cs);
 
@@ -1025,6 +1400,7 @@ static void wdata_integrity_model(struct kunit *test)
 		u8 *cl = kunit_kzalloc(test, cs, GFP_KERNEL);
 		u64 rng = 0x9E3779B97F4A7C15ULL + l, lcn0;
 		u32 base_used, step, k, i, mapped, steps = cs == 4096 ? 400 : 120;
+		u32 zeroes = 0;
 
 		KUNIT_ASSERT_TRUE(test, model && back && buf && cl);
 		wfx_mem(w);
@@ -1073,6 +1449,20 @@ static void wdata_integrity_model(struct kunit *test)
 				if (off > max)
 					continue;
 				KUNIT_ASSERT_EQ(test, refs_wdata_extend(&c, off), 0);
+			} else if (op == 7 && c.size &&
+				   (c.sparse || g.csum_flag == 0xD0)) {
+				/*
+				 * zeroing (F-WR-135): holes, or 0xC0 rows with
+				 * the old digests; partial clusters copied
+				 */
+				off = (rng >> 8) % c.size;
+				len = 1 + (u32)((rng >> 24) % (4 * cs));
+				KUNIT_ASSERT_EQ(test, refs_wdata_punch(&c, off, len),
+						0);
+				if (off + len > c.size)
+					len = (u32)(c.size - off);
+				memset(model + off, 0, len);
+				zeroes++;
 			} else {
 				off = c.size ? (rng >> 8) % (c.size + 1) : 0;
 				KUNIT_ASSERT_EQ(test, refs_wdata_truncate(&c, off),
@@ -1093,6 +1483,8 @@ static void wdata_integrity_model(struct kunit *test)
 				wfx_alloc_ops.durable(&w->al, 0);
 			}
 		}
+		if (c.sparse || g.csum_flag == 0xD0)
+			KUNIT_EXPECT_GT(test, zeroes, 5);
 		/* F-WR-052: a partial write into a bad unit fails, nothing moves */
 		if (c.size < 2 * cs)
 			KUNIT_ASSERT_EQ(test, refs_wdata_write(&c, 0, buf, 2 * cs),
@@ -1131,6 +1523,140 @@ static void wdata_integrity_model(struct kunit *test)
 }
 
 /* T018: the conversion by a write of 2,048 bytes and by an extend */
+/* The stored cluster at @lcn: bytes [@off, end of cluster) are zero */
+static void tt_zero_tail(struct kunit *test, struct wfx *w, u64 lcn, u32 cs,
+			 u8 *cl, u32 off)
+{
+	u32 z;
+
+	KUNIT_ASSERT_EQ(test, refs_dev_read(w->mem, lcn * cs, cl, cs), 0);
+	for (z = off; z < cs; z++)
+		KUNIT_ASSERT_EQ(test, cl[z], 0);
+}
+
+/*
+ * A plain stale tail as an older writer left it after a cut to 2 clusters
+ * and 1,000 bytes: the next truncate inside that cluster zeroes it in
+ * place, a growth reads zeros after the end
+ */
+static void tt_stale(struct kunit *test, struct wfx *w,
+		     struct refs_wdata_ctx *c, const u8 *buf, u8 *back, u8 *cl)
+{
+	u32 cs = c->v->cluster_size, k;
+	u64 lc = lcn_of(c, 2);
+
+	KUNIT_ASSERT_EQ(test, refs_dev_write(w->mem, lc * cs + 1000, buf,
+					     cs - 1000), 0);
+	KUNIT_ASSERT_EQ(test, refs_wdata_truncate(c, 2 * cs + 500), 0);
+	KUNIT_EXPECT_EQ(test, lcn_of(c, 2), lc);
+	tt_zero_tail(test, w, lc, cs, cl, 500);
+	KUNIT_ASSERT_EQ(test, refs_dev_write(w->mem, lc * cs + 500, buf,
+					     cs - 500), 0);
+	KUNIT_ASSERT_EQ(test, refs_wdata_extend(c, 4 * cs), 0);
+	KUNIT_ASSERT_EQ(test, refs_wdata_read(c, 2 * cs, back, 2 * cs), 0);
+	for (k = 500; k < 2 * cs; k++)
+		KUNIT_ASSERT_EQ(test, back[k], 0);
+}
+
+/*
+ * F-WR-136 (V; EXP-896 to EXP-899): a file of four clusters of random
+ * data cut to two clusters and 1,000 bytes. Plain: the tail is zeroed in
+ * place (same LCN), the clusters past the end leave the row. Integrity:
+ * the last cluster is copied on write to a one-cluster row on a new LCN
+ * with a zero tail and digests over the stored cluster (every unit, also
+ * those wholly past the end at 64 KiB); clusters 0 and 1 stay. Growing
+ * back to four clusters reads zeros after the cut. A file written two
+ * clusters and 1,000 bytes long in one go has a zero tail. A plain stale
+ * tail (an image cut by an older writer) is zeroed by the next truncate
+ * inside that cluster and before any growth.
+ */
+static void wdata_trunc_tail(struct kunit *test)
+{
+	int l, integ;
+
+	for (l = 0; l < 6; l++) {
+		for (integ = 0; integ < 2; integ++) {
+			struct wfx *w = wfx_make(test, l);
+			struct refs_wext_map m;
+			struct refs_wext_geom g;
+			struct refs_wdata_ctx c = {};
+			u32 cs = w->bp.cluster_size, k, cut = 2 * cs + 1000;
+			u8 *buf = kunit_kzalloc(test, 4 * cs, GFP_KERNEL);
+			u8 *back = kunit_kzalloc(test, 4 * cs, GFP_KERNEL);
+			u8 *cl = kunit_kzalloc(test, cs, GFP_KERNEL);
+			u64 rng = 0xD1B54A32D192ED03ULL + l, l0, l1, l2;
+			int ri;
+
+			KUNIT_ASSERT_TRUE(test, buf && back && cl);
+			wfx_mem(w);
+			wfx_open(w);
+			KUNIT_ASSERT_EQ(test, refs_wext_geom_get(&w->vol->vbr, &g),
+					0);
+			refs_wext_init(&m, &g);
+			c.dev = w->mem;
+			c.v = &w->vol->vbr;
+			c.cmap = &w->vol->cmap;
+			c.al = &wfx_alloc_ops;
+			c.al_ctx = &w->al;
+			c.m = &m;
+			c.integrity = integ;
+			for (k = 0; k < 4 * cs; k++) {
+				rng ^= rng << 13;
+				rng ^= rng >> 7;
+				rng ^= rng << 17;
+				buf[k] = (u8)rng | 1;
+			}
+			KUNIT_ASSERT_EQ(test, refs_wdata_write(&c, 0, buf, 4 * cs),
+					0);
+			l0 = lcn_of(&c, 0);
+			l1 = lcn_of(&c, 1);
+			l2 = lcn_of(&c, 2);
+			KUNIT_ASSERT_EQ(test, refs_wdata_truncate(&c, cut), 0);
+			KUNIT_EXPECT_EQ(test, c.size, cut);
+			KUNIT_ASSERT_EQ(test, m.n ? m.r[m.n - 1].vcn +
+					m.r[m.n - 1].n : 0, 3);
+			KUNIT_EXPECT_EQ(test, lcn_of(&c, 0), l0);
+			KUNIT_EXPECT_EQ(test, lcn_of(&c, 1), l1);
+			for (ri = 0; ri < (int)m.n &&
+			     m.r[ri].vcn + m.r[ri].n <= 2; ri++)
+				;
+			KUNIT_ASSERT_TRUE(test, ri < (int)m.n);
+			if (integ) {
+				KUNIT_EXPECT_NE(test, lcn_of(&c, 2), l2);
+				KUNIT_EXPECT_EQ(test, m.r[ri].vcn, 2);
+				KUNIT_EXPECT_EQ(test, m.r[ri].n, 1);
+				KUNIT_EXPECT_EQ(test, m.r[ri].flags, g.csum_flag);
+				im_check_digests(test, w, &c, cl);
+			} else {
+				KUNIT_EXPECT_EQ(test, lcn_of(&c, 2), l2);
+				KUNIT_EXPECT_EQ(test, m.r[ri].flags,
+						REFS_WEXT_WRITTEN);
+			}
+			tt_zero_tail(test, w, lcn_of(&c, 2), cs, cl, 1000);
+			KUNIT_EXPECT_EQ(test, memcmp(cl, buf + 2 * cs, 1000), 0);
+			/* back to four clusters: zeros after the cut */
+			KUNIT_ASSERT_EQ(test, refs_wdata_extend(&c, 4 * cs), 0);
+			KUNIT_ASSERT_EQ(test, refs_wdata_read(&c, 0, back, 4 * cs),
+					0);
+			KUNIT_EXPECT_EQ(test, memcmp(back, buf, cut), 0);
+			for (k = cut; k < 4 * cs; k++)
+				KUNIT_ASSERT_EQ(test, back[k], 0);
+			if (integ)
+				im_check_digests(test, w, &c, cl);
+			/* written to a size inside a cluster in one go */
+			KUNIT_ASSERT_EQ(test, refs_wdata_truncate(&c, 0), 0);
+			KUNIT_ASSERT_EQ(test, refs_wdata_write(&c, 0, buf, cut), 0);
+			tt_zero_tail(test, w, lcn_of(&c, 2), cs, cl, 1000);
+			if (integ)
+				im_check_digests(test, w, &c, cl);
+			if (!integ)
+				tt_stale(test, w, &c, buf, back, cl);
+			refs_wext_free(&m);
+			wfx_free(w);
+		}
+	}
+}
+
 static void wdata_res_convert(struct kunit *test)
 {
 	int l;
@@ -1227,6 +1753,10 @@ static struct kunit_case refs_wdata_test_cases[] = {
 	KUNIT_CASE(wdata_stream_values),
 	KUNIT_CASE(wdata_stream_ref),
 	KUNIT_CASE(wdata_integrity_model),
+	KUNIT_CASE(wdata_trunc_tail),
+	KUNIT_CASE(wdata_efs),
+	KUNIT_CASE(wdata_efs_sparse),
+	KUNIT_CASE(wdata_efs_unwritten),
 	{}
 };
 

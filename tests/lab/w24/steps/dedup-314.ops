@@ -1,0 +1,9 @@
+write	/dd/same1.bin	65536	65536	d1
+append	/dd/same2.bin	70000	d2
+trunc	/dd/same3.bin	3145828
+delete	/dd/same4.bin
+write	/dd/unique.bin	0	8192	d3
+write	/dd/half.bin	4194304	131072	d4
+create	/dd/plain.bin	200000	d5
+write	/dd/plain.bin	4096	8192	d6
+delete	/dd/same5.bin

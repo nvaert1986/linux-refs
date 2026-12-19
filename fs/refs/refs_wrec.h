@@ -41,7 +41,9 @@ struct refs_row;
 /* Attribute bits the writer names (F-NS-022, F-WR-063) */
 #define REFS_WREC_ATTR_ARCHIVE		0x20
 #define REFS_WREC_ATTR_NOT_INDEXED	0x2000
+#define REFS_WREC_ATTR_EFS		0x4000	/* F-FEAT-041, F-WR-084 */
 #define REFS_WREC_ATTR_INTEGRITY	0x8000
+#define REFS_WREC_ATTR_EA		0x40000	/* F-REC-020, F-NS-017 */
 #define REFS_WREC_ATTR_DIR_FORM		0x10000000
 /* ReFS flags at +0x24 (F-REC-015) */
 #define REFS_WREC_FLAG_CASE		0x2

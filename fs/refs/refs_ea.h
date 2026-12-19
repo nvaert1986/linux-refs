@@ -93,5 +93,6 @@ int refs_ea_xattr_name(const struct refs_ea *ea, const char *prefix,
 const struct refs_ea *refs_ea_get(const struct refs_ea_set *set,
 				  const u8 *name, size_t name_len);
 void refs_ea_wsl(const struct refs_ea_set *set, struct refs_ea_wsl *w);
+bool refs_ea_wsl_dev_ok(const struct refs_ea_wsl *w);
 
 #endif /* REFS_EA_H */

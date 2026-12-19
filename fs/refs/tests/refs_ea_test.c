@@ -476,11 +476,44 @@ static void ea_xattr_names(struct kunit *test)
 						 out, sizeof(out)), -EINVAL);
 }
 
+/*
+ * $LXDEV as a Linux device number (spec 018 FR-005): present and within
+ * the 12-bit major and 20-bit minor, else not shown
+ */
+static void ea_wsl_dev(struct kunit *test)
+{
+	static const struct {
+		unsigned int have;
+		u32 major, minor;
+		bool ok;
+	} c[] = {
+		{ REFS_WSL_DEV, 1, 3, true },
+		{ REFS_WSL_DEV, 0, 0, true },
+		{ REFS_WSL_DEV, 0xFFF, 0xFFFFF, true },
+		{ REFS_WSL_DEV, 0x1000, 0, false },
+		{ REFS_WSL_DEV, 0, 0x100000, false },
+		{ REFS_WSL_DEV, 0xFFFFFFFF, 0xFFFFFFFF, false },
+		{ REFS_WSL_UID | REFS_WSL_MODE, 1, 3, false },
+		{ 0, 0, 0, false },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		struct refs_ea_wsl w = { .have = c[i].have,
+					 .dev_major = c[i].major,
+					 .dev_minor = c[i].minor };
+
+		KUNIT_EXPECT_EQ_MSG(test, refs_ea_wsl_dev_ok(&w), c[i].ok,
+				    "case %u", i);
+	}
+}
+
 static struct kunit_case refs_ea_test_cases[] = {
 	KUNIT_CASE(ea_valid),
 	KUNIT_CASE(ea_large),
 	KUNIT_CASE(ea_refusals),
 	KUNIT_CASE(ea_wsl),
+	KUNIT_CASE(ea_wsl_dev),
 	KUNIT_CASE(ea_records),
 	KUNIT_CASE(ea_versions),
 	KUNIT_CASE(ea_seeds),
