@@ -143,6 +143,39 @@ static int dry_load(void *ctx, const struct refs_tree *t,
 	return tx_load(&d->base, t, ref, flags, pg);
 }
 
+/* room for one more page of the trial, up to its limit */
+static int dry_grow(struct refs_wtree_dry *d)
+{
+	u32 max = d->max ? d->max : REFS_WTREE_DRY_MAX, cap;
+	struct refs_wnode *node;
+	struct refs_pageref *ref;
+
+	if (d->n >= max)
+		return -EOPNOTSUPP;
+	if (d->n < d->cap)
+		return 0;
+	cap = d->cap ? d->cap * 2 : 8;
+	if (cap > max)
+		cap = max;
+	node = refs_zalloc(sizeof(*node) * cap);
+	ref = refs_zalloc(sizeof(*ref) * cap);
+	if (!node || !ref) {
+		refs_free(node);
+		refs_free(ref);
+		return -ENOMEM;
+	}
+	if (d->n) {
+		memcpy(node, d->node, sizeof(*node) * d->n);
+		memcpy(ref, d->ref, sizeof(*ref) * d->n);
+	}
+	refs_free(d->node);
+	refs_free(d->ref);
+	d->node = node;
+	d->ref = ref;
+	d->cap = cap;
+	return 0;
+}
+
 static int dry_put(void *ctx, const struct refs_wnode *n,
 		   const struct refs_pageref *old, struct refs_pageref *out)
 {
@@ -154,8 +187,11 @@ static int dry_put(void *ctx, const struct refs_wnode *n,
 	for (i = 0; old && i < d->n; i++)
 		if (d->ref[i].lcn[0] == old->lcn[0])
 			k = i;
-	if (k == REFS_WTREE_DRY_MAX)
-		return -EOPNOTSUPP;
+	if (k == d->n) {
+		ret = dry_grow(d);
+		if (ret)
+			return ret;
+	}
 	if (k < d->n)
 		refs_wnode_release(&d->node[k]);
 	ret = refs_wnode_clone(&d->node[k], n);
@@ -259,7 +295,8 @@ int refs_wtree_store_root(struct refs_wtree *wt, unsigned int idx)
  * refs_wtree_attach_dry() - refs_wtree_attach() for a trial edit
  * @wt: the tree, from refs_wtree_open()
  * @ctx: the trial's pages, owned by the caller, zeroed before the first
- *	attach; release with refs_wtree_dry_release()
+ *	attach (@ctx->max may then be set); release with
+ *	refs_wtree_dry_release(), which also frees the page list
  * @tx: the transaction whose pages the trial reads
  *
  * The edits read through @tx but put and free nothing there
@@ -292,4 +329,9 @@ void refs_wtree_dry_release(struct refs_wtree_dry *ctx)
 	for (i = 0; i < ctx->n; i++)
 		refs_wnode_release(&ctx->node[i]);
 	ctx->n = 0;
+	refs_free(ctx->node);
+	refs_free(ctx->ref);
+	ctx->node = NULL;
+	ctx->ref = NULL;
+	ctx->cap = 0;
 }

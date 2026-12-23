@@ -22,7 +22,7 @@ Building, testing and fuzzing from the source tree. For installing, see
 | `tests/kernel/build-kernel.sh VER [builtin\|module\|kasan\|fuzz\|perf]` | A minimal test kernel (tinyconfig plus `tests/kernel/config/`, SMP through ACPI so the 4 vCPUs are really used) from a signature-checked kernel.org tarball, with `fs/refs` integrated, in `/mnt/vm/linux-refs-kernels/`; `fuzz` is the KASAN kernel with `CONFIG_REFS_FS_FUZZ` (checksum mismatches of metadata pages accepted, testing only); a requested option missing from the final configuration is an error |
 | `tests/kernel/lab-pass.sh BZIMAGE [a b c d e f]` | Every lab image through that kernel in QEMU (static init, no busybox): every file's SHA-256, holes, link targets, inode numbers and times against the manifests, the refusals, the damaged copies, 48 fault-injected volumes; `REFS_MODULE=` for the module variant, `REFS_APPEND=panic_on_warn=1` for KASAN. Holds `/run/user/$UID/linux-refs-vm.lock` per VM (never beside a VirtualBox lab VM) |
 | `tests/kernel/campaign.sh [--corpus] [--count N] [--seed S] [--chunks A-B] [--vms N] BZIMAGE DIR` | Damaged volumes through the kernel driver: the `fuzz_open` corpus as disk images (`userspace/build/fuzz-image`) and seeded mutations of builder and lab volumes (`fuzz/mutate.py BASE SEED OUT`: VBR, page headers and bodies; the same seed gives the same image), 24 per VM boot, mounted, walked and read in full; only an oops, a sanitizer report, a hang or a write counts. A chunk with a finding keeps its images, seeds and logs; resumable |
-| `scripts/release-gate.sh [options] write\|checks\|spaces\|upgrade\|segment N\|all\|status` | The release gate (spec 010; `--utime SEC` and `--count N` set the fuzzing budget, for 1.1 900 and 20000), in this order from 2.3: `write` (the writer, spec 039; it builds the kernels it uses itself), `checks` (quality, tests, the facts check, every test kernel built, lab passes on every kernel, the modules and KASAN), `spaces`, `upgrade`, `segment 1` to `4` (a quarter of the kernel campaign on the KASAN and the fuzz kernel beside the userspace harnesses and the writer fuzzer), `all` back to back in that order, `rerun` and `carry` the step-level reruns and `trial` the runs before the gate (below); reports in `/mnt/vm/linux-refs-gate/<commit>/`, valid only on a clean, committed tree |
+| `scripts/release-gate.sh [options] write\|checks\|spaces\|spaces-rw\|upgrade\|segment N\|all\|status` | The release gate (spec 010; `--utime SEC` and `--count N` set the fuzzing budget, for 1.1 900 and 20000), in this order from 2.3: `write` (the writer, spec 039; it builds the kernels it uses itself), `checks` (quality, tests, the facts check, every test kernel built, lab passes on every kernel, the modules and KASAN), `spaces`, `spaces-rw` (ReFS writing on Storage Spaces, spec 056, from 2.5), `upgrade`, `segment 1` to `4` (a quarter of the kernel campaign on the KASAN and the fuzz kernel beside the userspace harnesses and the writer fuzzer), `all` back to back in that order, `rerun` and `carry` the step-level reruns and `trial` the runs before the gate (below); reports in `/mnt/vm/linux-refs-gate/<commit>/`, valid only on a clean, committed tree |
 | `tests/perf/bench.sh [--cpus LIST] BZIMAGE DIR VOLUME[:NTFS_TWIN]...` | The benchmark (spec 012): the kernel driver in a test VM on each volume, cold and warm, three runs: mount, a tree walk, listing the largest directory, reading every file, random reads, stat of every file, memory; records in `DIR/records.jsonl`. The volumes are listed in `tests/perf/pairs.txt`. Run it only on an otherwise idle machine |
 | `tests/perf/compare.py [--baseline FILE] [--out FILE] RECORDS...` | Medians per volume and the change against a stored baseline; exit 1 when a metric is more than 10 % and more than 5 ms slower |
 | `tests/perf/save-baseline.sh VERSION BENCH_DIR BZIMAGE` | Stores a release's numbers once in `tests/perf/baseline/` with the machine they were measured on (`machine.sh`); the gate's speed step compares the next release with the newest one and skips a baseline from another machine |
@@ -57,7 +57,7 @@ every finding and the `rerun` that covers them.
 
 Trial runs (owner rule): before the real gate, every new or changed
 harness, judge or gate step runs once at its full gate length.
-`scripts/release-gate.sh trial write|checks|spaces|upgrade|segment N`
+`scripts/release-gate.sh trial write|checks|spaces|spaces-rw|upgrade|segment N`
 runs a part as the gate does; `scripts/release-gate.sh trial
 HARNESS|wfuzz[:N] ...` runs userspace harnesses for `--utime` (or
 `--wtime`) and the writer fuzzer of segment N (default 1) for `--qtime`.
@@ -87,6 +87,23 @@ and the fuzz rules of `userspace/Makefile`, so a reader sees whether
 product code changed; `status` marks such parts "(carried from REV)".
 Reruns of different segments may run side by side with different
 `--ucpus`.
+
+The part `spaces-rw` (spec 056, release 2.5) needs linux-storage-spaces
+with `--read-write` at `SSPACES_DIR` (2.0.0-beta1 or later); without it
+the part fails, it never skips. It builds the 6.18.64 module and KASAN
+device-mapper kernels, runs `tests/lab/itest-spaces-rw.sh --host` (every
+lab pool's read-write verdict; a read-only export leaves the members
+byte-identical) and then the kernel writer on every writable space on
+both kernels; the written members stay in the gate folder's
+`spaces-rw/module/` for the Windows round trips. The Windows round trips
+(`wincheck.sh --members`), the crash cuts on mirrors (`crash-run.sh
+--members`, `--srcuts N`, default 50 on Server 2025 and 20 on the other
+versions) and the error paths are manual steps the report lists. The
+part is never carried: `carry spaces-rw` is refused, and `status` and
+`all` count a passed `spaces-rw` only while linux-storage-spaces is still
+at the commit it passed with (`spaces-rw.sspaces` in the gate folder).
+Like every new gate step it gets a trial run (`trial spaces-rw`) at its
+full length before its first real gate.
 
 Fuzzing by hand: the harnesses are in `userspace/build/fuzz_*` after `make
 fuzz`; for long runs start them at low priority, for example `nice -n 19

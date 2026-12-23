@@ -562,6 +562,49 @@ static void sb_basic(struct sbuf *s)
 	sb_data(s, 1, 100, CL_64K);
 }
 
+/*
+ * F-FEAT-078: Windows makes no usable raw stream of a file of 2^32 bytes
+ * or more and cannot restore one: the restore refuses it; one byte less
+ * is taken. (A stream whose chunk offsets go back is refused by the
+ * parser: every chunk at its index times 64 KiB, efsraw_order.)
+ */
+static void efsraw_size_4g(struct kunit *test)
+{
+	struct refs_efsraw r = {};
+
+	r.kind = REFS_EFSRAW_FILE;
+	r.size_stated = true;
+	r.sparse = true;
+	r.cluster_log2 = CL_4K;
+	r.nchunks = 65536;
+	r.size = REFS_EFSRAW_SIZE_MAX;
+	KUNIT_EXPECT_EQ(test, refs_efsraw_restore_ok(&r, 4096), -EOPNOTSUPP);
+	r.size = REFS_EFSRAW_SIZE_MAX + 1;
+	KUNIT_EXPECT_EQ(test, refs_efsraw_restore_ok(&r, 4096), -EOPNOTSUPP);
+	r.size = REFS_EFSRAW_SIZE_MAX - 1;
+	KUNIT_EXPECT_EQ(test, refs_efsraw_restore_ok(&r, 4096), 0);
+}
+
+/*
+ * F-FEAT-078 (b): past 2^32 Windows' export starts again at offset 0; a
+ * stream whose chunk offsets go back is refused by the parser
+ */
+static void efsraw_offset_back(struct kunit *test)
+{
+	struct sbuf *s = sb_new(test);
+	struct refs_efsraw r;
+	u32 n;
+
+	sb_file(s, 2 * CHUNK, CL_4K);
+	n = s->n;
+	KUNIT_EXPECT_EQ(test, sb_parse(s, &r), 0);
+	/* a third chunk with the offset of the first again */
+	sb_data(s, 0, CHUNK, CL_4K);
+	KUNIT_EXPECT_EQ(test, sb_parse(s, &r), -EINVAL);
+	s->n = n;
+	KUNIT_EXPECT_EQ(test, sb_parse(s, &r), 0);
+}
+
 static void efsraw_refusals(struct kunit *test)
 {
 	struct sbuf *s = sb_new(test);
@@ -1408,6 +1451,8 @@ static struct kunit_case refs_efsraw_test_cases[] = {
 	KUNIT_CASE(efsraw_f11_streams),
 	KUNIT_CASE(efsraw_v4),
 	KUNIT_CASE(efsraw_refusals),
+	KUNIT_CASE(efsraw_size_4g),
+	KUNIT_CASE(efsraw_offset_back),
 	KUNIT_CASE(efsraw_truncated),
 	KUNIT_CASE(efsraw_order),
 	KUNIT_CASE(efsraw_named_stream),

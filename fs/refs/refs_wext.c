@@ -52,7 +52,15 @@
  *    so a run cut at a cluster carries exactly the digests of its clusters;
  *  - a longer row Windows wrote stays as it is while its run is unchanged
  *    (its leftovers kept in @xlen, as Windows keeps them); a run that is
- *    cut, merged or new is written exact (F-FEAT-025's writer rule).
+ *    cut, merged or new is written exact (F-FEAT-025's writer rule);
+ *  - a checksummed run (and a zeroed one) the writer puts holds at most
+ *    REFS_WEXT_CSUM_ROW_DIG_MAX bytes of digests (768 clusters at 4 KiB,
+ *    96 at 64 KiB): neighbours merge only within the cap, and a longer
+ *    run is cut at it, each piece with the digests of its own clusters.
+ *    Windows cut a 1,024-cluster run into 0+768, 768+256 at 4 KiB; its
+ *    cut rule is not known, a reader takes any cut and a writer may keep
+ *    its own (F-WR-135 (e), V for that). Without the cap one row's
+ *    digests outgrow a 16 KiB leaf page (refs_wtree_insert(): -E2BIG).
  */
 #include "refs_format.h"
 #include "refs_le.h"
@@ -113,6 +121,8 @@ int refs_wext_geom_get(const struct refs_vbr *v, struct refs_wext_geom *g)
 		return -EOPNOTSUPP;
 	}
 	g->units_per_cluster = g->cluster_size / g->unit;
+	g->cpc = v->clusters_per_container <= U32_MAX ?
+		 (u32)v->clusters_per_container : 0;
 	return 0;
 }
 
@@ -191,6 +201,18 @@ static bool has_dig(const struct refs_wext_geom *g, u16 flags)
 static u64 dig_len(const struct refs_wext_geom *g, u64 n)
 {
 	return n * g->units_per_cluster * g->dsize;
+}
+
+/* The most clusters one run of @flags holds (the cap on checksummed runs) */
+static u64 run_max(const struct refs_wext_geom *g, u16 flags)
+{
+	u64 per = dig_len(g, 1);
+
+	if (!has_dig(g, flags) || !per)
+		return WX_MAX_RUN;
+	if (per >= REFS_WEXT_CSUM_ROW_DIG_MAX)
+		return 1;
+	return REFS_WEXT_CSUM_ROW_DIG_MAX / per;
 }
 
 /**
@@ -455,13 +477,49 @@ int refs_wext_load_row(struct refs_wext_map *m, const u8 *row, u32 len)
 	return refs_wext_add(m, &e);
 }
 
-/* May @b follow @a as one run (F-WR-054) */
-static bool mergeable(const struct refs_wext *a, const struct refs_wext *b)
+/*
+ * May @b follow @a as one run (F-WR-054): a checksummed run only while the
+ * merged digests stay within the cap (F-WR-135 (e), the writer's own cut);
+ * both in one container (a compressed and a plain one never merge)
+ */
+static bool mergeable(const struct refs_wext_geom *g, const struct refs_wext *a,
+		      const struct refs_wext *b)
 {
+	u64 win = 2 * (u64)g->cpc;
+
+	/* never across the virtual window of a container (one container) */
+	if (win && a->vlcn / win != (b->vlcn + b->n - 1) / win)
+		return false;
 	return a->flags == b->flags && a->flags != REFS_WEXT_NODATA &&
 	       !layer_row(a->flags) && !b->cut &&
 	       a->vcn + a->n == b->vcn && a->vlcn + a->n == b->vlcn &&
-	       (u64)a->n + b->n <= WX_MAX_RUN;
+	       (u64)a->n + b->n <= run_max(g, a->flags);
+}
+
+/*
+ * Appends @src's clusters [@off, @off + @n) to @out as runs of at most the
+ * cap each (run_max()), every piece with the digests of its own clusters
+ */
+static int put_parts(const struct refs_wext_geom *g,
+		     const struct refs_wext *src, u64 off, u64 n,
+		     struct refs_wext **out, u32 *ocap, u32 *on)
+{
+	u64 max = run_max(g, src->flags);
+	int ret;
+
+	while (n) {
+		u64 k = n < max ? n : max;
+
+		ret = reserve(out, ocap, *on + 1);
+		if (!ret)
+			ret = run_part(g, src, off, k, false, &(*out)[*on]);
+		if (ret)
+			return ret;
+		(*on)++;
+		off += k;
+		n -= k;
+	}
+	return 0;
 }
 
 /* Joins @b to @a; @b's digests are freed */
@@ -584,11 +642,10 @@ int refs_wext_replace(struct refs_wext_map *m, u64 vcn, u64 n,
 		u64 hi = e->vcn + e->n < end ? e->vcn + e->n : end;
 
 		if (e->vcn < vcn) {
-			ret = run_part(&m->g, e, 0, vcn - e->vcn, false,
-				       &out[on]);
+			ret = put_parts(&m->g, e, 0, vcn - e->vcn, &out, &ocap,
+					&on);
 			if (ret)
 				goto fail;
-			on++;
 		}
 		ret = reserve(&drop, &dcap, dn + 1);
 		if (!ret)
@@ -602,11 +659,10 @@ int refs_wext_replace(struct refs_wext_map *m, u64 vcn, u64 n,
 		u32 j;
 
 		for (j = 0; j < nn; j++) {
-			ret = run_part(&m->g, &nr[j], 0, nr[j].n, false,
-				       &out[on]);
+			ret = put_parts(&m->g, &nr[j], 0, nr[j].n, &out, &ocap,
+					&on);
 			if (ret)
 				goto fail;
-			on++;
 		}
 	}
 	/* the right part of the last run that the range cut */
@@ -615,11 +671,10 @@ int refs_wext_replace(struct refs_wext_map *m, u64 vcn, u64 n,
 	if (i > a && m->r[i - 1].vcn + m->r[i - 1].n > end) {
 		const struct refs_wext *e = &m->r[i - 1];
 
-		ret = run_part(&m->g, e, end - e->vcn, e->vcn + e->n - end,
-			       false, &out[on]);
+		ret = put_parts(&m->g, e, end - e->vcn, e->vcn + e->n - end,
+				&out, &ocap, &on);
 		if (ret)
 			goto fail;
-		on++;
 	}
 	{
 		u32 rest = i, j;
@@ -641,10 +696,14 @@ int refs_wext_replace(struct refs_wext_map *m, u64 vcn, u64 n,
 	for (i = a ? a - 1 : 0; i + 1 < m->n;) {
 		if (m->r[i].vcn > end)
 			break;
-		if (mergeable(&m->r[i], &m->r[i + 1])) {
+		if (mergeable(&m->g, &m->r[i], &m->r[i + 1])) {
 			ret = merge_into(&m->g, &m->r[i], &m->r[i + 1]);
-			if (ret)
-				return ret;	/* the map stays valid, unmerged */
+			if (ret) {
+				/* the map stays valid, changed but unmerged */
+				m->dirty = true;
+				refs_wext_free_runs(drop, dn);
+				return ret;
+			}
 			memmove(&m->r[i + 1], &m->r[i + 2],
 				(m->n - i - 2) * sizeof(*m->r));
 			m->n--;
@@ -671,6 +730,65 @@ fail:
 }
 
 /**
+ * refs_wext_cut_csum() - hold every run of a map to the cap and merge
+ * @m: the map
+ *
+ * For a change that turns runs into checksummed ones or back in place
+ * (refs_wdata_integrity()): every checksummed run longer than the cap
+ * (REFS_WEXT_CSUM_ROW_DIG_MAX bytes of digests) is cut at it, each piece
+ * with the digests of its own clusters, and then neighbours that may merge
+ * are joined (F-WR-054; a reader takes any cut, F-WR-135 (e)). On an error
+ * the map stays valid, maybe partly cut or merged.
+ *
+ * Return: 0, -EINVAL, or -ENOMEM.
+ */
+int refs_wext_cut_csum(struct refs_wext_map *m)
+{
+	u32 i;
+	int ret;
+
+	if (!m)
+		return -EINVAL;
+	for (i = 0; i < m->n; i++) {
+		struct refs_wext *p = NULL;
+		u32 pcap = 0, pn = 0;
+
+		if (m->r[i].n <= run_max(&m->g, m->r[i].flags))
+			continue;
+		ret = put_parts(&m->g, &m->r[i], 0, m->r[i].n, &p, &pcap,
+				&pn);
+		if (!ret)
+			ret = reserve(&m->r, &m->cap, m->n + pn - 1);
+		if (ret) {
+			refs_wext_free_runs(p, pn);
+			return ret;
+		}
+		run_free(&m->r[i]);
+		memmove(&m->r[i + pn], &m->r[i + 1],
+			(m->n - i - 1) * sizeof(*m->r));
+		memcpy(&m->r[i], p, pn * sizeof(*p));
+		refs_free(p);
+		m->n += pn - 1;
+		i += pn - 1;
+		m->dirty = true;
+	}
+	for (i = 0; i + 1 < m->n;) {
+		if (mergeable(&m->g, &m->r[i], &m->r[i + 1])) {
+			ret = merge_into(&m->g, &m->r[i], &m->r[i + 1]);
+			if (ret)
+				return ret;
+			memmove(&m->r[i + 1], &m->r[i + 2],
+				(m->n - i - 2) * sizeof(*m->r));
+			m->n--;
+			m->dirty = true;
+			continue;
+		}
+		i++;
+	}
+	return 0;
+}
+
+/**
  * refs_wext_check() - the map's own rules
  * @m: the map
  * @merged: also no two neighbours that would merge (true for a map only
@@ -693,7 +811,7 @@ int refs_wext_check(const struct refs_wext_map *m, bool merged)
 		    has_dig(&m->g, e->flags) != !!e->dig)
 			return -REFS_EFSCORRUPTED;
 		if (i && (m->r[i - 1].vcn + m->r[i - 1].n > e->vcn ||
-			  (merged && mergeable(&m->r[i - 1], e))))
+			  (merged && mergeable(&m->g, &m->r[i - 1], e))))
 			return -REFS_EFSCORRUPTED;
 	}
 	return 0;

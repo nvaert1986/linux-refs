@@ -351,7 +351,8 @@ def legal_paths(states, ids, between, observed, durable, last):
     return explained, illegal
 
 
-def classify(step, ops_records, before, observed, version, log=None, cut=None):
+def classify(step, ops_records, before, observed, version, log=None, cut=None,
+             cut_ns=None):
     """The report: a dict with per-op lines and the violations."""
     results = {r["index"]: r["return"] for r in ops_records}
     ends = {r["index"]: r["end_ns"] for r in ops_records}
@@ -360,7 +361,7 @@ def classify(step, ops_records, before, observed, version, log=None, cut=None):
     between = trunc_views(step, states)
     per_op, unexplained, drifted, mode = verdicts(states, seen, between)
 
-    cut_time = None
+    cut_time = cut_ns   # a cut of several member logs (spec 056 T016)
     if log is not None and cut is not None and cut < len(log.events):
         cut_time = log.events[cut].time_ns
     returned = []
@@ -444,6 +445,9 @@ def main(argv=None):
     c.add_argument("--version", choices=steplib.VERSIONS, required=True)
     c.add_argument("--log")
     c.add_argument("--cut", type=int)
+    c.add_argument("--cut-time", type=int,
+                   help="the cut as a time in ns (replay.py cut-members), "
+                   "instead of --log and --cut")
     c.add_argument("--json", action="store_true")
     c.add_argument("--data-in-place", action="store_true",
                    help="leave file contents out (data overwritten in place)")
@@ -456,6 +460,10 @@ def main(argv=None):
     if (args.log is None) != (args.cut is None):
         print("opstate.py: --log and --cut go together", file=sys.stderr)
         return 2
+    if args.cut_time is not None and args.log is not None:
+        print("opstate.py: --cut-time or --log/--cut, not both",
+              file=sys.stderr)
+        return 2
     try:
         step = steplib.read_step(args.step)
         with open(args.ops, encoding="utf-8") as f:
@@ -464,7 +472,7 @@ def main(argv=None):
             observed = json.load(f)
         log = replay.Log(args.log) if args.log else None
         rep = classify(step, records, args.before, observed, args.version,
-                       log, args.cut)
+                       log, args.cut, args.cut_time)
     except (steplib.StepError, steplib.ModelError, replay.LogError,
             OSError, ValueError, KeyError) as e:
         print("opstate.py: %s" % e, file=sys.stderr)

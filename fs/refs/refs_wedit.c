@@ -424,9 +424,18 @@ static void set_form(struct refs_wnode *n, const u8 *lo, u16 lolen,
 			form_try(n, lo && lolen >= 8 ? refs_le64(lo) : 0);
 		return;
 	}
-	if (n->root && n->v->minor == 14 && n->nrows >= 2 &&
-	    n->rows[0].key_len >= 8)
+	if (n->v->minor != 14 || n->nrows < 2 || n->rows[0].key_len < 8)
+		return;
+	/*
+	 * 3.14 inner nodes: the root and the first inner page of a level
+	 * take the first key less one as base, a later inner page the
+	 * separator to its left; delta keys only while every delta fits 16
+	 * bits, else flags 0x05 (F-FEAT-076 (b), F-FEAT-079 (c), F-WR-118)
+	 */
+	if (n->root || !lo || lolen < 8)
 		form_try(n, refs_le64(n->rows[0].key) - 1);
+	else
+		form_try(n, refs_le64(lo));
 }
 
 /* set_form() of the root */

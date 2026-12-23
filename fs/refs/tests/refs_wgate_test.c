@@ -213,6 +213,13 @@ static void wgate_allow_items(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(14, 0x2682));
 	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(14, 0x26C2));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(14, 0x682));
+	/* F-CKPT-056: resilient Storage Spaces, bit 0x2 clear */
+	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(14, 0x2680));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(7, 0x0));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(4, 0x0));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(14, 0x0));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(14, 0x26C0));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(14, 0x0680));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(7, 0x2682));
 	/* every Server 2025 upgrade to 3.14 (F-CKPT-054), kept as found */
 	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(14, 0x2602));
@@ -499,15 +506,27 @@ static void wgate_mount_order(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, 0, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
 		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "-o rw"));
-		/* a read-only device or a Storage Spaces space */
+		/*
+		 * a read-only device (spec 056 FR-002): the whole message,
+		 * which names spaces set up without --read-write, fits
+		 */
 		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_RW |
 						       REFS_WGATE_RODEV, msg,
 						       REFS_WGATE_MSG_LEN), -EROFS);
-		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "Storage Spaces"));
-		KUNIT_EXPECT_EQ(test, refs_wgate_mount(w->vol, REFS_WGATE_RW |
-						       REFS_WGATE_SPACES, msg,
-						       REFS_WGATE_MSG_LEN), -EROFS);
-		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "Storage Spaces"));
+		KUNIT_EXPECT_STREQ(test, msg, REFS_WGATE_RODEV_MSG);
+		KUNIT_EXPECT_NOT_NULL(test, strstr(msg, "--read-write"));
+		KUNIT_EXPECT_NULL(test, strstr(msg, "not supported yet"));
+		/*
+		 * spec 056 FR-002: a writable device passes the early gate
+		 * whatever lies under it (spaces are not detected); the
+		 * former spaces bit 0x2 refuses nothing
+		 */
+		KUNIT_EXPECT_EQ(test, refs_wgate_early(w->vol, REFS_WGATE_RW,
+						       msg, REFS_WGATE_MSG_LEN),
+				0);
+		KUNIT_EXPECT_EQ(test, refs_wgate_early(w->vol, REFS_WGATE_RW |
+						       0x2, msg,
+						       REFS_WGATE_MSG_LEN), 0);
 		/*
 		 * 3.4 and 3.7 at 64 KiB pass the cluster size (F-WR-115); the
 		 * builder's invented volume is not on the list
@@ -734,6 +753,11 @@ static void wgate_upgrade_paths(struct kunit *test)
 		{ 14, 0x06, 0x2682, 0x40, -EROFS, "checkpoint flags 0x2682" },
 		{ 14, 0x66, 0x2602, 0x40, -EROFS, "boot sector flags 0x66" },
 		{ 7, 0x26, 0x2, 0x40, 0, NULL },
+		/* F-CKPT-056: native forms on resilient Storage Spaces */
+		{ 14, 0x66, 0x2680, 0x40, 0, NULL },
+		{ 7, 0x26, 0x0, 0x40, 0, NULL },
+		{ 4, 0x06, 0x0, 0x40, 0, NULL },
+		{ 14, 0x06, 0x2680, 0x40, -EROFS, "checkpoint flags 0x2680" },
 		/* values the allow-list does not know: refused there */
 		{ 7, 0x06, 0x2602, 0, 0, NULL },
 		{ 14, 0x66, 0x682, 0, 0, NULL },

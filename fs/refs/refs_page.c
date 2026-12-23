@@ -9,6 +9,7 @@
 #include "refs_cont.h"
 #include "refs_le.h"
 #include "refs_page.h"
+#include "refs_copy.h"
 #include "refs_util.h"
 
 /* Largest level the driver accepts (F-BTREE-030) */
@@ -466,6 +467,61 @@ void refs_page_put(struct refs_page *pg)
 	refs_free(pg);
 }
 
+/* spec 056 FR-023: a page read from a view of a mirror copy */
+struct page_copy_ctx {
+	const struct refs_vbr *v;
+	const struct refs_pageref *ref;
+	const u64 *lcn;
+	u32 size;
+};
+
+static int page_copy_read(void *ctx, struct refs_dev *dev, u8 *buf)
+{
+	const struct page_copy_ctx *p = ctx;
+	u32 i;
+	int ret;
+
+	for (i = 0; i < p->v->clusters_per_page; i++) {
+		ret = refs_read_cluster(dev, p->v, p->lcn[i],
+					buf + i * p->v->cluster_size);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static bool page_copy_verify(void *ctx, const u8 *buf)
+{
+	const struct page_copy_ctx *p = ctx;
+
+	return !refs_pageref_verify(p->ref, buf, p->size);
+}
+
+/*
+ * The page from the first view that verifies, into @pg->data; the bytes
+ * go nowhere else (FR-028). 0 or a negative errno (the caller keeps its
+ * own error then).
+ */
+static int page_from_copy(const struct refs_pctx *pc,
+			  const struct refs_pageref *ref,
+			  const struct refs_pcache_key *key, u64 table_id,
+			  struct refs_page *pg)
+{
+	struct page_copy_ctx p = { pc->v, ref, key->lcn, pg->size };
+	struct refs_copy_job j;
+	char what[48];
+
+	snprintf(what, sizeof(what), "table 0x%llx: page",
+		 (unsigned long long)table_id);
+	j.what = what;
+	j.voff = key->lcn[0] * pc->v->cluster_size;
+	j.len = pg->size;
+	j.read = page_copy_read;
+	j.verify = page_copy_verify;
+	j.ctx = &p;
+	return refs_copy_rescue(pc->copies, &j, pg->data, NULL);
+}
+
 /**
  * refs_page_read() - read and check a B+ tree page
  * @pc: device, geometry and volume signature
@@ -543,20 +599,46 @@ int refs_page_read(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 		ret = refs_read_cluster(pc->dev, v, key.lcn[i],
 					pg->data + i * v->cluster_size);
 		if (ret)
-			goto fail;
+			break;
 	}
-	if (v->v1x) {
+	if (!ret && v->v1x)
 		ret = refs_read_v1x_block(pc->dev, v, key.lcn[0], pg->data);
+	/*
+	 * spec 056 FR-023, FR-029: a device error or a bad checksum keeps
+	 * its own line (what the volume's device gave, as without views);
+	 * with views a second line follows with each view's outcome and
+	 * which one served the read. Two lines, because the first is the
+	 * same with and without views (093, FR-021) and the second only
+	 * exists with views.
+	 */
+	if (!ret) {
+		ret = refs_pageref_verify(ref, pg->data, pg->size);
 		if (ret)
-			goto fail;
-	}
-	ret = refs_pageref_verify(ref, pg->data, pg->size);
-	if (ret) {
-		refs_err_ratelimited("table 0x%llx: page at LCN %llu has a bad checksum",
+			/*
+			 * spec 056 FR-021: the volume byte offset, for
+			 * sspaces-check; a page of several clusters: its first
+			 * one; 1.x: a 16 KiB block number (F-V1X-004)
+			 */
+			refs_err_ratelimited("table 0x%llx: page at LCN %llu (volume offset %llu%s) has a bad checksum",
+					     (unsigned long long)table_id,
+					     (unsigned long long)ref->lcn[0],
+					     (unsigned long long)key.lcn[0] *
+					     (v->v1x ? REFS_V1X_BLOCK_SIZE :
+					      v->cluster_size),
+					     !v->v1x && v->clusters_per_page > 1 ?
+					     " of its first cluster" : "");
+	} else if (ret == -EIO && pc->copies) {
+		refs_err_ratelimited("table 0x%llx: page at LCN %llu (volume offset %llu) cannot be read (device error)",
 				     (unsigned long long)table_id,
-				     (unsigned long long)ref->lcn[0]);
-		goto fail;
+				     (unsigned long long)ref->lcn[0],
+				     (unsigned long long)key.lcn[0] *
+				     v->cluster_size);
 	}
+	if ((ret == -EIO || ret == -REFS_EFSBADCRC) && !v->v1x && pc->copies &&
+	    !page_from_copy(pc, ref, &key, table_id, pg))
+		ret = 0;	/* served from a view of a mirror copy (056) */
+	if (ret)
+		goto fail;
 	/* the cache takes the buffer over (no copy) when it keeps it */
 	if (pc->cache && !pc->cops->put(pc->cache, &key, pg->data, &pg->cref)) {
 		pg->cops = pc->cops;

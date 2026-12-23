@@ -1,3 +1,198 @@
+# linux-refs 2.0.0-beta6 release notes (pre-release)
+
+Release date: 2026-12-24. Release gate: passed (spec 039 and the gate of
+releases 2.3 to 2.5), with linux-storage-spaces 2.0.0-beta1 and the
+exceptions named here. The gate ran on 2d4d30a on the branch beta6-dev:
+
+- write: passed 2026-12-22. The steps without the kernel driver are from
+  the run of 13:19; the 285 kernel steps, the write speed and its baseline
+  from the run of 17:33. The first run had booted test kernels with the
+  driver of 2.0.0-beta5, so these steps ran again on kernels built from
+  2d4d30a. Two journal steps had failed on files left by a stopped run and
+  passed from an empty folder.
+- checks: 2026-12-22, 39 of 40 steps passed. The style check failed on
+  comments and line lengths; the release commit fixes them, the style
+  check passes there, and the compiled programs and module are identical
+  to 2d4d30a's apart from debug information. After it only documents,
+  the write-speed baseline and test scripts changed (tests that need
+  files the public source does not have are now skipped there). Two
+  tests that had been skipped because their images were missing ran
+  separately and passed.
+- Storage Spaces: reading and writing, passed 2026-12-22. The kernel step
+  of the read part ran again on the kernels built from 2d4d30a, for the
+  same reason as in the write part.
+- refs-upgrade: passed 2026-12-23, no findings.
+- Windows sample, short form, 2026-12-23: Windows read 39 of 39 images
+  correctly: the 9 Storage Spaces pools the gate had written (see "Tested
+  on Storage Spaces" below), 6 volumes of the writer fuzzer and 24 images
+  of simulated power cuts (ReFS 3.4, 3.7 and 3.14). Not done before this
+  release: the rest of the usual 10 % of the power-cut images, the
+  Windows round trips of the write part, and power cuts and error cases
+  on mirror spaces checked by Windows.
+- Fuzzing: segment 1 passed 2026-12-23 (every harness without findings;
+  its writer fuzzer ran again because 26 of its 37 seed volumes had been
+  missing, no failures); segments 2 and 4 passed 2026-12-23 and segment 3
+  2026-12-24, no findings. Segments 2 and 3 ran for the full time but
+  made fewer runs than for 2.0.0-beta5 (75 to 94 % and 66 to 96 % per
+  fuzzer), because other work shared the machine.
+
+The write part used replacement seed images for six volumes made by
+`mkfs.refs` and two volumes upgraded by Windows, because the originals had
+been deleted by mistake: the same versions and cluster sizes. The step
+that uses the upgraded volumes ran again on the original lab images.
+
+The sixth pre-release of the 2.x line (release 2.5 of the plan).
+**Which version to use:** the 1.6.x series (or the long-term-support
+1.5.x series) stays the recommended, read-only version. 2.0.x is a beta;
+writing is **beta** too. Back up the volume or image first, use writing
+only on disks and images you can afford to lose, and keep the copy until
+Windows has mounted the result.
+
+## Changed since 2.0.0-beta5
+
+- **ReFS on Storage Spaces can be written (experimental).** With the
+  separate project linux-storage-spaces 2.0.0-beta1 or later, a ReFS
+  volume on a simple space or on a two- or three-way mirror space (one
+  column) set up read-write (`sspaces-setup --read-write` with the
+  `dm-sspaces` target, or `sspaces-export --read-write` over nbd) is
+  mounted read-write by the kernel driver and by `refs-fuse`, and
+  written exactly as on a plain disk. linux-storage-spaces writes every
+  copy of a mirror and keeps its dirty region table; linux-refs has no
+  Storage Spaces code. See "Writing" in USAGE, "ReFS on Storage Spaces".
+  linux-storage-spaces is optional: it is needed only to write ReFS on a
+  Storage Spaces space; plain disks and images need nothing else.
+- **Linux 7.4 is supported.** 2.0.0-beta5 had preliminary support for
+  the 7.4 series, built against a release candidate. The module is now
+  checked against Linux 7.4 final: it builds without warnings (W=1), and
+  the read tests, the write tests, the per-copy reads and the read-write
+  refusals pass on it.
+- **Windows' own volumes on mirror and parity spaces.** Windows keeps
+  ReFS's integrity state on there, which shows in the checkpoint flags:
+  0x2680 on ReFS 3.14 and 0x0 on 3.4 and 3.7 (0x2682 and 0x2 elsewhere).
+  The writer and the log replay take these volumes and keep the flags as
+  found. Up to 2.0.0-beta5 they were refused for writing and for replay.
+- **Reading a mirror's good copy (per-copy reads).** With
+  linux-storage-spaces' per-copy views (`--copy-views`), named with the
+  new mount option `copy=` (the kernel driver and `refs-fuse`, two or
+  three times in copy order), a metadata page or integrity data that
+  fails to read or to verify is read from every copy, served from one
+  that verifies, and reported with each copy's result. Nothing is ever
+  written back: repair stays the administrator's choice
+  (`--compare-copies --source-copy N` of linux-storage-spaces, or
+  Windows). `refs-info --check --copy` reports the same per copy, offline.
+- **The refusal of Storage Spaces is gone.** Writing is refused only on a
+  device that cannot be written, with the message "read-only device (a
+  Storage Spaces space set up without --read-write is read-only)"; the
+  same in `refs-upgrade`.
+- **Integrity on or off for larger files.** `setfattr -n
+  system.refs_integrity` now also works when the file's checksummed rows
+  need child pages of the stream table (on), or when its table already
+  has them (off), on ReFS 3.4, 3.7 and 3.14, including files in
+  compressed containers. Up to 2.0.0-beta5 both were refused with
+  `EOPNOTSUPP`.
+- **`refs-efs restore` of files whose stream table needs child pages.**
+  Sparse files at 4 KiB clusters (one row per cluster without data, such
+  as Windows' own 2 MiB and 1,000,000-byte test files with 511 and 245
+  rows) and other restores past one table level are written with a stream
+  table that grows into child pages like a plain one (level 1, and level
+  2 with one inner page at 4 KiB), with the encrypted summary in the
+  root, in the layout Windows writes for files born encrypted (H: that
+  Windows accepts that layout on a restored file; its own restores lay
+  the leaves out slightly differently, F-FEAT-076). Up to 2.0.0-beta5
+  they were refused.
+- **`refs-efs backup` and `restore` refuse files of 2^32 bytes or
+  more**, and the restore raw streams whose chunk offsets go back:
+  Windows can neither export nor restore such files.
+
+- **A damaged directory page on a mirror (experimental).** When the
+  copies of a mirror differ in a page of a directory (and the volume is
+  mounted without `--copy-views`), the read-write mount is no longer
+  refused if the volume's older checkpoint does not reach that page:
+  changes in that directory and below it fail with `EIO`, the rest of
+  the volume is written. If the older checkpoint reaches the page, which
+  is the case after linux-refs' own clean unmount, the read-write mount
+  stays refused, as do damaged pages of the allocator, the object or
+  container tables, the global tables, the system directory or a
+  directory's top page; a log replay over such a page is refused. See
+  USAGE, "ReFS on Storage Spaces".
+
+## Fixed since 2.0.0-beta5
+
+- **Integrity files: writes stopped with an I/O error after about
+  15 MiB** written in one contiguous piece (both drivers, since
+  2.0.0-beta4). Checksummed extent rows are now cut at 3,072 bytes of
+  checksums, as Windows cuts them; the data written before was never
+  affected.
+- **Kernel driver: a write over a range the disk cannot read failed.**
+  When the writer reused clusters whose old contents the device could
+  not read (a bad sector, or on a Storage Spaces mirror a range where the
+  copies differ), the kernel driver read the old block before
+  overwriting it whole, got an I/O error, stopped writing and turned the
+  mount read-only (since 2.0.0-beta2; refs-fuse was not affected). A
+  write that covers a whole block no longer reads it first. Nothing was
+  ever written wrongly.
+
+## Known limitations
+
+- `refs-efs restore` writes at most 48 pages of a file's stream table
+  (the bound of the integrity switch): about 11,800 rows, at 4 KiB a
+  sparse file of about 46 MiB (11,840 clusters restore, 12,000 are
+  refused, the image unchanged). A named stream next to a data table with
+  child pages, a named stream whose own table needs more than one level,
+  a restore at 64 KiB clusters with 139 to 577 rows (Windows keeps them in
+  a level-0 root, which this writer cannot yet build at 64 KiB), level 2
+  at 64 KiB clusters and inner pages that split stay refused (no verified
+  fact for tables written this way).
+
+- Switching integrity on writes at most 48 pages of the file's stream
+  table in one change (our own bound, within the 64 metadata pages one
+  change may write); a larger edit is refused with `EOPNOTSUPP` before
+  anything changes. With contiguous data that is more than about 290 MiB
+  at 4 KiB clusters (291 MiB switches, 303 MiB is refused) and about
+  2.5 GiB at 64 KiB clusters (2,560 MiB switches, 2,816 MiB is refused);
+  fragmented files reach it sooner. Switching off is not limited this way
+  when the plain rows fit one table level.
+- Checksum errors on a mirror are never repaired from the other copy
+  (Windows does repair them). Per-copy reads need the views and the
+  `copy=` option; they cover metadata pages and integrity data, not
+  plain file data (no checksum to choose by), superblocks, checkpoints
+  or the log. Without views, a damaged metadata page that the checks at a
+  read-write mount read refuses the read-write mount ("the write gates
+  failed"); the volume is then read read-only (USAGE describes the
+  offline procedure).
+- On a thin space only the slabs Windows has allocated can be written. A
+  write outside them fails at the space when the data is written out or
+  committed, not at the `write()` call; the mount then turns read-only and
+  the changes since the last commit are lost as at a crash.
+- Parity, tiered, write-back cache, degraded and multi-column mirror
+  spaces stay read-only (linux-storage-spaces refuses them for writing).
+- linux-storage-spaces up to 2.0.0-beta1 does not compile its kernel
+  target on some older kernels (found on Linux 6.18, the first release,
+  and 7.0.14; 6.18.64, 7.3.5 and 7.4 are fine). A later release of that
+  project fixes it. linux-refs itself builds on all of them.
+- Tested on Storage Spaces with Windows' own lab pools, written by the
+  kernel driver and read back by the pool's own Windows (pool, space and
+  members Healthy, no storage job, `refsutil salvage` and `leak` clean,
+  the ReFS integrity scan 0 bytes repaired, every file equal to the
+  Linux side): Server 2025 two-way mirror (pool002, through device-mapper
+  and through the export), three-way mirror (pool003), simple (pool001)
+  and thin simple (pool028, also a write past the allocated slabs);
+  Server 2022 two-way mirror (pool019, ReFS 3.7). Also: a Linux session
+  killed during writes (marks resynced, every synced file present), five
+  such cuts on Linux, and a damaged copy repaired with `--source-copy`.
+  The release gate repeated this on nine pools, the five above and
+  Server 2025 thin simple (pool006), Server 2022 simple (pool018, ReFS
+  3.7) and Server 2016 simple and two-way mirror (pool015 and pool016,
+  ReFS 3.1): every file equal, every pool Healthy. The Server 2016 result
+  says less: that Windows has no `refsutil`, and most of the test's
+  changes were refused with `ENOSPC` (the 3.1 metadata limit), so 62 and
+  11 of 200 operations took effect. On pool016 the integrity scan
+  repaired 12 KiB of metadata; it does the same on the pool as Windows
+  made it.
+  Not tested: 3.4 mirrors (Server 2019, Windows 10; no such lab pool),
+  Windows 10 22H2 (no ReFS runner), Windows 11 pools, three-way and thin
+  through the export, the kernel's own nbd client.
+
 # linux-refs 2.0.0-beta5 release notes (pre-release)
 
 Release date: 2026-12-19. Release gate: passed (spec 039 and the gate of

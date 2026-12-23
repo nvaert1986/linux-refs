@@ -27,6 +27,16 @@
 # "failed_stages" names the stages with ok=false. Progress is also written to
 # stdout and to OutDir\guest-script.log. Evaluation is not done here.
 #
+# With -Pool (spec 056 T014, TR-001) the attached disks are the members of one
+# Storage Spaces pool and the test disk is the disk of its space (-SpaceName
+# when the pool has more than one). A stage "pool" runs first: the pool (not
+# primordial), its spaces and its members Healthy, no storage job, and no
+# event other than 207 in the Storage Spaces driver's Operational log; a
+# stage "pool-after" repeats the job and event checks before the dismount.
+# ReFS events 132 and 133 (a checksum error corrected or not) fail the run
+# in this mode (spec 056 OQ-06): Linux writing must never leave copies that
+# differ.
+#
 # Windows PowerShell 5.1 compatible. Never runs a repair mode.
 
 [CmdletBinding()]
@@ -34,13 +44,16 @@ param(
     [Parameter(Mandatory = $true)] [string] $OutDir,
     [string] $Step,
     [string] $OpsJson,
-    [switch] $MountOnly
+    [switch] $MountOnly,
+    [switch] $Pool,
+    [string] $SpaceName
 )
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
 if ($MountOnly -and $Step) { throw '-MountOnly cannot be combined with -Step' }
+if ($SpaceName -and -not $Pool) { throw '-SpaceName needs -Pool' }
 
 Import-Module (Join-Path $PSScriptRoot 'RefsLab.psm1') -Force
 
@@ -103,6 +116,82 @@ function Get-TestDisk {
     $disks = @(Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem })
     if ($disks.Count -ne 1) { throw "expected exactly one data disk, found $($disks.Count)" }
     return $disks[0]
+}
+
+# -Pool: the one pool that is not primordial
+function Get-TestPool {
+    $pools = @(Get-StoragePool -IsPrimordial $false -ErrorAction Stop)
+    if ($pools.Count -ne 1) { throw "expected exactly one storage pool, found $($pools.Count)" }
+    return $pools[0]
+}
+
+# -Pool: the space to check (-SpaceName, or the pool's only one)
+function Get-TestSpace {
+    param($StoragePool)
+    $spaces = @(Get-VirtualDisk -StoragePool $StoragePool -ErrorAction Stop)
+    if ($SpaceName) {
+        $spaces = @($spaces | Where-Object { $_.FriendlyName -eq $SpaceName })
+        if ($spaces.Count -ne 1) { throw "no single space named '$SpaceName' in the pool" }
+    } elseif ($spaces.Count -ne 1) {
+        throw "expected exactly one space in the pool, found $($spaces.Count) (use -SpaceName)"
+    }
+    return $spaces[0]
+}
+
+# -Pool: the disk of the space (attaching a detached space first)
+function Get-PoolTestDisk {
+    $space = Get-TestSpace (Get-TestPool)
+    if ([string]$space.OperationalStatus -eq 'Detached') {
+        Write-Log "space $($space.FriendlyName) is detached: Connect-VirtualDisk"
+        Connect-VirtualDisk -UniqueId $space.UniqueId
+        $script:spaceConnected = $true
+    }
+    $deadline = (Get-Date).AddSeconds(60)
+    $d = $null
+    while ((Get-Date) -lt $deadline) {
+        $d = Get-Disk -VirtualDisk $space -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($d) { break }
+        Start-Sleep -Seconds 2
+    }
+    if (-not $d) { throw "space $($space.FriendlyName) shows no disk after 60 s" }
+    return $d
+}
+
+# -Pool: storage jobs and Storage Spaces driver events other than 207 since
+# $Since; every finding is an error of stage $Stage
+function Test-PoolActivity {
+    param([string] $Stage, [datetime] $Since)
+    $jobs = @(Get-StorageJob -ErrorAction SilentlyContinue)
+    foreach ($j in $jobs) {
+        Add-Error $Stage "storage job $($j.Name): $($j.JobState), $($j.PercentComplete) %"
+    }
+    $logName = 'Microsoft-Windows-StorageSpaces-Driver/Operational'
+    $events = New-Object System.Collections.ArrayList
+    $log = Get-WinEvent -ListLog $logName -ErrorAction SilentlyContinue
+    if ($log) {
+        $ev = @(Get-WinEvent -FilterHashtable @{ LogName = $logName; StartTime = $Since } `
+                -ErrorAction SilentlyContinue | Sort-Object TimeCreated)
+        foreach ($e in $ev) {
+            $msg = [string]$e.Message
+            $null = $events.Add([ordered]@{ time = $e.TimeCreated.ToUniversalTime().ToString('o')
+                id = [int]$e.Id; level = [int]$e.Level; message = $msg })
+            if ($e.Id -ne 207) {
+                $short = $msg.Trim(); if ($short.Length -gt 300) { $short = $short.Substring(0, 300) }
+                Add-Error $Stage "Storage Spaces event $($e.Id) level $($e.Level): $short"
+            }
+        }
+    }
+    return [ordered]@{ jobs = $jobs.Count; log_present = [bool]$log; events = $events }
+}
+
+# -Pool: the boot time (the pool is imported at boot, before this script)
+function Get-BootTime {
+    $since = $startTime
+    try {
+        $boot = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime
+        if ($boot -lt $since) { $since = $boot }
+    } catch { }
+    return $since
 }
 
 # Windows 10 1703 (build 15063) and 1709 (16299): onlining a disk read-only
@@ -305,11 +394,42 @@ function Invoke-LeakWithRetry {
 }
 
 $diskNumber = -1
+$script:spaceConnected = $false
+$result['pool_mode'] = [bool]$Pool
 try {
     $result.windows = Get-LabWindowsInfo
-    $disk = Get-TestDisk
+
+    # a0. -Pool: the pool, its spaces and members, jobs and driver events
+    if ($Pool) { Invoke-Stage 'pool' {
+        $p = Get-TestPool
+        $spaces = @(Get-VirtualDisk -StoragePool $p)
+        $members = @(Get-PhysicalDisk -StoragePool $p)
+        if ([string]$p.HealthStatus -ne 'Healthy') { Add-Error 'pool' "pool $($p.FriendlyName) is $($p.HealthStatus) ($($p.OperationalStatus))" }
+        if ([bool]$p.IsReadOnly) { Add-Error 'pool' "pool $($p.FriendlyName) is read-only in Windows ($($p.ReadOnlyReason))" }
+        foreach ($s in $spaces) {
+            if ([string]$s.HealthStatus -ne 'Healthy') { Add-Error 'pool' "space $($s.FriendlyName) is $($s.HealthStatus) ($($s.OperationalStatus))" }
+        }
+        foreach ($m in $members) {
+            if ([string]$m.HealthStatus -ne 'Healthy') { Add-Error 'pool' "member $($m.FriendlyName) is $($m.HealthStatus) ($($m.OperationalStatus))" }
+        }
+        $activity = Test-PoolActivity 'pool' (Get-BootTime)
+        [ordered]@{
+            pool = [ordered]@{ name = [string]$p.FriendlyName; health = [string]$p.HealthStatus
+                operational = [string]$p.OperationalStatus; read_only = [bool]$p.IsReadOnly }
+            spaces = @($spaces | ForEach-Object { [ordered]@{ name = [string]$_.FriendlyName
+                health = [string]$_.HealthStatus; operational = [string]$_.OperationalStatus
+                resiliency = [string]$_.ResiliencySettingName; copies = [int]$_.NumberOfDataCopies
+                provisioning = [string]$_.ProvisioningType; size = [long]$_.Size } })
+            members = @($members | ForEach-Object { [ordered]@{ name = [string]$_.FriendlyName
+                health = [string]$_.HealthStatus; operational = [string]$_.OperationalStatus } })
+            jobs = $activity.jobs; events = $activity.events
+        }
+    } }
+
+    if ($Pool) { $disk = Get-PoolTestDisk } else { $disk = Get-TestDisk }
     $diskNumber = [int]$disk.Number
-    $result['disk'] = [ordered]@{ number = $diskNumber; size = [long]$disk.Size; partition_style = [string]$disk.PartitionStyle }
+    $result['disk'] = [ordered]@{ number = $diskNumber; size = [long]$disk.Size; partition_style = [string]$disk.PartitionStyle
+        space_connected = [bool]$script:spaceConnected }
 
     # a. read-only mount (it scans, which opens every file: not with -MountOnly)
     if (-not $MountOnly) { Invoke-Stage 'mount-ro' {
@@ -379,7 +499,9 @@ try {
         $bad = 0
         foreach ($e in $ev) {
             $refs = ([string]$e.ProviderName -like '*refs*')
-            $key = ($e.Id -eq 133 -or $e.Id -eq 135)
+            # -Pool: 132 (a checksum error Windows corrected from the other
+            # copy) fails too: the copies differed (spec 056 OQ-06)
+            $key = ($e.Id -eq 133 -or $e.Id -eq 135 -or ($Pool -and $refs -and $e.Id -eq 132))
             $isBad = ($e.Level -in 1, 2, 3) -and $refs
             if ($refs -or $key) {
                 $msg = [string]$e.Message
@@ -408,6 +530,20 @@ try {
                 $short = $msg.Trim(); if ($short.Length -gt 300) { $short = $short.Substring(0, 300) }
                 Add-Error 'systemlog' "ReFS Operational event $($e.Id) level $($e.Level): $short"
             }
+            # -Pool: 132 and 133 at any level fail as well (spec 056 OQ-06)
+            if ($Pool) {
+                $opKey = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-ReFS/Operational'
+                        Id = 132, 133; StartTime = $since } -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Level -notin 1, 2 } | Sort-Object TimeCreated)
+                foreach ($e in $opKey) {
+                    $msg = [string]$e.Message
+                    $null = $opBad.Add([ordered]@{ time = $e.TimeCreated.ToUniversalTime().ToString('o')
+                        id = [int]$e.Id; level = [int]$e.Level; message = $msg })
+                    $bad++
+                    $short = $msg.Trim(); if ($short.Length -gt 300) { $short = $short.Substring(0, 300) }
+                    Add-Error 'systemlog' "ReFS Operational event $($e.Id) (copies differed): $short"
+                }
+            }
         }
         [ordered]@{ count = $list.Count; since = $since.ToUniversalTime().ToString('o')
             error_events = $bad; events = $list; operational_errors = $opBad }
@@ -426,6 +562,40 @@ try {
         }
     } }
 
+    # e2. -Pool: the ReFS integrity scrub ("Data Integrity Scan" scheduled
+    # task, spec 056 TR-001), run to its end; its own log's errors and
+    # warnings since the start fail the run. Repair-Volume -Scan is not
+    # supported on ReFS and leaves a failed storage job (2026-12-19).
+    if ($Pool -and -not $MountOnly) { Invoke-Stage 'scrub' {
+        $path = '\Microsoft\Windows\Data Integrity Scan\'
+        $task = Get-ScheduledTask -TaskPath $path -TaskName 'Data Integrity Scan' -ErrorAction SilentlyContinue
+        if (-not $task) { return [ordered]@{ ran = $false; note = 'no Data Integrity Scan task' } }
+        $since = (Get-Date).ToUniversalTime()
+        Start-ScheduledTask -TaskPath $path -TaskName 'Data Integrity Scan'
+        $deadline = (Get-Date).AddSeconds(600)
+        Start-Sleep -Seconds 5
+        while ((Get-ScheduledTask -TaskPath $path -TaskName 'Data Integrity Scan').State -eq 'Running' -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 5
+        }
+        # the task may end before the scan does: wait for its event 4
+        # ("Completed data integrity checks") too, within the same limit
+        $filter = @{ LogName = 'Microsoft-Windows-DataIntegrityScan/Admin'; StartTime = $since.ToLocalTime() }
+        while (-not @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq 4 }).Count -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 5
+        }
+        $info = Get-ScheduledTaskInfo -TaskPath $path -TaskName 'Data Integrity Scan'
+        $state = [string](Get-ScheduledTask -TaskPath $path -TaskName 'Data Integrity Scan').State
+        $ev = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue)
+        $list = @($ev | ForEach-Object { [ordered]@{ id = $_.Id; level = $_.Level; message = ([string]$_.Message).Trim() } })
+        foreach ($e in $ev) {
+            if ($e.Level -ge 1 -and $e.Level -le 3) { Add-Error 'scrub' "Data Integrity Scan event $($e.Id): $(([string]$e.Message).Trim())" }
+        }
+        if ($state -eq 'Running' -or -not @($ev | Where-Object { $_.Id -eq 4 }).Count) {
+            Add-Error 'scrub' 'the Data Integrity Scan did not complete within 600 s (no event 4)'
+        }
+        [ordered]@{ ran = $true; state = $state; last_result = $info.LastTaskResult; events = $list }
+    } }
+
     # f. an operations step, then the scan again
     if ($Step) {
         Invoke-Stage 'step' {
@@ -437,6 +607,16 @@ try {
             $n = Write-Manifest (Join-Path $OutDir 'manifest-after.json') $script:letter $diskNumber
             if ($code -ne 0 -and $null -ne $code) { Add-Error 'step' "Invoke-RefsStep.ps1 exit code $code" }
             [ordered]@{ exit_code = $code; ops_json = $ops; entries = $n }
+        }
+    }
+
+    # f2. -Pool: no storage job and no new driver event after the checks
+    if ($Pool) {
+        Invoke-Stage 'pool-after' {
+            $p = Get-TestPool
+            if ([string]$p.HealthStatus -ne 'Healthy') { Add-Error 'pool-after' "pool $($p.FriendlyName) is $($p.HealthStatus) ($($p.OperationalStatus))" }
+            $activity = Test-PoolActivity 'pool-after' $startTime
+            [ordered]@{ health = [string]$p.HealthStatus; jobs = $activity.jobs; events = $activity.events }
         }
     }
 } catch {

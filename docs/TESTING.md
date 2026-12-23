@@ -743,3 +743,27 @@ harnesses of each segment (segment 1 with the corpus), and in the
 --format v2 --cuts`, `--kfuzz` kernel sequences per version and the fuzz
 images of the Windows sample. Findings and their corpus steps:
 `specs/044-writer-fuzzer/FINDINGS.md`.
+
+### ReFS writing on Storage Spaces (spec 056, release 2.5, in development)
+
+ReFS volumes on simple and mirror spaces written through
+linux-storage-spaces 2.0 (`--read-write`), then checked by our reader
+and by the pool's own Windows. The tooling is written; the runs, and
+their part in the release gate, follow. Member images are always copies
+on `/mnt/vm` scratch, never the lab cache originals.
+
+| What | Command |
+|---|---|
+| Linux side: every pool of the matrix through `dm-sspaces` (kernel) and `sspaces-export` (refs-fuse and the kernel on `/dev/nbdX`), step files, then `sspaces-check`, `refs-info --check --strict` and the reader against the model | `make itest-spaces-rw` (`tests/lab/itest-spaces-rw.sh`) |
+| A read-only setup refuses `-o rw` with the read-only-device message and writes nothing (host, no VM) | `tests/lab/itest-spaces-rw.sh --host` |
+| Windows: pool, space and members Healthy, no storage job, no ReFS repair or checksum event, the ReFS checks of the writer gate | `tests/lab/w20/wincheck.sh --members DISK...` (`Test-RefsWrittenVolume.ps1 -Pool` in the guest) |
+| Differing mirror copies: one byte flipped in one copy of a metadata page or an integrity range, then the per-copy check that names the good copy | `python3 -I tests/lab/spaces-flip.py` |
+| Crash cuts on mirrors: one logdev log per member disk, cut together by the host clock, applied to member copies, resync, then the crash checks | `tests/crash/crash-run.sh --members ... --logs ...` |
+
+The release gate's part `spaces-rw` (`scripts/release-gate.sh spaces-rw`,
+after `spaces`) runs the verdicts (`--host`) and the kernel writer on
+every writable space on the 6.18.64 module and KASAN kernels; the Windows
+round trips, the crash cuts on mirrors and the error paths are manual
+steps its report names. It is never carried, also not across a change of
+linux-storage-spaces, and gets a trial run (`trial spaces-rw`) before its
+first real gate.

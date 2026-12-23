@@ -30,7 +30,36 @@ typedef void (*refs_page_seen_fn)(void *ctx, const u64 *lcns, u32 nlcns,
  * @cache: the volume's cache from @cops->create()
  * @seen: page observer, or NULL (spec 029)
  * @seen_ctx: its context
+ * @copies: views of the mirror's copies for a failed page (spec 056
+ *	FR-023), or NULL
+ * @bad: asked by refs_tree_iter() when a page of a tree cannot be read
+ *	(spec 056 FR-012), or NULL
+ * @bad_ctx: its context
+ * @dmg: the directories a write may not touch (spec 056 FR-012), or NULL;
+ *	owned by the volume
  */
+struct refs_copies;
+
+/*
+ * A page of table @table_id, named by @ref, failed with @err (-EIO or
+ * -REFS_EFSBADCRC): return 0 to walk on without the page's subtree, or
+ * a negative errno to fail the walk with
+ */
+typedef int (*refs_page_bad_fn)(void *ctx, u64 table_id,
+				const struct refs_pageref *ref, int err);
+
+/**
+ * struct refs_dmg - directories below an unreadable directory page
+ * @ids: the directories' IDs, each once
+ * @n: entries used
+ * @cap: entries allocated
+ */
+struct refs_dmg {
+	u64 *ids;
+	u32 n;
+	u32 cap;
+};
+
 struct refs_pctx {
 	struct refs_dev *dev;
 	const struct refs_vbr *v;
@@ -39,7 +68,28 @@ struct refs_pctx {
 	void *cache;
 	refs_page_seen_fn seen;
 	void *seen_ctx;
+	struct refs_copies *copies;
+	refs_page_bad_fn bad;
+	void *bad_ctx;
+	struct refs_dmg *dmg;
 };
+
+/*
+ * refs_dmg_blocked() - is directory @id one a write may not touch (spec
+ * 056 FR-012): it has a page that cannot be read, or lies below one that
+ * has
+ */
+static inline bool refs_dmg_blocked(const struct refs_pctx *pc, u64 id)
+{
+	u32 i;
+
+	if (!pc || !pc->dmg)
+		return false;
+	for (i = 0; i < pc->dmg->n; i++)
+		if (pc->dmg->ids[i] == id)
+			return true;
+	return false;
+}
 
 /**
  * struct refs_page - a checked B+ tree page

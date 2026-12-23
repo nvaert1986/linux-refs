@@ -1230,7 +1230,12 @@ int refs_wdata_integrity(struct refs_wdata_ctx *c, bool on)
 	}
 	c->m->dirty = true;
 	c->integrity = on;
-	return 0;
+	/*
+	 * a checksummed row holds at most REFS_WEXT_CSUM_ROW_DIG_MAX bytes of
+	 * digests: a longer run is cut (on), the pieces of cut runs join again
+	 * (off); a failure leaves a valid map
+	 */
+	return refs_wext_cut_csum(c->m);
 }
 
 /**

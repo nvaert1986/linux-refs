@@ -166,6 +166,17 @@ int refs_wsess_start(struct refs_wsess *w, struct refs_dev *dev,
 	if (ret)
 		return ret;
 	/*
+	 * spec 056 FR-012: a directory page that cannot be read leaves the
+	 * mount writable only when the older checkpoint was walked whole;
+	 * a page it reaches that fails makes the hold unknown, and then the
+	 * read-write mount is refused instead of failing every change
+	 */
+	if (w->vol->pc.dmg && w->al->hold_unknown) {
+		refs_log(REFS_LOG_ERR,
+			 "read-write refused: a directory page cannot be read and the older checkpoint reaches it (the hold is unknown)");
+		return -EROFS;
+	}
+	/*
 	 * the replay's checkpoint is this session's: the clean unmount
 	 * writes the payload even when nothing else changes (FR-037)
 	 */
@@ -252,6 +263,14 @@ static int poison(struct refs_wsess *w, int err, const char *what)
 	refs_log(REFS_LOG_ERR,
 		 "%s failed (%d): writing stopped for this mount, the changes since the last commit are lost; reading goes on",
 		 what, err);
+	/*
+	 * spec 056 FR-010: a thin Storage Spaces space fails a write outside
+	 * its allocated slabs with ENOSPC at writeback or commit, never at
+	 * the write call; the caller still gets -EIO (OQ-03 default)
+	 */
+	if (err == -ENOSPC)
+		refs_log(REFS_LOG_ERR,
+			 "no space for a write; if the device is a thin Storage Spaces space, a write outside its allocated slabs fails this way");
 	return -EIO;
 }
 
@@ -347,14 +366,23 @@ bool refs_wsess_due(const struct refs_wsess *w)
 /* The volume, the namespace and the next transaction after a commit */
 static int reopen(struct refs_wsess *w)
 {
+	struct refs_dmg *dmg = w->vol->pc.dmg;
 	int ret;
 
 	cycle_close(w);
 	refs_ns_close(w->ns);
+	/* the directories the write gates found unreadable stay refused */
+	w->vol->pc.dmg = NULL;
 	refs_volume_close(w->vol);
 	w->ns = NULL;
 	w->vol = NULL;
 	ret = refs_volume_open(w->dev, &w->oo, &w->vol);
+	if (!ret) {
+		w->vol->pc.dmg = dmg;
+	} else if (dmg) {
+		refs_free(dmg->ids);
+		refs_free(dmg);
+	}
 	if (!ret)
 		ret = refs_ns_open(w->vol, &w->ns);
 	if (!ret)

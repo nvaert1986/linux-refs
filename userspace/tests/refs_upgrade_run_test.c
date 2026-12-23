@@ -736,10 +736,10 @@ static void refusals(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_log_find(vol, &li), 0);
 	KUNIT_EXPECT_GT(test, refs_upg_space_need(refs_upg_step_find(4, 14), vol), 9);
 	refs_volume_close(vol);
-	/* Storage Spaces or a read-only device: the writer's message (T016) */
+	/* a read-only device: the writer's message (T016; spec 056 FR-002) */
 	KUNIT_EXPECT_EQ(test, refs_upg_plan(dev, &o, true, &c, out, 16384, err,
 					    sizeof(err)), REFS_UPG_EXIT_REFUSED);
-	KUNIT_EXPECT_NOT_NULL(test, strstr(err, "Storage Spaces"));
+	KUNIT_EXPECT_NOT_NULL(test, strstr(err, "read-only device"));
 	refs_dev_put(dev);
 	/* not shut down cleanly (T010): no payload; the log position moved */
 	copy_file(test, src, a, sizeof(a));

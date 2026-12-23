@@ -26,6 +26,7 @@
 #include "refs_obj.h"
 #include "refs_replay.h"
 #include "refs_strict.h"
+#include "refs_copy.h"
 #include "refs_tool.h"
 #include "refs_user.h"
 #include "refs_util.h"
@@ -661,7 +662,7 @@ static void print_json(struct refs_volume *vol, u64 objects, int obj_err,
 static struct refs_tool tool = {
 	.name = "refs-info",
 	.usage = "refs-info [--check] [--strict] [--json] [--force-version]\n"
-		 "                 [--offset BYTES | --partition N] IMAGE\n"
+		 "                 [--copy VIEW]... [--offset BYTES | --partition N] IMAGE\n"
 		 "       refs-info --partitions IMAGE",
 	.help = "Show what a ReFS volume holds: boot record, superblock,\n"
 		"checkpoints, tables. Read-only.\n\n"
@@ -670,6 +671,10 @@ static struct refs_tool tool = {
 		"                     sizes, link counts, table copies, allocator\n"
 		"                     counts (ReFS 3.1 to 3.4, 3.7, 3.14; exit 1\n"
 		"                     on errors)\n"
+		"  --copy VIEW        with --check: a read-only view of one copy of a\n"
+		"                     Storage Spaces mirror, 2 or 3 times in copy\n"
+		"                     order; each page or integrity range that fails\n"
+		"                     on IMAGE is reported per copy (spec 056)\n"
 		"  --json             machine-readable output\n"
 		"  --force-version    accept a 3.x version outside 3.1 to 3.14\n",
 };
@@ -681,6 +686,7 @@ int main(int argc, char **argv)
 		{ "strict", no_argument, NULL, 's' },
 		{ "json", no_argument, NULL, 'j' },
 		{ "force-version", no_argument, NULL, 'f' },
+		{ "copy", required_argument, NULL, 'C' },
 		{}
 	};
 	struct refs_open_opts opts = {};
@@ -689,6 +695,9 @@ int main(int argc, char **argv)
 	struct check *c = NULL;
 	struct refs_strict_report sr = {};
 	bool check = false, strict = false;
+	const char *copy[REFS_COPIES_MAX + 1] = { NULL };
+	struct refs_copies copies;
+	u32 ncopy = 0;
 	u64 objects = 0;
 	int opt, ret, obj_err;
 
@@ -707,6 +716,11 @@ int main(int argc, char **argv)
 		case 'f':
 			opts.force_version = true;
 			break;
+		case 'C':	/* spec 056 FR-031 */
+			if (ncopy < REFS_COPIES_MAX + 1)
+				copy[ncopy] = optarg;
+			ncopy++;
+			break;
 		default:
 			refs_tool_usage(&tool);
 		}
@@ -717,8 +731,22 @@ int main(int argc, char **argv)
 		return REFS_EXIT_START;
 	}
 
+	if (ncopy && !check) {
+		fprintf(stderr, "refs-info: --copy needs --check\n");
+		return REFS_EXIT_START;
+	}
 	if (refs_tool_open(&tool, argv[optind], &dev))
 		return REFS_EXIT_START;
+	if (refs_tool_copies_open("refs-info", argv[optind], dev,
+				  tool.img.nparents > 0, copy, ncopy, NULL,
+				  &copies)) {
+		refs_tool_copies_close(&copies);
+		refs_dev_put(dev);
+		return REFS_EXIT_START;
+	}
+	/* FR-031: every per-copy line, without the rate limit */
+	copies.always_log = true;
+	opts.copies = copies.n ? &copies : NULL;
 	opts.older_ckpt = tool.older_ckpt;
 	ret = refs_volume_open(dev, &opts, &vol);
 	if (ret) {
@@ -726,6 +754,7 @@ int main(int argc, char **argv)
 			ret == -EINVAL ? "not a ReFS volume" :
 			ret == -EOPNOTSUPP ? "not supported" : "cannot be opened",
 			ret);
+		refs_tool_copies_close(&copies);
 		refs_dev_put(dev);
 		return REFS_EXIT_START;
 	}
@@ -773,9 +802,25 @@ int main(int argc, char **argv)
 	}
 
 	ret = (c && c->failures) || sr.errors ? 1 : 0;
+	/*
+	 * FR-031: a range that failed on IMAGE is damage there, also when a
+	 * view verified (the per-copy lines are on stderr)
+	 */
+	/* in JSON mode on stderr, so that stdout stays one JSON document */
+	if (copies.n && (copies.served || copies.unsaved)) {
+		fprintf(json ? stderr : stdout,
+			"copies: %llu reads failed on the volume and verified on a view, %llu reads verified on no view\n",
+			(unsigned long long)copies.served,
+			(unsigned long long)copies.unsaved);
+		ret = 1;
+	} else if (copies.n) {
+		fprintf(json ? stderr : stdout,
+			"copies: no read failed on the volume\n");
+	}
 	refs_strict_free(&sr);
 	free(c);
 	refs_volume_close(vol);
+	refs_tool_copies_close(&copies);
 	refs_dev_put(dev);
 	return ret;
 }

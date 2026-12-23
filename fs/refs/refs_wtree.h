@@ -192,21 +192,38 @@ struct refs_wtree_tx {
 	u64 table_id;
 };
 
-/* Pages one trial edit may write (a record and its leaf, a split's parts) */
+/*
+ * Pages one trial edit may write by default (a record and its leaf, a
+ * split's parts); a caller may allow more (@max of struct refs_wtree_dry)
+ */
 #define REFS_WTREE_DRY_MAX	16
+
+/*
+ * Pages of a stream table a trial may write for one change: the 64
+ * metadata pages the drivers allow one change (037 FR-015,
+ * WSESS_META_PAGES in refs_wsess.c) less 16 for the record's path, the
+ * object table, the allocator and the change journal. Our own bound: an
+ * edit past it is refused before the first change.
+ */
+#define REFS_WTREE_DRY_STREAM_MAX	48
 
 /**
  * struct refs_wtree_dry - the pages of a trial edit (refs_wtree_attach_dry())
  * @base: the transaction it reads through
- * @node: the pages the trial wrote
+ * @node: the pages the trial wrote (grows as needed)
  * @ref: their stand-in places
  * @n: their number
+ * @cap: room in @node and @ref
+ * @max: most pages the trial may write, 0 for REFS_WTREE_DRY_MAX; past it
+ *	the trial answers -EOPNOTSUPP
  */
 struct refs_wtree_dry {
 	struct refs_wtree_tx base;
-	struct refs_wnode node[REFS_WTREE_DRY_MAX];
-	struct refs_pageref ref[REFS_WTREE_DRY_MAX];
+	struct refs_wnode *node;
+	struct refs_pageref *ref;
 	u32 n;
+	u32 cap;
+	u32 max;
 };
 
 extern const struct refs_wtree_ops refs_wtree_tx_ops;

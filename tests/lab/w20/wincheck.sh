@@ -32,6 +32,31 @@
 #           evidence for a gap, never a release gate result. Without this option
 #           a marked volume is refused.
 #
+# Storage Spaces pools (spec 056 T014, TR-001):
+#
+#        wincheck.sh --members DISK... (--pool-version N | --vm NAME) [--space NAME]
+#                    [--step FILE | --mount-only] [--out DIR] [--keep]
+#
+#   --members  every positional argument is a member disk of one pool (a raw
+#           whole disk or a fixed VHD; copies are attached, one per SATA
+#           port, never the originals). The guest runs the pool checks first
+#           (Test-RefsWrittenVolume.ps1 -Pool: pool, space and members
+#           Healthy, no storage job, Storage Spaces events only 207, ReFS
+#           events 132 and 133 fail) and then the ReFS checks on the space's
+#           disk. Every member comes back as afterN.raw (N = its position,
+#           from 0), for sspaces-check on the host.
+#   --pool-version N
+#           pick the pool's own Windows by its pool version (pool.md of
+#           linux-storage-spaces, its fact DB-003): 19 srv2016, 22 srv2019, 27 srv2022, 28 w11,
+#           29 srv2025; 25 (Windows 10 22H2) is refused: no ReFS runner
+#           (spec 056 OQ-07). With --members, --pool-version or --vm is
+#           required (the ReFS version cannot be read from the members).
+#   --space NAME
+#           the space (virtual disk friendly name) to check when the pool has
+#           more than one
+#   The members are searched for the marker MKFSTEST as a whole; a marked
+#   member is refused (--accept-test is for single images only).
+#
 # Version to VM (F-WR-001): 3.4 srv2019, 3.7 srv2022, 3.14 srv2025; the
 # older versions (sources of refs-upgrade, spec 048) on their own Windows:
 # 3.1 srv2016, 3.2 w1703 (Windows 10 1703), 3.3 w1709 (Windows 10 1709);
@@ -67,7 +92,19 @@ RUN_TIMEOUT=3600
 usage() {
 	cat >&2 <<'USAGE'
 usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [--keep] [--accept-test]
+       wincheck.sh --members DISK... (--pool-version N | --vm NAME) [--space NAME]
+                   [--step FILE | --mount-only] [--out DIR] [--keep]
   IMAGE: raw partition image, raw GPT disk or fixed VHD (never attached itself)
+  --members    the arguments are the member disks of one Storage Spaces pool
+               (raw whole disks or fixed VHDs); pool checks, then ReFS on the
+               space; every member comes back as afterN.raw
+  --pool-version N  VM by pool version: 19 srv2016, 22 srv2019, 27 srv2022,
+               28 w11, 29 srv2025 (25, Windows 10 22H2: no ReFS runner, OQ-07)
+  --space NAME the space to check when the pool has more than one
+  --expected MANIFEST  the scan Windows makes (manifest-ro.json) must equal
+               this manifest (step.py model shape, as itest-spaces-rw.sh's
+               kernel-after.json): every path, its type, size and SHA-256;
+               written to expected.txt, a difference fails the run
   --step FILE  step file (format v1) executed in the guest
   --mount-only online read-write, idle 60 s, offline, capture; no scan, no step
   --vm NAME    use this lab VM (a key of lab.conf LAB_VMS) instead of the version's
@@ -88,6 +125,12 @@ keep=0
 mount_only=0
 vm_override=""
 accept_test=0
+members_mode=0
+test_build=0	# set for single images below; read after the run in both modes
+pool_version=""
+space_name=""
+expected=""
+positional=()
 while (($#)); do
 	case "$1" in
 	-h | --help)
@@ -118,18 +161,46 @@ while (($#)); do
 		accept_test=1
 		shift
 		;;
+	--members)
+		members_mode=1
+		shift
+		;;
+	--pool-version)
+		pool_version="${2:-}"
+		shift 2 || lab_die "--pool-version needs a number"
+		;;
+	--space)
+		space_name="${2:-}"
+		shift 2 || lab_die "--space needs a name"
+		;;
+	--expected)
+		expected="${2:-}"
+		shift 2 || lab_die "--expected needs a manifest"
+		[[ -f "$expected" ]] || lab_die "no such manifest: $expected"
+		;;
 	-*)
 		usage
 		lab_die "unknown option $1"
 		;;
 	*)
-		[[ -z "$image" ]] || { usage; lab_die "one image only"; }
-		image="$1"
+		positional+=("$1")
 		shift
 		;;
 	esac
 done
-[[ -n "$image" ]] || { usage; exit 2; }
+if ((members_mode)); then
+	((${#positional[@]})) || { usage; echo "wincheck.sh: --members needs at least one member disk" >&2; exit 2; }
+	members=("${positional[@]}")
+else
+	((${#positional[@]} <= 1)) || { usage; lab_die "one image only"; }
+	image="${positional[0]:-}"
+	[[ -n "$image" ]] || { usage; exit 2; }
+	if [[ -n "$pool_version" || -n "$space_name" ]]; then
+		usage
+		echo "wincheck.sh: --pool-version and --space need --members" >&2
+		exit 2
+	fi
+fi
 if ((mount_only)) && [[ -n "$step" ]]; then
 	usage
 	echo "wincheck.sh: --mount-only cannot be combined with --step (it runs no scan and no step)" >&2
@@ -139,6 +210,60 @@ if [[ -n "$vm_override" ]] && [[ -z "${LAB_VM_NAME[$vm_override]:-}" ]]; then
 	echo "wincheck.sh: unknown VM '$vm_override' (known: ${!LAB_VM_NAME[*]})" >&2
 	exit 2
 fi
+
+# --- Storage Spaces members (spec 056 T014) ------------------------------------
+# pool version to the pool's own Windows (pool.md of linux-storage-spaces, its fact DB-003)
+pool_vm() {
+	case "$1" in
+	19) echo srv2016 ;;
+	22) echo srv2019 ;;
+	27) echo srv2022 ;;
+	28) echo w11 ;;
+	29) echo srv2025 ;;
+	25)
+		echo "wincheck.sh: pool version 25 (Windows 10 22H2): no ReFS runner (spec 056 OQ-07)" >&2
+		return 1
+		;;
+	*)
+		echo "wincheck.sh: pool version '$1' has no Windows runner (19, 22, 27, 28, 29)" >&2
+		return 1
+		;;
+	esac
+}
+if ((members_mode)); then
+	if ((accept_test)); then
+		usage
+		echo "wincheck.sh: --accept-test is for single images only, not with --members" >&2
+		exit 2
+	fi
+	if [[ -n "$pool_version" ]]; then
+		vm=$(pool_vm "$pool_version") || exit 2
+		[[ -n "${LAB_VM_NAME[$vm]:-}" ]] || {
+			echo "wincheck.sh: pool version $pool_version needs the lab VM $vm: add it to LAB_VM_NAME in lab.conf (or lab.conf.local)" >&2
+			exit 2
+		}
+	elif [[ -z "$vm_override" ]]; then
+		usage
+		echo "wincheck.sh: --members needs --pool-version N or --vm NAME" >&2
+		exit 2
+	fi
+	[[ -z "$vm_override" ]] || vm="$vm_override"
+	((${#members[@]} <= 29)) || lab_die "at most 29 members (SATA ports 1 to 29)"
+	for m in "${members[@]}"; do
+		[[ -f "$m" || -b "$m" ]] || lab_die "no such member disk: $m"
+		[[ -f "$m" ]] || lab_die "member $m: only image files are accepted (copy the device to an image)"
+		# the whole member: the volume's metadata may lie anywhere in it
+		if grep -a -q MKFSTEST -- "$m"; then
+			lab_die "member $m carries the test-build mkfs marker MKFSTEST: refused (use the shipped mkfs.refs)"
+		fi
+	done
+	command -v jq >/dev/null || lab_die "jq is needed"
+	command -v VBoxManage >/dev/null || lab_die "VBoxManage is needed"
+	ver="pool $pool_version"
+	[[ -n "$pool_version" ]] || ver="pool (VM $vm)"
+fi
+
+if ((!members_mode)); then
 [[ -f "$image" ]] || lab_die "no such image: $image"
 # Volumes from the test build of mkfs.refs (userspace/build/mkfs.refs.test)
 # carry the marker MKFSTEST in their metadata (test options, seeded random
@@ -187,15 +312,27 @@ elif [[ "$(tail -c 512 "$image" | head -c 8 | tr -d '\0')" == "conectix" ]]; the
 else
 	kind=partraw
 fi
+fi # single image
 
 # --- work place ------------------------------------------------------------
 [[ "$(findmnt -n -o FSTYPE /mnt/vm 2>/dev/null)" == "f2fs" ]] ||
 	lab_die "/mnt/vm is not mounted as the f2fs lab disk (mount it first)"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
-base=$(basename -- "$image")
+if ((members_mode)); then
+	base=$(basename -- "${members[0]}")
+	base="pool-${base%.*}"
+	total=0
+	for m in "${members[@]}"; do
+		# allocated bytes: the copies are sparse
+		total=$((total + $(du -B1 -- "$m" | cut -f1)))
+	done
+else
+	base=$(basename -- "$image")
+	total=$(stat -c %s "$image")
+fi
 [[ -n "$out" ]] || out="$RUN_ROOT/$stamp-${base%.*}"
 mkdir -p -- "$out"
-need=$(($(stat -c %s "$image") * 2 + 1073741824))
+need=$((total * 2 + 1073741824))
 avail=$(df -B1 --output=avail "$out" | tail -1 | tr -d ' ')
 ((avail >= need)) || lab_die "not enough room in $out (need $need bytes, have $avail)"
 
@@ -211,24 +348,62 @@ fi
 [[ "$(vbox_state "$vm")" == "poweroff" ]] || lab_die "VM $name must be powered off"
 
 disk="$out/disk.vhd"
+# the attached VHD copies, one per SATA port from 1 (one for a single image)
+disks=()
 attached=0
 # shellcheck disable=SC2329 # called through the EXIT trap
 cleanup() {
-	local rc=$?
+	local rc=$? i
 	if [[ "$(vbox_state "$vm")" != "poweroff" ]]; then
 		VBoxManage controlvm "$name" poweroff >/dev/null 2>&1 || true
 		sleep 3
 	fi
 	if ((attached)); then
-		VBoxManage storageattach "$name" --storagectl SATA --port 1 --device 0 \
-			--medium none >/dev/null 2>&1 || true
+		for ((i = 1; i <= attached; i++)); do
+			VBoxManage storageattach "$name" --storagectl SATA --port "$i" --device 0 \
+				--medium none >/dev/null 2>&1 || true
+		done
 	fi
-	VBoxManage closemedium disk "$disk" >/dev/null 2>&1 || true
+	for d in "${disks[@]}"; do
+		VBoxManage closemedium disk "$d" >/dev/null 2>&1 || true
+	done
 	VBoxManage snapshot "$name" restore clean >/dev/null 2>&1 || true
 	((rc == 0)) || lab_log "failed (exit $rc); work dir kept: $out"
 }
 trap cleanup EXIT
 
+# a raw whole disk or a fixed VHD as a private fixed VHD copy: SRC DEST
+member_vhd() {
+	if python3 -I "$WRAPDISK" is-vhd "$1"; then
+		cp --sparse=always -- "$1" "$2"
+		VBoxManage internalcommands sethduuid "$2" >/dev/null
+	else
+		# sparse (convertfromraw writes every byte: 8 GiB per lab member)
+		python3 -I "$WRAPDISK" fixed-vhd "$1" "$2" >/dev/null
+		VBoxManage internalcommands sethduuid "$2" >/dev/null
+	fi
+}
+
+if ((members_mode)); then
+	lab_log "Storage Spaces pool, ${#members[@]} members, on $vm, work dir $out"
+	for ((i = 0; i < ${#members[@]}; i++)); do
+		disks+=("$out/member$i.vhd")
+		member_vhd "${members[$i]}" "$out/member$i.vhd"
+	done
+	lab_log "restoring snapshot 'clean' of $name"
+	VBoxManage snapshot "$name" restore clean >/dev/null
+	# the lab VMs have 4 SATA ports (create-vm.sh); more members need more
+	# (the snapshot restore at the end gives the VM its 4 back)
+	if ((${#members[@]} + 1 > 4)); then
+		VBoxManage storagectl "$name" --name SATA --portcount $((${#members[@]} + 1))
+	fi
+	for ((i = 0; i < ${#members[@]}; i++)); do
+		VBoxManage storageattach "$name" --storagectl SATA --port $((i + 1)) --device 0 \
+			--type hdd --medium "${disks[$i]}"
+		attached=$((i + 1))
+	done
+else
+disks=("$disk")
 # --- a private copy as a fixed VHD -------------------------------------------
 lab_log "ReFS $ver on $vm, image kind $kind, work dir $out"
 case "$kind" in
@@ -252,6 +427,7 @@ VBoxManage snapshot "$name" restore clean >/dev/null
 VBoxManage storageattach "$name" --storagectl SATA --port 1 --device 0 \
 	--type hdd --medium "$disk"
 attached=1
+fi # single image
 VBoxManage startvm "$name" --type headless >/dev/null
 vbox_wait_ready "$vm" "$READY_TIMEOUT"
 
@@ -262,6 +438,10 @@ args=(-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$GUEST_GEN\\Test
 	-OutDir "$GUEST_OUT")
 if ((mount_only)); then
 	args+=(-MountOnly)
+fi
+if ((members_mode)); then
+	args+=(-Pool)
+	[[ -z "$space_name" ]] || args+=(-SpaceName "$space_name")
 fi
 if [[ -n "$step" ]]; then
 	vbox_guest_mkdir "$vm" "$GUEST_STEP"
@@ -283,13 +463,32 @@ if ! vbox_shutdown "$vm" 300; then
 	VBoxManage controlvm "$name" poweroff >/dev/null
 	sleep 3
 fi
-VBoxManage storageattach "$name" --storagectl SATA --port 1 --device 0 --medium none
+for ((i = 1; i <= attached; i++)); do
+	VBoxManage storageattach "$name" --storagectl SATA --port "$i" --device 0 --medium none
+done
 attached=0
-VBoxManage closemedium disk "$disk" >/dev/null
+for d in "${disks[@]}"; do
+	VBoxManage closemedium disk "$d" >/dev/null
+done
 
-python3 -I "$WRAPDISK" unwrap "$disk" "$out/after.raw" >/dev/null ||
-	lab_log "could not take the volume out of the disk (see above)"
-((keep)) || rm -f -- "$disk"
+if ((members_mode)); then
+	# every member back as a raw whole disk: a fixed VHD is the raw disk
+	# followed by its 512-byte footer
+	for ((i = 0; i < ${#members[@]}; i++)); do
+		d="${disks[$i]}"
+		if python3 -I "$WRAPDISK" is-vhd "$d"; then
+			cp --sparse=always -- "$d" "$out/after$i.raw"
+			truncate -s $(($(stat -c %s "$d") - 512)) "$out/after$i.raw"
+		else
+			lab_log "member $i: $d is no fixed VHD; not brought back"
+		fi
+		((keep)) || rm -f -- "$d"
+	done
+else
+	python3 -I "$WRAPDISK" unwrap "$disk" "$out/after.raw" >/dev/null ||
+		lab_log "could not take the volume out of the disk (see above)"
+	((keep)) || rm -f -- "$disk"
+fi
 
 # --- one-line summary ---------------------------------------------------------
 if [[ ! -s "$out/result.json" ]]; then
@@ -310,5 +509,36 @@ jq -r '[.errors[]? | "  error in \(.step): \(.message)"] | .[:20][]' "$out/resul
 if ! jq -e "$PASS_FILTER" "$out/result.json" >/dev/null; then
 	lab_log "the Windows check FAILED (see result.json, $out/guest.log)"
 	exit 1
+fi
+# --expected: Windows' own scan against the Linux side's manifest
+if [[ -n "$expected" ]]; then
+	if ! python3 -I - "$out/manifest-ro.json" "$expected" >"$out/expected.txt" <<'PY'
+import json, sys
+def load(p):
+    m = json.load(open(p))
+    if isinstance(m, dict):
+        m = m.get("entries", m)
+    return {e["path"]: e for e in m}
+w, l = load(sys.argv[1]), load(sys.argv[2])
+bad = []
+for p in sorted(set(w) | set(l)):
+    if p not in w or p not in l:
+        bad.append("%s: only on %s" % (p, "Windows" if p in w else "Linux"))
+        continue
+    for k in ("type", "size", "sha256"):
+        if w[p].get(k) != l[p].get(k):
+            bad.append("%s: %s %r (Windows) %r (Linux)" % (p, k, w[p].get(k), l[p].get(k)))
+files = sum(1 for e in l.values() if e.get("type") == "file")
+print("expected: %d paths, %d files, %d differences" % (len(l), files, len(bad)))
+for b in bad[:50]:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+PY
+	then
+		lab_log "the Windows scan differs from $expected (see $out/expected.txt)"
+		head -5 "$out/expected.txt" >&2
+		exit 1
+	fi
+	cat "$out/expected.txt"
 fi
 exit 0

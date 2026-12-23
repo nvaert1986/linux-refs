@@ -123,7 +123,8 @@ int refs_kwr_start(struct super_block *sb)
 {
 	struct refs_sb_info *sbi = REFS_SB(sb);
 	struct refs_open_opts oo = { .pcache = &refs_kpcache_ops,
-				     .pcache_bytes = (u64)sbi->opts.cache_mb << 20 };
+				     .pcache_bytes = (u64)sbi->opts.cache_mb << 20,
+				     .copies = sbi->copies.n ? &sbi->copies : NULL };
 	struct refs_kwr *k;
 	int ret;
 
@@ -368,7 +369,8 @@ int refs_kwr_reload(struct super_block *sb)
 {
 	struct refs_sb_info *sbi = REFS_SB(sb);
 	struct refs_open_opts oo = { .pcache = &refs_kpcache_ops,
-				     .pcache_bytes = (u64)sbi->opts.cache_mb << 20 };
+				     .pcache_bytes = (u64)sbi->opts.cache_mb << 20,
+				     .copies = sbi->copies.n ? &sbi->copies : NULL };
 	struct refs_volume *vol;
 	struct refs_ns *ns = NULL;
 	unsigned int nofs;
@@ -387,6 +389,9 @@ int refs_kwr_reload(struct super_block *sb)
 	if (ret)
 		return ret;
 	refs_ns_close(sbi->ns);
+	/* spec 056 FR-012: the refused directories stay refused */
+	vol->pc.dmg = sbi->vol->pc.dmg;
+	sbi->vol->pc.dmg = NULL;
 	refs_volume_close(sbi->vol);
 	sbi->vol = vol;
 	sbi->ns = ns;

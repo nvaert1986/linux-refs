@@ -745,6 +745,9 @@ int refs_wtx_drop(struct refs_wtx *tx, u64 table_id,
 		return tx ? not_open(tx) : -EINVAL;
 	if (!old || ref_ok(tx, old))
 		return -EINVAL;
+	/* spec 056 FR-012: never free a page of a refused directory */
+	if (refs_dmg_blocked(tx->pc, table_id))
+		return -EIO;
 	cpp = tx->pc->v->clusters_per_page;
 	e = find_ref(tx, real, old);
 	if (e) {
@@ -891,6 +894,12 @@ int refs_wtx_load(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 		return -EINVAL;
 	if (tx->state != REFS_WTX_OPEN && tx->state != REFS_WTX_COMMITTED)
 		return not_open(tx);
+	/*
+	 * spec 056 FR-012: a directory with an unreadable page, or below one,
+	 * is not changed: its records were not checked (refs_wgate_volume())
+	 */
+	if (refs_dmg_blocked(tx->pc, tbl->table_id))
+		return -EIO;
 	real = refs_wpage_table_real(tbl->table_id);
 	e = find_ref(tx, real, ref);
 	if (e)

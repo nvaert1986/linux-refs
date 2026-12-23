@@ -1465,6 +1465,17 @@ static int step_one_v2(char **f, int nf, const char *a, const char *b,
 
 	if (!strcmp(f[0], "move") && nf == 4)
 		return renameat2(AT_FDCWD, a, AT_FDCWD, b, atoi(f[3]));
+	/* punch P OFF LEN: one hole (a fragmented sparse file, 6844cf2 check) */
+	if (!strcmp(f[0], "punch") && nf == 4) {
+		fd = open(a, O_WRONLY);
+		if (fd < 0)
+			return -1;
+		r = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+			      strtoll(f[2], NULL, 10), strtoll(f[3], NULL, 10));
+		k = errno;
+		close(fd);
+		return errno = k, r;
+	}
 	if (!strcmp(f[0], "falloc") && nf == 4) {
 		fd = open(a, O_WRONLY);
 		if (fd < 0)
@@ -2942,9 +2953,12 @@ static void dm_hdr(struct dm_ioctl *io, size_t size, const char *name)
 	snprintf(io->name, sizeof(io->name), "%s", name);
 }
 
-/* a read-only dm "linear" device @name: @len sectors of @dev from @start */
+/*
+ * a dm "linear" device @name: @len sectors of @dev from @start; read-only
+ * unless @rw (spec 056: the partition of a space set up read-write)
+ */
 static int dm_linear(const char *name, const char *dev,
-		     unsigned long long start, unsigned long long len)
+		     unsigned long long start, unsigned long long len, int rw)
 {
 	char buf[sizeof(struct dm_ioctl) + sizeof(struct dm_target_spec) + 256];
 	struct dm_ioctl *io = (struct dm_ioctl *)buf;
@@ -2959,7 +2973,7 @@ static int dm_linear(const char *name, const char *dev,
 		goto out;
 	dm_hdr(io, sizeof(buf), name);
 	io->target_count = 1;
-	io->flags = DM_READONLY_FLAG;
+	io->flags = rw ? 0 : DM_READONLY_FLAG;
 	ts = (struct dm_target_spec *)(buf + sizeof(*io));
 	ts->sector_start = 0;
 	ts->length = len;
@@ -2970,6 +2984,55 @@ static int dm_linear(const char *name, const char *dev,
 	dm_hdr(&simple, sizeof(simple), name);
 	r = ioctl(fd, DM_DEV_SUSPEND, &simple);		/* resume */
 out:
+	close(fd);
+	return r;
+}
+
+/* a dm device @name of one @type target over @len sectors with @params */
+static int dm_target(const char *name, const char *type,
+		     unsigned long long len, const char *params)
+{
+	char buf[sizeof(struct dm_ioctl) + sizeof(struct dm_target_spec) + 256];
+	struct dm_ioctl *io = (struct dm_ioctl *)buf;
+	struct dm_target_spec *ts;
+	struct dm_ioctl simple;
+	int fd = open("/dev/mapper/control", O_RDWR), r = -1;
+
+	if (fd < 0)
+		return -1;
+	dm_hdr(&simple, sizeof(simple), name);
+	if (ioctl(fd, DM_DEV_CREATE, &simple))
+		goto out;
+	dm_hdr(io, sizeof(buf), name);
+	io->target_count = 1;
+	ts = (struct dm_target_spec *)(buf + sizeof(*io));
+	ts->length = len;
+	snprintf(ts->target_type, sizeof(ts->target_type), "%s", type);
+	snprintf((char *)(ts + 1), 200, "%s", params);
+	if (ioctl(fd, DM_TABLE_LOAD, io))
+		goto out;
+	dm_hdr(&simple, sizeof(simple), name);
+	r = ioctl(fd, DM_DEV_SUSPEND, &simple);		/* resume */
+out:
+	close(fd);
+	return r;
+}
+
+/* a target message (dm-log-writes: "mark NAME") */
+static int dm_message(const char *name, const char *msg)
+{
+	char buf[sizeof(struct dm_ioctl) + sizeof(struct dm_target_msg) + 200];
+	struct dm_ioctl *io = (struct dm_ioctl *)buf;
+	struct dm_target_msg *m;
+	int fd = open("/dev/mapper/control", O_RDWR), r;
+
+	if (fd < 0)
+		return -1;
+	dm_hdr(io, sizeof(buf), name);
+	m = (struct dm_target_msg *)(buf + sizeof(*io));
+	m->sector = 0;
+	snprintf(m->message, 190, "%s", msg);
+	r = ioctl(fd, DM_TARGET_MSG, io);
 	close(fd);
 	return r;
 }
@@ -3135,7 +3198,7 @@ static pid_t space_child(char *line, int idx)
 	snprintf(part, sizeof(part), "%s-part", name);
 	n = gpt_parts(space, parts, 8);
 	for (i = 0; i < n && !mounted; i++) {
-		if (dm_linear(part, space, parts[i][0], parts[i][1]) ||
+		if (dm_linear(part, space, parts[i][0], parts[i][1], 0) ||
 		    dm_dev(part, pdev, sizeof(pdev))) {
 			dm_remove(part);
 			continue;
@@ -3210,6 +3273,621 @@ static int walk_spaces(int *running)
 			(*running)++;
 	}
 	return n;
+}
+
+/*
+ * Spec 056 T013: ReFS writing on a space set up read-write. With
+ * /spaces-rw.txt (lines "NAME STEP SERIAL..."; the members attached
+ * writable by run.sh, REFS_SPACES_RW, always scratch copies), each space
+ * is set up with "/sspaces-setup --read-write --name NAME", its ReFS
+ * partition mapped writable, and the step file /steps/STEP.ops run on it
+ * by step_disk() (mount, operations, read back, unmount; the JSON lines
+ * on the output disk as for "rw" disks). Then the partition mapping and
+ * the space are removed: the target flushes every member and writes its
+ * clean dirty region table (linux-storage-spaces FR-034). One space at a
+ * time, in this process. The host checks the members afterwards
+ * (sspaces-check, the strict checker, the manifest, Windows).
+ */
+static int copies_walk(const char *dir, int *entries);
+
+static void step_disk(const char *dev, const char *serial);
+
+/*
+ * spec 056 T041: crash cuts across the members of a mirror. The disk of
+ * serial rwlwall<N> holds the members back to back (the first line of
+ * /steps/<serial>.ops: "members COUNT SECTORS"); a dm-log-writes device
+ * over it logs to the disk of serial rwlwlog*, and the members are linear
+ * slices of it, so every member write of the space lands in one log in
+ * one order. The space is set up read-write, its ReFS partition mounted
+ * read-write, ten files written and fsynced one by one (mark f0 to f9
+ * after each fsync), three written without a sync (mark unsynced), the
+ * volume unmounted (mark umount) and the space removed (mark released).
+ * The host cuts the log (tests/lab/spaces-logcut.py).
+ */
+static void spaces_logged(const char *dev, const char *serial)
+{
+	static unsigned char blk[65536];
+	char path[96], line[128], logdev[32] = "", d[8], sr[64], lw[300];
+	char sl[4][300], params[400], mark[32], f[96], space[300], pdev[300];
+	unsigned long long msec = 0, parts[8][2];
+	const char *mnt = "/lwmnt", *name = "lwspace";
+	char *argv[12];
+	int nmem = 0, i, n, fd, r, found = 0;
+	FILE *ops;
+
+	snprintf(path, sizeof(path), "/steps/%s.ops", serial);
+	ops = fopen(path, "r");
+	if (!ops || !fgets(line, sizeof(line), ops) ||
+	    sscanf(line, "members %d %llu", &nmem, &msec) != 2 ||
+	    nmem < 2 || nmem > 4) {
+		check("logged cuts: step file", 0, path);
+		if (ops)
+			fclose(ops);
+		return;
+	}
+	fclose(ops);
+	r = load_one("/dm-sspaces.ko");
+	check("logged cuts: dm-sspaces load", !r || r == EEXIST, strerror(r));
+	for (i = 0; i < 26 && !logdev[0]; i++) {
+		snprintf(d, sizeof(d), "vd%c", 'a' + i);
+		disk_serial(d, sr, sizeof(sr));
+		if (!strncmp(sr, "rwlwlog", 7))
+			snprintf(logdev, sizeof(logdev), "/dev/%s", d);
+	}
+	snprintf(params, sizeof(params), "%s %s", dev, logdev);
+	r = !logdev[0] || dm_target("lw", "log-writes", nmem * msec, params) ||
+	    dm_dev("lw", lw, sizeof(lw));
+	check("logged cuts: log-writes device", !r, logdev);
+	if (r)
+		return;
+	for (i = 0; i < nmem; i++) {
+		char nm[8];
+
+		snprintf(nm, sizeof(nm), "lwm%d", i);
+		if (dm_linear(nm, lw, i * msec, msec, 1) ||
+		    dm_dev(nm, sl[i], sizeof(sl[i]))) {
+			check("logged cuts: member slices", 0, nm);
+			goto out;
+		}
+	}
+	n = 0;
+	argv[n++] = "/sspaces-setup";
+	argv[n++] = "--read-write";
+	argv[n++] = "--name";
+	argv[n++] = (char *)name;
+	for (i = 0; i < nmem; i++)
+		argv[n++] = sl[i];
+	argv[n] = NULL;
+	r = run_prog(argv) || dm_dev(name, space, sizeof(space));
+	check("logged cuts: sspaces-setup --read-write", !r, "failed");
+	if (r)
+		goto out;
+	dm_message("lw", "mark setup");
+	mkdir(mnt, 0755);
+	n = gpt_parts(space, parts, 8);
+	for (i = 0; i < n && !found; i++) {
+		if (dm_linear("lwpart", space, parts[i][0], parts[i][1], 1) ||
+		    dm_dev("lwpart", pdev, sizeof(pdev))) {
+			dm_remove("lwpart");
+			continue;
+		}
+		/* the ReFS partition: the one that mounts read-only */
+		found = !mount(pdev, mnt, "refs", MS_RDONLY, "");
+		if (found)
+			umount(mnt);
+		else
+			dm_remove("lwpart");
+	}
+	check("logged cuts: ReFS partition (read-only probe)", found,
+	      strerror(errno));
+	if (found) {
+		found = !mount(pdev, mnt, "refs", 0, "experimental_write");
+		if (!found)
+			dm_remove("lwpart");
+	}
+	check("logged cuts: read-write mount", found, strerror(errno));
+	if (!found)
+		goto unset;
+	for (i = 0; i < 13; i++) {
+		memset(blk, 0x40 + i, sizeof(blk));
+		snprintf(f, sizeof(f), "%s/%s%d.bin", mnt, i < 10 ? "f" : "u", i);
+		fd = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+		r = fd >= 0 && write(fd, blk, sizeof(blk)) == sizeof(blk) &&
+		    (i >= 10 || !fsync(fd));
+		if (fd >= 0)
+			close(fd);
+		if (!r) {
+			check("logged cuts: a file of the script", 0, f);
+			break;
+		}
+		if (i < 10) {
+			snprintf(mark, sizeof(mark), "mark f%d", i);
+			dm_message("lw", mark);
+		}
+	}
+	dm_message("lw", "mark unsynced");
+	check("logged cuts: umount", umount(mnt) == 0, strerror(errno));
+	dm_message("lw", "mark umount");
+	dm_remove("lwpart");
+unset:
+	argv[0] = "/sspaces-setup";
+	argv[1] = "--remove";
+	argv[2] = (char *)name;
+	argv[3] = NULL;
+	check("logged cuts: sspaces-setup --remove", run_prog(argv) == 0,
+	      "failed");
+	dm_message("lw", "mark released");
+	printf("REFS-INFO: logged cuts: script done (marks setup, f0-f9, unsynced, umount, released)\n");
+out:
+	for (i = 0; i < 4; i++) {
+		char nm[8];
+
+		snprintf(nm, sizeof(nm), "lwm%d", i);
+		dm_remove(nm);
+	}
+	dm_remove("lw");
+}
+
+/* the first folder below @dir whose listing fails, into @bad; 0 if none */
+static int diff_find(const char *dir, char *bad, size_t len, int *err)
+{
+	struct dirent *de;
+	char path[512];
+	DIR *d = opendir(dir);
+
+	if (!d) {
+		*err = errno;
+		snprintf(bad, len, "%s", dir);
+		return 1;
+	}
+	errno = 0;
+	while ((de = readdir(d))) {
+		struct stat st;
+
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") ||
+		    !strcmp(de->d_name, ".refs-streams"))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+		if (lstat(path, &st)) {
+			*err = errno;
+			snprintf(bad, len, "%s", dir);
+			closedir(d);
+			return 1;
+		}
+		if (S_ISDIR(st.st_mode) && diff_find(path, bad, len, err)) {
+			closedir(d);
+			return 1;
+		}
+		errno = 0;
+	}
+	if (errno) {
+		*err = errno;
+		snprintf(bad, len, "%s", dir);
+		closedir(d);
+		return 1;
+	}
+	closedir(d);
+	return 0;
+}
+
+/*
+ * spec 056 FR-012, T035: a mirror whose copies differ in a page, without
+ * views. A read of it fails with EIO; a change in that folder fails and
+ * turns the mount read-only; nothing is repaired (the host checks the
+ * damaged byte afterwards).
+ */
+static void spaces_diff(const char *name, const char *pdev)
+{
+	const char *mnt = "/rwprobe";
+	char what[160], bad[512], f[600];
+	struct statfs sf;
+	int r, err = 0, fd;
+
+	int rw;
+
+	/*
+	 * the write gates walk the tables at a read-write mount: a page they
+	 * read that gives EIO refuses writing (EROFS, "the write gates
+	 * failed"); the volume is then read read-only
+	 */
+	r = mount(pdev, mnt, "refs", 0, "experimental_write");
+	rw = !r;
+	printf("REFS-TEST: %s: diff: read-write mount %s\n", name,
+	       rw ? "taken" : strerror(errno));
+	snprintf(what, sizeof(what), "%s: diff: a mount (read-write, or read-only after a refusal)",
+		 name);
+	if (!rw) {
+		check("diff: read-write refused with EROFS", errno == EROFS,
+		      strerror(errno));
+		r = mount(pdev, mnt, "refs", MS_RDONLY, "");
+	}
+	check(what, r == 0, strerror(errno));
+	if (r)
+		return;
+	r = diff_find(mnt, bad, sizeof(bad), &err);
+	printf("REFS-TEST: %s: diff: first failing folder %s (%s)\n", name,
+	       r ? bad : "none", r ? strerror(err) : "-");
+	snprintf(what, sizeof(what), "%s: diff: the read gives EIO", name);
+	check(what, r && err == EIO, r ? strerror(err) : "no failure");
+	if (!rw) {
+		/* FR-012: a remount to read-write is refused the same way */
+		r = mount(NULL, mnt, NULL, MS_REMOUNT, "experimental_write");
+		snprintf(what, sizeof(what), "%s: diff: a remount to read-write is refused",
+			 name);
+		check(what, r == -1, "accepted");
+		snprintf(what, sizeof(what), "%s: diff: the mount stays read-only",
+			 name);
+		check(what, !statfs(mnt, &sf) && (sf.f_flags & ST_RDONLY),
+		      "writable");
+	}
+	if (r && rw) {
+		snprintf(f, sizeof(f), "%s/diff-probe.txt", bad);
+		fd = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+		if (fd >= 0) {
+			r = write(fd, "x", 1) == 1 && !fsync(fd);
+			close(fd);
+		} else {
+			r = 0;
+		}
+		snprintf(what, sizeof(what), "%s: diff: a change in that folder fails",
+			 name);
+		check(what, !r, "succeeded");
+		snprintf(what, sizeof(what), "%s: diff: the mount is read-only then",
+			 name);
+		check(what, !statfs(mnt, &sf) && (sf.f_flags & ST_RDONLY),
+		      "still writable");
+	}
+	snprintf(what, sizeof(what), "%s: diff: umount", name);
+	check(what, umount(mnt) == 0, strerror(errno));
+}
+
+/*
+ * spec 056, linux-storage-spaces T037: a whole space served by
+ * sspaces-export --read-write and attached through QEMU's nbd client
+ * (serial rwnbdsp<N>): its ReFS partition mapped with dm-linear and the
+ * step file of the serial run on it.
+ */
+static void nbd_space_step(const char *dev, const char *serial)
+{
+	unsigned long long parts[8][2];
+	char part[64], pdev[300], what[128];
+	const char *mnt = "/rwprobe";
+	int n, i, found = 0;
+
+	mkdir(mnt, 0755);
+	n = gpt_parts(dev, parts, 8);
+	for (i = 0; i < n && !found; i++) {
+		snprintf(part, sizeof(part), "%s-part", serial);
+		if (dm_linear(part, dev, parts[i][0], parts[i][1], 1) ||
+		    dm_dev(part, pdev, sizeof(pdev))) {
+			dm_remove(part);
+			continue;
+		}
+		if (!mount(pdev, mnt, "refs", MS_RDONLY, "")) {
+			umount(mnt);
+			found = 1;
+		} else {
+			dm_remove(part);
+		}
+	}
+	snprintf(what, sizeof(what), "%s: ReFS partition on the nbd space",
+		 serial);
+	check(what, found, "none mounts");
+	if (!found)
+		return;
+	printf("REFS-INFO: %s: step on %s (nbd space %s)\n", serial, pdev, dev);
+	step_disk(pdev, serial);
+	dm_remove(part);
+}
+
+/*
+ * spec 056 TR-002, linux-storage-spaces TR-001 (marks at setup): files
+ * written and fsynced one by one; each line REFS-DURABLE names a file
+ * whose fsync returned. Then writing goes on without syncs until the host
+ * kills the VM (never a clean remove).
+ */
+static void spaces_kill(const char *name, const char *pdev)
+{
+	static unsigned char blk[1 << 20];
+	const char *mnt = "/rwprobe";
+	char what[160], f[64];
+	int fd, i, r;
+
+	r = mount(pdev, mnt, "refs", 0, "experimental_write");
+	snprintf(what, sizeof(what), "%s: kill: read-write mount", name);
+	check(what, r == 0, strerror(errno));
+	if (r)
+		return;
+	for (i = 0; i < 100000; i++) {
+		memset(blk, i & 0xff, sizeof(blk));
+		snprintf(f, sizeof(f), "%s/k%05d.bin", mnt, i);
+		fd = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+		if (fd < 0)
+			break;
+		r = write(fd, blk, sizeof(blk)) == sizeof(blk);
+		if (r && i < 40)
+			r = !fsync(fd);
+		close(fd);
+		if (!r)
+			break;
+		if (i < 40) {
+			printf("REFS-DURABLE: %s k%05d.bin\n", name, i);
+			fflush(stdout);
+		}
+	}
+	printf("REFS-INFO: %s: kill: writing ended at file %d (not killed?)\n",
+	       name, i);
+}
+
+/*
+ * spec 056 FR-010, TR-003: a thin space filled past its allocated slabs.
+ * The ReFS partition @pdev is mounted read-write and one file grows in
+ * 1 MiB writes with an fsync every 16 MiB until a call fails; that error
+ * must be EIO (the device's ENOSPC at writeback or commit, OQ-03) or
+ * ENOSPC from the volume itself, the mount must then be read-only, and
+ * the files synced before stay readable. The host checks the log line
+ * that names the thin space.
+ */
+static void spaces_fill(const char *name, const char *pdev)
+{
+	static char blk[1 << 20];
+	const char *mnt = "/rwprobe";
+	char what[160], f[64];
+	struct statfs sf;
+	long long mib = 0;
+	int fd, r, err = 0;
+
+	r = mount(pdev, mnt, "refs", 0, "experimental_write");
+	snprintf(what, sizeof(what), "%s: fill: read-write mount", name);
+	check(what, r == 0, strerror(errno));
+	if (r)
+		return;
+	snprintf(f, sizeof(f), "%s/fill-early.bin", mnt);
+	memset(blk, 0x6b, sizeof(blk));
+	fd = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	r = fd >= 0 && write(fd, blk, sizeof(blk)) == sizeof(blk) && !fsync(fd);
+	if (fd >= 0)
+		close(fd);
+	snprintf(what, sizeof(what), "%s: fill: a synced file first", name);
+	check(what, r, strerror(errno));
+	snprintf(f, sizeof(f), "%s/fill.bin", mnt);
+	fd = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	while (fd >= 0 && mib < (64LL << 10)) {	/* at most 64 GiB */
+		if (write(fd, blk, sizeof(blk)) != sizeof(blk)) {
+			err = errno;
+			break;
+		}
+		mib++;
+		if (!(mib % 16) && fsync(fd)) {
+			err = errno;
+			break;
+		}
+	}
+	if (fd >= 0 && !err && fsync(fd))
+		err = errno;
+	if (fd >= 0)
+		close(fd);
+	printf("REFS-TEST: %s: fill: %lld MiB written, then %s\n", name, mib,
+	       err ? strerror(err) : "no error");
+	snprintf(what, sizeof(what), "%s: fill: the write past the slabs fails with EIO or ENOSPC",
+		 name);
+	check(what, err == EIO || err == ENOSPC || err == EROFS,
+	      err ? strerror(err) : "no error");
+	/* a commit after the failure, then the mode */
+	sync();
+	snprintf(what, sizeof(what), "%s: fill: the mount is read-only afterwards",
+		 name);
+	check(what, err == ENOSPC ||
+	      (!statfs(mnt, &sf) && (sf.f_flags & ST_RDONLY)),
+	      "still writable");
+	snprintf(f, sizeof(f), "%s/fill-early.bin", mnt);
+	fd = open(f, O_RDONLY);
+	r = fd >= 0 && read(fd, blk, sizeof(blk)) == sizeof(blk) &&
+	    blk[0] == 0x6b && blk[sizeof(blk) - 1] == 0x6b;
+	if (fd >= 0)
+		close(fd);
+	snprintf(what, sizeof(what), "%s: fill: the synced file still reads", name);
+	check(what, r, "differs or unreadable");
+	snprintf(what, sizeof(what), "%s: fill: umount", name);
+	check(what, umount(mnt) == 0, strerror(errno));
+}
+
+/*
+ * spec 056 T079: the read-only views of a space set up with
+ * --copy-views (NAME-c0, NAME-c1, ...), each mapped at the ReFS
+ * partition's place (@start, @len sectors); the mounted partition @pdev
+ * mounted read-only and read-write with copy= on them and walked. The
+ * host damaged one copy of a page the walk reads; the report lines are
+ * checked in the console by the host.
+ */
+static void spaces_copies(const char *name, const char *pdev,
+			  unsigned long long start, unsigned long long len)
+{
+	char view[96], vdev[300], vpart[96], vpdev[4][300], opts[1400], what[160];
+	const char *mnt = "/rwprobe";
+	int n, k, r, entries;
+
+	for (n = 0; n < 4; n++) {
+		snprintf(view, sizeof(view), "%s-c%d", name, n);
+		if (dm_dev(view, vdev, sizeof(vdev)))
+			break;
+		snprintf(vpart, sizeof(vpart), "%s-c%dpart", name, n);
+		if (dm_linear(vpart, vdev, start, len, 0) ||
+		    dm_dev(vpart, vpdev[n], sizeof(vpdev[n]))) {
+			check(name, 0, "a view's partition cannot be mapped");
+			n = -1;
+			break;
+		}
+	}
+	snprintf(what, sizeof(what), "%s: copies: views of the space", name);
+	check(what, n >= 2, "fewer than 2 views");
+	/* the KUnit suites fill the log's rate limit: let it reset */
+	sleep(6);
+	if (n < 2)
+		goto out;
+	opts[0] = 0;
+	for (k = 0; k < n; k++)
+		snprintf(opts + strlen(opts), sizeof(opts) - strlen(opts),
+			 "%scopy=%s", k ? "," : "", vpdev[k]);
+	for (k = 0; k < 2; k++) {
+		char o2[1500];
+		struct statfs sf;
+
+		/*
+		 * mount(2) cannot pass rw: the driver writes only with
+		 * experimental_write (the alias), else it stays read-only
+		 */
+		snprintf(o2, sizeof(o2), "%s%s", opts,
+			 k ? ",experimental_write" : "");
+		r = mount(pdev, mnt, "refs", k ? 0 : MS_RDONLY, o2);
+		snprintf(what, sizeof(what), "%s: copies: %s mount with %d views",
+			 name, k ? "read-write" : "read-only", n);
+		check(what, r == 0, strerror(errno));
+		if (r)
+			continue;
+		snprintf(what, sizeof(what), "%s: copies: %s mount is %s", name,
+			 k ? "read-write" : "read-only",
+			 k ? "writable" : "read-only");
+		check(what, !statfs(mnt, &sf) &&
+		      !!(sf.f_flags & ST_RDONLY) == !k, "wrong mode");
+		entries = 0;
+		snprintf(what, sizeof(what), "%s: copies: %s walk", name,
+			 k ? "read-write" : "read-only");
+		check(what, copies_walk(mnt, &entries) == 0 && entries > 0,
+		      "an entry failed");
+		printf("REFS-TEST: %s: copies: %d entries (%s)\n", name, entries,
+		       k ? "read-write" : "read-only");
+		if (k) {
+			/* a write that commits: the mount really writes */
+			static char blk[4096];
+			char f[64];
+			int fd, w = -1;
+
+			memset(blk, 0x5a, sizeof(blk));
+			snprintf(f, sizeof(f), "%s/copies-probe.bin", mnt);
+			fd = open(f, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+			if (fd >= 0) {
+				w = write(fd, blk, sizeof(blk)) == sizeof(blk) &&
+				    !fsync(fd) ? 0 : -1;
+				close(fd);
+			}
+			snprintf(what, sizeof(what), "%s: copies: a file written and synced",
+				 name);
+			check(what, w == 0, strerror(errno));
+		}
+		snprintf(what, sizeof(what), "%s: copies: %s umount", name,
+			 k ? "read-write" : "read-only");
+		check(what, umount(mnt) == 0, strerror(errno));
+	}
+out:
+	for (k = 0; k < 4; k++) {
+		snprintf(vpart, sizeof(vpart), "%s-c%dpart", name, k);
+		dm_remove(vpart);
+		snprintf(view, sizeof(view), "%s-c%d", name, k);
+		dm_remove(view);
+	}
+}
+
+static void spaces_rw(void)
+{
+	static char line[1024];
+	FILE *f = fopen("/spaces-rw.txt", "r");
+	int r, idx = 0;
+
+	if (!f)
+		return;
+	r = load_one("/dm-sspaces.ko");
+	check("dm-sspaces load (read-write)", !r || r == EEXIST, strerror(r));
+	while (fgets(line, sizeof(line), f)) {
+		char *argv[40], *tok, *save = NULL, name[64], step[64];
+		char space[300], part[80], pdev[300], devs[30][32];
+		unsigned long long parts[8][2];
+		const char *mnt = "/rwprobe";
+		int argc = 0, n, i, found = 0;
+
+		if (line[0] == '\n' || line[0] == '#')
+			continue;
+		tok = strtok_r(line, " \t\n", &save);
+		if (!tok)
+			continue;
+		snprintf(name, sizeof(name), "%s", tok);
+		tok = strtok_r(NULL, " \t\n", &save);
+		if (!tok) {
+			check(name, 0, "no step file named");
+			continue;
+		}
+		snprintf(step, sizeof(step), "%s", tok);
+		argv[argc++] = "/sspaces-setup";
+		argv[argc++] = "--read-write";
+		/* spec 056 T079: the step "copies" sets up the views as well */
+		argv[argc++] = strcmp(step, "copies") ? "--read-write" :
+			       "--copy-views";
+		argv[argc++] = "--name";
+		argv[argc++] = name;
+		while (argc < 34 && (tok = strtok_r(NULL, " \t\n", &save))) {
+			if (disk_by_serial(tok, devs[argc - 5],
+					   sizeof(devs[0]))) {
+				check(name, 0, "a member disk is not attached");
+				argc = -1;
+				break;
+			}
+			argv[argc] = devs[argc - 5];
+			argc++;
+		}
+		if (argc < 6)
+			continue;
+		argv[argc] = NULL;
+		r = run_prog(argv);
+		if (r || dm_dev(name, space, sizeof(space))) {
+			/* exit status 3: refused for writing, listed as such */
+			printf("REFS-INFO: %s: sspaces-setup --read-write %s (%d)\n",
+			       name, r == 3 ? "refused" : "failed", r);
+			check(name, r == 3, "sspaces-setup --read-write failed");
+			continue;
+		}
+		snprintf(part, sizeof(part), "%s-rwpart%02d", name, idx++);
+		mkdir(mnt, 0755);
+		n = gpt_parts(space, parts, 8);
+		/* the ReFS partition: the one that mounts read-only */
+		for (i = 0; i < n && !found; i++) {
+			if (dm_linear(part, space, parts[i][0], parts[i][1], 1) ||
+			    dm_dev(part, pdev, sizeof(pdev))) {
+				dm_remove(part);
+				continue;
+			}
+			if (!mount(pdev, mnt, "refs", MS_RDONLY, "")) {
+				umount(mnt);
+				found = 1;
+			} else {
+				dm_remove(part);
+			}
+		}
+		if (!found) {
+			check(name, 0, "no ReFS partition on the space");
+		} else {
+			printf("REFS-INFO: %s: read-write on %s (%s), step %s\n",
+			       name, pdev, space, step);
+			if (!strcmp(step, "copies"))
+				spaces_copies(name, pdev, parts[i - 1][0],
+					      parts[i - 1][1]);
+			else if (!strcmp(step, "fill"))
+				spaces_fill(name, pdev);
+			else if (!strcmp(step, "kill"))
+				spaces_kill(name, pdev);
+			else if (!strcmp(step, "diff"))
+				spaces_diff(name, pdev);
+			else
+				step_disk(pdev, step);
+			dm_remove(part);
+		}
+		argv[0] = "/sspaces-setup";
+		argv[1] = "--remove";
+		argv[2] = name;
+		argv[3] = NULL;
+		check(name, run_prog(argv) == 0,
+		      "sspaces-setup --remove failed");
+	}
+	fclose(f);
 }
 
 /*
@@ -4483,6 +5161,142 @@ static void replay_rw(const char *dev, const char *serial)
 		rw_walk(mnt, serial);
 }
 
+/*
+ * every folder below @dir listed and every entry stat'ed (the damaged
+ * page is a folder's table); -1 at the first error
+ */
+static int copies_walk(const char *dir, int *entries)
+{
+	struct dirent *de;
+	char path[512];
+	DIR *d = opendir(dir);
+	int ret = 0;
+
+	if (!d)
+		return -1;
+	errno = 0;
+	while ((de = readdir(d))) {
+		struct stat st;
+
+		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") ||
+		    !strcmp(de->d_name, ".refs-streams"))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+		if (lstat(path, &st)) {
+			ret = -1;
+			break;
+		}
+		(*entries)++;
+		if (S_ISDIR(st.st_mode)) {
+			if (copies_walk(path, entries)) {
+				ret = -1;
+				break;
+			}
+		}
+		errno = 0;
+	}
+	if (!de && errno)
+		ret = -1;
+	closedir(d);
+	return ret;
+}
+
+/*
+ * spec 056 T079: a volume with a damaged metadata page (serial copymain)
+ * and the read-only views of its mirror copies (serials copyview, in
+ * copy order). Without views the walk fails; with copy= it reads every
+ * entry from the view that verifies; the refusals of FR-025 and FR-027.
+ * The caller checks the report lines in the console and that no image
+ * changed.
+ */
+static void copies_check(void)
+{
+	char d[8], serial[64], dev[32], main_dev[32] = "", views[4][32];
+	char opts[256], one[96];
+	int i, nv = 0, entries = 0, r;
+
+	for (i = 0; i < 26; i++) {
+		snprintf(d, sizeof(d), "vd%c", 'a' + i);
+		snprintf(dev, sizeof(dev), "/dev/%s", d);
+		if (access(dev, F_OK))
+			break;
+		disk_serial(d, serial, sizeof(serial));
+		if (!strncmp(serial, "copymain", 8))
+			snprintf(main_dev, sizeof(main_dev), "%s", dev);
+		else if (!strncmp(serial, "copyview", 8) && nv < 4)
+			snprintf(views[nv++], sizeof(views[0]), "%s", dev);
+	}
+	if (!main_dev[0])
+		return;
+	/* the KUnit suites fill the log's rate limit: let it reset */
+	sleep(6);
+	check("copies: views attached", nv >= 2, "fewer than 2 views");
+	if (nv < 2)
+		return;
+	/* without views the damaged page stops the walk */
+	r = mount(main_dev, "/mnt", "refs", MS_RDONLY, NULL);
+	if (!r) {
+		check("copies: without views the walk fails",
+		      copies_walk("/mnt", &entries) != 0, "walked");
+		umount("/mnt");
+	}
+	/* with views: two, then three if attached */
+	for (int k = 2; k <= nv && k <= 3; k++) {
+		int at = 0;
+
+		opts[0] = 0;
+		for (i = 0; i < k; i++)
+			at += snprintf(opts + at, sizeof(opts) - at, "%scopy=%s",
+				       i ? "," : "", views[i]);
+		snprintf(one, sizeof(one), "copies: mount with %d views", k);
+		r = mount(main_dev, "/mnt", "refs", MS_RDONLY, opts);
+		check(one, r == 0, strerror(errno));
+		if (r)
+			continue;
+		entries = 0;
+		snprintf(one, sizeof(one), "copies: walk with %d views", k);
+		check(one, copies_walk("/mnt", &entries) == 0 && entries > 0,
+		      "an entry failed");
+		printf("REFS-TEST: copies: %d entries with %d views\n", entries,
+		       k);
+		/* a remount may repeat the views, never change them */
+		r = mount(NULL, "/mnt", NULL, MS_REMOUNT | MS_RDONLY, opts);
+		check("copies: remount with the same views", r == 0,
+		      strerror(errno));
+		snprintf(one, sizeof(one), "copy=%s,copy=%s", views[1],
+			 views[0]);
+		r = mount(NULL, "/mnt", NULL, MS_REMOUNT | MS_RDONLY, one);
+		check("copies: remount with other views refused",
+		      r == -1 && errno == EINVAL, r ? strerror(errno) : "accepted");
+		check("copies: umount", umount("/mnt") == 0, strerror(errno));
+	}
+	/* FR-025, FR-027 refusals */
+	snprintf(one, sizeof(one), "copy=%s", views[1]);
+	r = mount(main_dev, "/mnt", "refs", MS_RDONLY, one);
+	check("copies: one view refused", r == -1 && errno == EINVAL,
+	      r ? strerror(errno) : "mounted");
+	if (!r)
+		umount("/mnt");
+	snprintf(one, sizeof(one), "copy=%s,copy=%s", main_dev, views[1]);
+	r = mount(main_dev, "/mnt", "refs", MS_RDONLY, one);
+	check("copies: own device refused", r == -1 && errno == EINVAL,
+	      r ? strerror(errno) : "mounted");
+	if (!r)
+		umount("/mnt");
+	snprintf(one, sizeof(one), "copy=%s,copy=%s", views[1], views[1]);
+	r = mount(main_dev, "/mnt", "refs", MS_RDONLY, one);
+	check("copies: a view twice refused", r == -1 && errno == EINVAL,
+	      r ? strerror(errno) : "mounted");
+	if (!r)
+		umount("/mnt");
+	snprintf(one, sizeof(one), "copy=%s,copy=%s,nocsum", views[0], views[1]);
+	r = mount(main_dev, "/mnt", "refs", MS_RDONLY, one);
+	check("copies: nocsum refused", r == -1 && errno == EINVAL,
+	      r ? strerror(errno) : "mounted");
+	if (!r)
+		umount("/mnt");
+}
+
 static void walk_disks(void)
 {
 	char d[8], dev[32], mnt[32], serial[64], first[8] = "", path[32];
@@ -4527,6 +5341,8 @@ static void walk_disks(void)
 			continue;	/* a Storage Spaces member, below */
 		if (!strncmp(serial, "rw", 2))
 			continue;	/* the write checks, below */
+		if (!strncmp(serial, "copy", 4))
+			continue;	/* copies_check(), below */
 		if (!first[0] && strncmp(serial, "hostile", 7))
 			snprintf(first, sizeof(first), "%s", d);
 		while (running >= WALKERS)
@@ -4539,6 +5355,8 @@ static void walk_disks(void)
 	nspaces = walk_spaces(&running);
 	while (running)
 		walk_wait(&running);
+	spaces_rw();	/* spec 056: nothing else running */
+	copies_check();	/* spec 056 T079: nothing else running */
 	/* the benchmark disks, one at a time, nothing else running */
 	for (i = 0; i < n; i++) {
 		snprintf(d, sizeof(d), "vd%c", 'a' + i);
@@ -4587,6 +5405,12 @@ static void walk_disks(void)
 		disk_serial(d, serial, sizeof(serial));
 		if (!strncmp(serial, "rwstep", 6))
 			step_disk(dev, serial);
+		else if (!strncmp(serial, "rwnbdsp", 7))
+			nbd_space_step(dev, serial);
+		else if (!strncmp(serial, "rwlwall", 7))
+			spaces_logged(dev, serial);
+		else if (!strncmp(serial, "rwlwlog", 7))
+			;	/* the log of spaces_logged() */
 		else if (!strncmp(serial, "rwfrz", 5))
 			freeze_checks(dev, serial);
 		else if (!strncmp(serial, "rwfill", 6))

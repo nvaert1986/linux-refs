@@ -17,13 +17,16 @@
 #include "refs_replay.h"
 
 /* The open options of the replay: the mount's, at the newest checkpoint */
-static void replay_oo(const struct refs_mount_opts *o,
-		      struct refs_open_opts *oo)
+static void replay_oo(struct refs_sb_info *sbi, struct refs_open_opts *oo)
 {
+	const struct refs_mount_opts *o = &sbi->opts;
+
 	*oo = (struct refs_open_opts){ .force_version = o->force_version,
 				       .nocsum = o->nocsum,
 				       .pcache = &refs_kpcache_ops,
-				       .pcache_bytes = (u64)o->cache_mb << 20 };
+				       .pcache_bytes = (u64)o->cache_mb << 20,
+				       /* spec 056: replay reads through the views too */
+				       .copies = sbi->copies.n ? &sbi->copies : NULL };
 }
 
 static unsigned int replay_flags(const struct refs_mount_opts *o)
@@ -58,7 +61,7 @@ int refs_kreplay_r1(struct super_block *sb, struct fs_context *fc)
 	r = kzalloc(sizeof(*r), GFP_KERNEL);
 	if (!r)
 		return -ENOMEM;
-	replay_oo(&sbi->opts, &oo);
+	replay_oo(sbi, &oo);
 	ret = refs_replay_prepare(sbi->dev, &oo, REFS_REPLAY_MEMORY,
 				  replay_flags(&sbi->opts) |
 				  REFS_REPLAY_OWN_BASE, r);
@@ -115,7 +118,7 @@ int refs_kreplay_rw(struct super_block *sb, struct fs_context *fc, u64 *clock)
 	r = kzalloc(sizeof(*r), GFP_KERNEL);
 	if (!r)
 		return -ENOMEM;
-	replay_oo(&sbi->opts, &oo);
+	replay_oo(sbi, &oo);
 	sbi->dev->writable = true;
 	ret = refs_replay_prepare(sbi->dev, &oo, REFS_REPLAY_WRITE,
 				  replay_flags(&sbi->opts), r);

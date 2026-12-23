@@ -4,6 +4,8 @@
 
   wrapdisk.py wrap PART.raw DISK.raw      GPT disk, one Basic Data partition at 1 MiB
   wrapdisk.py unwrap DISK.raw PART.raw    copy the first Basic Data partition out
+  wrapdisk.py fixed-vhd DISK.raw DISK.vhd the whole disk as a fixed VHD, sparse
+                                          (spec 056 T014: Storage Spaces members)
 
 Sector size 512. The disk holds a protective MBR, the primary and the backup
 GPT (headers and entry arrays, CRC32 checked) and the volume bytes; zero
@@ -142,6 +144,48 @@ def unwrap(disk_path, part_path):
     return length
 
 
+def _chs(sectors):
+    """The VHD footer's disk geometry (the VHD specification's algorithm)."""
+    sectors = min(sectors, 65535 * 16 * 255)
+    if sectors >= 65535 * 16 * 63:
+        spt, heads = 255, 16
+        cth = sectors // spt
+    else:
+        spt = 17
+        cth = sectors // spt
+        heads = max((cth + 1023) // 1024, 4)
+        if cth >= heads * 1024 or heads > 16:
+            spt, heads = 31, 16
+            cth = sectors // spt
+        if cth >= heads * 1024:
+            spt, heads = 63, 16
+            cth = sectors // spt
+    return cth // heads, heads, spt
+
+
+def fixed_vhd(raw_path, vhd_path):
+    """A fixed VHD of a raw whole disk: its bytes (sparse) and the footer."""
+    size = os.path.getsize(raw_path)
+    if size % SECTOR:
+        raise ValueError("%s: not a whole number of sectors" % raw_path)
+    with open(raw_path, "rb") as src, open(vhd_path, "wb") as dst:
+        dst.truncate(size)
+        _copy_sparse(src, 0, dst, 0, size)
+        foot = bytearray(SECTOR)
+        foot[0:8] = b"conectix"
+        c, h, spt = _chs(size // SECTOR)
+        struct.pack_into(">IIQI", foot, 8, 2, 0x00010000, 0xFFFFFFFFFFFFFFFF, 0)
+        foot[28:32] = b"lrfs"
+        struct.pack_into(">I", foot, 32, 0x00010000)
+        foot[36:40] = b"Wi2k"
+        struct.pack_into(">QQHBBI", foot, 40, size, size, c, h, spt, 2)
+        foot[68:84] = uuid.uuid4().bytes
+        struct.pack_into(">I", foot, 64, ~sum(foot) & 0xFFFFFFFF)
+        dst.seek(size)
+        dst.write(bytes(foot))
+    return size + SECTOR
+
+
 def is_fixed_vhd(path):
     """True for a fixed VHD: the last 512 bytes start with 'conectix', type fixed (2)."""
     size = os.path.getsize(path)
@@ -154,8 +198,8 @@ def is_fixed_vhd(path):
 
 
 def main(argv):
-    if len(argv) == 4 and argv[1] in ("wrap", "unwrap"):
-        fn = wrap if argv[1] == "wrap" else unwrap
+    if len(argv) == 4 and argv[1] in ("wrap", "unwrap", "fixed-vhd"):
+        fn = {"wrap": wrap, "unwrap": unwrap, "fixed-vhd": fixed_vhd}[argv[1]]
         try:
             n = fn(argv[2], argv[3])
         except (OSError, ValueError) as e:

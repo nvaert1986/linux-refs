@@ -16,6 +16,8 @@
 #                 linux-storage-spaces through its sspaces-export
 #   make itest-spaces-dm  the same pools through dm-sspaces in test VMs
 #                 (spec 020; kernels built with SSPACES_DIR)
+#   make itest-spaces-rw  ReFS writing on those pools (spec 056; test VMs,
+#                 SPACES_RW_ARGS="--mnt DIR" or "--host" for no VM)
 #   make itest-large  the 10 GiB lab images in cache/large
 #                  (tests/lab/itest-large.sh)
 #   make kmod      kernel module refs.ko (out of tree, KDIR=...)
@@ -41,7 +43,7 @@ FUSE_OK := $(shell pkg-config --atleast-version=3.10 fuse3 2>/dev/null && echo y
 TOOLS := refs-info refs-ls refs-cat refs-extract refs-recover refs-log refs-usn $(if $(FUSE_OK),refs-fuse)
 JOBS ?= $(shell nproc)
 
-.PHONY: all lib test tools itest itest-spaces itest-spaces-dm itest-large itest-replay itest-containers kmod ktest quality fuzz clean \
+.PHONY: all lib test tools itest itest-spaces itest-spaces-dm itest-spaces-rw itest-large itest-replay itest-containers kmod ktest quality fuzz clean \
 	install uninstall
 all: lib test tools kmod
 
@@ -66,14 +68,21 @@ test:
 	tests/tools/refs-fuse-rw-test.sh $(TESTB)
 	tests/tools/refs-fuse-ea-test.sh $(TESTB)
 	tests/tools/refs-fuse-stale-test.sh $(TESTB)
+	tests/tools/refs-fuse-copy-test.sh $(TESTB)
+	tests/tools/refs-fuse-dmg-test.sh $(TESTB)
 	tests/tools/install-test.sh
 	tests/tools/refs-upgrade-man-test.sh userspace/build
 	tests/upgrade/exit-codes.sh userspace/build
 	tests/mkfs/exit-codes.sh $(TESTB)
 	tests/mkfs/testvals-gate.sh userspace/build
 	cd tests/lab/w20 && python3 -I -m unittest discover -s . -p test_wincheck.py
-	tests/crash/test-crash.sh
-	tests/lab/wfuzz/test-wfuzz.sh
+	@# these two use the content rules of the Windows lab, which the public
+	@# source does not have
+	@if [ -f tests/lab/verify/labcontent.py ]; then \
+		tests/crash/test-crash.sh && tests/lab/wfuzz/test-wfuzz.sh; \
+	else \
+		echo "tests/crash, tests/lab/wfuzz: skipped (no Windows lab files in this tree)"; \
+	fi
 	tests/soak/soak-args-test.sh
 	@# the review findings' own tests (exit 77: skipped, e.g. no lab cache)
 	@for t in tests/review/*.sh; do \
@@ -116,6 +125,10 @@ itest-spaces: tools
 # the test VMs (tests/kernel/build-kernel.sh VERSION KIND with SSPACES_DIR)
 itest-spaces-dm:
 	tests/lab/itest-spaces-dm.sh
+
+# spec 056: ReFS writing on Storage Spaces (test VMs; --host for no VM)
+itest-spaces-rw:
+	tests/lab/itest-spaces-rw.sh $(SPACES_RW_ARGS)
 
 # spec 021: the base lab images as VHDX, VHD and qcow2 (qemu-img), through
 # the image layer and the tools

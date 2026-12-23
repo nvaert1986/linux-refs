@@ -13,6 +13,7 @@
 #include <linux/rbtree.h>
 #include <linux/uidgid.h>
 
+#include "refs_copy.h"
 #include "refs_compat.h"
 #include "refs_map.h"
 #include "refs_ns.h"
@@ -48,6 +49,8 @@
  *	after its log replay, built in memory (spec 041 FR-004)
  * @unverified_replay: unverified=replay, the replay rules not verified
  *	yet are allowed (spec 041 FR-007)
+ * @copy: the paths of the mirror views, in copy= order (spec 056)
+ * @ncopy: the number of paths in @copy
  */
 struct refs_mount_opts {
 	kuid_t uid;
@@ -68,6 +71,8 @@ struct refs_mount_opts {
 	bool older_ckpt;
 	bool replay;
 	bool unverified_replay;
+	char *copy[REFS_COPIES_MAX];	/* copy= in copy order (spec 056) */
+	unsigned int ncopy;
 };
 
 /**
@@ -119,6 +124,8 @@ struct refs_sb_info {
 	u64 replay_clock;
 	u64 vgen;
 	u16 *upcase;	/* the volume's upcase table, for the dcache (below) */
+	struct refs_copies copies;	/* copy= views (spec 056 FR-025) */
+	struct mutex copies_lock;
 	char label[4 * 32 + 1];
 };
 

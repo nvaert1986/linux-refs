@@ -15,6 +15,12 @@ struct refs_vbr;
 #define REFS_WEXT_ROW_LEN	0x18
 /* Key of an extent row: start VCN and count (F-BTREE-049, F-REC-066) */
 #define REFS_WEXT_KEY_LEN	12
+/*
+ * The most digest bytes of one checksummed or zeroed run the writer puts
+ * (768 clusters at 4 KiB, 96 at 64 KiB): a writer choice; Windows' first
+ * cut at 4 KiB, and a reader takes any cut (F-WR-135 (e))
+ */
+#define REFS_WEXT_CSUM_ROW_DIG_MAX	3072
 /* Row flags of extents (F-REC-064, F-REC-081, F-REC-085) */
 #define REFS_WEXT_UNWRITTEN	0x40	/* allocated, never written: zeros */
 #define REFS_WEXT_WRITTEN	0x50	/* written data */
@@ -47,6 +53,9 @@ struct refs_vbr;
  *	the holes of a sparse one (F-FEAT-072 F-9) and 0x840 over the
  *	unwritten clusters of one that is not (F-13); a u32 for the same
  *	reason
+ * @cpc: clusters per container (F-CONT-011), 0 when not known: a
+ *	container's virtual clusters lie in a window of 2 * @cpc of its own
+ *	(refs_vlcn_map()), so no run is merged across such a window
  */
 struct refs_wext_geom {
 	u32 cluster_size;
@@ -57,6 +66,7 @@ struct refs_wext_geom {
 	u16 csum_flag;
 	u32 layered;
 	u32 efs;
+	u32 cpc;
 };
 
 /**
@@ -116,6 +126,7 @@ int refs_wext_load_row(struct refs_wext_map *m, const u8 *row, u32 len);
 int refs_wext_replace(struct refs_wext_map *m, u64 vcn, u64 n,
 		      const struct refs_wext *nr, u32 nn,
 		      struct refs_wext **dropped, u32 *ndropped);
+int refs_wext_cut_csum(struct refs_wext_map *m);
 int refs_wext_check(const struct refs_wext_map *m, bool merged);
 
 struct refs_wtree;

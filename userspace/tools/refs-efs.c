@@ -77,9 +77,9 @@ static struct refs_tool tool = {
 	.help = "Write the raw EFS backup stream of an encrypted folder or\n"
 		"file of a ReFS volume to OUT (a new file, mode 0600), as\n"
 		"Windows' ReadEncryptedFileRaw gives it. No key is read or\n"
-		"needed. Integrity files, more than one named stream and\n"
-		"sparse files whose size is not a multiple of 64 KiB are\n"
-		"refused.\n"
+		"needed. Integrity files, more than one named stream,\n"
+		"sparse files whose size is not a multiple of 64 KiB and\n"
+		"files of 4 GiB (2^32 bytes) or more are refused.\n"
 		"restore writes the encrypted file PATH (a new name) from the\n"
 		"raw stream IN, as WriteEncryptedFileRaw does, with at most\n"
 		"one named stream; more named streams, empty or sparse ones\n"
@@ -320,7 +320,9 @@ static int build_file(struct refs_ns *ns, const struct refs_entry *e,
 	}
 	refs_stream_stat(s, &si);
 	ret = -EOPNOTSUPP;
-	if (si.resident || si.checksummed || si.size > SIZE_MAX / 4)
+	/* F-FEAT-078: no raw stream of 2^32 bytes or more (Windows makes none) */
+	if (si.resident || si.checksummed || si.size > SIZE_MAX / 4 ||
+	    si.size >= REFS_EFSRAW_SIZE_MAX)
 		goto out;
 	if (o->n) {
 		ret = refs_stream_open(ns, e, REFS_S_NAMED_EXT, o->name,
@@ -330,7 +332,7 @@ static int build_file(struct refs_ns *ns, const struct refs_entry *e,
 		refs_stream_stat(ns_s, &ni);
 		ret = -EOPNOTSUPP;
 		if (ni.resident || ni.checksummed || ni.sparse || !ni.size ||
-		    ni.size > SIZE_MAX / 4)
+		    ni.size > SIZE_MAX / 4 || ni.size >= REFS_EFSRAW_SIZE_MAX)
 			goto out;
 		nrec = REFS_EFSRAW_NAME_FIXED + 2 * ((size_t)o->units + 7);
 	}

@@ -96,10 +96,15 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 Writing (beta) covers ReFS 3.4, 3.7 and 3.14
 volumes that were shut down cleanly, raw images and devices only; other
-versions, volumes not shut down cleanly, Storage Spaces and files that use
+versions, volumes not shut down cleanly and files that use
 features the writer cannot write yet (compressed, EFS-encrypted, reparse
 points, ...) are refused with the reason
-([RELEASE-NOTES.md](RELEASE-NOTES.md)). `mkfs.refs` (2.0, experimental)
+([RELEASE-NOTES.md](RELEASE-NOTES.md)). On Storage Spaces, ReFS volumes on
+simple and mirror spaces are written from 2.0.0-beta6 (experimental),
+through the separate project linux-storage-spaces 2.0.0-beta1 or later;
+parity, tiered and degraded spaces stay read-only; on a mirror, a
+damaged metadata page or integrity data can be read from a good copy
+(never repaired). `mkfs.refs` (2.0, experimental)
 makes empty ReFS 3.4, 3.7 and 3.14 volumes (see
 [docs/USAGE.md](docs/USAGE.md)). Windows may upgrade a 3.4 volume when it
 mounts it.
@@ -158,8 +163,9 @@ redo log and the change journal; VHDX, VHD and qcow2 images in the tools;
   2.1 the basics on ReFS 3.4, 3.7 and 3.14 (kernel driver and FUSE, an
   explicit opt-in; 2.0.0-beta2); 2.2 plain `rw` and writing volumes that
   were not shut down cleanly (the redo log replayed); later releases
-  ReFS 3.1 to 3.3, the remaining features, repair, Storage Spaces and the
-  older ReFS versions.
+  ReFS 3.1 to 3.3, the remaining features, Storage Spaces simple and
+  mirror (2.0.0-beta6), the older ReFS versions, repair, then Storage
+  Spaces parity and tiers.
 - Later: WSL's special files (FIFOs, devices, WSL symlinks) as Linux file
   types.
 

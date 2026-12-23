@@ -9,6 +9,7 @@
 #define REFS_TOOL_H
 
 #include <getopt.h>
+#include <pthread.h>
 #include <stdio.h>
 
 #include "refs_img.h"
@@ -124,5 +125,12 @@ void refs_idset_free(struct refs_idset *s);
 void refs_part_print(FILE *out, const char *image, const struct refs_disk *d);
 void refs_img_print(FILE *out, const char *image,
 		    const struct refs_img_info *info);
+
+struct refs_copies;
+int refs_tool_copies_open(const char *name, const char *image,
+			  struct refs_dev *dev, bool parent,
+			  const char *const *paths, u32 n,
+			  pthread_mutex_t *lock, struct refs_copies *c);
+void refs_tool_copies_close(struct refs_copies *c);
 
 #endif /* REFS_TOOL_H */

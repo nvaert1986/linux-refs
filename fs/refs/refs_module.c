@@ -43,4 +43,6 @@ MODULE_PARM_DESC(test_any_container_size,
 		 "tests only: accept container sizes other than 64 MiB");
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Read-only Microsoft ReFS support");
+MODULE_DESCRIPTION("Microsoft ReFS support");
+/* the release (userspace/Makefile VERSION): modinfo names it */
+MODULE_VERSION("2.0.0-beta6");

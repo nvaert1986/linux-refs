@@ -13,14 +13,16 @@
  * Writer choices, not format facts:
  *  - the order of the checks is the plan's (034 plan "The mount gates"),
  *    with the clean payload moved after the checks a replay cannot change
- *    (spec 042 FR-006): request, version, Storage Spaces, the metadata
+ *    (spec 042 FR-006): request, version, read-only device, the metadata
  *    checksum (refs_wgate_early()), then the drivers run spec 041's
  *    replay, then the clean payload, the log position, the upgrade path,
  *    FR-002, the allow-list; the first failure is the one reported;
- *  - a device that cannot be written is refused with the Storage Spaces
- *    message as well: linux-storage-spaces serves its spaces read-only
- *    (dm-sspaces, sspaces-export), and a caller that cannot tell what the
- *    device is still knows it is not writable;
+ *  - spaces are not detected (spec 056 FR-002): a ReFS volume on a
+ *    Storage Spaces space is a plain-disk volume (F-WR-094), and
+ *    linux-storage-spaces 2.0 serves simple and mirror spaces writable
+ *    (sspaces-setup and sspaces-export --read-write); only a device that
+ *    cannot be written is refused, with a message that names the spaces
+ *    set up without --read-write, which are read-only;
  *  - the records walk reads every directory's table: the values of 0x10
  *    rows must have the version's directory schema, those of 0x30
  *    sub-type 1 and 0x40 rows its file schema (F-NS-006, F-REC-003,
@@ -72,6 +74,9 @@ struct wg_rec {
 	bool old;
 	bool noname;
 	int ret;
+	struct refs_dmg *dmg;	/* directories with an unreadable page */
+	struct refs_pctx pc;	/* the volume's, with rec_bad() */
+	const struct refs_pageref *root;	/* of the directory walked */
 };
 
 /*
@@ -242,6 +247,114 @@ static int rec_row(void *ctx, const struct refs_row *row)
 	return 0;
 }
 
+static bool dmg_has(const struct refs_dmg *d, u64 id)
+{
+	u32 i;
+
+	for (i = 0; i < d->n; i++)
+		if (d->ids[i] == id)
+			return true;
+	return false;
+}
+
+static int dmg_add(struct refs_dmg *d, u64 id)
+{
+	if (dmg_has(d, id))
+		return 0;
+	if (d->n == d->cap) {
+		u32 cap = d->cap ? d->cap * 2 : 8;
+		u64 *n = refs_zalloc(cap * sizeof(*n));
+
+		if (!n)
+			return -ENOMEM;
+		if (d->n)
+			memcpy(n, d->ids, d->n * sizeof(*n));
+		refs_free(d->ids);
+		d->ids = n;
+		d->cap = cap;
+	}
+	d->ids[d->n++] = id;
+	return 1;
+}
+
+/*
+ * Spec 056 FR-012: a page of the directory walked that cannot be read
+ * (a mirror's differing copies, a bad checksum). Its records cannot be
+ * checked, so the directory is refused per operation instead of the
+ * mount (refs_dmg_blocked()); a page of any other table fails the gate.
+ */
+static bool same_root(const struct wg_rec *c, const struct refs_pageref *ref)
+{
+	return c->root && c->root->lcn[0] == ref->lcn[0];
+}
+
+static int rec_bad(void *ctx, u64 table_id, const struct refs_pageref *ref,
+		   int err)
+{
+	struct wg_rec *c = ctx;
+
+	/*
+	 * the system directory (0x520) holds the format-time files the
+	 * writer needs; a directory's root page names its own record, the
+	 * walk cannot tell the directory apart without it (refused too)
+	 */
+	if (!c->cur || table_id != c->cur || table_id == WG_OBJ_SYS520 ||
+	    same_root(c, ref))
+		return err;
+	if (!c->dmg) {
+		c->dmg = refs_zalloc(sizeof(*c->dmg));
+		if (!c->dmg)
+			return -ENOMEM;
+	}
+	refs_log(REFS_LOG_WARN,
+		 "directory 0x%llx: page at cluster 0x%llx cannot be read (%d); changes in or below it are refused",
+		 (unsigned long long)table_id, (unsigned long long)ref->lcn[0],
+		 err);
+	return dmg_add(c->dmg, table_id) < 0 ? -ENOMEM : 0;
+}
+
+/*
+ * Every directory below a refused one, from the parent-child table
+ * (F-WR-025: parent ID at +8, child ID at +24), until no row adds one
+ */
+struct wg_pc {
+	struct refs_dmg *dmg;
+	bool added;
+};
+
+static int pc_below(void *ctx, const struct refs_row *row)
+{
+	struct wg_pc *p = ctx;
+	int ret;
+
+	if (row->key_len < REFS_PC_KEY_LEN)
+		return -REFS_EFSCORRUPTED;
+	if (!dmg_has(p->dmg, refs_le64(row->key + REFS_PC_PARENT_OFF)))
+		return 0;
+	ret = dmg_add(p->dmg, refs_le64(row->key + REFS_PC_CHILD_OFF));
+	if (ret > 0)
+		p->added = true;
+	return ret < 0 ? ret : 0;
+}
+
+static int dmg_below(struct refs_volume *vol, struct refs_dmg *dmg)
+{
+	const struct refs_global_root *g =
+		&vol->ck.groots[REFS_ROOT_PARENT_CHILD];
+	struct refs_tree t = { .pc = &vol->pc,
+			       .cmap = g->real ? NULL : &vol->cmap,
+			       .root = &vol->ck.roots[REFS_ROOT_PARENT_CHILD],
+			       .table_id = g->table_id };
+	struct wg_pc p = { .dmg = dmg };
+	int ret;
+
+	do {
+		p.added = false;
+		ret = refs_tree_iter(&t, pc_below, &p, NULL);
+	} while (!ret && p.added);
+	return ret;
+}
+
 static int rec_dir(void *ctx, const struct refs_object *o)
 {
 	struct wg_rec *c = ctx;
@@ -254,11 +367,12 @@ static int rec_dir(void *ctx, const struct refs_object *o)
 		return ret;
 	if (schema != WG_SCHEMA_DIR)
 		return 0;
-	t.pc = &c->vol->pc;
+	t.pc = &c->pc;
 	t.cmap = &c->vol->cmap;
 	t.root = &o->root;
 	t.table_id = o->id;
 	c->cur = o->id;
+	c->root = &o->root;
 	ret = refs_tree_iter(&t, rec_row, c, NULL);
 	if (c->ret)
 		return c->ret;
@@ -301,7 +415,29 @@ int refs_wgate_volume(struct refs_volume *vol, char *msg, size_t len)
 		return ret;
 	c.upgraded34 = vol->vbr.minor > 4 &&
 		       !(vol->vbr.flags & REFS_VBR_FLAG_LINKS);
+	/*
+	 * spec 056 FR-012: an unreadable page of a directory table refuses
+	 * per operation; the object table's own pages are read through the
+	 * volume's context, without the hook
+	 */
+	c.pc = vol->pc;
+	c.pc.bad = rec_bad;
+	c.pc.bad_ctx = &c;
 	ret = refs_obj_iter(vol, rec_dir, &c);
+	if (!ret && !c.ret && c.dmg)
+		ret = dmg_below(vol, c.dmg);
+	if (!ret && !c.ret && !c.old && !c.noname && c.dmg) {
+		if (vol->pc.dmg) {
+			refs_free(vol->pc.dmg->ids);
+			refs_free(vol->pc.dmg);
+		}
+		vol->pc.dmg = c.dmg;
+		c.dmg = NULL;
+	}
+	if (c.dmg) {
+		refs_free(c.dmg->ids);
+		refs_free(c.dmg);
+	}
 	if (c.ret)
 		return c.ret;
 	if (ret < 0)
@@ -341,6 +477,13 @@ static const struct {
 	{ 7, 0x26, 0x2, WG_LOG_ANY },		/* F-WR-010, F-WR-022 */
 	{ 14, 0x66, 0x2682, WG_LOG_ANY },	/* F-WR-010, F-WR-022 */
 	{ 14, 0x66, 0x26C2, WG_LOG_ANY },	/* Dev Drive, F-WR-072 */
+	/*
+	 * on a resilient Storage Spaces space the integrity state stays on,
+	 * bit 0x2 clear (F-CKPT-056, V): kept as found
+	 */
+	{ 14, 0x66, 0x2680, WG_LOG_ANY },
+	{ 7, 0x26, 0x0, WG_LOG_ANY },
+	{ 4, 0x06, 0x0, WG_LOG_ANY },
 	/* deduplicated by Server 2025; 0x20 cleared by our commit (F-CKPT-055) */
 	{ 14, 0x66, 0x27B2, WG_LOG_ANY },
 	{ 14, 0x66, 0x2792, WG_LOG_ANY },
@@ -592,7 +735,7 @@ static int wg_ckpt_layout(struct refs_volume *vol, char *msg, size_t len)
  * is off (spec 046 FR-042, refs_wver_ready()); a half-done refs-upgrade
  * (the newest checkpoint's version is not the boot sector's, spec 043
  * FR-022); a
- * Storage Spaces space or a read-only device; a metadata checksum other
+ * read-only device (spec 056 FR-002); a metadata checksum other
  * than CRC-64 (F-VBR-012); a 3.14 checkpoint in a layout other than
  * Server 2025's and Windows 11's (wg_ckpt_layout(), F-CKPT-052).
  *
@@ -633,9 +776,11 @@ int refs_wgate_early(struct refs_volume *vol, unsigned int flags, char *msg,
 	if (vol->ck.major != v->major || vol->ck.minor != v->minor)
 		return say(msg, len,
 			   "half-done refs-upgrade; run refs-upgrade again");
-	if (flags & (REFS_WGATE_SPACES | REFS_WGATE_RODEV))
-		return say(msg, len,
-			   "Storage Spaces space or read-only device");
+	if (flags & REFS_WGATE_RODEV) {
+		if (msg && len)
+			snprintf(msg, len, "%s", REFS_WGATE_RODEV_MSG);
+		return -EROFS;
+	}
 	if (refs_wr_vbr_csum_check(v))
 		return say(msg, len, "metadata checksum other than CRC-64");
 	return wg_ckpt_layout(vol, msg, len);
@@ -730,8 +875,7 @@ int refs_wgate_mount_replayed(struct refs_volume *vol, unsigned int flags,
  * refs_wgate_mount() - may this mount write
  * @vol: the volume, opened by the reader
  * @flags: REFS_WGATE_RW when writing was asked for (refs_wgate_asked());
- *	REFS_WGATE_SPACES for a Storage Spaces space; REFS_WGATE_RODEV for a
- *	device that cannot be written; REFS_WGATE_UPGRADE for refs-upgrade's
+ *	REFS_WGATE_RODEV for a device that cannot be written; REFS_WGATE_UPGRADE for refs-upgrade's
  *	check of a source (no readiness switch, no 3.1 record-form refusal)
  * @msg: gets the reason of a refusal, for the caller to print
  * @len: room in @msg (REFS_WGATE_MSG_LEN)

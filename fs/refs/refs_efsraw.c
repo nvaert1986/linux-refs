@@ -235,7 +235,7 @@ static int data_read(const struct raw_rec *rec, struct refs_efsraw *r,
 
 	if (rec->len < REFS_EFSRAW_REC_HDR || idx == U32_MAX)
 		return -EINVAL;
-	/* no chunk is skipped (F-FEAT-071) */
+	/* no chunk is skipped, no offset goes back (F-FEAT-071, F-FEAT-078) */
 	if (refs_le64(p + DATA_OFF_OFF) != off)
 		return -EINVAL;
 	cl = p[DATA_CLUSTER_OFF];
@@ -920,8 +920,9 @@ int refs_efsraw_journal(bool dir, bool sparse, bool named,
  * restore makes a new, empty folder with its $EFS (F-FEAT-072 F-2, F-4;
  * spec 054 T010).
  *
- * Return: 0; -EOPNOTSUPP for a folder stream with data records; -EINVAL
- * for a cluster size other than @cluster_size or a size not stated.
+ * Return: 0; -EOPNOTSUPP for a folder stream with data records or a file
+ * (or its named stream) of 2^32 bytes or more (F-FEAT-078); -EINVAL for a
+ * cluster size other than @cluster_size or a size not stated.
  */
 int refs_efsraw_restore_ok(const struct refs_efsraw *r, u32 cluster_size)
 {
@@ -938,12 +939,17 @@ int refs_efsraw_restore_ok(const struct refs_efsraw *r, u32 cluster_size)
 		return -EINVAL;
 	if (r->nchunks && (1u << r->cluster_log2) != cluster_size)
 		return -EINVAL;
+	/* F-FEAT-078 (c): 2^32 bytes or more, Windows cannot restore it */
+	if (r->size >= REFS_EFSRAW_SIZE_MAX)
+		return -EOPNOTSUPP;
 	if (r->named) {
 		ret = refs_efsraw_named(r, &nsr);
 		if (ret)
 			return ret;
 		if (nsr.nchunks && (1u << nsr.cluster_log2) != cluster_size)
 			return -EINVAL;
+		if (nsr.size >= REFS_EFSRAW_SIZE_MAX)
+			return -EOPNOTSUPP;
 	}
 	return 0;
 }

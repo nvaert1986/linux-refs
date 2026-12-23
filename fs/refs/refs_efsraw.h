@@ -12,6 +12,11 @@
 #include "refs_env.h"
 
 #define REFS_EFSRAW_CHUNK	65536	/* the stream is cut in 64 KiB chunks */
+/*
+ * F-FEAT-078: Windows makes no usable raw stream of a file of 2^32 bytes
+ * or more and cannot restore one; the restore refuses such files
+ */
+#define REFS_EFSRAW_SIZE_MAX	0x100000000ULL
 #define REFS_EFSRAW_UNIT	512	/* ciphertext unit (F-FEAT-045) */
 #define REFS_EFSRAW_REC_HDR	0x200	/* header of a data record */
 #define REFS_EFSRAW_DATA_NAME_LEN 42	/* the "::$DATA" name record */

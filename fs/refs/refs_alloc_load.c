@@ -258,6 +258,8 @@ static int find_log(struct refs_volume *vol, struct refs_fixed_in *in)
 	return w.found ? 0 : -ENOENT;
 }
 
+bool refs_alloc_test_no_hold;
+
 /* The hold seed: every page the older checkpoint reaches */
 struct seed {
 	struct refs_alloc *al;
@@ -438,7 +440,12 @@ static int walk_older(struct seed *s)
  */
 static int seed_hold(struct refs_volume *vol, struct refs_alloc *al)
 {
-	struct refs_open_opts oo = { .older_ckpt = true };
+	/*
+	 * the mount's mirror views too (spec 056 FR-023): a page of the
+	 * older checkpoint that a view serves must not make the hold unknown
+	 */
+	struct refs_open_opts oo = { .older_ckpt = true,
+				     .copies = vol->pc.copies };
 	struct refs_volume *old;
 	struct seed s = { .al = al };
 	int ret;
@@ -452,7 +459,7 @@ static int seed_hold(struct refs_volume *vol, struct refs_alloc *al)
 	 * replay's step 1 (F-WR-062), which copies the newest with its clock;
 	 * the other one needs exactly the newest's clusters: nothing to hold
 	 */
-	if (vol->ck.other_clock == vol->ck.clock)
+	if (vol->ck.other_clock == vol->ck.clock || refs_alloc_test_no_hold)
 		return 0;
 	ret = refs_volume_open(vol->dev, &oo, &old);
 	if (ret == -ENOMEM)

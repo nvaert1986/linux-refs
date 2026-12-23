@@ -16,6 +16,10 @@ int refs_filedev_rw_from_fd(int fd, struct refs_dev **out);
 int refs_slicedev_create(struct refs_dev *base, u64 off, struct refs_dev **out);
 int refs_slicedev_range(struct refs_dev *base, u64 off, u64 len,
 			struct refs_dev **out);
+int refs_slicedev_where(const struct refs_dev *dev, u64 *off, u64 *base_size);
+struct stat;
+int refs_viewdev_open(const char *path, struct stat *st,
+		      struct refs_dev **out);
 
 /**
  * refs_user_fail_alloc_after() - make refs_zalloc() fail (tests only)

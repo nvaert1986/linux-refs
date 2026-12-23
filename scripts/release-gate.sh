@@ -41,6 +41,23 @@
 #                (itest-spaces-kernel.sh), the device-mapper kernels
 #                (VERSION-KIND-dm) and itest-spaces-dm.sh; after checks
 #                (it uses the kernels checks builds)
+#   spaces-rw    ReFS writing on Storage Spaces (spec 056, 2.5): needs
+#                linux-storage-spaces with --read-write (2.0.0-beta1 or
+#                later; the part fails otherwise, never skips); its tools,
+#                the 6.18.64 module and KASAN device-mapper kernels, the
+#                read-write verdict of every lab pool and the read-only
+#                export that writes nothing (itest-spaces-rw.sh --host),
+#                then the kernel writer on every writable space through
+#                dm-sspaces on the module and the KASAN kernel
+#                (itest-spaces-rw.sh). The Windows round trips of the
+#                written members (wincheck.sh --members), the crash cuts
+#                on mirrors (crash-run.sh --members, --srcuts) and the
+#                error paths (thin ENOSPC, differing copies, a failing
+#                copy) are manual steps the report names (spec 056 TR-001
+#                to TR-003); the part cannot pass them itself. Never
+#                carried: it runs again on every commit and after every
+#                change of linux-storage-spaces (status and all compare
+#                the commit it passed with)
 #   write        the writer (spec 039, release 2.1): refs-fuse read-write
 #                end to end per version and cluster size, long sequences,
 #                the crash runs (process kill and logged-device cuts on
@@ -70,7 +87,7 @@
 #                with UPG_WINDOWS=1 (else a manual RE-lab step); in "all"
 #                and "status" since every step runs (F-WR-126; its oracle
 #                parts need the lab's inputs, specs/043-refs-upgrade)
-#   all          write, checks, spaces, upgrade, then segments 1 to 4, up to the
+#   all          write, checks, spaces, spaces-rw, upgrade, then segments 1 to 4, up to the
 #                first failure (parts that passed before on this commit, or
 #                segments carried over with --fuzz-from, are skipped)
 #   status       which parts passed on which commit
@@ -95,7 +112,7 @@
 #                a trial run before the real gate (owner rule: every new
 #                or changed harness, judge or gate step runs once at its
 #                full gate length first): PART (write, checks, spaces,
-#                upgrade, segment N) as the gate runs it, or the NAMEs
+#                spaces-rw, upgrade, segment N) as the gate runs it, or the NAMEs
 #                given, each a userspace harness (fuzz_*, --utime or
 #                --wtime) or wfuzz[:N] (the writer fuzzer of segment N,
 #                default 1, --qtime), w24steps (checks' 2.4 lab steps) or
@@ -109,7 +126,7 @@
 #                it is copied into the report); the report gives the reason
 #                and the same change listing as rerun
 #
-# The gate passes when "write", "checks", "spaces", "upgrade" and segments 1 to 4 passed on the
+# The gate passes when "write", "checks", "spaces", "spaces-rw", "upgrade" and segments 1 to 4 passed on the
 # same commit (the HEAD of the repository; a change means running them
 # again). --fuzz-from REV (owner 2026-11-25, release 1.4): segments that
 # passed on the gate commit REV count for this commit too, but only when
@@ -117,7 +134,7 @@
 # (fs/, userspace/, fuzz/, tests/kernel/campaign.sh,
 # scripts/kernel-integrate.sh; only userspace/Makefile's VERSION line may
 # differ, and userspace/tests, which the segments do not run); status says
-# so per segment. "write" is never carried.
+# so per segment. "write" and "spaces-rw" are never carried.
 # Results: /mnt/vm/linux-refs-gate/<commit>/ (one .md report per part;
 # every report line carries the step's run time in seconds). The kernels:
 # REFS_KERNEL_DIR/build (default /mnt/vm/linux-refs-kernels, the folder of
@@ -154,6 +171,10 @@
 # round-trip set's folders and the 3.1, 3.2 and 3.3 seeds of spec 046,
 # hard links), --qversions LIST (the versions it writes, default
 # 3.1,3.2,3.3,3.4,3.7,3.14; wfuzz.py's own default leaves 3.1 to 3.3 out).
+# The spaces-rw part (spec 056, OQ-08 defaults): --srcuts N (crash cuts per
+# mirror layout and path on Server 2025, for the manual step, default 50;
+# 20 on each other version), --srops N (operations of each generated step,
+# default 200), --srseed S (default 5601). --quick: 1 cut, 20 operations.
 # --dry-run (spec 039 T001: the stub step list): every step prints its
 # command and counts as ok, nothing runs; reports go to the gate
 # folder's dry-run/ and no part is marked passed. --quick runs and a
@@ -170,11 +191,15 @@ quick=0 utime=1980 wtime='' count=40000 vms=3 workers=8 ucpus=12-19 labvms=3 bjo
 fuzz_from=
 rsteps=1 cuts=200 wsample=10 rset=/mnt/vm/linux-refs-w21/roundtrip-2 dry=0
 qtime=1980 qcuts=8 kfuzz=4
+srcuts=50 srops=200 srseed=5601
 qrset=/mnt/vm/linux-refs-w21/wfuzz-23 qversions=3.1,3.2,3.3,3.4,3.7,3.14
 kseq=/mnt/vm/linux-refs-w21/kseq-1208n
 while [[ ${1:-} == --* ]]; do
 	case $1 in
-	--quick) quick=1 utime=60 wtime=60 count=96 rsteps=1 cuts=5 qtime=60 qcuts=2 kfuzz=1 ;;
+	--quick) quick=1 utime=60 wtime=60 count=96 rsteps=1 cuts=5 qtime=60 qcuts=2 kfuzz=1 srcuts=1 srops=20 ;;
+	--srcuts) srcuts=$2; shift ;;
+	--srops) srops=$2; shift ;;
+	--srseed) srseed=$2; shift ;;
 	--qtime) qtime=$2; shift ;;
 	--qcuts) qcuts=$2; shift ;;
 	--qrset) qrset=$2; shift ;;
@@ -201,7 +226,8 @@ while [[ ${1:-} == --* ]]; do
 		echo "Defaults: --utime $utime --wtime ${wtime:-$utime} --count $count --vms $vms" \
 			"--labvms $labvms --bjobs $bjobs --workers $workers --ucpus $ucpus" \
 			"--rsteps $rsteps --cuts $cuts --wsample $wsample --rset $rset --kseq $kseq" \
-			"--qtime $qtime --qcuts $qcuts --kfuzz $kfuzz --qrset $qrset --qversions $qversions"
+			"--qtime $qtime --qcuts $qcuts --kfuzz $kfuzz --qrset $qrset --qversions $qversions" \
+			"--srcuts $srcuts --srops $srops --srseed $srseed"
 		exit 0 ;;
 	*) echo "release-gate: unknown option $1"; exit 2 ;;
 	esac
@@ -895,6 +921,73 @@ spaces() {
 	finish spaces
 }
 
+# the linux-storage-spaces checkout and commit the spaces parts use
+sspaces_dir() { echo "${SSPACES_DIR:-$HOME/Projects/linux-storage-spaces}"; }
+sspaces_rev() { git -C "$(sspaces_dir)" rev-parse --short=12 HEAD 2>/dev/null; }
+# spaces-rw passed on this commit with the linux-storage-spaces of now
+spaces_rw_current() {
+	[[ -f $G/spaces-rw.passed &&
+		$(cat "$G/spaces-rw.sspaces" 2>/dev/null) == "$(sspaces_rev)" ]]
+}
+
+# spec 056: ReFS writing on Storage Spaces (TR-004, TR-001 Linux side,
+# TR-010, TR-011); never carried (carry refuses it)
+spaces_rw() {
+	local ss v S
+	ss=$(sspaces_dir)
+	S=$G/spaces-rw
+	begin spaces-rw
+	echo "linux-storage-spaces: $(git -C "$ss" log --oneline -1)" >>"$report"
+	export SSPACES_DIR=$ss
+	step "linux-storage-spaces tools" make -s -C "$ss" tools
+	# the tool's own help (the man page escapes its hyphens: \-\-read\-write)
+	# (into a variable first: with pipefail an early grep -q exit would
+	# fail the pipeline)
+	local help
+	help=$("$ss/build/sspaces-setup" --help 2>&1)
+	if ((!dry)) && [[ $help != *--read-write* ]]; then
+		echo "- FAIL linux-storage-spaces at $ss has no --read-write (2.0.0-beta1 or later needed)" >>"$report"
+		fail=1
+		finish spaces-rw
+	fi
+	((dry)) || sspaces_rev >"$G/spaces-rw.sspaces"
+	for v in "6.18.64 module" "6.18.64 kasan"; do
+		# shellcheck disable=SC2086 # v is words
+		step "build $v dm" env JOBS="$bjobs" tests/kernel/build-kernel.sh $v
+	done
+	((fail)) && finish spaces-rw
+	step "tools" make -s -C userspace tools
+	# no VM, nothing written: the verdicts, read-only exports unchanged
+	step "spaces read-write verdicts (itest-spaces-rw --host)" \
+		tests/lab/itest-spaces-rw.sh --host
+	((dry)) || { rm -rf "$S"; mkdir -p "$S/mnt"; }
+	for v in module kasan; do
+		step "kernel writer on the spaces, 6.18.64 $v (itest-spaces-rw)" \
+			tests/lab/itest-spaces-rw.sh --mnt "$S/mnt" --out "$S/$v" \
+			--variant "6.18.64-$v" --seed "$srseed" --ops "$srops"
+	done
+	# spec 056 T079 (TR-006): copy= views in the VM, a damaged page served
+	# from another copy, every image unchanged (the KASAN dm kernel built
+	# above; needs a trial run first, owner rule)
+	step "copy= views, 6.18.64 kasan (copies-itest)" \
+		tests/kernel/copies-itest.sh "$K/6.18.64-kasan-dm/arch/x86/boot/bzImage"
+	{
+		echo
+		echo "Manual steps (spec 056; the part cannot pass them itself):"
+		echo "  TR-001 Windows round trips of the written members, for each pool in $S/module:"
+		echo "    tests/lab/w20/wincheck.sh --members POOLDIR/m*.raw --pool-version N"
+		find "$S/module" -mindepth 1 -maxdepth 1 -type d ! -name steps ! -name 'logs-*' \
+			2>/dev/null | sort | sed 's/^/    /'
+		echo "  TR-002 crash cuts on mirrors: $srcuts per layout and path on Server 2025,"
+		echo "    $((srcuts < 20 ? srcuts : 20)) on each other version (tests/crash/crash-run.sh --members ... --logs ...),"
+		echo "    10 % of the cut images to Windows"
+		echo "  TR-003 error paths: thin ENOSPC, differing copies (tests/lab/spaces-flip.py),"
+		echo "    a copy that fails writes"
+	} >>"$report"
+	grep -q '^- FAIL' "$report" && fail=1
+	finish spaces-rw
+}
+
 # spec 043 (2.2): refs-upgrade, the plan's gate parts upg-unit to upg-style.
 # The lab inputs come as the scripts' own arguments (word-split):
 # UPG_REFUSAL_ARGS for refusals.sh (--source NAME=IMAGE, --corpus IMAGE),
@@ -1103,6 +1196,7 @@ rerun() {
 carry() {
 	local p=${1:-} rev='' reason='' note='' PG prev
 	case $p in
+	spaces-rw) refuse "carry: spaces-rw is never carried (spec 056): run it on this commit" ;;
 	checks | spaces | write | upgrade | segment-[1-4]) ;;
 	*) refuse "carry checks|spaces|write|upgrade|segment-N --from REV --reason TEXT [--note FILE]" ;;
 	esac
@@ -1148,9 +1242,10 @@ carry() {
 # runs, at their gate length in $G/trial (G set above); never passed
 trial() {
 	local a h n k
-	[[ -n ${1:-} ]] || refuse "trial write|checks|spaces|upgrade|segment N, or trial HARNESS|wfuzz[:N]|w24steps|wsl:module|wsl:kasan..."
+	[[ -n ${1:-} ]] || refuse "trial write|checks|spaces|spaces-rw|upgrade|segment N, or trial HARNESS|wfuzz[:N]|w24steps|wsl:module|wsl:kasan..."
 	case $1 in
 	write | checks | spaces | upgrade) "$1"; return ;;
+	spaces-rw) spaces_rw ;;	# it exits
 	segment) segment "${2:?trial segment N}" ;;	# it exits
 	esac
 	for a; do	# every name checked before anything runs
@@ -1208,8 +1303,12 @@ trial() {
 status() {
 	local p ok=1 why from
 	echo "release gate for commit $commit$( ((dirty)) && echo " (uncommitted changes)")"
-	for p in write checks spaces upgrade segment-1 segment-2 segment-3 segment-4; do
-		if [[ -f $G/$p.passed ]]; then
+	for p in write checks spaces spaces-rw upgrade segment-1 segment-2 segment-3 segment-4; do
+		if [[ $p == spaces-rw && -f $G/$p.passed ]] && ! spaces_rw_current; then
+			# never carried, also not across linux-storage-spaces commits
+			echo "  $p: passed with linux-storage-spaces $(cat "$G/spaces-rw.sspaces" 2>/dev/null), now $(sspaces_rev): run again"
+			ok=0
+		elif [[ -f $G/$p.passed ]]; then
 			from=$(sed -n 's/^Carried from gate commit \([0-9a-f]*\):.*/\1/p' "$G/$p.md" 2>/dev/null | head -1)
 			echo "  $p: passed${from:+ (carried from $from)}"
 		elif [[ $p == segment-* ]] && why=$(carried "${p#segment-}"); then
@@ -1229,6 +1328,7 @@ status() {
 case $part in
 checks) checks ;;
 spaces) spaces ;;
+spaces-rw) spaces_rw ;;
 write) write ;;
 upgrade) upgrade ;;
 segment) segment "${2:?segment N}" ;;
@@ -1238,8 +1338,9 @@ carry) carry "${@:2}" ;;
 trial) trial "${@:2}" ;;
 all)	# write, checks, the others, then the segments, back to back, up to
 	# the first failure
-	for p in write checks spaces upgrade "segment 1" "segment 2" "segment 3" "segment 4"; do
-		if [[ -f $G/${p/ /-}.passed ]]; then
+	for p in write checks spaces spaces-rw upgrade "segment 1" "segment 2" "segment 3" "segment 4"; do
+		if [[ -f $G/${p/ /-}.passed ]] &&
+			{ [[ $p != spaces-rw ]] || spaces_rw_current; }; then
 			echo "release-gate: $p passed before on this commit"
 			continue
 		fi
@@ -1251,9 +1352,9 @@ all)	# write, checks, the others, then the segments, back to back, up to
 		"$repo/scripts/release-gate.sh" "${opts[@]}" $p || exit 1
 	done
 	status ;;
-*) echo "usage: release-gate.sh [options] write|checks|spaces|upgrade|segment N|all|status"
+*) echo "usage: release-gate.sh [options] write|checks|spaces|spaces-rw|upgrade|segment N|all|status"
    echo "       release-gate.sh [options] rerun segment N --from REV [--wfuzz] [HARNESS ...]"
-   echo "       release-gate.sh [options] trial write|checks|spaces|upgrade|segment N"
+   echo "       release-gate.sh [options] trial write|checks|spaces|spaces-rw|upgrade|segment N"
    echo "       release-gate.sh [options] trial HARNESS|wfuzz[:N]|w24steps|wsl:module|wsl:kasan ..."
    echo "       release-gate.sh [options] carry checks|spaces|write|upgrade --from REV --reason TEXT [--note FILE]"
    exit 2 ;;

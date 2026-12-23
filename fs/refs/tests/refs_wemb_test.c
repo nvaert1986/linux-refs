@@ -24,6 +24,7 @@
 #include "../refs_wsplit.h"
 #include "../refs_wver.h"
 #include "../refs_wtree.h"
+#include "../refs_wtx.h"
 #include "refs_build.h"
 #include "refs_wchk.h"
 
@@ -925,6 +926,158 @@ static void wemb_extents(struct kunit *test)
 }
 
 /*
+ * beta6 item 2 (F-FEAT-075, F-FEAT-076 writer rule): an encrypted file's
+ * stream table built like a plain one, from an empty embedded root with
+ * its rows in VCN order: 0x850 rows for data, one 0x40 row per cluster
+ * without data (a sparse restore, F-FEAT-072 F-9). A few rows stay in the
+ * root, 139 have moved to a leaf, 581 to more than one (the exact counts
+ * need the record's key rule, refs_wtree_emb_key(), which this harness
+ * does not model); the reader reads every row back with its flags
+ * (x_check()).
+ */
+static void wemb_efs_tree(struct kunit *test)
+{
+	static const u32 counts[] = { 50, 139, 581 };
+	u32 c;
+
+	for (c = 0; c < ARRAY_SIZE(counts); c++) {
+		struct eh *h = refs_zalloc(sizeof(*h));
+		struct refs_wext_map empty, m;
+		struct refs_wext_geom g;
+		struct refs_vbr v = {};
+		struct refs_wext e = {};
+		u32 i;
+
+		KUNIT_ASSERT_NOT_NULL(test, h);
+		eh_open(test, h, 2, 0x200);
+		h->t.cmp = refs_cmp_extent_key;
+		refs_wtree_close(&h->wt);
+		KUNIT_ASSERT_EQ(test, refs_wtree_open(&h->wt, &h->t, &h->pol),
+				0);
+		h->wt.ops = &st_ops;
+		h->wt.ops_ctx = h;
+		h->wt.emb_cap = REFS_WTREE_EMB_314_MAX;
+		v.major = 3;
+		v.minor = h->v.minor;
+		v.cluster_size = h->v.cluster_size;
+		v.csum_type = REFS_CSUM_TYPE_DEFAULT;
+		KUNIT_ASSERT_EQ(test, refs_wext_geom_get(&v, &g), 0);
+		g.efs = 1;
+		refs_wext_init(&empty, &g);
+		refs_wext_init(&m, &g);
+		for (i = 0; i < counts[c]; i++) {
+			e.vcn = i;
+			e.n = 1;
+			e.vlcn = 0x10000 + i;
+			e.flags = i < 2 ? REFS_WEXT_EFS : REFS_WEXT_UNWRITTEN;
+			KUNIT_ASSERT_EQ(test, refs_wext_add(&m, &e), 0);
+		}
+		KUNIT_ASSERT_EQ(test, refs_wext_store(&h->wt, &empty, &m), 0);
+		if (counts[c] == 50)
+			KUNIT_EXPECT_EQ(test, h->wt.pages_below, 0);
+		else
+			KUNIT_EXPECT_GE(test, h->wt.pages_below,
+					counts[c] == 139 ? 1 : 2);
+		x_check(test, h, &m);
+		refs_wext_free(&m);
+		refs_wext_free(&empty);
+		eh_close(h);
+		refs_free(h);
+	}
+}
+
+/*
+ * One trial (refs_wtree_attach_dry()) of a 3.14 stream table grown from an
+ * embedded root to @runs one-cluster runs apart from each other, every
+ * third checksummed, with at most @max pages: its answer, *@n the pages it
+ * wrote. The trial reads no page of the transaction (all its pages are its
+ * own), so a stand-in transaction gives only the page context and clock.
+ */
+static int dry_grow_try(struct kunit *test, u32 runs, u32 max, u32 *n,
+			u32 *cap)
+{
+	struct eh *h = refs_zalloc(sizeof(*h));
+	struct refs_wtree_dry *d = refs_zalloc(sizeof(*d));
+	struct refs_wtx *tx = refs_zalloc(sizeof(*tx));
+	struct refs_wext_map empty, m;
+	struct refs_wext_geom g;
+	struct refs_vbr v = {};
+	struct refs_wext e = {};
+	u8 dig[4];
+	u32 i;
+	int ret;
+
+	KUNIT_ASSERT_TRUE(test, h && d && tx);
+	eh_open(test, h, 2, 0x200);
+	h->t.cmp = refs_cmp_extent_key;
+	refs_wtree_close(&h->wt);
+	KUNIT_ASSERT_EQ(test, refs_wtree_open(&h->wt, &h->t, &h->pol), 0);
+	h->wt.emb_cap = REFS_WTREE_EMB_314_MAX;
+	tx->pc = &h->pc;
+	tx->new_clock = h->clock + 2;
+	d->max = max;
+	KUNIT_ASSERT_EQ(test, refs_wtree_attach_dry(&h->wt, d, tx), 0);
+	v.major = 3;
+	v.minor = h->v.minor;
+	v.cluster_size = h->v.cluster_size;
+	v.csum_type = REFS_CSUM_TYPE_DEFAULT;
+	KUNIT_ASSERT_EQ(test, refs_wext_geom_get(&v, &g), 0);
+	refs_wext_init(&empty, &g);
+	refs_wext_init(&m, &g);
+	for (i = 0; i < runs; i++) {
+		e.vcn = (u64)i * 2;
+		e.n = 1;
+		e.vlcn = 0x10000 + (u64)i * 3;
+		e.flags = i % 3 ? REFS_WEXT_WRITTEN : g.csum_flag;
+		e.dig = NULL;
+		if (e.flags == g.csum_flag) {
+			refs_put_le32(dig, 0xC0DE0000u + i);
+			e.dig = dig;
+		}
+		KUNIT_ASSERT_EQ(test, refs_wext_add(&m, &e), 0);
+	}
+	ret = refs_wext_store(&h->wt, &empty, &m);
+	*n = d->n;
+	*cap = d->cap;
+	refs_wtree_dry_release(d);
+	KUNIT_EXPECT_EQ(test, d->n, 0);
+	KUNIT_EXPECT_TRUE(test, !d->node && !d->ref);
+	refs_wext_free(&m);
+	refs_wext_free(&empty);
+	eh_close(h);
+	refs_free(h);
+	refs_free(d);
+	refs_free(tx);
+	return ret;
+}
+
+/*
+ * The page list of a trial grows past the old fixed 16 pages up to the
+ * caller's bound (REFS_WTREE_DRY_STREAM_MAX for a stream table, the
+ * integrity switch's iop_fits()); one page fewer than the edit needs is
+ * refused with -EOPNOTSUPP, before anything is written
+ */
+static void wemb_dry_limit(struct kunit *test)
+{
+	u32 need = 0, cap = 0, n = 0;
+
+	/* learn what the edit needs with an unbounded trial */
+	KUNIT_ASSERT_EQ(test, dry_grow_try(test, 6000, 100000, &need, &cap),
+			0);
+	KUNIT_EXPECT_GT(test, need, 8);
+	KUNIT_EXPECT_GE(test, cap, need);
+	KUNIT_EXPECT_EQ(test, dry_grow_try(test, 6000, need, &n, &cap), 0);
+	KUNIT_EXPECT_EQ(test, n, need);
+	KUNIT_EXPECT_EQ(test, dry_grow_try(test, 6000, need - 1, &n, &cap),
+			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, n, need - 1);
+	/* 0: the old default of 16 pages */
+	KUNIT_EXPECT_EQ(test, dry_grow_try(test, 6000, 0, &n, &cap),
+			need > REFS_WTREE_DRY_MAX ? -EOPNOTSUPP : 0);
+	KUNIT_EXPECT_LE(test, n, REFS_WTREE_DRY_MAX);
+}
+
+/*
  * 3.14: the bulk builder and the tree writer share F-WR-118's one-level
  * limit of a stream table. A sparse file with one-cluster runs apart from
  * each other: the bulk builder (refs_wres_table()) answers -E2BIG past the
@@ -1104,6 +1257,7 @@ struct shp {
 	u32 ninner;
 	u8 iflags;
 	u32 irows;
+	u64 ibase;
 	u32 nleaves;
 	struct shp_leaf lf[SHP_MAX];
 	u32 nsep;
@@ -1136,6 +1290,7 @@ static void shp_node(struct kunit *test, const struct refs_tree *t,
 		s->ninner++;
 		s->iflags = pg->node_flags;
 		s->irows = pg->nrows;
+		s->ibase = refs_le64(pg->data + pg->ihdr + 0x18);
 	}
 	for (i = 0; i < pg->nrows; i++) {
 		struct refs_pageref ref;
@@ -1795,6 +1950,68 @@ static void wemb_wr118_314(struct kunit *test)
 	refs_free(s);
 }
 
+/* Rows read back one VCN apart from 0 (wemb_wr118_dense()) */
+static int dense_row(void *ctx, const struct refs_row *row)
+{
+	struct wr118_rd *c = ctx;
+
+	if (row->key_len != 12 || refs_le64(row->key) != c->next ||
+	    refs_le32(row->key + 8) != 1)
+		c->bad++;
+	c->next++;
+	return 0;
+}
+
+/*
+ * 3.14, dense VCNs (one-cluster runs one VCN apart, as a sparse restore's
+ * 0x40 rows): at 11,741 rows the inner page under the root takes delta
+ * keys, node flags 0x0D, base = its first key less one, as Windows' inner
+ * pages (F-FEAT-076 (b), F-FEAT-079 (c)); wemb_wr118_314 keeps 0x05 where
+ * the VCNs are too far apart. Every row reads back.
+ */
+static void wemb_wr118_dense(struct kunit *test)
+{
+	struct eh *h = refs_zalloc(sizeof(*h));
+	struct shp *s = refs_zalloc(sizeof(*s));
+	struct refs_wext_geom g;
+	struct wr118_rd c = {};
+	struct refs_tree t;
+	u8 row[0x18 + 64];
+	u32 n, len;
+
+	KUNIT_ASSERT_TRUE(test, h && s);
+	wr118_open(test, h, 2, &g);
+	for (n = 0; n < 11741; n++) {
+		struct refs_wext e = { .vcn = n, .n = 1,
+				       .vlcn = 0x100000 + 2 * (u64)n,
+				       .flags = REFS_WEXT_WRITTEN };
+
+		KUNIT_ASSERT_EQ(test, refs_wext_row_build(&g, &e, row,
+							  sizeof(row), &len),
+				0);
+		KUNIT_ASSERT_EQ(test, refs_wtree_insert(&h->wt, row + 0x0C, 12,
+							row, len, e.flags), 0);
+		st_commit(h);
+	}
+	st_commit(h);
+	eh_view(h, &t);
+	KUNIT_ASSERT_EQ(test, refs_tree_iter(&t, dense_row, &c, NULL), 0);
+	KUNIT_EXPECT_EQ(test, c.next, 11741);
+	KUNIT_EXPECT_EQ(test, c.bad, 0);
+	shp_get(test, h, s);
+	KUNIT_EXPECT_EQ(test, s->rlevel, 2);
+	KUNIT_EXPECT_EQ(test, s->rrows, 1);
+	KUNIT_EXPECT_EQ(test, s->ninner, 1);
+	KUNIT_EXPECT_EQ(test, s->irows, 47);
+	KUNIT_EXPECT_EQ(test, s->iflags, 0x0D);
+	/* the first key of the inner page: the first leaf's last VCN */
+	KUNIT_EXPECT_EQ(test, s->ibase, 247 - 1);
+	KUNIT_EXPECT_FALSE(test, h->wt.failed);
+	eh_close(h);
+	refs_free(h);
+	refs_free(s);
+}
+
 /*
  * The bulk builder (refs_wres_table()) and the tree writer make the same
  * level-0 root for the same extents: flags, base key and key index (0x06
@@ -2370,10 +2587,13 @@ static struct kunit_case refs_wemb_test_cases[] = {
 	KUNIT_CASE(wemb_314_multilevel),
 	KUNIT_CASE(wemb_update_grow),
 	KUNIT_CASE(wemb_extents),
+	KUNIT_CASE(wemb_dry_limit),
+	KUNIT_CASE(wemb_efs_tree),
 	KUNIT_CASE(wemb_314_stream_limit),
 	KUNIT_CASE(wemb_314_fit_rule),
 	KUNIT_CASE(wemb_wr118_34_37),
 	KUNIT_CASE(wemb_wr118_314),
+	KUNIT_CASE(wemb_wr118_dense),
 	KUNIT_CASE(wemb_wr118_bulk_same),
 	{}
 };

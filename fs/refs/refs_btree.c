@@ -221,6 +221,20 @@ static int check_bounds(const struct refs_tree *t, const struct refs_page *pg,
 			const struct refs_row *lo, const struct refs_row *hi);
 
 /*
+ * A page that cannot be read (a device EIO, or a checksum that does not
+ * match): the volume's hook may let the walk go on without its subtree
+ * (spec 056 FR-012); anything else fails the walk
+ */
+static bool skip_bad(const struct refs_tree *t, const struct refs_pageref *ref,
+		     int *ret)
+{
+	if (!t->pc->bad || (*ret != -EIO && *ret != -REFS_EFSBADCRC))
+		return false;
+	*ret = t->pc->bad(t->pc->bad_ctx, t->table_id, ref, *ret);
+	return !*ret;
+}
+
+/*
  * A page on the walk stack with the key range its parent allows: above
  * @lo and at or below @hi (F-BTREE-056), inherited down the tree. The
  * bound rows point into ancestor pages, which stay held while any
@@ -262,9 +276,12 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 	bool have_last = false;
 	struct vset vs = {};
 	u64 max_pages;
+	bool skipped = false;
 	int sp = 0, ret;
 
 	ret = read_root(t, &root);
+	if (ret && !t->emb && skip_bad(t, t->root, &ret))
+		goto out;
 	if (ret)
 		return ret;
 	ti.schema = root->schema;
@@ -350,6 +367,10 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 		}
 		ret = refs_page_read(t->pc, t->cmap, &ref, t->table_id,
 				     page_flags(t), &child);
+		if (ret && skip_bad(t, &ref, &ret)) {
+			skipped = true;
+			continue;
+		}
 		if (ret)
 			break;
 		if (child->level != pg->level - 1) {
@@ -385,7 +406,7 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 	 * the walk stays bounded by the pages below (F-BTREE-023), each read
 	 * once, and the rows a page holds.
 	 */
-	else if (!ret && ti.pages != max_pages)
+	else if (!ret && !skipped && ti.pages != max_pages)
 		ret = tree_bad(t, "page counter mismatch");
 out:
 	refs_free(last_key);

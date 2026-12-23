@@ -1052,7 +1052,35 @@ static const struct {
 	{ 7, 0x26, 0x2 },
 	{ 14, 0x66, 0x2682 },
 	{ 14, 0x66, 0x26C2 },
+	/*
+	 * on a resilient Storage Spaces space bit 0x2 is clear (F-CKPT-056,
+	 * V); the window is written as the writer writes (flags kept, root 11
+	 * left as found), as refs_wgate_path() takes these forms
+	 */
+	{ 14, 0x66, 0x2680 },
+	{ 7, 0x26, 0x0 },
+	{ 4, 0x06, 0x0 },
 };
+
+/**
+ * refs_rplan_native_form() - is a volume form one the replay takes as
+ *	native (not upgraded)
+ * @minor: minor version
+ * @vbr: boot sector flags
+ * @ck: checkpoint flags
+ *
+ * Return: true when on the list (rp_native).
+ */
+bool refs_rplan_native_form(u8 minor, u32 vbr, u32 ck)
+{
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(rp_native); i++)
+		if (rp_native[i].minor == minor && rp_native[i].vbr == vbr &&
+		    rp_native[i].ck == ck)
+			return true;
+	return false;
+}
 
 /*
  * FR-021, G-16: the one upgraded form replayed: a 3.4 volume Server 2025
@@ -1078,7 +1106,6 @@ static const struct {
 static void version_check(struct refs_rplan *p, const struct refs_volume *vol)
 {
 	const struct refs_vbr *v = &vol->vbr;
-	size_t i;
 
 	if (v->v1x || v->major != 3 ||
 	    (v->minor < 1 || (v->minor > 4 && v->minor != 7 &&
@@ -1092,10 +1119,8 @@ static void version_check(struct refs_rplan *p, const struct refs_volume *vol)
 		note(p, REFS_RWHY_UPGRADED, v->flags);
 		return;
 	}
-	for (i = 0; i < ARRAY_SIZE(rp_native); i++)
-		if (rp_native[i].minor == v->minor &&
-		    rp_native[i].vbr == v->flags && rp_native[i].ck == vol->ck.flags)
-			return;
+	if (refs_rplan_native_form(v->minor, v->flags, vol->ck.flags))
+		return;
 	if (v->minor == 14 && v->flags == RP_UP314_VBR &&
 	    vol->ck.flags == RP_UP314_CK && v->cluster_size == 4096) {
 		p->upgraded = true;

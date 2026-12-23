@@ -22,9 +22,19 @@ struct refs_wtx;
  */
 #define REFS_WGATE_OPTION	"experimental_write"
 
+/*
+ * The refusal of a device that cannot be written (spec 056 FR-002); a
+ * Storage Spaces space is read-only unless set up with --read-write
+ */
+#define REFS_WGATE_RODEV_MSG \
+	"read-only device (a Storage Spaces space set up without --read-write is read-only)"
+
 /* Flags of refs_wgate_mount() */
 #define REFS_WGATE_RW		0x1	/* writing was asked for (spec 042) */
-#define REFS_WGATE_SPACES	0x2	/* the device is a Storage Spaces space */
+/*
+ * 0x2 was REFS_WGATE_SPACES until spec 056 FR-002 (2.5): spaces are not
+ * detected and not refused; the bit stays unused in 2.x
+ */
 #define REFS_WGATE_RODEV	0x4	/* the device cannot be written */
 /*
  * refs-upgrade's check of a source (spec 048 FR-004): the tool writes the

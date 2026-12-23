@@ -33,6 +33,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include "refs_copy.h"
 #include "refs_le.h"
 #include "refs_map.h"
 #include "refs_ns.h"
@@ -144,6 +145,8 @@ struct options {
 	char *pfx;		/* -o pfx=FILE (spec 017 T007) */
 	char *pfx_pass_file;
 	int allow_other;	/* allow_other or allow_root was given */
+	char *copy[REFS_COPIES_MAX + 1];	/* copy= (spec 056 FR-026) */
+	unsigned int ncopy;	/* copy= given, also past the room */
 };
 
 static struct {
@@ -153,6 +156,8 @@ static struct {
 	struct refs_ns *ns;
 	struct options o;
 	struct refs_tool_efs efs;	/* -o pfx= */
+	struct refs_copies copies;	/* views of a mirror's copies (056) */
+	pthread_mutex_t copies_lock;
 	u16 drive;
 	enum refs_map_mode mode;	/* streams= */
 	const char *sdir;		/* the stream folder's name */
@@ -4674,7 +4679,7 @@ static const struct fuse_lowlevel_ops ops = {
 
 /* ---------- options and main ---------- */
 
-enum { KEY_RW, KEY_RO, KEY_HELP, KEY_VERSION, KEY_ALLOW };
+enum { KEY_RW, KEY_RO, KEY_HELP, KEY_VERSION, KEY_ALLOW, KEY_COPY };
 
 #define OPT(t, f) { t, offsetof(struct options, f), 1 }
 
@@ -4711,6 +4716,7 @@ static const struct fuse_opt opt_spec[] = {
 	FUSE_OPT_KEY("allow_other", KEY_ALLOW),
 	FUSE_OPT_KEY("allow_root", KEY_ALLOW),
 	FUSE_OPT_KEY("rw", KEY_RW),
+	FUSE_OPT_KEY("copy=", KEY_COPY),
 	FUSE_OPT_KEY("ro", KEY_RO),
 	FUSE_OPT_KEY("--help", KEY_HELP),
 	FUSE_OPT_KEY("-h", KEY_HELP),
@@ -4751,6 +4757,10 @@ static const char help[] =
 	"                       .refs-streams and user.* xattrs), xattr, none\n"
 	"  -o streamdir=NAME    the stream folder's name\n"
 	"  -o nocsum            do not verify data checksums (recovery; logged)\n"
+	"  -o copy=VIEW         a read-only view of one copy of a Storage Spaces\n"
+	"                       mirror, given 2 or 3 times in copy order: a page or\n"
+	"                       integrity range that fails is read from the copy\n"
+	"                       that verifies; nothing is repaired (spec 056)\n"
 	"  -o wsl               owner, group and permissions from WSL's metadata\n"
 	"  -o rw                write (beta): raw images and devices of ReFS 3.4,\n"
 	"                       3.7 and 3.14 that were shut down cleanly; other\n"
@@ -4793,6 +4803,12 @@ static int opt_proc(void *data, const char *arg, int key,
 	case KEY_ALLOW:
 		fs.o.allow_other = 1;
 		return 1;	/* passed on to libfuse */
+	case KEY_COPY:
+		/* in copy order; more than the room is refused at open */
+		if (fs.o.ncopy < REFS_COPIES_MAX + 1)
+			fs.o.copy[fs.o.ncopy] = strdup(arg + strlen("copy="));
+		fs.o.ncopy++;
+		return 0;
 	case KEY_HELP:
 		printf("%s%s", usage, help);
 		exit(REFS_EXIT_OK);
@@ -5027,6 +5043,7 @@ static int write_start(void)
 
 	if (!fs.rw)
 		return 0;
+	oo.copies = fs.copies.n ? &fs.copies : NULL;	/* spec 056 */
 	/*
 	 * spec 042 FR-006, spec 041 FR-002: the refusals a replay cannot
 	 * change first; then a volume not shut down cleanly is replayed
@@ -5142,6 +5159,23 @@ static int add_mount_opts(struct fuse_args *args)
 	return ret;
 }
 
+/* the unmount line of FR-029 and the views released */
+static void close_copies(void)
+{
+	refs_tool_copies_close(&fs.copies);
+}
+
+/* copy= (spec 056 FR-026, FR-027): refs_tool_copies_open() */
+static int open_copies(void)
+{
+	if (!fs.o.ncopy)
+		return 0;
+	pthread_mutex_init(&fs.copies_lock, NULL);
+	return refs_tool_copies_open("refs-fuse", image, fs.dev, !!fs.o.parent,
+				     (const char *const *)fs.o.copy, fs.o.ncopy,
+				     &fs.copies_lock, &fs.copies);
+}
+
 /* The volume: image, partition, namespace; the root node */
 static int open_volume(void)
 {
@@ -5204,6 +5238,10 @@ static int open_volume(void)
 	ret = refs_tool_open(&tool, image, &fs.dev);
 	if (ret)
 		return ret;
+	ret = open_copies();
+	if (ret)
+		return ret;
+	oo.copies = fs.copies.n ? &fs.copies : NULL;
 	ret = refs_volume_open(fs.dev, &oo, &fs.vol);
 	/* the key is loaded once here and wiped at unmount (spec 017 T007) */
 	if (!ret) {
@@ -5366,6 +5404,7 @@ int main(int argc, char **argv)
 			refs_volume_close(fs.vol);
 		}
 		refs_dev_put(fs.dev);
+		close_copies();
 		return REFS_EXIT_START;
 	}
 	if (fs.o.nocsum)
@@ -5428,6 +5467,7 @@ out:
 		refs_volume_close(fs.vol);
 	}
 	refs_dev_put(fs.dev);
+	close_copies();
 	refs_tool_efs_free(&fs.efs);
 	return ret;
 }

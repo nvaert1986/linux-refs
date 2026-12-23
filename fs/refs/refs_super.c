@@ -46,7 +46,7 @@ enum {
 	OPT_UID, OPT_GID, OPT_UMASK, OPT_FMASK, OPT_DMASK, OPT_FORCE_VERSION,
 	OPT_DRIVELETTER, OPT_NOCSUM, OPT_STREAMS, OPT_STREAMDIR,
 	OPT_CACHE_MB, OPT_WSL, OPT_EXP_WRITE, OPT_COMMIT, OPT_CHECKPOINT,
-	OPT_REPLAY, OPT_UNVERIFIED,
+	OPT_REPLAY, OPT_UNVERIFIED, OPT_COPY,
 };
 
 /* commit= seconds (spec 038 FR-001, F-WR-040 rule 7): default and range */
@@ -87,6 +87,7 @@ static const struct fs_parameter_spec refs_param_spec[] = {
 	fsparam_enum("checkpoint", OPT_CHECKPOINT, refs_ckpt_modes),
 	fsparam_flag("replay", OPT_REPLAY),
 	fsparam_string("unverified", OPT_UNVERIFIED),
+	fsparam_string("copy", OPT_COPY),
 	{}
 };
 
@@ -156,6 +157,15 @@ static int refs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 			return invalfc(fc, "unverified takes \"replay\"");
 		o->unverified_replay = true;
 		break;
+	case OPT_COPY:		/* spec 056 FR-025: in copy order */
+		if (o->ncopy >= REFS_COPIES_MAX)
+			return invalfc(fc, "copy=: at most %u views, a mirror has 2 or 3 copies",
+				       REFS_COPIES_MAX);
+		o->copy[o->ncopy] = kstrdup(param->string, GFP_KERNEL);
+		if (!o->copy[o->ncopy])
+			return -ENOMEM;
+		o->ncopy++;
+		break;
 	case OPT_CACHE_MB:	/* spec 012 T007 */
 		if (result.uint_32 > REFS_KPCACHE_MAX_MB)
 			return invalfc(fc, "cache_mb is at most %u",
@@ -215,6 +225,7 @@ static int refs_statfs(struct dentry *dentry, struct kstatfs *buf)
 static int refs_show_options(struct seq_file *m, struct dentry *root)
 {
 	struct refs_mount_opts *o = &REFS_SB(root->d_sb)->opts;
+	unsigned int i;
 
 	seq_printf(m, ",uid=%u", from_kuid_munged(&init_user_ns, o->uid));
 	seq_printf(m, ",gid=%u", from_kgid_munged(&init_user_ns, o->gid));
@@ -247,6 +258,8 @@ static int refs_show_options(struct seq_file *m, struct dentry *root)
 		seq_puts(m, ",replay");
 	if (o->unverified_replay)
 		seq_puts(m, ",unverified=replay");
+	for (i = 0; i < o->ncopy; i++)
+		seq_show_option(m, "copy", o->copy[i]);
 	return 0;
 }
 
@@ -289,8 +302,88 @@ static const struct super_operations refs_sops = {
 #endif
 };
 
+static void refs_copies_lock(void *ctx)
+{
+	mutex_lock(ctx);
+}
+
+static void refs_copies_unlock(void *ctx)
+{
+	mutex_unlock(ctx);
+}
+
+/* the unmount line of FR-029, then the views released */
+static void refs_copies_close(struct refs_sb_info *sbi)
+{
+	u32 i;
+
+	refs_copy_summary(&sbi->copies);
+	for (i = 0; i < sbi->copies.n; i++)
+		refs_dev_put(sbi->copies.dev[i]);
+	sbi->copies.n = 0;
+}
+
+/*
+ * copy= (spec 056 FR-025, FR-027): every view opened read-only; the
+ * mounted device itself, a view named twice, a writable view and another
+ * logical block size refused here, the count, sizes, VBR and nocsum by
+ * the core at volume open
+ */
+static int refs_copies_open(struct super_block *sb, struct fs_context *fc)
+{
+	struct refs_sb_info *sbi = REFS_SB(sb);
+	struct refs_mount_opts *o = &sbi->opts;
+	u32 i, j;
+	int ret;
+
+	if (!o->ncopy)
+		return 0;
+	if (o->ncopy < REFS_COPIES_MIN)
+		return invalfc(fc, "copy=: %u view given, a mirror has 2 or 3 copies",
+			       o->ncopy);
+	mutex_init(&sbi->copies_lock);
+	sbi->copies.lock = refs_copies_lock;
+	sbi->copies.unlock = refs_copies_unlock;
+	sbi->copies.lock_ctx = &sbi->copies_lock;
+	for (i = 0; i < o->ncopy; i++) {
+		struct block_device *b;
+		struct refs_dev *view;
+
+		ret = refs_view_open(o->copy[i], &view);
+		if (ret == -EROFS)
+			return invalfc(fc, "copy=%s: a writable device (attach views read-only)",
+				       o->copy[i]);
+		if (ret)
+			return invalfc(fc, "copy=%s: cannot be opened (%d)",
+				       o->copy[i], ret);
+		sbi->copies.dev[i] = view;
+		sbi->copies.name[i] = o->copy[i];
+		sbi->copies.n = i + 1;
+		b = refs_view_bdev(view);
+		if (b->bd_dev == sb->s_bdev->bd_dev)
+			return invalfc(fc, "copy=%s: the volume's own device",
+				       o->copy[i]);
+		for (j = 0; j < i; j++)
+			if (refs_view_bdev(sbi->copies.dev[j])->bd_dev ==
+			    b->bd_dev)
+				return invalfc(fc, "copy=%s: named twice",
+					       o->copy[i]);
+		if (bdev_logical_block_size(b) !=
+		    bdev_logical_block_size(sb->s_bdev))
+			return invalfc(fc, "copy=%s: another logical block size",
+				       o->copy[i]);
+		/* refs_view_read() reads one page at a time */
+		if (bdev_logical_block_size(b) > PAGE_SIZE)
+			return invalfc(fc, "copy=%s: a logical block larger than a page",
+				       o->copy[i]);
+	}
+	return 0;
+}
+
 static void refs_free_sbi(struct refs_sb_info *sbi)
 {
+	unsigned int i;
+
 	if (!sbi)
 		return;
 #ifdef REFS_FS_WRITE
@@ -300,10 +393,13 @@ static void refs_free_sbi(struct refs_sb_info *sbi)
 	refs_ns_close(sbi->ns);
 	refs_volume_close(sbi->vol);
 	refs_dev_put(sbi->dev);
+	refs_copies_close(sbi);
 	kvfree(sbi->upcase);
 	refs_ino_map_free(sbi);
 	kvfree(sbi->ra_buf);
 	kfree(sbi->opts.sdir);
+	for (i = 0; i < sbi->opts.ncopy; i++)
+		kfree(sbi->opts.copy[i]);
 	kfree(sbi);
 }
 
@@ -453,6 +549,8 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!sbi->opts.commit_s)
 		sbi->opts.commit_s = REFS_COMMIT_DEFAULT;
 	o->sdir = NULL;		/* now the superblock's */
+	memset(o->copy, 0, sizeof(o->copy));	/* also copy= */
+	o->ncopy = 0;
 	sbi->sdir = sbi->opts.sdir ? sbi->opts.sdir : REFS_MAP_STREAM_DIR;
 	/* without it readahead goes page by page: slower, still correct */
 	sbi->ra_buf = kvmalloc(REFS_RA_BUF, GFP_KERNEL);
@@ -476,6 +574,9 @@ static int refs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 
 	ret = refs_bdev_create(sb->s_bdev, &sbi->dev);
+	if (!ret)
+		ret = refs_copies_open(sb, fc);
+	oo.copies = sbi->copies.n ? &sbi->copies : NULL;
 	/* spec 041 R1: a read-only mount with replay reads the overlay */
 	if (!ret && o->replay && !o->want_rw) {
 		if (o->older_ckpt)
@@ -634,6 +735,16 @@ static int refs_reconfigure(struct fs_context *fc)
 	bool ro = (fc->sb_flags_mask & SB_RDONLY) && (fc->sb_flags & SB_RDONLY);
 	int ret;
 
+	/* spec 056 FR-025: a remount keeps the views of the mount */
+	if (o->ncopy) {
+		unsigned int i;
+		bool same = o->ncopy == sbi->opts.ncopy;
+
+		for (i = 0; same && i < o->ncopy; i++)
+			same = !strcmp(o->copy[i], sbi->opts.copy[i]);
+		if (!same)
+			return invalfc(fc, "copy=: a remount cannot change the views");
+	}
 	if (fc->sb_flags_mask & SB_RDONLY) {
 		want_rw = !ro;
 	} else if (o->exp_write) {
@@ -726,8 +837,13 @@ static void refs_free_fc(struct fs_context *fc)
 {
 	struct refs_mount_opts *o = fc->fs_private;
 
-	if (o)
+	if (o) {
+		unsigned int i;
+
 		kfree(o->sdir);
+		for (i = 0; i < o->ncopy; i++)
+			kfree(o->copy[i]);
+	}
 	kfree(o);
 }
 

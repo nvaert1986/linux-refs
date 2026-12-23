@@ -527,6 +527,234 @@ static void wdata_merge(struct kunit *test)
 	refs_wext_free(&m);
 }
 
+/* --- the cap on checksummed runs (REFS_WEXT_CSUM_ROW_DIG_MAX) ---------- */
+
+/*
+ * Byte @j of the digest group of cluster @vcn (@j counts across its units:
+ * unit j / dsize): every byte differs with the VCN, the unit and the byte
+ */
+static u8 cap_byte(u64 vcn, u32 j)
+{
+	return (u8)(vcn * 131 + (vcn >> 8) * 7 + j * 29 + 0x5A);
+}
+
+/* Digests of clusters [@vcn, @vcn + @n), every byte cap_byte() */
+static u8 *cap_digs(struct kunit *test, const struct refs_wext_geom *g,
+		    u64 vcn, u32 n)
+{
+	u32 dl = g->units_per_cluster * g->dsize, k, j;
+	u8 *d = kunit_kzalloc(test, (size_t)n * dl, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	for (k = 0; k < n; k++)
+		for (j = 0; j < dl; j++)
+			d[(size_t)k * dl + j] = cap_byte(vcn + k, j);
+	return d;
+}
+
+/*
+ * Every run within the cap, its row exact, every digest group the one of
+ * its own cluster, the runs one after the other from VCN 0; @lens the
+ * expected counts
+ */
+static void cap_expect(struct kunit *test, const struct refs_wext_map *m,
+		       const u32 *lens, u32 nlens)
+{
+	u32 dl = m->g.units_per_cluster * m->g.dsize, i, k, j;
+	u64 at = 0;
+
+	KUNIT_ASSERT_EQ(test, m->n, nlens);
+	KUNIT_EXPECT_EQ(test, refs_wext_check(m, true), 0);
+	for (i = 0; i < m->n; i++) {
+		const struct refs_wext *e = &m->r[i];
+
+		KUNIT_EXPECT_EQ(test, e->vcn, at);
+		KUNIT_EXPECT_EQ(test, e->n, lens[i]);
+		KUNIT_EXPECT_LE(test, (u64)e->n * dl,
+				(u64)REFS_WEXT_CSUM_ROW_DIG_MAX);
+		KUNIT_EXPECT_EQ(test, refs_wext_row_len(&m->g, e),
+				REFS_WEXT_ROW_LEN + e->n * dl);
+		KUNIT_ASSERT_NOT_NULL(test, e->dig);
+		/* every byte of every unit (units 1 to 3 at 64 KiB too) */
+		for (k = 0; k < e->n; k++)
+			for (j = 0; j < dl; j++)
+				if (e->dig[(size_t)k * dl + j] !=
+				    cap_byte(e->vcn + k, j)) {
+					/* the first wrong byte only */
+					KUNIT_EXPECT_EQ(test, e->vcn + k, 0);
+					KUNIT_EXPECT_EQ(test, j, U32_MAX);
+					return;
+				}
+		at += e->n;
+	}
+}
+
+static void wdata_csum_cap(struct kunit *test)
+{
+	static const u32 one[] = { 768 }, two[] = { 768, 1 };
+	static const u32 big[] = { 768, 768, 464 }, mid[] = { 768, 232 };
+	static const u32 l64[] = { 96, 96, 8 }, win[] = { 768, 256 };
+	static const u32 cow[] = { 768, 232, 1, 535, 464 };
+	struct refs_wext_geom g;
+	struct refs_wext_map m;
+	struct refs_wext e = {};
+	u32 i;
+
+	/* 4 KiB, CRC32C: 4 bytes a cluster, 768 clusters a row */
+	geom_of(test, 4, 4096, &g);
+	KUNIT_ASSERT_EQ(test, g.units_per_cluster * g.dsize, 4);
+	refs_wext_init(&m, &g);
+	/* contiguous one-cluster writes merge up to the cap, not past it */
+	for (i = 0; i < 769; i++) {
+		e.vcn = i;
+		e.vlcn = 0x9000 + i;
+		e.n = 1;
+		e.flags = g.csum_flag;
+		e.dig = cap_digs(test, &g, i, 1);
+		KUNIT_ASSERT_EQ(test, refs_wext_replace(&m, i, 1, &e, 1, NULL,
+							NULL), 0);
+		if (i == 767)
+			cap_expect(test, &m, one, ARRAY_SIZE(one));
+	}
+	cap_expect(test, &m, two, ARRAY_SIZE(two));
+	for (; i < 2000; i++) {
+		e.vcn = i;
+		e.vlcn = 0x9000 + i;
+		e.dig = cap_digs(test, &g, i, 1);
+		KUNIT_ASSERT_EQ(test, refs_wext_replace(&m, i, 1, &e, 1, NULL,
+							NULL), 0);
+	}
+	cap_expect(test, &m, big, ARRAY_SIZE(big));
+	refs_wext_free(&m);
+
+	/* one big new run is cut at the cap, each piece its own digests */
+	refs_wext_init(&m, &g);
+	e.vcn = 0;
+	e.vlcn = 0x20000;
+	e.n = 2000;
+	e.dig = cap_digs(test, &g, 0, 2000);
+	KUNIT_ASSERT_EQ(test, refs_wext_replace(&m, 0, 2000, &e, 1, NULL, NULL),
+			0);
+	cap_expect(test, &m, big, ARRAY_SIZE(big));
+	KUNIT_EXPECT_EQ(test, m.r[1].vlcn, 0x20000 + 768);
+	KUNIT_EXPECT_EQ(test, m.r[2].vlcn, 0x20000 + 1536);
+	/*
+	 * a copy on write of one cluster in the middle: no row over the cap,
+	 * the pieces keep their own digests, the right part of the cut run
+	 * its own place
+	 */
+	e.vcn = 1000;
+	e.vlcn = 0x40000;
+	e.n = 1;
+	e.dig = cap_digs(test, &g, 1000, 1);
+	KUNIT_ASSERT_EQ(test, refs_wext_replace(&m, 1000, 1, &e, 1, NULL, NULL),
+			0);
+	cap_expect(test, &m, cow, ARRAY_SIZE(cow));
+	KUNIT_EXPECT_EQ(test, m.r[0].vlcn, 0x20000);
+	KUNIT_EXPECT_EQ(test, m.r[1].vlcn, 0x20000 + 768);
+	KUNIT_EXPECT_EQ(test, m.r[2].vlcn, 0x40000);
+	KUNIT_EXPECT_EQ(test, m.r[3].vlcn, 0x20000 + 1001);
+	KUNIT_EXPECT_EQ(test, m.r[4].vlcn, 0x20000 + 1536);
+	refs_wext_free(&m);
+
+	/* a longer loaded run cut by a replace: its edge parts are capped */
+	refs_wext_init(&m, &g);
+	e.vcn = 0;
+	e.vlcn = 0x50000;
+	e.n = 2000;
+	e.dig = cap_digs(test, &g, 0, 2000);
+	KUNIT_ASSERT_EQ(test, refs_wext_add(&m, &e), 0);
+	KUNIT_ASSERT_EQ(test, refs_wext_replace(&m, 1000, 1000, NULL, 0, NULL,
+						NULL), 0);
+	cap_expect(test, &m, mid, ARRAY_SIZE(mid));
+	refs_wext_free(&m);
+
+	/* in place switch: a 1,024-cluster run becomes 0+768, 768+256 */
+	refs_wext_init(&m, &g);
+	e.vcn = 0;
+	e.vlcn = 0x60000;
+	e.n = 1024;
+	e.dig = cap_digs(test, &g, 0, 1024);
+	KUNIT_ASSERT_EQ(test, refs_wext_add(&m, &e), 0);
+	KUNIT_ASSERT_EQ(test, refs_wext_cut_csum(&m), 0);
+	cap_expect(test, &m, win, ARRAY_SIZE(win));
+	/* and back: the plain pieces join into one run (F-WR-054) */
+	for (i = 0; i < m.n; i++) {
+		refs_free(m.r[i].dig);
+		m.r[i].dig = NULL;
+		m.r[i].flags = REFS_WEXT_WRITTEN;
+	}
+	KUNIT_ASSERT_EQ(test, refs_wext_cut_csum(&m), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 1);
+	KUNIT_EXPECT_EQ(test, m.r[0].n, 1024);
+	KUNIT_EXPECT_EQ(test, refs_wext_check(&m, true), 0);
+	refs_wext_free(&m);
+
+	/* plain runs have no cap */
+	refs_wext_init(&m, &g);
+	e.vcn = 0;
+	e.vlcn = 0x70000;
+	e.n = 30000;
+	e.flags = REFS_WEXT_WRITTEN;
+	e.dig = NULL;
+	KUNIT_ASSERT_EQ(test, refs_wext_replace(&m, 0, 30000, &e, 1, NULL,
+						NULL), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 1);
+	KUNIT_EXPECT_EQ(test, m.r[0].n, 30000);
+	refs_wext_free(&m);
+
+	/* 64 KiB, CRC64 per 16 KiB unit: 32 bytes a cluster, 96 a row */
+	geom_of(test, 7, 65536, &g);
+	KUNIT_ASSERT_EQ(test, g.units_per_cluster * g.dsize, 32);
+	refs_wext_init(&m, &g);
+	e.vcn = 0;
+	e.vlcn = 0x1000;
+	e.n = 200;
+	e.flags = g.csum_flag;
+	e.dig = cap_digs(test, &g, 0, 200);
+	KUNIT_ASSERT_EQ(test, refs_wext_replace(&m, 0, 200, &e, 1, NULL, NULL),
+			0);
+	cap_expect(test, &m, l64, ARRAY_SIZE(l64));
+	refs_wext_free(&m);
+}
+
+/*
+ * No run is merged across the virtual window of a container (2 * clusters
+ * per container, refs_vlcn_map()): neighbours in two containers stay two
+ * runs, neighbours inside one window join (F-WR-054)
+ */
+static void wdata_merge_window(struct kunit *test)
+{
+	struct refs_wext_geom g;
+	struct refs_wext_map m;
+	struct refs_wext e = {};
+
+	geom_of(test, 14, 4096, &g);
+	g.cpc = 0x100;
+	refs_wext_init(&m, &g);
+	e.vcn = 0;
+	e.vlcn = 0x1F0;
+	e.n = 0x10;
+	e.flags = REFS_WEXT_WRITTEN;
+	KUNIT_ASSERT_EQ(test, refs_wext_add(&m, &e), 0);
+	/* the next container's window starts at 0x200 */
+	e.vcn = 0x10;
+	e.vlcn = 0x200;
+	e.n = 4;
+	KUNIT_ASSERT_EQ(test, refs_wext_replace(&m, 0x10, 4, &e, 1, NULL, NULL),
+			0);
+	KUNIT_EXPECT_EQ(test, m.n, 2);
+	/* inside the window: one run */
+	e.vcn = 0x14;
+	e.vlcn = 0x204;
+	e.n = 4;
+	KUNIT_ASSERT_EQ(test, refs_wext_replace(&m, 0x14, 4, &e, 1, NULL, NULL),
+			0);
+	KUNIT_ASSERT_EQ(test, m.n, 2);
+	KUNIT_EXPECT_EQ(test, m.r[1].n, 8);
+	refs_wext_free(&m);
+}
+
 /* --- the plain write paths against a byte model (T010 to T015, T036) --- */
 
 #define DM_MAX		(40 * 4096)
@@ -1087,6 +1315,30 @@ static void wdata_res_sizes(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, pg->nrows, 1);
 		KUNIT_EXPECT_EQ(test, pg->tree_rows, 1);
 		KUNIT_EXPECT_EQ(test, refs_le64(tbl + 0x28 + 0x10), 2048);
+	}
+	/*
+	 * the integrity switch sets and clears the root's u16 +0x16 of a
+	 * table the tree writer edited (F-WR-075); nothing else changes
+	 */
+	KUNIT_EXPECT_EQ(test, refs_le16(tbl + 0x16), 0);
+	{
+		u8 *was = kunit_kzalloc(test, tlen, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, was);
+		memcpy(was, tbl, tlen);
+		KUNIT_EXPECT_EQ(test, refs_wres_table_csum(&v, 2, tbl, tlen),
+				0);
+		KUNIT_EXPECT_EQ(test, refs_le16(tbl + 0x16), 2);
+		/* every other byte of the value as it was */
+		KUNIT_EXPECT_EQ(test, memcmp(was, tbl, 0x16), 0);
+		KUNIT_EXPECT_EQ(test, memcmp(was + 0x18, tbl + 0x18,
+					     tlen - 0x18), 0);
+		KUNIT_EXPECT_EQ(test, refs_wres_table_csum(&v, 0, tbl, tlen),
+				0);
+		KUNIT_EXPECT_EQ(test, memcmp(was, tbl, tlen), 0);
+		KUNIT_EXPECT_EQ(test, refs_wres_table_csum(&v, 2, tbl, 0x10),
+				-EINVAL);
+		KUNIT_EXPECT_EQ(test, memcmp(was, tbl, tlen), 0);
 	}
 	refs_wext_free(&m);
 	/* 3.4 and 3.7 have no resident data */
@@ -1744,6 +1996,8 @@ static struct kunit_case refs_wdata_test_cases[] = {
 	KUNIT_CASE(wdata_geom),
 	KUNIT_CASE(wdata_rows),
 	KUNIT_CASE(wdata_merge),
+	KUNIT_CASE(wdata_csum_cap),
+	KUNIT_CASE(wdata_merge_window),
 	KUNIT_CASE(wdata_replace_model),
 	KUNIT_CASE(wdata_unwritten_split),
 	KUNIT_CASE(wdata_paths_model),

@@ -15,6 +15,8 @@
 # Exit: 0 clean, 1 a failed check, 77 no seeds, refs-fuse, /dev/fuse,
 # fusermount3, stress-ng or fio.
 set -u
+# the lab's content rules, not in the public source
+[[ -f $(dirname "$0")/../lab/verify/labcontent.py ]] || { echo "no Windows lab files"; exit 77; }
 root=$(cd "$(dirname "$0")/../.." && pwd)
 B=${1:-userspace/build/test}
 src=${REFS_SOAK_SEEDS:-/mnt/vm/linux-refs-w21/roundtrip-2}

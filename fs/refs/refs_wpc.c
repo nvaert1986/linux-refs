@@ -57,6 +57,9 @@ static int pc_edit(struct refs_wtx *tx, u64 parent, u64 child, bool add)
 
 	if (!tx || tx->state != REFS_WTX_OPEN)
 		return -EINVAL;
+	/* spec 056 FR-012: a refused directory gets no child, nor moves */
+	if (refs_dmg_blocked(tx->pc, parent) || refs_dmg_blocked(tx->pc, child))
+		return -EIO;
 	ret = refs_wpolicy_get(tx->pc->v->minor, &pol);
 	if (!ret)
 		ret = refs_wtx_global_tbl(REFS_ROOT_PARENT_CHILD, &tbl);

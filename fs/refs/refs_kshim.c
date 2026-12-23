@@ -4,7 +4,10 @@
  * block-device reader (spec 008 T002) and writer (spec 038 T004) and the
  * decompressors (spec 013).
  */
+#include <linux/bio.h>
 #include <linux/blkdev.h>
+#include <linux/buffer_head.h>
+#include <linux/file.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
@@ -160,16 +163,19 @@ static DEFINE_RATELIMIT_STATE(refs_log_rs, DEFAULT_RATELIMIT_INTERVAL,
  * refs_log_ratelimited() - log with the kernel's default rate limit
  * @level: severity
  * @fmt: printf-style format
+ *
+ * Return: true when the message was logged, false when the limit dropped it.
  */
-void refs_log_ratelimited(enum refs_log_level level, const char *fmt, ...)
+bool refs_log_ratelimited(enum refs_log_level level, const char *fmt, ...)
 {
 	va_list args;
 
 	if (!__ratelimit(&refs_log_rs))
-		return;
+		return false;
 	va_start(args, fmt);
 	refs_vlog(level, fmt, args);
 	va_end(args);
+	return true;
 }
 
 /*
@@ -244,9 +250,29 @@ static int refs_bdev_read(struct refs_dev *dev, u64 off, void *buf,
 
 #ifdef REFS_FS_WRITE
 /*
+ * A folio written whole (refs_bdev_write()): up to date without a read;
+ * buffers the block device attached earlier are up to date as well
+ */
+static void refs_bdev_folio_fill_uptodate(struct folio *folio)
+{
+#ifdef CONFIG_BUFFER_HEAD
+	struct buffer_head *head = folio_buffers(folio), *bh = head;
+
+	if (head) {
+		do {
+			set_buffer_uptodate(bh);
+			bh = bh->b_this_page;
+		} while (bh != head);
+	}
+#endif
+	folio_mark_uptodate(folio);
+}
+
+/*
  * Writes go through the same page cache of the block device as the reads
- * (spec 038 T004), so a read after a write sees it: each folio is read
- * (when not up to date), changed, marked dirty. Nothing is durable before
+ * (spec 038 T004), so a read after a write sees it: a folio written in
+ * part is read first (when not up to date), a folio written whole is not
+ * read; each is changed and marked dirty. Nothing is durable before
  * refs_bdev_flush(), which 030 calls between the pages and the
  * checkpoint and after the checkpoint (F-WR-040): it writes back every
  * dirty folio of the device, waits for them, then flushes the device's
@@ -262,20 +288,46 @@ static int refs_bdev_write(struct refs_dev *dev, u64 off, const void *buf,
 
 	while (len) {
 		struct folio *folio;
+		bool whole = false;
 		size_t in, n;
 
-		folio = refs_bdev_folio(mapping, off >> PAGE_SHIFT);
+		/*
+		 * spec 056 review: a write covering a whole folio does not
+		 * read it first. A range the device cannot read (a mirror
+		 * whose copies differ gives EIO, linux-storage-spaces FR-050;
+		 * a bad sector) could otherwise never be overwritten: the
+		 * read before the write failed, and the writer stopped.
+		 */
+		folio = __filemap_get_folio(mapping, off >> PAGE_SHIFT,
+					    FGP_LOCK | FGP_CREAT,
+					    mapping_gfp_mask(mapping));
 		if (IS_ERR(folio))
 			return -EIO;
 		in = offset_in_folio(folio, off);
 		n = min_t(size_t, len, folio_size(folio) - in);
-		folio_lock(folio);
+		if (!folio_test_uptodate(folio)) {
+			if (!in && n == folio_size(folio)) {
+				whole = true;
+			} else {
+				/* a part of the folio: read the rest first */
+				folio_unlock(folio);
+				folio_put(folio);
+				folio = refs_bdev_folio(mapping, off >> PAGE_SHIFT);
+				if (IS_ERR(folio))
+					return -EIO;
+				in = offset_in_folio(folio, off);
+				n = min_t(size_t, len, folio_size(folio) - in);
+				folio_lock(folio);
+			}
+		}
 		if (folio->mapping != mapping) {	/* not for a block device */
 			folio_unlock(folio);
 			folio_put(folio);
 			return -EIO;
 		}
 		memcpy_to_folio(folio, in, from, n);
+		if (whole)
+			refs_bdev_folio_fill_uptodate(folio);
 		folio_mark_dirty(folio);
 		folio_unlock(folio);
 		folio_put(folio);
@@ -334,6 +386,96 @@ int refs_bdev_create(struct block_device *bdev, struct refs_dev **out)
 	dev->size = bdev_nr_bytes(bdev);
 	*out = dev;
 	return 0;
+}
+
+/*
+ * A view of a mirror copy (spec 056 FR-025, FR-028): read with bios of its
+ * own into a private page, never through the view's page cache (stale
+ * after writes made through the read-write device) and never into the
+ * mounted device's; nothing is ever written to it.
+ */
+static int refs_view_read(struct refs_dev *dev, u64 off, void *buf,
+			  size_t len)
+{
+	struct block_device *bdev = file_bdev(dev->priv);
+	unsigned int lbs = bdev_logical_block_size(bdev);
+	u64 start = round_down(off, lbs), end = round_up(off + len, lbs);
+	struct page *page = alloc_page(GFP_NOIO);
+	int ret = 0;
+
+	if (!page)
+		return -ENOMEM;
+	while (start < end) {
+		u32 n = min_t(u64, end - start, PAGE_SIZE);
+		u64 from = max(start, off), to = min(start + n, off + len);
+		struct bio_vec bv;
+		struct bio bio;
+
+		bio_init(&bio, bdev, &bv, 1, REQ_OP_READ);
+		bio.bi_iter.bi_sector = start >> SECTOR_SHIFT;
+		__bio_add_page(&bio, page, n, 0);
+		ret = submit_bio_wait(&bio);
+		bio_uninit(&bio);
+		if (ret)
+			break;
+		memcpy_from_page((u8 *)buf + (from - off), page,
+				 (size_t)(from - start), (size_t)(to - from));
+		start += n;
+	}
+	__free_page(page);
+	return ret;
+}
+
+static void refs_view_release(struct refs_dev *dev)
+{
+	fput(dev->priv);
+	kfree(dev);
+}
+
+static const struct refs_dev_ops refs_view_ops = {
+	.read = refs_view_read,
+	.release = refs_view_release,
+};
+
+/**
+ * refs_view_open() - open a view of a mirror copy for copy= (spec 056)
+ * @path: the view's block device
+ * @out: the core's device over it
+ *
+ * Opened read-only and not claimed: the view's device must itself be
+ * read-only (FR-027).
+ *
+ * Context: may sleep.
+ * Return: 0; -EROFS for a writable view; a negative errno.
+ */
+int refs_view_open(const char *path, struct refs_dev **out)
+{
+	struct refs_dev *dev;
+	struct file *f;
+
+	f = bdev_file_open_by_path(path, BLK_OPEN_READ, NULL, NULL);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	if (!bdev_read_only(file_bdev(f))) {
+		fput(f);
+		return -EROFS;
+	}
+	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+	if (!dev) {
+		fput(f);
+		return -ENOMEM;
+	}
+	dev->ops = &refs_view_ops;
+	dev->priv = f;
+	dev->size = bdev_nr_bytes(file_bdev(f));
+	*out = dev;
+	return 0;
+}
+
+/* the block device under a view from refs_view_open() */
+struct block_device *refs_view_bdev(struct refs_dev *dev)
+{
+	return file_bdev(dev->priv);
 }
 
 #if !IS_ENABLED(CONFIG_LZ4_DECOMPRESS) || !IS_ENABLED(CONFIG_ZSTD_DECOMPRESS)

@@ -20,6 +20,8 @@
 # The images are only read; the volume copies lie in a temporary folder.
 # Exit: 0 pass, 1 a finding, 77 no tools.
 set -u
+# the lab's content rules, not in the public source
+[[ -f $(dirname "$0")/../lab/verify/labcontent.py ]] || { echo "no Windows lab files"; exit 77; }
 B=${1:-userspace/build/test}
 X=${REFS_EXP_DIR:-/mnt/vm/linux-refs/exp}
 here=$(cd "$(dirname "$0")" && pwd)

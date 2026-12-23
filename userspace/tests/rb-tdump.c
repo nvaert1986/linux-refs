@@ -20,7 +20,8 @@
  * "page <lcn> <hex>", for comparing the 3.1/3.2 records the writer makes
  * with Windows' own (tests/review/s046-w3132-records.py).
  *
- * --stream (spec 046 W-3b): the shape of the data stream table of the
+ * --stream (spec 046 W-3b; the 3.4 to 3.14 data row too, beta6): the
+ * shape of the data stream table of the
  * file PATH, one line per node from the root down ("node DEPTH level L
  * flags F rows N base B"), for the 0x120 forms of F-WR-131 W-3b.
  *
@@ -183,6 +184,92 @@ static int obj_fn(void *ctx, const struct refs_object *o)
 	return 0;
 }
 
+/*
+ * --dirpages PATH (spec 056 FR-012 test): each page of directory PATH's
+ * table as "page LEVEL LCN" with the page's first real LCN; with
+ * REFS_TDUMP_OLDER set, the volume is read as of its older checkpoint;
+ * PATH @N: global root N's table
+ */
+static int rec_none(void *ctx, const struct refs_row *row)
+{
+	return 0;
+}
+
+static void dirpage_seen(void *ctx, const u64 *lcns, u32 nlcns,
+			 const struct refs_page *pg)
+{
+	const u64 *id = ctx;
+
+	if (nlcns && pg->table_id == *id)
+		printf("page %u 0x%llx\n", pg->level,
+		       (unsigned long long)lcns[0]);
+}
+
+static int dirpages(struct refs_volume *vol, const char *path)
+{
+	u32 n = strlen(path), i;
+	u8 *u = calloc(2, n + 1), *nb = malloc(4096);
+	struct refs_ns *ns = NULL;
+	struct refs_object o;
+	struct refs_entry e;
+	struct refs_tree t = {};
+	u64 id = REFS_NS_ROOT;
+	int ret = 0;
+
+	if (!u || !nb || n > 0x7FFF) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < n; i++)
+		u[2 * i] = (u8)path[i];
+	if (path[0] == '@') {		/* @N: global root N */
+		const struct refs_global_root *g;
+
+		i = strtoul(path + 1, NULL, 0);
+		if (i >= vol->ck.nroots) {
+			ret = -EINVAL;
+			goto out;
+		}
+		g = &vol->ck.groots[i];
+		id = g->table_id;
+		printf("table 0x%llx\n", (unsigned long long)id);
+		t.pc = &vol->pc;
+		t.cmap = g->real ? NULL : &vol->cmap;
+		t.root = &vol->ck.roots[i];
+		t.table_id = id;
+		goto walk;
+	}
+	if (strcmp(path, "/")) {
+		ret = refs_ns_open(vol, &ns);
+		if (!ret)
+			ret = refs_ns_resolve(ns, u, (u16)n, &e, nb);
+		if (!ret && !e.is_dir)
+			ret = -ENOTDIR;
+		if (ret)
+			goto out;
+		id = e.dir_id;
+	}
+	ret = refs_obj_lookup(vol, id, &o);
+	if (ret)
+		goto out;
+	printf("dir 0x%llx\n", (unsigned long long)id);
+	t.pc = &vol->pc;
+	t.cmap = &vol->cmap;
+	t.root = &o.root;
+	t.table_id = o.id;
+walk:
+	vol->pc.seen = dirpage_seen;
+	vol->pc.seen_ctx = &id;
+	ret = refs_tree_iter(&t, rec_none, NULL, NULL);
+	vol->pc.seen = NULL;
+out:
+	if (ns)
+		refs_ns_close(ns);
+	free(u);
+	free(nb);
+	return ret;
+}
+
 /* --record PATH: the record and the pages right below its embedded root */
 static int record(struct refs_volume *vol, const char *path)
 {
@@ -338,9 +425,14 @@ struct td_data {
 static int data_row_cb(void *ctx, const struct refs_row *row)
 {
 	static const u8 key[12] = { 0x60, 0x01, 0, 0, 0, 0, 0, 0, 0x80 };
+	/* 3.4 to 3.14: prefix, then 2, 0x8000, the data attribute, 0x0E */
+	static const u8 k34[8] = { 2, 0, 0x00, 0x80, 0x80, 0, 0x0E, 0 };
 	struct td_data *d = ctx;
 
-	if (row->key_len < sizeof(key) || memcmp(row->key, key, sizeof(key)))
+	if ((row->key_len < sizeof(key) ||
+	     memcmp(row->key, key, sizeof(key))) &&
+	    (row->key_len != 8 + 32 || memcmp(row->key + 8, k34, sizeof(k34)) ||
+	     refs_le64(row->key + 16) != 0x1000))	/* the table row */
 		return 0;
 	d->val = malloc(row->val_len);
 	if (!d->val)
@@ -609,20 +701,23 @@ int main(int argc, char **argv)
 	struct refs_volume *vol;
 	struct refs_dev *dev;
 	const struct refs_ckpt *ck;
+	struct refs_open_opts oo = {};
 	u32 i;
 
 	if (argc != 2 && (argc != 4 || (strcmp(argv[2], "--record") &&
 					strcmp(argv[2], "--stream") &&
 					strcmp(argv[2], "--rtree") &&
 					strcmp(argv[2], "--layers") &&
-					strcmp(argv[2], "--digest"))) &&
+					strcmp(argv[2], "--digest") &&
+					strcmp(argv[2], "--dirpages"))) &&
 	    (argc != 3 || strcmp(argv[2], "--journal"))) {
 		fprintf(stderr,
-			"usage: rb-tdump IMAGE [--record PATH | --stream PATH | --rtree PATH | --layers PATH | --digest PATH | --journal]\n");
+			"usage: rb-tdump IMAGE [--record PATH | --stream PATH | --rtree PATH | --layers PATH | --digest PATH | --dirpages PATH | --journal]\n");
 		return 2;
 	}
+	oo.older_ckpt = !!getenv("REFS_TDUMP_OLDER");
 	if (refs_filedev_open(argv[1], &dev) ||
-	    refs_volume_open(dev, NULL, &vol)) {
+	    refs_volume_open(dev, &oo, &vol)) {
 		fprintf(stderr, "rb-tdump: %s: cannot open\n", argv[1]);
 		return 2;
 	}
@@ -646,6 +741,8 @@ int main(int argc, char **argv)
 			ret = layers(vol, argv[3]);
 		else if (!strcmp(argv[2], "--digest"))
 			ret = digest_check(vol, argv[3]);
+		else if (!strcmp(argv[2], "--dirpages"))
+			ret = dirpages(vol, argv[3]);
 		else
 			ret = record(vol, argv[3]);
 

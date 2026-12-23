@@ -18,6 +18,7 @@
 #include "refs_le.h"
 #include "refs_refcount.h"
 #include "refs_stream.h"
+#include "refs_copy.h"
 #include "refs_util.h"
 #include "refs_efs.h"
 
@@ -1141,6 +1142,80 @@ static int read_virt(struct refs_stream *s, u64 vlcn, u32 skip, u8 *out,
 }
 
 /*
+ * The volume byte offset of a unit that failed its checksum, for the log
+ * (spec 056 FR-021: sspaces-check and the per-copy procedure aim at it);
+ * 0 when the cluster does not map to one place (a compressed container)
+ */
+static u64 unit_voff(const struct refs_stream *s, u64 vlcn, u64 ustart)
+{
+	u64 lcn = vlcn, got;
+	u32 ci;
+
+	/*
+	 * quietly, as read_virt() maps: refs_vlcn_to_lcn() would log a
+	 * compressed container as an error on every mismatch
+	 */
+	if (!s->v1x && refs_vlcn_map(&s->vol->cmap, vlcn, 1, &lcn, &got, &ci))
+		return 0;
+	return lcn * s->cs + ustart % s->cs;
+}
+
+/* spec 056 FR-023: one checksum unit read from a view of a mirror copy */
+struct unit_copy_ctx {
+	const struct refs_stream *s;
+	u64 off;		/* its volume byte offset */
+	u64 u;			/* its index in the extent's digests */
+};
+
+static int unit_copy_read(void *ctx, struct refs_dev *dev, u8 *buf)
+{
+	const struct unit_copy_ctx *p = ctx;
+
+	return refs_dev_read(dev, p->off, buf, p->s->unit);
+}
+
+static bool unit_ok(const struct refs_stream *s, const u8 *buf, u64 u)
+{
+	return s->dsize == 4 ?
+	       refs_crc32c(buf, s->unit) == refs_le32(s->dbuf + u * 4) :
+	       refs_crc64_nvme(buf, s->unit) == refs_le64(s->dbuf + u * 8);
+}
+
+static bool unit_copy_verify(void *ctx, const u8 *buf)
+{
+	const struct unit_copy_ctx *p = ctx;
+
+	return unit_ok(p->s, buf, p->u);
+}
+
+/*
+ * The unit from the first view that verifies, into s->ubuf (FR-023,
+ * FR-028); only for a unit that maps to one place (not in a compressed
+ * container, not on 1.x). 0 or a negative errno.
+ */
+static int unit_from_copy(struct refs_stream *s, u64 vlcn, u64 ustart, u64 u)
+{
+	struct unit_copy_ctx p = { s, 0, u };
+	struct refs_copy_job j;
+	char what[48];
+
+	if (!s->vol->pc.copies || s->v1x)
+		return -ENODEV;
+	p.off = unit_voff(s, vlcn, ustart);
+	if (!p.off)
+		return -ENODEV;
+	snprintf(what, sizeof(what), "data in table 0x%llx",
+		 (unsigned long long)s->holder);
+	j.what = what;
+	j.voff = p.off;
+	j.len = s->unit;
+	j.read = unit_copy_read;
+	j.verify = unit_copy_verify;
+	j.ctx = &p;
+	return refs_copy_rescue(s->vol->pc.copies, &j, s->ubuf, NULL);
+}
+
+/*
  * Bytes [@pos, @pos + @n) of a checksummed run: every unit they touch is
  * read whole and verified first (F-FEAT-008), then the wanted part copied.
  * A mismatch is an I/O error for this read only (FR-051).
@@ -1161,18 +1236,32 @@ static int read_verified(struct refs_stream *s, const struct run *r, u64 pos,
 			return st_bad(s, "read past the extent's digests");
 		vlcn = r->ext_lcn + (ustart - ext0) / s->cs;
 		ret = read_virt(s, vlcn, ustart % s->cs, s->ubuf, s->unit);
+		/*
+		 * spec 056 FR-029: the failure keeps its own line (as without
+		 * views); with views the rescue adds a line with each view's
+		 * outcome (two lines: see refs_page_read())
+		 */
+		if (ret == -EIO && s->vol->pc.copies) {
+			refs_err_ratelimited("data in table 0x%llx: unit %llu at offset %llu (volume offset %llu) cannot be read (device error)",
+					     (unsigned long long)s->holder,
+					     (unsigned long long)u,
+					     (unsigned long long)ustart,
+					     (unsigned long long)
+					     unit_voff(s, vlcn, ustart));
+			if (!unit_from_copy(s, vlcn, ustart, u))
+				ret = 0;	/* served from a mirror copy */
+		}
 		if (ret)
 			return ret;
-		if (s->dsize == 4 ?
-		    refs_crc32c(s->ubuf, s->unit) !=
-		    refs_le32(s->dbuf + u * 4) :
-		    refs_crc64_nvme(s->ubuf, s->unit) !=
-		    refs_le64(s->dbuf + u * 8)) {
-			refs_err_ratelimited("data in table 0x%llx: checksum mismatch at offset %llu (unit %llu)",
+		if (!unit_ok(s, s->ubuf, u)) {
+			refs_err_ratelimited("data in table 0x%llx: checksum mismatch at offset %llu (unit %llu, volume offset %llu)",
 					     (unsigned long long)s->holder,
 					     (unsigned long long)ustart,
-					     (unsigned long long)u);
-			return -EIO;
+					     (unsigned long long)u,
+					     (unsigned long long)
+					     unit_voff(s, vlcn, ustart));
+			if (unit_from_copy(s, vlcn, ustart, u))
+				return -EIO;
 		}
 		skip = pos - ustart;
 		take = min_u64(s->unit - skip, end - pos);

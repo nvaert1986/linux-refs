@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <linux/fs.h>
 
+#include "refs_alloc_load.h"
 #include "refs_le.h"
 #include "refs_user.h"
 #include "refs_crc.h"
@@ -55,6 +56,9 @@ __attribute__((constructor)) static void refs_user_test_env(void)
 	/* spec 046 FR-042: write the versions whose switch is off (3.3) */
 	if (getenv("REFS_TEST_WRITE_OLD"))
 		refs_wver_test_old = true;
+	/* spec 056 FR-012: the per-operation refusals (refs_alloc_load.h) */
+	if (getenv("REFS_TEST_NO_OLDER_HOLD"))
+		refs_alloc_test_no_hold = true;
 }
 #endif
 
@@ -235,8 +239,10 @@ void refs_log(enum refs_log_level level, const char *fmt, ...)
  * @fmt: printf-style format
  *
  * Same limits as the kernel's default ratelimit.
+ *
+ * Return: true when the message was logged, false when the limit dropped it.
  */
-void refs_log_ratelimited(enum refs_log_level level, const char *fmt, ...)
+bool refs_log_ratelimited(enum refs_log_level level, const char *fmt, ...)
 {
 	static time_t window;
 	static int count;
@@ -248,10 +254,11 @@ void refs_log_ratelimited(enum refs_log_level level, const char *fmt, ...)
 		count = 0;
 	}
 	if (++count > 10)
-		return;
+		return false;
 	va_start(ap, fmt);
 	vlog(level, fmt, ap);
 	va_end(ap);
+	return true;
 }
 
 struct filedev {
@@ -686,3 +693,171 @@ int refs_slicedev_range(struct refs_dev *base, u64 off, u64 len,
 	return 0;
 }
 
+/*
+ * Views of a mirror's copies (spec 056 FR-026 to FR-028): read-only, and
+ * read with O_DIRECT where the view is a block device, because its page
+ * cache does not see the writes made through the read-write device.
+ */
+#define VIEW_ALIGN	4096
+
+struct viewdev {
+	struct refs_dev dev;
+	int fd;
+	bool direct;
+	u32 align;	/* O_DIRECT unit: the larger of VIEW_ALIGN and the lbs */
+};
+
+static int viewdev_read(struct refs_dev *dev, u64 off, void *buf, size_t len)
+{
+	struct viewdev *v = (struct viewdev *)dev;
+	u64 start, end;
+	size_t span;
+	void *b;
+	int ret;
+
+	if (v->direct) {
+		u64 a = v->align;
+
+		start = off / a * a;
+		end = (off + len + a - 1) / a * a;
+		if (end > dev->size)
+			end = dev->size;	/* a device ends on a sector */
+		span = (size_t)(end - start);
+		if (posix_memalign(&b, a, (span + a - 1) / a * a))
+			return -ENOMEM;
+	} else {
+		start = off;
+		span = len;
+		b = buf;
+	}
+	ret = 0;
+	{
+		u8 *p = b;
+		size_t left = span;
+		u64 at = start;
+
+		while (left) {
+			ssize_t n = pread(v->fd, p, left, (off_t)at);
+
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0) {
+				ret = n < 0 ? -errno : -EIO;
+				break;
+			}
+			p += n;
+			at += (u64)n;
+			left -= (size_t)n;
+		}
+	}
+	if (v->direct) {
+		if (!ret)
+			memcpy(buf, (u8 *)b + (off - start), len);
+		free(b);
+	}
+	return ret;
+}
+
+static void viewdev_release(struct refs_dev *dev)
+{
+	struct viewdev *v = (struct viewdev *)dev;
+
+	close(v->fd);
+	refs_free(v);
+}
+
+static const struct refs_dev_ops viewdev_ops = {
+	.read = viewdev_read,
+	.release = viewdev_release,
+};
+
+/**
+ * refs_viewdev_open() - open a view of a mirror copy read-only (FR-026)
+ * @path: a block device or a raw image file (tests)
+ * @st: receives its stat, for the caller's duplicate check
+ * @out: the device
+ *
+ * A block device must be read-only (FR-027) and is read with O_DIRECT
+ * (FR-028); nothing is ever written through the device.
+ *
+ * Return: 0; -EPERM for a writable block device; -EINVAL for anything
+ * but a block device or regular file; a negative errno.
+ */
+int refs_viewdev_open(const char *path, struct stat *st,
+		      struct refs_dev **out)
+{
+	struct viewdev *v;
+	int fd, ro = 0, lbs = 0, err;
+	bool blk;
+	u64 size;
+
+	if (!path || !st || !out)
+		return -EINVAL;
+	*out = NULL;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	if (fstat(fd, st) < 0)
+		goto fail_errno;
+	blk = S_ISBLK(st->st_mode);
+	if (!blk && !S_ISREG(st->st_mode)) {
+		close(fd);
+		return -EINVAL;
+	}
+	if (blk) {
+		if (ioctl(fd, BLKROGET, &ro) < 0 ||
+		    ioctl(fd, BLKGETSIZE64, &size) < 0 ||
+		    ioctl(fd, BLKSSZGET, &lbs) < 0)
+			goto fail_errno;
+		if (!ro) {
+			close(fd);
+			return -EPERM;
+		}
+		/* O_DIRECT on the same file: no check-then-reopen race */
+		if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_DIRECT) < 0)
+			goto fail_errno;
+	} else {
+		size = (u64)st->st_size;
+	}
+	v = refs_zalloc(sizeof(*v));
+	if (!v) {
+		close(fd);
+		return -ENOMEM;
+	}
+	v->dev.ops = &viewdev_ops;
+	v->dev.size = size;
+	v->fd = fd;
+	v->direct = blk;
+	v->align = lbs > VIEW_ALIGN ? (u32)lbs : VIEW_ALIGN;
+	*out = &v->dev;
+	return 0;
+
+fail_errno:
+	err = -errno;
+	close(fd);
+	return err;
+}
+
+/**
+ * refs_slicedev_where() - where a slice lies in a plain file device
+ * @dev: a device from refs_slicedev_create() or refs_slicedev_range()
+ * @off: receives the slice's offset in its base
+ * @base_size: receives the base's size
+ *
+ * Return: 0, or -EINVAL when @dev is not a slice of a plain file or block
+ * device (a container image: views cannot follow its mapping).
+ */
+int refs_slicedev_where(const struct refs_dev *dev, u64 *off, u64 *base_size)
+{
+	const struct slice *sl;
+
+	if (!dev || (dev->ops != &slicedev_ops && dev->ops != &slicedev_rw_ops))
+		return -EINVAL;
+	sl = dev->priv;
+	if (!sl->base || (sl->base->ops != &filedev_ops &&
+			  sl->base->ops != &filedev_rw_ops))
+		return -EINVAL;
+	*off = sl->off;
+	*base_size = sl->base->size;
+	return 0;
+}

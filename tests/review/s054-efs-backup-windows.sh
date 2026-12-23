@@ -7,8 +7,10 @@
 # stream (ReadEncryptedFileRaw) and restored it as r-NAME
 # (WriteEncryptedFileRaw), logging "restored N raw bytes". For the sparse
 # sp.bin our stream must be N bytes and equal that of r-sp.bin; restored
-# at 64 KiB it must give Windows' rows, size and attributes (at 4 KiB its
-# 511 rows are refused: no table pages in a restore). For ns.txt (one
+# at 64 KiB it must give Windows' rows, size and attributes; at 4 KiB
+# (511 rows, a table with a leaf, beta6) the stream again, the size and
+# attributes (Windows' restore merges the two data clusters into one row,
+# ours keeps VCN 0 a row of its own: F-FEAT-076 (b), any split is read). For ns.txt (one
 # named stream, F-5) our stream must be N bytes and equal that of
 # r-ns.txt; its restore must give the input again and Windows' record of
 # r-ns.txt byte for byte (the 0xB0 row with the encrypted bit and stream
@@ -133,7 +135,7 @@ for e in EXP-807 EXP-808; do
 			# Windows' rows (F-9: a 0x40 row per cluster without
 			# data; LCNs not compared, Windows' spacing is not a
 			# fact), attributes 0x4220 and the size; at 4 KiB its
-			# 511 rows need table pages, so it is refused unchanged
+			# 511 rows restore into a table with a leaf (beta6)
 			if ! "$efs" backup "$img" /x/sp.bin "$tmp/a" 2>/dev/null ||
 			   ! "$efs" backup "$img" /x/r-sp.bin "$tmp/b" 2>/dev/null; then
 				echo "$e $name: backup failed"
@@ -144,12 +146,6 @@ for e in EXP-807 EXP-808; do
 			elif ! cmp -s "$tmp/a" "$tmp/b"; then
 				echo "$e $name: differs from Windows' restore"
 				fail=1
-			elif [[ $cs = 4096 ]]; then
-				if "$efs" restore "$new" "/new-$name" "$tmp/a" \
-				   2>/dev/null; then
-					echo "$e $name: 511 rows not refused"
-					fail=1
-				fi
 			elif ! "$efs" restore "$new" "/new-$name" "$tmp/a" 2>"$tmp/err"; then
 				echo "$e $name: restore: $(cat "$tmp/err")"
 				fail=1
@@ -157,7 +153,8 @@ for e in EXP-807 EXP-808; do
 			     ! cmp -s "$tmp/a" "$tmp/c"; then
 				echo "$e $name: the restored file's stream differs"
 				fail=1
-			elif [[ $("$efs" rows "$new" "/new-$name" 2>/dev/null |
+			elif [[ $cs = 65536 ]] &&
+			     [[ $("$efs" rows "$new" "/new-$name" 2>/dev/null |
 				  sed 's/@[0-9]*//') != \
 				$("$efs" rows "$img" "/x/r-$name" 2>/dev/null |
 				  sed 's/@[0-9]*//') ]]; then
@@ -280,7 +277,8 @@ fi
 # r-spc.bin has its two data clusters in two rows where ours has one (F-9:
 # any split is read; not a fact which one Windows takes), and the
 # 1,000,000-byte sparse files need 245 rows, more than one embedded table
-# level: refused unchanged. ef\vdl.bin, not sparse, has unwritten 0x840
+# level: since beta6 they restore into a table with a leaf (F-FEAT-075,
+# F-FEAT-076), rows not compared for the same reason as r-spc.bin. ef\vdl.bin, not sparse, has unwritten 0x840
 # rows (F-FEAT-072 F-13): they back up as 0 entries (F-11 flag 2) and
 # restore as one 0x840 row per cluster, Windows' rows.
 for e in EXP-885 EXP-886; do
@@ -316,14 +314,6 @@ for e in EXP-885 EXP-886; do
 		fi
 		big=0
 		[[ $cs = 4096 && $want = 17172 ]] && big=1
-		if [[ $big = 1 ]]; then
-			if "$efs" restore "$new" "/new-$name" "$tmp/a" \
-			   2>/dev/null; then
-				echo "$e $name: 245 rows not refused"
-				fail=1
-			fi
-			continue
-		fi
 		if ! "$efs" restore "$new" "/new-$name" "$tmp/a" 2>"$tmp/err"; then
 			echo "$e $name: restore: $(cat "$tmp/err")"
 			fail=1
@@ -336,7 +326,7 @@ for e in EXP-885 EXP-886; do
 			-z $(attrs "$img" "x/r-$name") ]]; then
 			echo "$e $name: size or attributes differ from Windows' r-$name"
 			fail=1
-		elif [[ $cs = 65536 || $name != spc.bin ]] &&
+		elif [[ $cs = 65536 || ($name != spc.bin && $big = 0) ]] &&
 		     [[ $("$efs" rows "$new" "/new-$name" 2>/dev/null |
 			  sed 's/@[0-9]*//') != \
 			$("$efs" rows "$img" "/x/r-$name" 2>/dev/null |

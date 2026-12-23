@@ -124,6 +124,8 @@ class WrapDiskTest(unittest.TestCase):
         self.assertEqual(open(part, "rb").read(), open(back, "rb").read())
 
 
+@unittest.skipUnless(os.path.isfile(os.path.join(HERE, "..", "common.sh")),
+                     "wincheck.sh needs the Windows lab's common.sh, not in this tree")
 class ScriptTest(unittest.TestCase):
     def test_help(self):
         r = subprocess.run(["bash", WINCHECK, "--help"], capture_output=True, text=True)
@@ -256,6 +258,83 @@ class ScriptTest(unittest.TestCase):
         r = subprocess.run(["shellcheck", "-x", WINCHECK], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    # --- Storage Spaces members (spec 056 T014) --------------------------------
+    # Only refusals that come before /mnt/vm, the VM lock or VirtualBox are
+    # tested: an accepted option set would start the lab VM.
+
+    def run_members(self, *args, marker=False, count=2):
+        files = []
+        try:
+            for _ in range(count):
+                t = tempfile.NamedTemporaryFile()
+                t.write(os.urandom(4096))
+                if marker:
+                    t.write(b"xxMKFSTESTxx")
+                t.flush()
+                files.append(t)
+            return subprocess.run(["bash", WINCHECK, "--members"] + [f.name for f in files] + list(args),
+                                  capture_output=True, text=True, timeout=60)
+        finally:
+            for f in files:
+                f.close()
+
+    def test_members_need_a_vm_choice(self):
+        r = self.run_members()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--members needs --pool-version N or --vm NAME", r.stderr)
+
+    def test_members_need_a_member(self):
+        r = subprocess.run(["bash", WINCHECK, "--members", "--pool-version", "29"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("at least one member", r.stderr)
+
+    def test_windows_10_pool_has_no_runner(self):
+        r = self.run_members("--pool-version", "25")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no ReFS runner (spec 056 OQ-07)", r.stderr)
+
+    def test_unknown_pool_version_refused(self):
+        r = self.run_members("--pool-version", "18")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("pool version '18' has no Windows runner", r.stderr)
+
+    def test_pool_options_need_members(self):
+        r = self.run_wincheck("--pool-version", "29")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("need --members", r.stderr)
+        r = self.run_wincheck("--space", "s1")
+        self.assertEqual(r.returncode, 2)
+
+    def test_members_refuse_accept_test(self):
+        r = self.run_members("--pool-version", "29", "--accept-test")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--accept-test is for single images only", r.stderr)
+
+    def test_marked_member_refused(self):
+        r = self.run_members("--pool-version", "29", marker=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("MKFSTEST", r.stderr)
+
+    def test_members_unknown_vm_refused(self):
+        r = self.run_members("--vm", "srv1999")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("unknown VM 'srv1999'", r.stderr)
+
+    def test_members_in_usage_and_guest_script(self):
+        r = subprocess.run(["bash", WINCHECK, "--help"], capture_output=True, text=True)
+        for needle in ("--members", "--pool-version", "--space"):
+            self.assertIn(needle, r.stderr)
+        with open(PS1) as f:
+            src = f.read()
+        for needle in ("[switch] $Pool", "SpaceName", "'pool'", "'pool-after'",
+                       "StorageSpaces-Driver/Operational", "-ne 207", "Id = 132, 133"):
+            self.assertIn(needle, src)
+        with open(WINCHECK) as f:
+            src = f.read()
+        self.assertIn("args+=(-Pool)", src)
+        self.assertIn('after$i.raw', src)
+
     def test_unreadable_image_refused(self):
         with tempfile.NamedTemporaryFile() as t:
             t.write(os.urandom(4096))
@@ -303,6 +382,8 @@ class ScriptTest(unittest.TestCase):
             self.assertIn("guest-script.log", f.read())
 
 
+@unittest.skipUnless(os.path.isfile(os.path.join(HERE, "..", "generator", "RefsLab.cs")),
+                     "the scanner needs the Windows lab's RefsLab.cs, not in this tree")
 @unittest.skipUnless(shutil.which("pwsh"), "pwsh not installed")
 class ScannerHelpersTest(unittest.TestCase):
     """Pure helpers of RefsLab.cs (compiled by Add-Type under pwsh on Linux)."""

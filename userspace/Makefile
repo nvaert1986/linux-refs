@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 2.0.0-beta5
+VERSION ?= 2.0.0-beta6
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -33,7 +33,7 @@ CODEC_LIBS   += $(if $(ZLIB_OK),$(shell pkg-config --libs zlib)) -lpthread
 ALLCFLAGS := -std=gnu11 -D_GNU_SOURCE -DREFS_VERSION='"$(VERSION)"' $(WARN) \
 	     -I$(CORE) -I. $(CODEC_CFLAGS) $(CFLAGS)
 
-CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_crc.c $(CORE)/refs_ref.c \
+CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_copy.c $(CORE)/refs_crc.c $(CORE)/refs_ref.c \
 	    $(CORE)/refs_vbr.c $(CORE)/refs_supb.c $(CORE)/refs_ckpt.c \
 	    $(CORE)/refs_page.c $(CORE)/refs_cont.c $(CORE)/refs_btree.c \
 	    $(CORE)/refs_obj.c $(CORE)/refs_volume.c $(CORE)/refs_record.c \
@@ -95,7 +95,7 @@ LIB_EXTRA_W += $(if $(findstring REFS_TEST_WRITE_LOG,$(CFLAGS)),refs_wlog.c)
 LIB_SRC  := $(CORE_SRC) refs_user.c refs_pcache.c refs_codec.c refs_sha256.c refs_part.c refs_tool.c \
 	    refs_img.c refs_vhdx.c refs_vhd.c refs_qcow2.c refs_recover.c refs_log.c refs_usn.c refs_strict.c refs_strict_ver.c $(LIB_EXTRA_W) \
 	    $(if $(EFS_OK),efs/refs_efs_key.c)
-TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c \
+TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c $(CORE)/tests/refs_copy_test.c \
 	    $(CORE)/tests/refs_util_test.c $(CORE)/tests/refs_crc_test.c \
 	    $(CORE)/tests/refs_build.c $(CORE)/tests/refs_build_v1x.c $(CORE)/tests/refs_ref_test.c \
 	    $(CORE)/tests/refs_vbr_test.c $(CORE)/tests/refs_supb_test.c \

@@ -458,7 +458,14 @@ lose their checksums. Refused (`EOPNOTSUPP`), with nothing changed:
 folders, sparse, compressed, encrypted and hard-linked files, files with a
 reparse point or stream snapshots, files whose integrity is not enforced,
 a 3.14 file with data kept in its record (under 2 KiB) and ReFS 3.1/3.2;
-other users get `EPERM`.
+other users get `EPERM`. Since 2.0.0-beta6 the file's stream table may
+grow into child pages or shrink out of them; one switch writes at most 48
+pages of that table, so turning integrity on for more than about 290 MiB
+of contiguous data at 4 KiB clusters (about 2.5 GiB at 64 KiB clusters;
+less when the file is fragmented) is refused with `EOPNOTSUPP`, nothing
+changed. Measured on 3.14 with files written in one piece through
+refs-fuse: 291 MiB switches and 303 MiB is refused at 4 KiB; 2,560 MiB
+switches and 2,816 MiB is refused at 64 KiB.
 
 **Label, UUID and Windows permissions (new in 2.0.0-beta3, from 1.6;
 ReFS 3.4, 3.7 and 3.14).** `refs-info` shows the volume label Windows
@@ -593,6 +600,26 @@ readable.
 
 This needs OpenSSL 3 at build time (see [INSTALL.md](../INSTALL.md));
 without it the tools and `refs-fuse` have no `--pfx` options.
+
+`refs-efs backup` and `refs-efs restore` (ReFS 3.14, no key needed) move
+an encrypted file as the raw stream of Windows' ReadEncryptedFileRaw and
+WriteEncryptedFileRaw. Since 2.0.0-beta6 a restore whose rows need more
+than one stream table level (a sparse file at 4 KiB clusters: one row per
+cluster without data) builds the table with child pages, as Windows does
+for a file born encrypted (Windows' own restores lay their leaves out
+slightly differently; that Windows accepts the born-encrypted layout on a
+restored file is likely but not verified, F-FEAT-076). `refs-efs backup`
+refuses a file of 2^32 bytes or more: Windows makes no usable raw stream
+of one (F-FEAT-078). Refused by the restore, with the image unchanged: a
+restore at 64 KiB clusters with 139 to 577 rows (Windows keeps those in
+the table's root, which this writer cannot yet; F-FEAT-077), a restore
+that would write more than 48 pages of that table (about 11,800 rows: at
+4 KiB a sparse file of about 46 MiB; measured 11,840 clusters restore,
+12,000 are refused; at 64 KiB clusters thousands of rows fit, one row per
+64 KiB chunk), a file of 2^32 bytes or more (Windows can neither export
+nor restore one), a stream whose chunk offsets go back, a named stream
+next to a data table with child pages, and a named stream whose own table
+needs more than one level.
 
 ## Images and partitions
 
@@ -827,7 +854,9 @@ A ReFS volume on a Storage Spaces virtual disk (simple, mirror or parity,
 from Windows Server 2016 to 2025 or Windows 10 and 11) is read through the
 separate project **linux-storage-spaces**, which assembles the virtual
 disk from the pool's member disks; linux-refs then reads it like any
-other disk. Both only read.
+other disk. Simple and mirror spaces can also be written, with
+linux-storage-spaces 2.0.0-beta1 or later (see "Writing" below); parity
+and everything else stays read-only.
 
 ```
 sspaces-info /dev/sdb /dev/sdc /dev/sdd          # the pool and its disks
@@ -871,6 +900,145 @@ ReFS checksums always cover the metadata and cover file data when the
 file has integrity streams; a copy that passes `refs-info --check` and
 reads the files without checksum errors is the one to use. Nothing picks
 a copy automatically.
+
+**Writing while the copies differ in a directory page** (without
+`--copy-views`). A read-write mount is refused when the damaged page is
+one the writer needs to know which clusters are in use: a page of the
+allocator, container or object tables, a global table, the system
+directory, a directory's top page, or any page the volume's older
+checkpoint still reaches. That last case is the usual one on a volume
+linux-refs wrote last (its clean unmount leaves both checkpoints with
+the same directory pages); a volume not shut down cleanly is not
+replayed over such a page either. Otherwise (the page is only in the
+newest checkpoint, as when Windows changed that directory last) the
+mount is read-write: the driver logs "changes in or below it are
+refused", every change in that directory or below it, including
+renaming it or changing a file with a hard link there, fails with
+`EIO`, and everything else is written as usual. Reading works as far as
+the damaged page allows.
+
+### Writing (2.0.0-beta6, experimental)
+
+linux-storage-spaces 2.0.0-beta1 and later write simple spaces and mirror
+spaces with one column and two or three copies. On such a space set up
+read-write, linux-refs writes the ReFS volume exactly as on a plain disk:
+the same mount options, the same refusals and the same tools. linux-refs
+does not look at the pool; linux-storage-spaces writes every copy of a
+mirror and keeps its dirty region table.
+
+```
+# through device-mapper (the dm-sspaces module)
+sspaces-setup --read-write /dev/sdb /dev/sdc      # /dev/mapper/space1
+kpartx -a /dev/mapper/space1                      # writable, no -r
+mount -t refs -o rw /dev/mapper/space1p2 /mnt/space
+# ... work ...
+umount /mnt/space
+kpartx -d /dev/mapper/space1
+dmsetup remove space1                             # writes the clean table
+
+# through nbd
+sspaces-export --read-write --socket /run/space.sock /dev/sdb /dev/sdc &
+nbd-client -unix /run/space.sock /dev/nbd0        # writable, no -readonly
+mount -t refs -o rw /dev/nbd0p2 /mnt/space        # or: refs-fuse -o rw /dev/nbd0 /mnt/space
+# ... work ...
+umount /mnt/space
+nbd-client -d /dev/nbd0                           # the export writes the clean table
+```
+
+- **Preconditions.** Windows or any other host must not use the pool
+  while it is set up read-write; nothing can detect that. A space that
+  linux-storage-spaces does not write (parity, tiers, a write-back cache,
+  a degraded or multi-column mirror, an unknown pool version and the
+  other cases its man pages list) is refused with a message naming the
+  reason and exit status 3; the same space can still be set up read-only
+  and read.
+- **A read-only setup.** Without `--read-write` the space is read-only,
+  and `mount -o rw` or `refs-fuse -o rw` is refused with "read-only device
+  (a Storage Spaces space set up without --read-write is read-only)".
+- **Thin spaces.** A thin space is written only inside the slabs Windows
+  has already allocated; a write anywhere else fails with "no space" at
+  the space (linux-storage-spaces does not grow thin spaces yet). The
+  ReFS volume cannot see which of its clusters lie in allocated slabs, so
+  the error comes when the data is written out or committed, not at the
+  `write()` call: the mount then turns read-only, the reason is logged
+  once, the failing call gets `EIO`, the changes since the last commit
+  are lost as at a crash, and reading goes on. Write to thin spaces only
+  when Windows has allocated most of the space (for example a volume
+  Windows has filled before), and keep the volume's use well below what
+  it has used on Windows.
+- **Integrity streams** on mirror spaces work as on plain disks (files
+  and folders with integrity are written with their checksums).
+- **Windows' own volumes.** A volume Windows formatted on a mirror or
+  parity space keeps ReFS's integrity state on, which shows in its
+  checkpoint flags: 0x2680 on ReFS 3.14 (Server 2025), 0x0 on 3.4 and
+  3.7; on a simple space and on plain disks the flags are 0x2682 and 0x2.
+  linux-refs writes and replays these volumes as found and never changes
+  the flags. Tested with Windows' own pools: two- and three-way mirrors,
+  a simple and a thin space on Server 2025, a two-way mirror on Server
+  2022; no 3.4 mirror was available to test.
+- **After a crash** (power cut, kernel crash, a killed export): set the
+  pool up read-write on Linux once (`sspaces-setup --read-write` or
+  `sspaces-export --read-write`), which brings the mirror's copies in
+  step, before Windows uses it. Then mount the ReFS volume read-write once
+  on Linux, which replays its log, or let Windows do that. Data that was
+  synced (`fsync`, `sync`) before the crash is there afterwards, as on a
+  plain disk.
+- **I/O errors on a mirror.** Where the copies of a mirror differ, a read
+  fails with `EIO` (see above). A read outside a change returns `EIO` to
+  the caller; a read that a change needs (a page to copy, an allocator or
+  log page) turns the mount read-only, as any write error does. When the
+  range holds a metadata page that the checks at a read-write mount read,
+  the read-write mount itself is refused ("read-write refused: the write
+  gates failed"): mount read-only to read the rest, or mount with the
+  views below, which read that page from a good copy. A write
+  that fails on one copy turns the mount read-only too, and the space
+  refuses further writes until it is set up again: unmount, remove the
+  device, run `sspaces-check`, and set it up again.
+- **Reading the good copy, never repairing it.** Windows repairs a bad
+  metadata page or bad integrity data from the other mirror copy;
+  linux-refs never writes a repair, but it can read the range from a
+  copy that verifies. Set the mirror up with per-copy views and name them
+  to the driver, in copy order (two views for a two-way mirror, three
+  for a three-way one):
+
+  ```
+  sspaces-setup --read-write --copy-views /dev/sdX /dev/sdY
+  kpartx -a -r /dev/mapper/SPACE-c0
+  kpartx -a -r /dev/mapper/SPACE-c1
+  mount -t refs -o rw,copy=/dev/mapper/SPACE-c0p2,copy=/dev/mapper/SPACE-c1p2 \
+        /dev/mapper/SPACE2 /mnt/space
+  ```
+
+  Over nbd: `sspaces-export --read-write --copy-views ...`, then
+  `nbd-client -N copy0 -readonly` and `-N copy1` for the views, and
+  `refs-fuse -o rw,copy=/dev/nbd1,copy=/dev/nbd2 /dev/nbd0 /mnt/space`
+  (refs-fuse takes whole devices and finds the partition itself; the
+  kernel driver takes the views' partitions). A view must be a read-only
+  device of the volume's size with the volume's boot sector; the mount
+  is refused otherwise, and with `nocsum`. When a page or integrity range
+  fails, the usual error line is logged, then one line naming each
+  copy's result and the copy that served the read ("served from copy 1,
+  nothing repaired"); at unmount one line counts the reads served from
+  another copy. Plain data without integrity has no checksum and keeps
+  failing with `EIO`. The views are fixed for the mount: a remount may
+  repeat them but not change them, and a second mount of a device that
+  is already mounted shares the first mount and ignores its `copy=` (as
+  it ignores every other option). Remove the views (`kpartx -d`,
+  `dmsetup remove`, or disconnect them) before the read-write device.
+- **Finding the good copy offline.** `refs-info --check --copy VIEW
+  --copy VIEW IMAGE` reports every page its check reads that fails on the
+  image, with each copy's result (every line, no rate limit) and exits 1.
+  It covers the metadata (the trees the check walks), not file data:
+  for an integrity file, read it with `refs-cat --sha256` on each view.
+  Without views: unmount, remove the read-write device and follow "When
+  the copies of a mirror differ" above (each copy read-only with
+  `--copy N`).
+- **`--compare-copies --source-copy N` repairs the space** from copy N
+  wherever the copies differ, before the space accepts writes (the
+  default source is copy 0). Choose a copy that the lines above or
+  `refs-info --check --copy` name as verifying; a comparison from a bad
+  copy destroys the good one. After an interrupted comparison, run the
+  same command again.
 
 ## refs-extract
 
@@ -1188,7 +1356,9 @@ written".
   deduplication, records of another version). The list shrinks as the writer
   learns features.
 - **Errors:** checksum or consistency errors found by the strict checker
-  (listed in the message); a volume on Storage Spaces; a read-only device.
+  (listed in the message); a read-only device (a Storage Spaces space set
+  up without `--read-write` is read-only; see "Writing" under "ReFS on
+  Storage Spaces").
 - **Space:** "not enough free space" when the step's new pages do not fit.
 
 ### What is refused today

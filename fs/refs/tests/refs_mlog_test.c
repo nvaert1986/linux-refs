@@ -309,6 +309,21 @@ static void mlog_scan(struct kunit *test)
 }
 
 /* FR-019, FR-020: the allow-list and the value forms */
+/* the volume forms the replay takes as native (F-CKPT-056: 0x2680, 0x0) */
+static void rplan_native_forms(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(14, 0x66, 0x2682));
+	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(14, 0x66, 0x2680));
+	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(7, 0x26, 0x0));
+	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(4, 0x06, 0x0));
+	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(7, 0x26, 0x2));
+	KUNIT_EXPECT_FALSE(test, refs_rplan_native_form(14, 0x06, 0x2680));
+	KUNIT_EXPECT_FALSE(test, refs_rplan_native_form(14, 0x66, 0x0));
+	KUNIT_EXPECT_FALSE(test, refs_rplan_native_form(14, 0x66, 0x26C0));
+	KUNIT_EXPECT_FALSE(test, refs_rplan_native_form(3, 0x06, 0x0));
+	KUNIT_EXPECT_FALSE(test, refs_rplan_native_form(1, 0x0A, 0x2));
+}
+
 static void rplan_codes(struct kunit *test)
 {
 	static const u8 applied[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
@@ -430,6 +445,7 @@ static struct kunit_case refs_mlog_test_cases[] = {
 	KUNIT_CASE(mlog_records),
 	KUNIT_CASE(mlog_scan),
 	KUNIT_CASE(rplan_codes),
+	KUNIT_CASE(rplan_native_forms),
 	{}
 };
 

@@ -25,6 +25,7 @@ struct refs_efs_ops;
  * @pcache_bytes: its size per volume; 0 with @pcache set: no cache
  * @older_ckpt: read the volume as of its older checkpoint (release 1.5
  *	F1, F-CKPT-049; ReFS 3.1 to 3.4, 3.7, 3.14; the tools only)
+ * @copies: the views of the mirror's copies (copy=, spec 056), or NULL
  */
 struct refs_open_opts {
 	bool force_version;
@@ -33,6 +34,7 @@ struct refs_open_opts {
 	unsigned int unverified;
 	const struct refs_pcache_ops *pcache;
 	u64 pcache_bytes;
+	struct refs_copies *copies;
 };
 
 /**

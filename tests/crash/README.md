@@ -10,7 +10,7 @@ of the image as it was before the run; every result is checked.
 | `../../userspace/refs_wlog.[ch]` | the log writer, used by `logdev` and by the crashlog build (T023, T024) |
 | `replay.py` | `info`, `points`, `cut`: read a log, choose cuts, make the image after a cut with seeded loss (T025) |
 | `opstate.py` | per operation of a step: old or new state in a crash image (T025) |
-| `crash-run.sh` | the loop: cuts, `refs-info --check --strict`, the reader, operation states (T025) |
+| `crash-run.sh` | the loop: cuts, `refs-info --check --strict`, the reader, operation states (T025); `--members`/`--logs`: a Storage Spaces space, one log per member disk, cut together by the host clock, resynced by linux-storage-spaces before the checks (spec 056 T016) |
 | `synth.py` | logs made by hand, for tests |
 | `test-crash.sh`, `test_crash.py`, `test_logdev.py` | the tests; no VM (part of `make test`) |
 

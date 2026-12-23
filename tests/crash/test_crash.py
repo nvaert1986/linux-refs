@@ -836,5 +836,58 @@ class CutClassTests(Case):
                          "unsynced-earlier 2, lost 1, other 2")
 
 
+class MemberTests(Case):
+    """spec 056 T016: the member logs of one space, cut by the host clock"""
+
+    def mlog(self, name, items, t0):
+        p = self.path(name)
+        synth.write_log(p, items, t0=t0, step_ns=10)
+        return p
+
+    def test_merge_by_time_and_counts(self):
+        # member 0: a mark (FUA) at 10, a data write at 30; member 1: a
+        # mark at 15, a data write at 35, a flush at 45
+        a = self.mlog("a.wlog", [("write", 0, b"M", 1), ("write", 512, b"D")],
+                      0)
+        b = self.mlog("b.wlog", [("write", 0, b"M", 1), ("write", 512, b"D"),
+                                 ("flush",)], 5)
+        ml = replay.MergedLog([a, b])
+        self.assertEqual(len(ml.events), 5)
+        self.assertEqual(ml.order, [(0, 0), (1, 0), (0, 1), (1, 1), (1, 2)])
+        self.assertEqual(ml.counts(0), [0, 0])
+        self.assertEqual(ml.counts(3), [2, 1])
+        self.assertEqual(ml.counts(5), [2, 3])
+        self.assertEqual(ml.cut_time(2), 20)
+        self.assertIsNone(ml.cut_time(5))
+
+    def test_cut_members_applies_each_prefix(self):
+        img = self.image()
+        a = self.mlog("a.wlog", [("write", 0, blob(1, 512), 1),
+                                 ("write", 512, blob(2, 512), 1)], 0)
+        b = self.mlog("b.wlog", [("write", 0, blob(3, 512), 1),
+                                 ("write", 512, blob(4, 512), 1)], 5)
+        out = self.path("cut")
+        rc = replay.main(["cut-members", "--images", img, img, "--logs", a, b,
+                          "--outdir", out, "--cut", "3", "--loss", "none"])
+        self.assertEqual(rc, 0)
+        m0, m1 = (read_file(os.path.join(out, "m%d.raw" % i)) for i in (0, 1))
+        self.assertEqual(m0[:1024], blob(1, 512) + blob(2, 512))
+        self.assertEqual(m1[:1024], blob(3, 512) + blob(0, 512))
+
+    def test_clock_stepping_back_is_refused(self):
+        p = self.path("c.wlog")
+        synth.write_log(p, [("write", 0, b"x"), ("write", 1, b"y")], t0=100,
+                        step_ns=-50)
+        with self.assertRaises(replay.LogError):
+            replay.MergedLog([p])
+
+    def test_one_image_per_log(self):
+        img = self.image()
+        a = self.mlog("a.wlog", [("write", 0, b"x", 1)], 0)
+        rc = replay.main(["cut-members", "--images", img, img, "--logs", a,
+                          "--outdir", self.path("o")])
+        self.assertEqual(rc, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

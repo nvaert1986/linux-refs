@@ -1,5 +1,5 @@
 cpu: 13th Gen Intel(R) Core(TM) i7-13700H
 kernel: 6.18.67-gentoo
-tools: eef7c4dfdf5a
+tools: 2d4d30a7c57a
 copies on: f2fs
 vm kernel: /mnt/vm/linux-refs-kernels/build/6.18.64-module/arch/x86/boot/bzImage (module /mnt/vm/linux-refs-kernels/build/6.18.64-module/fs/refs/refs.ko)

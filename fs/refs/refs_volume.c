@@ -8,6 +8,7 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_volume.h"
+#include "refs_copy.h"
 
 /* Check the object table root of one copy (schema, F-CKPT-029) */
 static int check_objtab_root(struct refs_volume *vol, int copy)
@@ -179,6 +180,19 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 		goto fail;
 	vol->pc.dev = dev;
 	vol->pc.v = &vol->vbr;
+	/*
+	 * views of a mirror's copies (spec 056 FR-023, FR-027): checked at
+	 * the first open of the mount only, the reopens attach them
+	 */
+	if (opts && opts->copies && opts->copies->n) {
+		if (!opts->copies->checked) {
+			ret = refs_copy_check(opts->copies, dev, opts->nocsum);
+			if (ret)
+				goto fail;
+			opts->copies->checked = true;
+		}
+		vol->pc.copies = opts->copies;
+	}
 	vol->pc.volsig = vol->sb.volsig;
 	open_pcache(vol, opts);
 
@@ -246,6 +260,10 @@ void refs_volume_close(struct refs_volume *vol)
 	if (!vol)
 		return;
 	refs_cz_free(vol);
+	if (vol->pc.dmg) {
+		refs_free(vol->pc.dmg->ids);
+		refs_free(vol->pc.dmg);
+	}
 	if (vol->pc.cache)
 		vol->pc.cops->destroy(vol->pc.cache);
 	refs_cmap_free(&vol->cmap);

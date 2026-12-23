@@ -16,6 +16,8 @@
 # must fail with EIO, every other file read), extra_hashes=META (files
 # the manifest lacks, named in META with their SHA-256), refs_version=V
 # (the image's ReFS version, when the manifest is of another stage),
+# copymain and copyview (spec 056: a damaged volume and the read-only views
+# of its mirror copies, in copy order; copies_check() in the init),
 # hostile (a fault-injected volume: mounted and walked, no manifest; only
 # a kernel report, hang or write counts), nocsum (mounted with nocsum: with damaged=,
 # that file must read, only its content differs; spec 009 FR-041),
@@ -38,7 +40,9 @@
 # at once; tests/soak/kernel-soak.sh; rw=soakwsl: serial rwsoak<N>wsl,
 # mounted with -o wsl), rw=p16 (serial rwp16<N>: the 1.6
 # features on a writable mount, 2.2; write-itest.sh checks the image),
-# nbd (with rw=...: IMAGE is the
+# rw=nbdspace (with nbd: a Storage Spaces space served by sspaces-export
+# --read-write; the init runs the step file on its ReFS partition, serial
+# rwnbdsp<N>), nbd (with rw=...: IMAGE is the
 # unix socket of an NBD server, tests/crash/logdev), older (1.6, spec
 # 091: mounted with checkpoint=older, compared by older-check.py with
 # the tools' view of that checkpoint, no manifest), replay (spec 041
@@ -97,6 +101,9 @@ for arg in "$@"; do
 	[[ $arg == *::replay=ref* ]] && serial=img${i}replayref
 	[[ $arg == *::bench=refs* ]] && serial=bench-refs$i
 	[[ $arg == *::bench=ntfs3* ]] && serial=bench-ntfs3$i
+	# spec 056 T079: a volume and the views of its mirror copies, in order
+	[[ $arg == *::copymain* ]] && serial=copymain$i
+	[[ $arg == *::copyview* ]] && serial=copyview$i
 	ro=on
 	if [[ $arg == *::rw* ]]; then
 		serial=rw$i
@@ -120,6 +127,16 @@ for arg in "$@"; do
 		[[ $arg == *::rw=gatero* ]] && { serial=rwgatero$i; ro=on; }
 		[[ $arg == *::rw=gatereplay* ]] && serial=rwgatereplay$i
 		[[ $arg == *::rw=gatepass* ]] && serial=rwgatepass$i
+		# spec 056 T037 (linux-storage-spaces): a whole Storage Spaces
+		# space through sspaces-export --read-write (IMAGE::nbd, the
+		# export's socket); the init maps its ReFS partition and runs
+		# REFS_STEP_DIR/rwnbdsp<N>.ops on it
+		[[ $arg == *::rw=nbdspace* ]] && serial=rwnbdsp$i
+		# spec 056 T041: a space's members back to back under
+		# dm-log-writes, and its log disk (REFS_STEP_DIR/rwlwall<N>.ops
+		# names the member count and size)
+		[[ $arg == *::rw=lwall* ]] && serial=rwlwall$i
+		[[ $arg == *::rw=lwlog* ]] && serial=rwlwlog$i
 	fi
 	serials[i]=$serial
 	if [[ $img == ZERO ]]; then
@@ -160,6 +177,36 @@ if [[ -n ${REFS_SPACES:-} ]]; then
 	done <"$REFS_SPACES"
 	(($# + m <= 25)) || { echo "run: $(($# + m)) disks, at most 25 per VM"; exit 1; }
 fi
+# Storage Spaces written (spec 056 T013): REFS_SPACES_RW=FILE, lines
+# "NAME STEP MEMBER-IMAGE...": the members attached WRITABLE (serials
+# member<N>, after those of REFS_SPACES), the step file STEP.ops from
+# REFS_STEP_DIR; the init sets each space up with sspaces-setup
+# --read-write and runs the step on its ReFS partition. The members must
+# be scratch copies: a path inside a cache folder is refused.
+if [[ -n ${REFS_SPACES_RW:-} ]]; then
+	m=${m:-0}
+	[[ -n ${REFS_STEP_DIR:-} ]] ||
+		{ echo "run: REFS_SPACES_RW needs REFS_STEP_DIR"; exit 1; }
+	: >"$work/spaces-rw.txt"
+	while read -r sname sstep smembers; do
+		[[ -z $sname || $sname == \#* ]] && continue
+		[[ -n $sstep && -n $smembers ]] ||
+			{ echo "run: REFS_SPACES_RW line without step or members: $sname"; exit 1; }
+		line="$sname $sstep"
+		for simg in $smembers; do
+			case $(realpath -m "$simg") in
+			*/cache/*) echo "run: $simg: a cache image is never written; use a copy"
+				exit 1 ;;
+			esac
+			disks+=(-drive "file=$simg,format=raw,if=none,id=m$m,readonly=off"
+				-device "virtio-blk-pci,drive=m$m,serial=member$m")
+			line+=" member$m"
+			m=$((m + 1))
+		done
+		echo "$line" >>"$work/spaces-rw.txt"
+	done <"$REFS_SPACES_RW"
+	(($# + m <= 25)) || { echo "run: $(($# + m)) disks, at most 25 per VM"; exit 1; }
+fi
 # the output disk (serial out): the init's listing, NUL-padded
 truncate -s 1G "$work/out.img"
 disks+=(-drive "file=$work/out.img,format=raw,if=none,id=dout"
@@ -190,12 +237,16 @@ if [[ -n ${REFS_MODULE:-} ]]; then
 	find "${REFS_MODULE%/fs/refs/refs.ko}" -name '*.ko' ! -name refs.ko \
 		! -path '*/sspaces/*' -exec cp {} "$work/root/deps/" \;
 fi
-if ((${#spaces[@]})); then
-	ss=${SSPACES_DIR:?run: REFS_SPACES needs SSPACES_DIR}
+lwspace=0
+for arg in "$@"; do [[ $arg == *::rw=lwall* ]] && lwspace=1; done
+if ((${#spaces[@]})) || [[ -s $work/spaces-rw.txt ]] || ((lwspace)); then
+	ss=${SSPACES_DIR:?run: REFS_SPACES and REFS_SPACES_RW need SSPACES_DIR}
 	kmod=$(dirname "$(dirname "$(dirname "$(dirname "$bz")")")")/sspaces/dm-sspaces.ko
 	cp "$kmod" "$work/root/dm-sspaces.ko" ||
 		{ echo "run: no $kmod (build-kernel.sh with SSPACES_DIR)"; exit 1; }
-	cp "$work/spaces.txt" "$work/root/spaces.txt"
+	[[ -s $work/spaces.txt ]] && cp "$work/spaces.txt" "$work/root/spaces.txt"
+	[[ -s $work/spaces-rw.txt ]] &&
+		cp "$work/spaces-rw.txt" "$work/root/spaces-rw.txt"
 	gcc -static -O2 -std=gnu11 -D_GNU_SOURCE -I"$ss/include" -I"$ss/lib" \
 		-I"$ss/dm" -o "$work/root/sspaces-setup" \
 		"$ss/tools/sspaces-setup.c" "$ss"/lib/*.c "$ss/dm/sspaces_core.c" ||
@@ -288,7 +339,7 @@ for arg in "$@"; do
 	i=$((i + 1))
 	img=${arg%%::*}
 	[[ $img == ZERO || $arg == *::hostile* || $arg == *::bench=* ||
-		$arg == *::rw* ]] &&
+		$arg == *::rw* || $arg == *::copy* ]] &&
 		continue
 	if [[ $arg == *::replay* ]]; then
 		[[ $arg == *::replay=ref* ]] && continue

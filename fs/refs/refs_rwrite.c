@@ -350,6 +350,15 @@ static int build(struct refs_dev *ovl, const struct refs_open_opts *oo,
 	/* a read-write mount: the allow-list on the replayed state (FR-002) */
 	if (mode == REFS_REPLAY_WRITE) {
 		ret = refs_wgate_volume(vol, msg, sizeof(msg));
+		/*
+		 * spec 056 FR-012: a replay over a directory page that cannot
+		 * be read is refused (fail closed); the volume is not written
+		 */
+		if (!ret && vol->pc.dmg) {
+			snprintf(msg, sizeof(msg),
+				 "a directory page cannot be read");
+			ret = -EROFS;
+		}
 		if (!ret)
 			ret = refs_wallow_volume(vol, msg, sizeof(msg));
 		if (ret) {

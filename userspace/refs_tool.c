@@ -4,6 +4,12 @@
  * tools (spec 006 FR-011, FR-040, plan "Common options"). Userspace only.
  */
 #include <ctype.h>
+#include <pthread.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <linux/fs.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -13,11 +19,13 @@
 
 #include "refs_replay.h"
 #include "refs_tool.h"
+#include "refs_copy.h"
 #include "refs_le.h"
 #include "refs_user.h"
 #include "refs_util.h"
 #include "refs_utf.h"
 #include "refs_volume.h"
+#include "refs_wgate.h"
 #ifdef REFS_HAVE_EFS
 #include "refs_efs_key.h"
 #endif
@@ -584,6 +592,17 @@ static int open_image_rw(const struct refs_tool *t, const char *image,
 
 	memset(info, 0, sizeof(*info));
 	ret = refs_filedev_open_rw(image, &f);
+	if (ret == -EROFS) {
+		/*
+		 * spec 056 FR-002: a read-only device (for example a Storage
+		 * Spaces space set up without --read-write, or an nbd device
+		 * attached -readonly) gets the kernel's mount gate message
+		 */
+		fprintf(stderr,
+			"%s: %s: read-write refused: %s; use -o ro to read\n",
+			t->name, image, REFS_WGATE_RODEV_MSG);
+		return ret;
+	}
 	if (ret) {
 		fprintf(stderr, "%s: %s: cannot open for writing: %s (%d)\n",
 			t->name, image, ret == -EBUSY ?
@@ -892,4 +911,154 @@ void refs_tool_efs_free(struct refs_tool_efs *e)
 	refs_efs_key_free(e->key);
 	e->key = NULL;
 #endif
+}
+
+static void copies_lock_fn(void *ctx)
+{
+	pthread_mutex_lock(ctx);
+}
+
+static void copies_unlock_fn(void *ctx)
+{
+	pthread_mutex_unlock(ctx);
+}
+
+/* same file or device: the duplicate rule of FR-027 */
+static bool same_file(const struct stat *a, const struct stat *b)
+{
+	if (S_ISBLK(a->st_mode) && S_ISBLK(b->st_mode))
+		return a->st_rdev == b->st_rdev;
+	return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+/* the logical block sizes of two block devices differ (or cannot be read) */
+static bool lbs_differ(const char *a, const char *b)
+{
+	int fa = open(a, O_RDONLY | O_CLOEXEC), fb = open(b, O_RDONLY | O_CLOEXEC);
+	int la = 0, lb = -1;
+
+	if (fa >= 0 && ioctl(fa, BLKSSZGET, &la) < 0)
+		la = 0;
+	if (fb >= 0 && ioctl(fb, BLKSSZGET, &lb) < 0)
+		lb = -1;
+	if (fa >= 0)
+		close(fa);
+	if (fb >= 0)
+		close(fb);
+	return la != lb;
+}
+
+/**
+ * refs_tool_copies_open() - open the views of a mirror's copies (spec 056
+ *	FR-026, FR-027; refs-fuse -o copy=, refs-info --copy)
+ * @name: the tool, for messages
+ * @image: the volume's image or device as given
+ * @dev: the volume's device from refs_tool_open()
+ * @parent: a parent image was given (refused: views cannot follow it)
+ * @paths: the views in copy order
+ * @n: how many were given
+ * @lock: a mutex for the counters (the tool's threads), or NULL
+ * @c: filled; release with refs_tool_copies_close(), also on failure
+ *
+ * Each view is opened read-only (refs_viewdev_open()) and read at the
+ * volume's offset in its image; the volume's own file, a view named twice
+ * and another size are refused here, the count, VBR and nocsum by the core
+ * at volume open.
+ *
+ * Return: 0, or a negative errno after a message on stderr.
+ */
+int refs_tool_copies_open(const char *name, const char *image,
+			  struct refs_dev *dev, bool parent,
+			  const char *const *paths, u32 n,
+			  pthread_mutex_t *lock, struct refs_copies *c)
+{
+	struct stat main_st, st[REFS_COPIES_MAX];
+	u64 off, base_size;
+	u32 i, j;
+	int ret;
+
+	memset(c, 0, sizeof(*c));
+	if (!n)
+		return 0;
+	if (n < REFS_COPIES_MIN || n > REFS_COPIES_MAX) {
+		fprintf(stderr, "%s: copy=: %u views given, a mirror has 2 or 3 copies\n",
+			name, n);
+		return -EINVAL;
+	}
+	if (parent || refs_slicedev_where(dev, &off, &base_size)) {
+		fprintf(stderr,
+			"%s: copy=: only with a raw image or a block device (not a container image, parent= or replay)\n",
+			name);
+		return -EINVAL;
+	}
+	if (stat(image, &main_st) < 0)
+		return -errno;
+	if (lock) {
+		c->lock = copies_lock_fn;
+		c->unlock = copies_unlock_fn;
+		c->lock_ctx = lock;
+	}
+	for (i = 0; i < n; i++) {
+		struct refs_dev *view;
+		const char *path = paths[i];
+
+		if (!path)
+			return -ENOMEM;
+		ret = refs_viewdev_open(path, &st[i], &view);
+		if (ret) {
+			fprintf(stderr, "%s: copy=%s: %s\n", name, path,
+				ret == -EPERM ?
+				"a writable block device (attach views read-only)" :
+				strerror(-ret));
+			return ret == -EPERM ? -EINVAL : ret;
+		}
+		ret = same_file(&st[i], &main_st) ? -EINVAL : 0;
+		for (j = 0; !ret && j < i; j++)
+			if (same_file(&st[i], &st[j]))
+				ret = -EINVAL;
+		if (ret) {
+			fprintf(stderr,
+				"%s: copy=%s: the volume's own device or a view named twice\n",
+				name, path);
+			refs_dev_put(view);
+			return ret;
+		}
+		/* FR-027: the same logical block size, both block devices */
+		if (S_ISBLK(st[i].st_mode) && S_ISBLK(main_st.st_mode) &&
+		    lbs_differ(image, path)) {
+			fprintf(stderr,
+				"%s: copy=%s: another logical block size than the volume's device\n",
+				name, path);
+			refs_dev_put(view);
+			return -EINVAL;
+		}
+		if (view->size != base_size) {
+			fprintf(stderr, "%s: copy=%s: %llu bytes, the volume's device has %llu\n",
+				name, path, (unsigned long long)view->size,
+				(unsigned long long)base_size);
+			refs_dev_put(view);
+			return -EINVAL;
+		}
+		/* the slice owns @view from now on, also on failure */
+		ret = refs_slicedev_range(view, off, dev->size, &c->dev[i]);
+		if (ret)
+			return ret;
+		c->name[i] = path;
+		c->n = i + 1;
+	}
+	return 0;
+}
+
+/**
+ * refs_tool_copies_close() - the unmount line of FR-029, the views released
+ * @c: from refs_tool_copies_open()
+ */
+void refs_tool_copies_close(struct refs_copies *c)
+{
+	u32 i;
+
+	refs_copy_summary(c);
+	for (i = 0; i < c->n; i++)
+		refs_dev_put(c->dev[i]);
+	c->n = 0;
 }

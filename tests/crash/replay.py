@@ -9,6 +9,11 @@ Spec 029 part F (T025).  Usage:
   replay.py points LOG --flushes
   replay.py cut IMAGE LOG --out FILE [--cut N] [--seed S]
                           [--loss none|drop|tear] [--force]
+  replay.py points-members LOG... (--count K [--seed S] | --flushes)
+  replay.py cut-members --images IMG... --logs LOG... --outdir DIR
+                        [--cut K] [--seed S] [--loss L] [--force]
+(the members modes: one logdev log per member disk of a Storage Spaces
+space, cut together by the host clock, spec 056 T016)
 
 LOG is a write log (userspace/refs_wlog.h, tests/crash/README.md) made while a
 writer ran on IMAGE; IMAGE must be the image as it was BEFORE that run (the
@@ -276,6 +281,81 @@ def choose_points(log, count, seed):
     return sorted(chosen)
 
 
+class MergedLog:
+    """The write logs of the members of one space (spec 056 T016), one
+    logdev per member disk, merged by the host clock: event k of the
+    merged log is the k-th event of all members in time order (ties by
+    member, then by the log's own order).  A cut k keeps, per member, its
+    events among the first k: a prefix of every member log, and causally
+    consistent, because a write issued after another one completed (a
+    data write after its dirty region mark) reaches its logdev later."""
+
+    def __init__(self, paths):
+        self.logs = [Log(p) for p in paths]
+        merged = []
+        for m, log in enumerate(self.logs):
+            last = None
+            for i, ev in enumerate(log.events):
+                if last is not None and ev.time_ns < last:
+                    raise LogError("%s: the host clock stepped back at event "
+                                   "%d" % (paths[m], i))
+                last = ev.time_ns
+                merged.append((ev.time_ns, m, i, ev))
+        merged.sort(key=lambda t: t[:3])
+        self.order = [(m, i) for _, m, i, _ in merged]
+        self.events = [ev for _, _, _, ev in merged]
+
+    def counts(self, k):
+        """Per member, how many of its events the cut k keeps."""
+        n = [0] * len(self.logs)
+        for m, _ in self.order[:k]:
+            n[m] += 1
+        return n
+
+    def cut_time(self, k):
+        """The time of the first event the cut drops (None: nothing)."""
+        return self.events[k].time_ns if k < len(self.events) else None
+
+
+def member_seed(seed, m):
+    """Each member's losses from its own generator."""
+    return (seed ^ ((m + 1) * 0x9E3779B97F4A7C15)) & M64
+
+
+def cmd_points_members(args):
+    ml = MergedLog(args.logs)
+    if args.flushes:
+        pts = flush_points(ml)
+    else:
+        pts = choose_points(ml, args.count, args.seed)
+    for k in pts:
+        print(k)
+    return 0
+
+
+def cmd_cut_members(args):
+    if len(args.images) != len(args.logs):
+        print("replay.py: one image per member log", file=sys.stderr)
+        return 2
+    ml = MergedLog(args.logs)
+    k = len(ml.events) if args.cut is None else args.cut
+    if not 0 <= k <= len(ml.events):
+        print("replay.py: cut %d outside 0..%d" % (k, len(ml.events)),
+              file=sys.stderr)
+        return 2
+    os.makedirs(args.outdir, exist_ok=True)
+    out = {"cut": k, "events": len(ml.events), "cut_time": ml.cut_time(k),
+           "members": []}
+    for m, n in enumerate(ml.counts(k)):
+        dst = os.path.join(args.outdir, "m%d.raw" % m)
+        out["members"].append(apply_cut(args.images[m], ml.logs[m], dst, n,
+                                        member_seed(args.seed, m), args.loss,
+                                        args.force))
+    json.dump(out, sys.stdout)
+    print()
+    return 0
+
+
 def cmd_info(args):
     log = Log(args.log)
     flushes = sum(1 for e in log.events if e.kind == T_FLUSH)
@@ -348,10 +428,27 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--loss", choices=LOSSES, default="tear")
     p.add_argument("--force", action="store_true")
+    p = sub.add_parser("points-members",
+                       help="cut points of a space's member logs (spec 056)")
+    p.add_argument("logs", nargs="+")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--count", type=int)
+    g.add_argument("--flushes", action="store_true")
+    p.add_argument("--seed", type=int, default=0)
+    p = sub.add_parser("cut-members",
+                       help="every member image after one cut (spec 056)")
+    p.add_argument("--images", nargs="+", required=True)
+    p.add_argument("--logs", nargs="+", required=True)
+    p.add_argument("--outdir", required=True)
+    p.add_argument("--cut", type=int)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--loss", choices=LOSSES, default="tear")
+    p.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
     try:
         return {"info": cmd_info, "points": cmd_points,
-                "cut": cmd_cut}[args.cmd](args)
+                "cut": cmd_cut, "points-members": cmd_points_members,
+                "cut-members": cmd_cut_members}[args.cmd](args)
     except (LogError, OSError, subprocess.CalledProcessError) as e:
         print("replay.py: %s" % e, file=sys.stderr)
         return 2

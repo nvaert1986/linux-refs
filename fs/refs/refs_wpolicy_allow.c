@@ -196,8 +196,11 @@ bool refs_wallow_vbr_flags(u8 minor, u32 flags)
  * 0x2602, which every Server 2025 upgrade to 3.14 leaves and a writer
  * keeps as found (F-CKPT-054, F-CKPT-025: bit 0x80 only picks the run
  * flag of new checksummed extent rows, refs_wext_geom_ck()). 0 on 3.1, 0x2
- * on 3.2 and 3.3 (F-V31-009, F-V32-004). Which flags go with which boot
- * sector flags: refs_wgate_path().
+ * on 3.2 and 3.3 (F-V31-009, F-V32-004). On volumes on resilient Storage
+ * Spaces (mirror, parity) the integrity state stays on and bit 0x2 is
+ * clear (F-CKPT-056, V): 0x2680 on 3.14 (Server 2025), 0x0 on 3.4 and
+ * 3.7; the writer keeps the word as found and never sets or clears 0x2.
+ * Which flags go with which boot sector flags: refs_wgate_path().
  *
  * Return: true when on the list.
  */
@@ -205,10 +208,13 @@ bool refs_wallow_ckpt_flags(u8 minor, u32 flags)
 {
 	if (minor == 1)
 		return flags == 0x0;	/* F-V31-009, V */
-	if (minor == 2 || minor == 3 || minor == 4 || minor == 7)
+	if (minor == 2 || minor == 3)
 		return flags == 0x2;
+	if (minor == 4 || minor == 7)	/* 0x0: F-CKPT-056 */
+		return flags == 0x2 || flags == 0x0;
 	if (minor == 14)
 		return flags == 0x2682 || flags == (0x2682 | 0x40) ||
+		       flags == 0x2680 ||	/* F-CKPT-056 */
 		       flags == 0x2602 || flags == REFS_WCKPT_DEDUP_314 ||
 		       flags == REFS_WCKPT_DEDUP_314_CLEARED;
 	return false;

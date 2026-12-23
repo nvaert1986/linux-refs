@@ -726,6 +726,81 @@ static void btree_any_dir_ids(struct kunit *test)
 	}
 }
 
+/* spec 056 FR-012: the page context's bad() hook */
+struct bad_rec {
+	int ret;		/* what the hook answers */
+	u32 calls;
+	u64 table_id;
+	u64 lcn;
+	int err;
+};
+
+static int bad_hook(void *ctx, u64 table_id, const struct refs_pageref *ref,
+		    int err)
+{
+	struct bad_rec *b = ctx;
+
+	b->calls++;
+	b->table_id = table_id;
+	b->lcn = ref->lcn[0];
+	b->err = err;
+	return b->ret ? b->ret : 0;
+}
+
+static void btree_bad_hook(struct kunit *test)
+{
+	struct refs_tree t = {};
+	struct bad_rec b = {};
+	struct col c = {};
+	struct tv tv = {};
+	u32 j;
+
+	/* 60 rows, 4 per leaf: leaf 3 holds ids[12] to ids[15] */
+	KUNIT_ASSERT_EQ(test, tv_build(&tv, &b4, 60, 4, 4, 0, 0), 0);
+	KUNIT_ASSERT_EQ(test, damage(&tv, leaf_lcn(&tv, 0, 3)), 0);
+	tree_of(&tv, 0, &t);
+
+	/* no hook: the walk fails as before */
+	KUNIT_EXPECT_EQ(test, refs_tree_iter(&t, collect, &c, NULL),
+			-REFS_EFSBADCRC);
+
+	/* a hook that skips: every other row, no page-count fault */
+	tv.pc.bad = bad_hook;
+	tv.pc.bad_ctx = &b;
+	c.n = 0;
+	KUNIT_EXPECT_EQ(test, refs_tree_iter(&t, collect, &c, NULL), 0);
+	KUNIT_EXPECT_EQ(test, c.n, 56u);
+	KUNIT_EXPECT_EQ(test, b.calls, 1u);
+	KUNIT_EXPECT_EQ(test, b.table_id, (u64)TID);
+	KUNIT_EXPECT_EQ(test, b.lcn, leaf_lcn(&tv, 0, 3));
+	KUNIT_EXPECT_EQ(test, b.err, -REFS_EFSBADCRC);
+	for (j = 0; j < c.n; j++)
+		KUNIT_EXPECT_TRUE(test, c.id[j] != ids[12] &&
+				  c.id[j] != ids[13] && c.id[j] != ids[14] &&
+				  c.id[j] != ids[15]);
+
+	/* a hook that refuses: its error */
+	b.ret = -EIO;
+	c.n = 0;
+	KUNIT_EXPECT_EQ(test, refs_tree_iter(&t, collect, &c, NULL), -EIO);
+
+	/* a lookup never skips */
+	b.ret = 0;
+	b.calls = 0;
+	c.n = 0;
+	KUNIT_EXPECT_EQ(test, lookup(&t, ids[13], &c), -REFS_EFSBADCRC);
+	KUNIT_EXPECT_EQ(test, b.calls, 0u);
+	KUNIT_EXPECT_EQ(test, c.n, 0u);
+
+	/* an unreadable root: nothing delivered, no error */
+	KUNIT_ASSERT_EQ(test, damage(&tv, tv.root[0].lcn[0]), 0);
+	c.n = 0;
+	KUNIT_EXPECT_EQ(test, refs_tree_iter(&t, collect, &c, NULL), 0);
+	KUNIT_EXPECT_EQ(test, c.n, 0u);
+	KUNIT_EXPECT_EQ(test, b.lcn, tv.root[0].lcn[0]);
+	refs_dev_put(tv.ov);
+}
+
 static struct kunit_case refs_btree_test_cases[] = {
 	KUNIT_CASE(btree_shapes_iter_and_lookup),
 	KUNIT_CASE(btree_faults),
@@ -736,6 +811,7 @@ static struct kunit_case refs_btree_test_cases[] = {
 	KUNIT_CASE(btree_next),
 	KUNIT_CASE(btree_extent_key),
 	KUNIT_CASE(btree_any_dir_ids),
+	KUNIT_CASE(btree_bad_hook),
 	{}
 };
 

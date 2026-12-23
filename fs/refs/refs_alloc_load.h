@@ -42,4 +42,14 @@ struct refs_aopen_opts {
 int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
 		    struct refs_alloc *al);
 
+/*
+ * Test build only (spec 056 FR-012 test): take the older checkpoint as
+ * if it were the newest's copy, so that the hold is empty. This writer
+ * never leaves a clean volume whose older checkpoint misses a directory
+ * page the newest one has; the per-operation refusals are tested on such
+ * a volume through this switch. Never set in the kernel or in the tools
+ * that are installed.
+ */
+extern bool refs_alloc_test_no_hold;
+
 #endif /* REFS_ALLOC_LOAD_H */

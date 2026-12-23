@@ -127,7 +127,8 @@ enum refs_log_level {
 };
 
 __printf(2, 3) void refs_log(enum refs_log_level level, const char *fmt, ...);
-__printf(2, 3) void refs_log_ratelimited(enum refs_log_level level,
+/* true when the line was logged, false when the rate limit dropped it */
+__printf(2, 3) bool refs_log_ratelimited(enum refs_log_level level,
 					 const char *fmt, ...);
 
 #define refs_err(fmt, ...) refs_log(REFS_LOG_ERR, fmt, ##__VA_ARGS__)

@@ -34,6 +34,8 @@ int refs_wres_table(const struct refs_vbr *v, const struct refs_wext_map *m,
 int refs_wres_table_summary(const struct refs_vbr *v,
 			    const struct refs_wext_map *m, u64 size,
 			    bool sparse, u8 *val, u32 len);
+int refs_wres_table_csum(const struct refs_vbr *v, u16 csum, u8 *val,
+			 u32 len);
 int refs_wres_data_set(const u8 *table, u32 tlen, struct refs_row *rows,
 		       u8 *buf, u32 buflen);
 int refs_wres_stream_ref(const struct refs_vbr *v, const u8 *name, u16 units,

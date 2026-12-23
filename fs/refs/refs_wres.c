@@ -484,6 +484,29 @@ int refs_wres_table_summary(const struct refs_vbr *v,
 }
 
 /**
+ * refs_wres_table_csum() - set the data checksum type of a stream table
+ *	value the tree writer edited (it keeps the root's u16 +0x16 as stored)
+ * @v: geometry of the volume (unused, for symmetry with the summary)
+ * @csum: the checksum type, 0 when integrity is off (F-WR-075, F-FEAT-074
+ *	C-6 (f))
+ * @val: the embedded table value (its index root at +0)
+ * @len: its length
+ *
+ * Return: 0, -EINVAL for a value that is no index root.
+ */
+int refs_wres_table_csum(const struct refs_vbr *v, u16 csum, u8 *val,
+			 u32 len)
+{
+	struct refs_iroot ir;
+
+	(void)v;
+	if (len < 0x18 || refs_iroot_parse(val, len, &ir))
+		return -EINVAL;
+	refs_put_le16(val + 0x16, csum);
+	return 0;
+}
+
+/**
  * refs_wres_table() - the stream table value of a non-resident stream
  * @v: geometry of the volume
  * @m: the stream's extent map (every run fits one row of the table)

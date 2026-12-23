@@ -250,6 +250,7 @@ struct refs_rcode {
 };
 
 const struct refs_rcode *refs_rplan_code(u32 op);
+bool refs_rplan_native_form(u8 minor, u32 vbr, u32 ck);
 bool refs_replay_needed(const struct refs_volume *vol);
 int refs_rplan_build(struct refs_volume *vol, unsigned int flags,
 		     struct refs_rplan *p);

@@ -760,9 +760,13 @@ static int sd_of_dir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	struct refs_object o;
 	struct refs_tree t;
 	u8 okey[REFS_WDIR_OWN_KEY_LEN];
-	int ret = base_dir(tx, ns, id, &o, &t);
+	int ret;
 
 	*ref = 0;
+	/* spec 056 FR-012: a refused directory is no candidate */
+	if (refs_dmg_blocked(tx->pc, id))
+		return 0;
+	ret = base_dir(tx, ns, id, &o, &t);
 	if (ret)
 		return ret;
 	refs_wdir_own_key(okey);
@@ -798,8 +802,12 @@ static int sd_scan_dir(struct wn_sd *c, u64 id)
 {
 	struct refs_object o;
 	struct refs_tree t;
-	int ret = base_dir(c->tx, c->ns, id, &o, &t);
+	int ret;
 
+	/* spec 056 FR-012: a refused directory's rows are not scanned */
+	if (refs_dmg_blocked(c->tx->pc, id))
+		return 0;
+	ret = base_dir(c->tx, c->ns, id, &o, &t);
 	if (ret)
 		return ret;
 	ret = refs_tree_iter(&t, sd_row_cb, c, NULL);
@@ -5184,6 +5192,25 @@ static int link_load(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	return ret;
 }
 
+/*
+ * spec 056 FR-012: a linked file whose 0x40 record lies in a refused
+ * directory, or one of whose names does, is refused while the operation
+ * still checks (names_sync() would meet that directory after the point
+ * of no return)
+ */
+static int names_dmg(struct refs_wtx *tx, u64 holder,
+		     const struct wn_names *nm)
+{
+	u32 i;
+
+	if (refs_dmg_blocked(tx->pc, holder))
+		return -EIO;
+	for (i = 0; i < nm->count; i++)
+		if (refs_dmg_blocked(tx->pc, nm->n[i].parent))
+			return -EIO;
+	return 0;
+}
+
 /* The 0x40 record of file (@number, @holder): as link_load() */
 static int link_load_id(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			u64 holder, u64 number, struct wn_link *l)
@@ -5209,6 +5236,8 @@ static int link_load_id(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = rec_keys_known(tx, holder, l->r40.val, l->r40.vlen, &low);
 	if (!ret)
 		ret = rec_names(tx, holder, l->r40.val, l->r40.vlen, &l->names);
+	if (!ret)
+		ret = names_dmg(tx, holder, &l->names);
 	if (ret)
 		return ret;
 	l->rec = refs_alloc(l->r40.vlen);
@@ -8825,15 +8854,19 @@ struct wn_dop {
 };
 
 /*
- * The stream table edited as a tree: the stored table value as the
- * embedded root, refs_wext_store() writes the changed runs (its pages
- * through the transaction with @holder's ID, F-REC-008), the summary is
- * put into the new root; the value goes to @o->tbl
+ * The stream table @root (one level or more) edited as a tree from @old to
+ * @m: refs_wext_store() writes the changed runs (its pages through the
+ * transaction with @holder's ID, F-REC-008), the summary is put into the
+ * new root; the value goes to @out. @dry: a trial, the pages go to
+ * stand-in places and nothing is written (refs_wtree_attach_dry()).
  */
-static int table_tree(struct refs_wtx *tx, u64 holder, struct wn_dop *o,
-		      u64 size, bool sparse, u32 *tlen)
+static int table_tree_ex(struct refs_wtx *tx, u64 holder, const u8 *root,
+			 u32 rlen, u16 klen, const struct refs_wext_map *old,
+			 const struct refs_wext_map *m, u64 size, bool sparse,
+			 bool dry, u8 *out, u32 max, u32 *len)
 {
 	const struct refs_wpolicy *pol;
+	struct refs_wtree_dry *dctx = NULL;
 	struct refs_wtree_tx ctx;
 	struct refs_wtree *wt;
 	struct refs_tree t = {};
@@ -8847,17 +8880,28 @@ static int table_tree(struct refs_wtx *tx, u64 holder, struct wn_dop *o,
 	t.pc = tx->pc;
 	t.cmap = tx->cmap;
 	t.table_id = holder;
-	t.emb = o->f.tval;
-	t.emb_len = o->f.tvlen;
+	t.emb = root;
+	t.emb_len = rlen;
 	t.cmp = refs_cmp_extent_key;
 	t.compact = true;
 	ret = refs_wtree_open(wt, &t, pol);
 	if (ret)
 		goto out;
-	refs_wtree_emb_key(wt, o->f.tklen);
-	ret = refs_wtree_attach(wt, &ctx, tx);
+	refs_wtree_emb_key(wt, klen);
+	if (dry) {
+		/*
+		 * the trial writes every page the real edit writes, so an
+		 * edit past the bound is refused here, before the first change
+		 */
+		dctx = refs_zalloc(sizeof(*dctx));
+		if (dctx)
+			dctx->max = REFS_WTREE_DRY_STREAM_MAX;
+		ret = dctx ? refs_wtree_attach_dry(wt, dctx, tx) : -ENOMEM;
+	} else {
+		ret = refs_wtree_attach(wt, &ctx, tx);
+	}
 	if (!ret)
-		ret = refs_wext_store(wt, &o->om, &o->m);
+		ret = refs_wext_store(wt, old, m);
 	/*
 	 * Runs equal in both maps (an overwrite in place, a size change
 	 * inside the allocated clusters) edit no row: the root stays the
@@ -8866,24 +8910,37 @@ static int table_tree(struct refs_wtx *tx, u64 holder, struct wn_dop *o,
 	 * this transaction (rec_clean_any() saw none at the start).
 	 */
 	if (!ret && !wt->emb && !wt->root_changed) {
-		if (o->f.tvlen > sizeof(o->tbl))
+		if (rlen > max)
 			ret = -EIO;
 		else
-			memcpy(o->tbl, o->f.tval, o->f.tvlen);
-		*tlen = o->f.tvlen;
-	} else if (!ret && (!wt->emb || wt->emb_len > sizeof(o->tbl))) {
+			memcpy(out, root, rlen);
+		*len = rlen;
+	} else if (!ret && (!wt->emb || wt->emb_len > max)) {
 		ret = -EIO;
 	} else if (!ret) {
-		memcpy(o->tbl, wt->emb, wt->emb_len);
-		*tlen = wt->emb_len;
+		memcpy(out, wt->emb, wt->emb_len);
+		*len = wt->emb_len;
 	}
 	if (!ret)
-		ret = refs_wres_table_summary(tx->pc->v, &o->m, size, sparse,
-					      o->tbl, *tlen);
+		ret = refs_wres_table_summary(tx->pc->v, m, size, sparse, out,
+					      *len);
 	refs_wtree_close(wt);
+	if (dctx) {
+		refs_wtree_dry_release(dctx);
+		refs_free(dctx);
+	}
 out:
 	refs_free(wt);
 	return ret;
+}
+
+/* the stored table of @o edited from the loaded map to @o->m */
+static int table_tree(struct refs_wtx *tx, u64 holder, struct wn_dop *o,
+		      u64 size, bool sparse, u32 *tlen)
+{
+	return table_tree_ex(tx, holder, o->f.tval, o->f.tvlen, o->f.tklen,
+			     &o->om, &o->m, size, sparse, false, o->tbl,
+			     sizeof(o->tbl), tlen);
 }
 
 /*
@@ -9256,6 +9313,63 @@ static int table_fits(struct refs_wtx *tx, u64 holder, const u8 *rec,
 }
 
 /*
+ * The integrity switch (F-WR-075) before any change: the flipped map @o->m
+ * as one embedded level when it fits (also for a table that had pages: they
+ * go, F-FEAT-074 C-6 (f) q41), else as a trial of the tree edit from the
+ * stored root (table_tree_ex(), dry: nothing is written); on 3.14 the
+ * record must hold the table that results (rec_fits()). Every refusal
+ * (-E2BIG for a row no page holds, -ENOSPC for the trial) comes here.
+ */
+static int iop_fits(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 rlen,
+		    u16 rklen, struct wn_dop *o, u64 size, bool integ,
+		    bool sparse)
+{
+	const struct refs_vbr *v = tx->pc->v;
+	struct wn_redit re[2] = {};
+	struct refs_row rows[2] = {};
+	u32 tlen = 0, k;
+	u8 *root;
+	int ret;
+
+	ret = refs_wres_table(v, &o->m, size, integ, sparse, o->tbl,
+			      sizeof(o->tbl), &tlen);
+	if (ret == -E2BIG) {
+		/* the copy table37_to_314() would patch (3.7 form on 3.14) */
+		root = refs_alloc(o->f.tvlen);
+		if (!root)
+			return -ENOMEM;
+		memcpy(root, o->f.tval, o->f.tvlen);
+		if (table37(v, o)) {
+			refs_put_le32(root + REFS_IROOT_SCHEMA_OFF,
+				      REFS_SCHEMA_STREAM_200);
+			refs_put_le32(root + WN_IR_SCHEMA2,
+				      REFS_SCHEMA_STREAM_200);
+		}
+		ret = table_tree_ex(tx, holder, root, o->f.tvlen, o->f.tklen,
+				    &o->om, &o->m, size, sparse, true, o->tbl,
+				    sizeof(o->tbl), &tlen);
+		refs_free(root);
+		if (!ret)
+			ret = refs_wres_table_csum(v, integ ? o->m.g.csum_type :
+						   0, o->tbl, tlen);
+	}
+	if (ret)
+		return ret == -E2BIG ? -EOPNOTSUPP : ret;
+	for (k = 0; k < o->f.n && !o->f.table[k]; k++)
+		;
+	if (v->minor != 14 || k == o->f.n)
+		return 0;
+	ret = refs_wres_data_set(o->tbl, tlen, rows, o->sbuf,
+				 sizeof(o->sbuf));
+	if (ret)
+		return ret;
+	re[0].row = (struct refs_row){ .key = o->f.keys[k],
+				       .key_len = o->f.klen[k] };
+	re[1].row = rows[1];
+	return rec_fits(tx, holder, rec, rlen, rklen, re, 2);
+}
+
+/*
  * Files with stream snapshots (spec 052): the live element's rows go into
  * @o->m (a layered map), every other element into @o->ws. Refused here,
  * before anything changes: a version without snapshot writes (FR-001),
@@ -9561,13 +9675,93 @@ static int efs_run(struct refs_wext_map *m, u64 vcn, u32 n, u16 flags)
 }
 
 /*
- * The stream table of @r's restore in one embedded level (the conversion
- * builds no table pages, refs_wres_table()): the runs of efs_clusters()
- * at placeholder clusters, into @tbl (@max bytes), its length in @len.
+ * The shapes of an encrypted stream table the facts state as Windows'
+ * (V): at 4 KiB level 0, 1, and 2 with one inner page (F-FEAT-076 (a));
+ * at 64 KiB level 0 and 1 (F-FEAT-077 (a), (b)), level 1 only past the
+ * 577 rows a level-0 root holds there. Level 2 at 64 KiB
+ * (F-FEAT-077 (d), H), an inner page that splits (F-FEAT-079: V only for
+ * restores, H for tables written in VCN order) and level 3 are refused.
+ */
+/* Rows a 64 KiB stream table root holds at level 0 (F-FEAT-077 (a)) */
+#define WN_EFS_ROOT64_ROWS	577
+
+static int efs_shape_ok(const struct refs_vbr *v, const u8 *val, u32 len)
+{
+	struct refs_iroot ir;
+	u8 level;
+
+	if (refs_iroot_parse(val, len, &ir) ||
+	    len < ir.ihdr_off + REFS_IHDR_SIZE)
+		return -EIO;
+	level = val[ir.ihdr_off + REFS_IHDR_LEVEL_OFF];
+	/*
+	 * 64 KiB: Windows keeps up to 577 rows in a level-0 root (F-FEAT-077
+	 * (a), V); the writer's root room at 64 KiB is smaller, so such a
+	 * table would get a leaf Windows does not make
+	 */
+	if (level && v->cluster_size == 65536 &&
+	    ir.tree_rows <= WN_EFS_ROOT64_ROWS) {
+		refs_log_ratelimited(REFS_LOG_WARN,
+				     "refs: restore refused: %llu rows of a 64 KiB encrypted stream table that Windows keeps in its root",
+				     (unsigned long long)ir.tree_rows);
+		return -EOPNOTSUPP;
+	}
+	if (level <= 1)
+		return 0;
+	if (level == 2 && v->cluster_size == 4096 &&
+	    refs_le32(val + ir.ihdr_off + REFS_IHDR_ROW_COUNT_OFF) == 1)
+		return 0;
+	return -EOPNOTSUPP;
+}
+
+/*
+ * An encrypted file's stream table past one embedded level, built like a
+ * plain one (F-FEAT-076 writer rule, F-WR-118): the general tree writer
+ * from the empty one-level root (refs_wres_table() of no runs) with the
+ * runs of @m in VCN order (refs_wext_store()); the root keeps the summary
+ * at +0x28 (F-FEAT-075 (a)), the caller puts its marks
+ * (refs_efsraw_sum_marks()); the leaves carry only the rows (F-FEAT-075
+ * (b)). @dry: a trial (table_tree_ex()), bounded as the integrity
+ * switch's (REFS_WTREE_DRY_STREAM_MAX pages). Into @out (@max bytes).
+ * Return: 0, -EOPNOTSUPP for a shape the facts do not state or a trial
+ * past its bound, or another error.
+ */
+static int efs_tree(struct refs_wtx *tx, u64 holder,
+		    const struct refs_wext_map *m, u64 size, bool sparse,
+		    bool dry, u8 *out, u32 max, u32 *len)
+{
+	const struct refs_vbr *v = tx->pc->v;
+	struct refs_wext_map empty;
+	u8 *root = refs_alloc(REFS_WREC_MAX);
+	u32 rlen = 0;
+	int ret;
+
+	if (!root)
+		return -ENOMEM;
+	refs_wext_init(&empty, &m->g);
+	ret = refs_wres_table(v, &empty, size, false, sparse, root,
+			      REFS_WREC_MAX, &rlen);
+	/* the key of the table's row: the 3.14 element key (F-FEAT-077 (a)) */
+	if (!ret)
+		ret = table_tree_ex(tx, holder, root, rlen, WN_PREFIX + 32,
+				    &empty, m, size, sparse, dry, out, max,
+				    len);
+	if (!ret)
+		ret = efs_shape_ok(v, out, *len);
+	refs_wext_free(&empty);
+	refs_free(root);
+	return ret == -E2BIG ? -EOPNOTSUPP : ret;
+}
+
+/*
+ * The stream table of @r's restore: the runs of efs_clusters() at
+ * placeholder clusters, in one embedded level (refs_wres_table()) or, with
+ * @tree (the unnamed data), as a trial tree (efs_tree()); into @tbl (@max
+ * bytes), its length in @len, *@ml (may be NULL) whether it has pages.
  * Return: 0, -EOPNOTSUPP when they do not fit, or another error.
  */
-static int efs_table(struct refs_wtx *tx, const struct refs_efsraw *r,
-		     u8 *tbl, u32 max, u32 *len)
+static int efs_table_ex(struct refs_wtx *tx, const struct refs_efsraw *r,
+			bool tree, u8 *tbl, u32 max, u32 *len, bool *ml)
 {
 	const struct refs_vbr *v = tx->pc->v;
 	struct refs_efsraw_iter it = {};
@@ -9603,27 +9797,45 @@ static int efs_table(struct refs_wtx *tx, const struct refs_efsraw *r,
 	if (!ret)
 		ret = refs_wres_table(v, &m, r->size, false, r->sparse, tbl,
 				      max, len);
+	if (ml)
+		*ml = ret == -E2BIG && tree;
+	if (ret == -E2BIG && tree)
+		ret = efs_tree(tx, 0, &m, r->size, r->sparse, true, tbl, max,
+			       len);
 	if (ret == -E2BIG)
 		ret = -EOPNOTSUPP;
 	refs_wext_free(&m);
 	return ret;
 }
 
+/* One embedded level only (the named stream, stream_op()) */
+static int efs_table(struct refs_wtx *tx, const struct refs_efsraw *r,
+		     u8 *tbl, u32 max, u32 *len)
+{
+	return efs_table_ex(tx, r, false, tbl, max, len, NULL);
+}
+
 /*
- * Do the rows of @r's restore, and of its named stream, fit one embedded
- * stream table level each (efs_table()), checked before any change.
+ * Do the rows of @r's restore fit: the unnamed data as one embedded level
+ * or as a trial tree (efs_table_ex()), its named stream as one level; a
+ * named stream next to an unnamed table with pages is refused (the
+ * following stream_op() would meet pages this transaction changed,
+ * rec_keys_known()). Checked before any change.
  * Return: 0, -EOPNOTSUPP when they do not fit, or another error.
  */
 static int efs_fits(struct refs_wtx *tx, const struct refs_efsraw *r)
 {
 	struct refs_efsraw nsr;
 	u8 *tbl = refs_alloc(REFS_WREC_MAX);
+	bool ml = false;
 	u32 len;
 	int ret;
 
 	if (!tbl)
 		return -ENOMEM;
-	ret = efs_table(tx, r, tbl, REFS_WREC_MAX, &len);
+	ret = efs_table_ex(tx, r, true, tbl, REFS_WREC_MAX, &len, &ml);
+	if (!ret && ml && r->named)
+		ret = -EOPNOTSUPP;
 	if (!ret && r->named) {
 		ret = refs_efsraw_named(r, &nsr);
 		/* stream_op() takes a u32 size, U32_MAX meaning a delete */
@@ -9669,13 +9881,18 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
  * change and Named data extend before the Close (F-2, F-8). No key is
  * read or needed.
  *
+ * The stream table of the data grows into pages as a plain one
+ * (F-FEAT-076 writer rule, efs_tree()); a named stream's table stays one
+ * embedded level.
+ *
  * Return: as refs_wns_create(); -EOPNOTSUPP for another version, a
  * folder, more than one, an empty or a sparse named stream (refused by
- * the parser), more rows than one
- * embedded table level holds (a 4 KiB sparse file of 2 MiB: 511 rows;
- * the table pages are not built for a restore), a
- * cluster size other than the stream's, an integrity folder; after the
- * first change any error, with the transaction failed.
+ * the parser), a file or named stream of 2^32 bytes or more (F-FEAT-078),
+ * a data table past the trial's bound (REFS_WTREE_DRY_STREAM_MAX pages) or
+ * of a shape the facts do not state (efs_shape_ok()), a named stream next
+ * to a data table with pages or one past one level, a cluster size other
+ * than the stream's, an integrity folder; after the first change any
+ * error, with the transaction failed.
  */
 int refs_wns_efs_restore(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			 u64 dir_id, const u8 *name, u16 units, u64 time,
@@ -10095,16 +10312,18 @@ static int data_op_i(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		 * not enforced (F-WR-075: bit 0x2 of the table root's u32
 		 * +0x08): what the switch does with it is not stated
 		 */
-		ret = o->ml || !o->f.tval || o->f.tvlen < 12 ||
+		ret = !o->f.tval || o->f.tvlen < 12 ||
 		      (refs_le32(o->f.tval + 8) & 0x2) ? -EOPNOTSUPP : 0;
+		/* the map as loaded, for refs_wext_store() (table_tree()) */
+		if (!ret) {
+			ret = refs_wext_clone(&o->om, &o->m);
+			o->om_loaded = !ret;
+		}
 		if (!ret)
 			ret = refs_wdata_integrity(&c, iop == WN_IOP_ON);
 		if (!ret)
-			ret = refs_wres_table(v, &o->m, c.size, c.integrity,
-					      c.sparse, o->tbl, sizeof(o->tbl),
-					      &tlen);
-		if (ret == -E2BIG)
-			ret = -EOPNOTSUPP;
+			ret = iop_fits(tx, holder, rec, rlen, rklen, o, c.size,
+				       c.integrity, c.sparse);
 	}
 	if (ret)
 		goto out;
@@ -10206,6 +10425,25 @@ static int data_op_i(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		if (!ret)
 			ret = refs_wres_table(v, &o->m, c.size, integ, c.sparse,
 					      o->tbl, sizeof(o->tbl), &tlen);
+		/*
+		 * a restore past one level: the tree efs_fits() tried. The real
+		 * map may hold more rows than that trial (write_new_rows()
+		 * splits a run on ENOSPC), so it is tried again first: past
+		 * the bound, or next to a named stream (whose stream_op() would
+		 * meet the pages, efs_fits()), the transaction fails here and
+		 * nothing is committed
+		 */
+		if (ret == -E2BIG && efs) {
+			ret = efs->named ? -EOPNOTSUPP :
+			      efs_tree(tx, holder, &o->m, c.size, c.sparse,
+				       true, o->tbl, sizeof(o->tbl), &tlen);
+			if (!ret)
+				ret = efs_tree(tx, holder, &o->m, c.size,
+					       c.sparse, false, o->tbl,
+					       sizeof(o->tbl), &tlen);
+		}
+		/* table_slots() registers the root's pages for the commit */
+		o->tlen = tlen;
 		/* F-FEAT-039 (c), (d): summary word 4, flags 0x40000001 */
 		if (!ret && efs)
 			ret = tlen > WN_TBL_SUM ?
@@ -10218,9 +10456,18 @@ static int data_op_i(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 						     .key_len = o->f.klen[0] };
 		o->re[ne++].row = o->rows[0];
 		o->re[ne++].row = o->rows[1];
+		/*
+		 * table_slots() finds the table by the key of o->rows[0]: the
+		 * data row (rows[1] here, the edits hold their own copies)
+		 */
+		if (efs)
+			o->rows[0] = o->rows[1];
 	} else {
-		ret = refs_wext_clone(&o->om, &o->m);
-		o->om_loaded = !ret;
+		/* the switch cloned the map before its runs flipped */
+		if (!iop) {
+			ret = refs_wext_clone(&o->om, &o->m);
+			o->om_loaded = !ret;
+		}
 		if (!ret && iop) {
 			/* the runs were switched before the journal */
 		} else if (!ret && jrn) {
@@ -10246,19 +10493,34 @@ static int data_op_i(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		/* the released compressed clusters (F-WR-083 (1), spec 053) */
 		if (!ret)
 			ret = refs_wcz_store(&o->cz, tx);
-		if (!ret && !o->ml)
+		/*
+		 * the switch: one level when the new rows fit it, the pages
+		 * of a multi-level table then go (F-FEAT-074 C-6 (f), q41;
+		 * F-WR-119), else the tree as below
+		 */
+		if (!ret && (!o->ml || iop))
 			ret = refs_wres_table(v, &o->m, c.size, integ, c.sparse,
 					      o->tbl, sizeof(o->tbl), &tlen);
+		if (!ret && iop && o->ml)
+			ret = drop_below(tx, holder, o->f.tval, o->f.tvlen);
 		/*
 		 * the runs no longer fit one embedded level, or the table has
 		 * pages already: the table is edited as a tree (032,
 		 * refs_wext_store()), its root grows into pages (3.4, 3.7) or
 		 * in place (3.14, up to 032's limit)
 		 */
-		if (((!ret && o->ml) || ret == -E2BIG) && o->f.tval) {
+		else if (((!ret && o->ml) || ret == -E2BIG) && o->f.tval) {
 			table37_to_314(v, o);
 			ret = table_tree(tx, holder, o, c.size, c.sparse, &tlen);
 		}
+		/*
+		 * the tree writer keeps the root's u16 +0x16 as stored: the
+		 * switch sets the checksum type or clears it (F-WR-075,
+		 * F-FEAT-074 C-6 (f))
+		 */
+		if (!ret && iop)
+			ret = refs_wres_table_csum(v, integ ? o->m.g.csum_type :
+						   0, o->tbl, tlen);
 		o->tlen = tlen;
 		for (i = 0; !ret && i < o->f.n; i++)
 			if (o->f.table[i])
@@ -10459,10 +10721,12 @@ static int data_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
  * Return: 0; with the transaction untouched: -ENOENT, -EISDIR (folders:
  * not built), -EOPNOTSUPP for what the facts do not state (sparse,
  * encrypted, reparse and hard-linked files, stream snapshots,
- * shared clusters, a stream table of more than one embedded level, 3.14
- * resident data that is not empty, a checksummed row flag other than
- * 0xD0) and for 3.1/3.2; after the first change any error, with the
- * transaction failed.
+ * shared clusters, 3.14 resident data that is not empty, a checksummed
+ * row flag other than 0xD0, zeroed 0xC0 rows when switching off, a
+ * multi-level 3.7-form table on 3.14, a row no page holds) and for
+ * 3.1/3.2; after the first change any error, with the transaction failed.
+ * The stream table grows into child pages or shrinks out of them as the
+ * new rows need (table_tree(), F-FEAT-074 C-6 (f)).
  */
 int refs_wns_integrity(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		       u64 dir_id, const u8 *name, u16 units, bool on, u64 time)

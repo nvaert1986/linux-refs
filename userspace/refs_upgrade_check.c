@@ -4,8 +4,8 @@
  * written (spec 043 block C, FR-009, FR-010, FR-012 to FR-016): the clean
  * test, the strict checker, the census through the writer's per-file
  * policy, the change journal, the cluster size, the space, and the
- * writer's own mount gate (Storage Spaces or a read-only device, the
- * allow-list). Read-only.
+ * writer's own mount gate (a read-only device, the allow-list).
+ * Read-only.
  *
  * Choices, not spec text:
  *  - the census walks every directory table as the writer's gate does and
@@ -412,8 +412,9 @@ int refs_upg_census_text(const struct refs_upg_census *c, char *err,
  * refs_upg_checks() - every check of a source before writing
  * @vol: the open source volume (read-only)
  * @s: the step
- * @rodev: the device cannot be written (Storage Spaces are served
- *	read-only; the writer's detection, 034 FR-033)
+ * @rodev: the device cannot be written (for example a Storage Spaces
+ *	space set up without --read-write; spaces are not detected, spec 056
+ *	FR-002)
  * @out: gets the strict checker's warnings, one per line (may be NULL)
  * @outlen: room in @out
  * @err: gets the refusal
@@ -422,7 +423,7 @@ int refs_upg_census_text(const struct refs_upg_census *c, char *err,
  * In this order: cluster size (FR-014), clean (FR-010), the strict checker
  * (FR-012: before anything else reads the directory tables, so a damaged
  * page is reported with its finding), the writer's mount gate on the source
- * (Storage Spaces or a read-only device, the version's allow-list, FR-009,
+ * (a read-only device, the version's allow-list, FR-009,
  * FR-011), the change journal (FR-015), the census (FR-013), the space
  * (FR-016). The first refusal is the one reported.
  *

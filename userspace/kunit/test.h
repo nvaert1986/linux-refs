@@ -102,6 +102,11 @@ void kunit_report(struct kunit *test, bool ok, bool assert, const char *file,
 #define KUNIT_EXPECT_PTR_EQ(t, l, r) KUNIT_BOOL_CHECK(t, false, (l) == (r))
 #define KUNIT_EXPECT_MEMEQ(t, l, r, n) \
 	KUNIT_BOOL_CHECK(t, false, memcmp(l, r, n) == 0)
+/* as the kernel's: strcmp() of two C strings (the strings not printed) */
+#define KUNIT_EXPECT_STREQ(t, l, r) \
+	KUNIT_BOOL_CHECK(t, false, strcmp(l, r) == 0)
+#define KUNIT_EXPECT_STRNEQ(t, l, r) \
+	KUNIT_BOOL_CHECK(t, false, strcmp(l, r) != 0)
 
 /* the message is not printed in userspace */
 #define KUNIT_EXPECT_EQ_MSG(t, l, r, fmt, ...) do {			\
@@ -114,5 +119,7 @@ void kunit_report(struct kunit *test, bool ok, bool assert, const char *file,
 #define KUNIT_ASSERT_TRUE(t, c) KUNIT_BOOL_CHECK(t, true, c)
 #define KUNIT_ASSERT_FALSE(t, c) KUNIT_BOOL_CHECK(t, true, !(c))
 #define KUNIT_ASSERT_NOT_NULL(t, p) KUNIT_BOOL_CHECK(t, true, (p) != NULL)
+#define KUNIT_ASSERT_STREQ(t, l, r) \
+	KUNIT_BOOL_CHECK(t, true, strcmp(l, r) == 0)
 
 #endif /* REFS_USER_KUNIT_TEST_H */

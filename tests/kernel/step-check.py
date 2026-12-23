@@ -66,6 +66,14 @@ def main():
     with open(filt, "w") as f:
         # a compound op refused after its first system call (run-step.py)
         part = {r["index"]: r["partial"] for r in recs if r.get("partial")}
+        # an overwrite is open(O_TRUNC) and a write: a write refused for
+        # room (ENOSPC, e.g. 3.1's container 0 on a small space) leaves the
+        # file truncated, as a shell's ">" does
+        for r in recs:
+            if (r["op"] == "overwrite" and r["return"] == "ENOSPC" and
+                    r["index"] not in part):
+                part[r["index"]] = [steplib.format_op(
+                    {"op": "trunc", "path": r["args"]["path"], "size": 0})]
         kept = []
         for i, l in enumerate(body):
             kept += [l] if i in ok else part.get(i, [])
