@@ -15,7 +15,7 @@ files off them, without Windows. It comes as:
 
 All three share the same core code, so they see a volume the same way.
 
-**Status:** release 1.6.1 (1.6.0 plus a fix to build on Linux 7.4): forensics tools, disk images and more read
+**Status:** release 1.6.2 (1.6.1 plus five reader fixes): forensics tools, disk images and more read
 support; still read-only. 1.5 is the long-term-support
 series (security fixes for 1.5.x, [SECURITY.md](SECURITY.md)). Release
 gate: passed ([docs/TESTING.md](docs/TESTING.md), sections 14 and 15).

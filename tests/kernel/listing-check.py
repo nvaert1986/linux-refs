@@ -215,6 +215,54 @@ def check_handles(man, got, cold, diff):
         diff("cold handle", p, f"result {res}")
 
 
+def check_other_case(got, oc, diff):
+    """1.6.2: every entry is found by its name in another case, each
+    spelling on a mount of its own (init.c other_case()), as Windows finds
+    it. Not compared: a name that equals another of its folder but for the
+    case (a case-sensitive folder). Returns the number of lookups."""
+    names = {}
+    for p in got:
+        names[p.upper()] = names.get(p.upper(), 0) + 1
+    asked = None
+    for r in oc:
+        if "oc_asked" in r:
+            asked = r["oc_asked"]
+        elif names.get(r["oc_path"].upper()) == 1:
+            diff("other case", r["oc_path"], f"{r['oc_name']!r}: result {r['oc']}")
+    if asked is None:
+        diff("other case", "-", "the lookups did not run to the end")
+    return asked
+
+
+def check_names(man, got, oc, diff):
+    """1.6.2: a manifest of names only (EXP-925 to EXP-928: folder and name
+    in UTF-16 as hex digits): the same files in the same folders, each
+    found in another case too"""
+    want = {e["dir"] + "/" + bytes.fromhex(e["name"]).decode("utf-16-be")
+            for e in man["entries"]}
+    files = {p for p, g in got.items() if g.get("type") == "f"}
+    for p in sorted(want - files):
+        diff("missing", p, "not listed")
+    for p in sorted(files - want):
+        diff("extra", p, "not in the manifest")
+    for p, g in sorted(got.items()):
+        if "error" in g:
+            diff("error", p, f"errno {g['error']}")
+    asked = check_other_case(got, oc, diff)
+    return f"{len(want)} names equal, {asked} lookups in another case"
+
+
+def report(diffs, ok):
+    if not diffs:
+        print(ok)
+        return 0
+    for kind, lines in sorted(diffs.items()):
+        print(f"{len(lines)} x {kind}")
+        for line in lines[:3]:
+            print(f"    {line}")
+    return 1
+
+
 def check_volinfo(man, got, vi, diff):
     """spec 095: the label Windows gave, an 8-byte UUID; spec 096: every
     entry has a descriptor on 3.4, 3.7 and 3.14, none elsewhere"""
@@ -268,9 +316,12 @@ def main():
     if a.refs_version:
         man.setdefault("volume", {})["refs_version"] = a.refs_version
     excl = set(man.get("excluded", []))
-    want = {e["path"]: e for e in normalize(man["entries"])
-            if e["path"].split("/")[0] not in excl}
+    names_only = man.get("schema") == "r1xv-look"
+    want = {} if names_only else \
+        {e["path"]: e for e in normalize(man["entries"])
+         if e["path"].split("/")[0] not in excl}
     got = {}
+    oc = []                     # 1.6.2: names in another case
     cold = []                   # 1.6: handles opened after drop_caches
     fs_errors = None            # 1.6: FAN_FS_ERROR events of the mount
     volinfo = None              # 1.6: label and UUID of the mount
@@ -291,6 +342,8 @@ def main():
             fs_errors = r["fs_errors"]
         elif "label" in r and "uuid" in r:
             volinfo = r
+        elif "oc" in r or "oc_asked" in r:
+            oc.append(r)
         elif "cold" in r:
             if r["cold"].split("/")[0] not in excl:
                 cold.append(r)
@@ -307,6 +360,10 @@ def main():
 
     if not ended:
         diff("listing", "-", "incomplete (no end marker)")
+    if names_only:
+        ok = check_names(man, got, oc, diff)
+        check_fs_errors(a, fs_errors, diff)
+        return report(diffs, ok)
     groups = {}
     dedup_vol = any("dedup" in (w.get("features") or [])
                     for w in want.values())
@@ -414,20 +471,15 @@ def main():
     if a.refused not in (None, "any") and refused != int(a.refused):
         diff("refused", "-", f"{refused} files refused, want {a.refused}")
     check_handles(man, got, cold, diff)
+    asked = check_other_case(got, oc, diff)
     check_volinfo(man, got, volinfo, diff)
     check_fs_errors(a, fs_errors, diff)
-    if not diffs:
-        extra = f", {refused} refused" if a.refused is not None else ""
-        extra += (f", {a.damaged} read with nocsum" if a.nocsum else
-                  f", {a.damaged} EIO") if a.damaged else ""
-        print(f"{len(want)} entries equal ({sparse} files with holes, "
-              f"{nstreams} streams{extra})")
-        return 0
-    for kind, lines in sorted(diffs.items()):
-        print(f"{len(lines)} x {kind}")
-        for line in lines[:3]:
-            print(f"    {line}")
-    return 1
+    extra = f", {refused} refused" if a.refused is not None else ""
+    extra += (f", {a.damaged} read with nocsum" if a.nocsum else
+              f", {a.damaged} EIO") if a.damaged else ""
+    return report(diffs, f"{len(want)} entries equal ({sparse} files with "
+                  f"holes, {nstreams} streams{extra}), {asked} lookups in "
+                  "another case")
 
 
 if __name__ == "__main__":

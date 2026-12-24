@@ -455,9 +455,24 @@ int refs_ns_row_entry_ex(const struct refs_row *row, u64 dir_id, bool v1x,
  * file (F-NS-042's rule): the two are equal on every volume Windows made
  * or wrote except for moved files, which take the first branch (F-NS-042),
  * and +0x58 needs no scan of the directory's 0x20 rows.
+ *
+ * A 1.x file: the folder it was created in and its number there, which its
+ * record holds and a move changes neither of (F-V1X-018, F-V1X-019). Its
+ * location is no identity: the new folder can have a file of its own with
+ * that number, and a mount then served one file's data for both. A record
+ * that names no folder is not Windows'. Only its location is left to tell
+ * it from other files; it is taken as moved, so that it cannot equal the
+ * file whose real ID that location is.
  */
 void refs_entry_id(const struct refs_entry *e, struct refs_file_id *id)
 {
+	if (!e->is_dir && e->subtype == NAME_FILE && !e->rec_err &&
+	    e->rec.v1x) {
+		id->dir = e->rec.home_dir ? e->rec.home_dir : e->dir_id;
+		id->number = e->rec.file_number;
+		id->moved = !e->rec.home_dir;
+		return;
+	}
 	if (!e->is_dir && e->subtype == NAME_FILE && !e->rec_err &&
 	    e->rec.orig_number && e->rec.orig_dir) {
 		id->dir = e->rec.orig_dir;
@@ -768,6 +783,17 @@ static int find_row(void *ctx, const struct refs_entry *e)
 	return 0;
 }
 
+/*
+ * Asking for a name in a case the directory has several times in is up to
+ * any user, so the log is limited
+ */
+static void ambiguous(u64 dir_id, u32 n)
+{
+	refs_log_ratelimited(REFS_LOG_WARN,
+			     "directory 0x%llx: %u names differ only in case",
+			     (unsigned long long)dir_id, n);
+}
+
 /* A reference's record: the subdirectory's own or the hard link's */
 static void resolve_ref(struct refs_ns *ns, struct refs_entry *e)
 {
@@ -808,8 +834,7 @@ int refs_ns_lookup_scan(struct refs_ns *ns, u64 dir_id, const u8 *name,
 		return ret;
 	if (!f.exact && f.nocase != 1) {
 		if (f.nocase > 1)
-			refs_warn("directory 0x%llx: %u names differ only in case",
-				  (unsigned long long)dir_id, f.nocase);
+			ambiguous(dir_id, f.nocase);
 		return -ENOENT;
 	}
 	resolve_ref(ns, out);
@@ -836,6 +861,14 @@ static int search_row(void *ctx, const struct refs_row *row)
 	return 0;
 }
 
+/* A row whose name equals the wanted one without case: the first is kept */
+static int nocase_row(void *ctx, const struct refs_row *row)
+{
+	struct search_ctx *sc = ctx;
+
+	return sc->f->nocase++ ? 0 : search_row(ctx, row);
+}
+
 /**
  * refs_ns_lookup() - find a name in a directory
  * @ns: the namespace
@@ -851,6 +884,9 @@ static int search_row(void *ctx, const struct refs_row *row)
  * directory. Without an exact match, a directory with the case-sensitive
  * flag (F-NS-024) has no answer; any other directory is searched again
  * ignoring case (FR-031), and the one such name is returned as stored.
+ * Several such names (ReFS 1.x can hold them, and a directory that was
+ * case-sensitive before) are ambiguous and give -ENOENT, as in
+ * refs_ns_lookup_scan().
  *
  * Return: 0, -ENOENT, -ENOTDIR, or a negative errno.
  */
@@ -863,6 +899,7 @@ int refs_ns_lookup(struct refs_ns *ns, u64 dir_id, const u8 *name,
 	struct refs_record dr;
 	struct refs_object o;
 	struct refs_tree t = {};
+	refs_key_cmp nocase;
 	int ret;
 
 	if (!name_len || name_len > REFS_NS_NAME_MAX)
@@ -880,10 +917,14 @@ int refs_ns_lookup(struct refs_ns *ns, u64 dir_id, const u8 *name,
 			return ret;
 		if (dr.flags_raw & CASE_SENSITIVE)
 			return -ENOENT;
-		t.cmp = ns->vol->vbr.v1x ? key_cmp_v1x_nocase :
-					   refs_ns_key_cmp_nocase;
-		ret = refs_tree_lookup(&t, key, 4 + 2 * name_len, search_row,
-				       &sc, NULL);
+		nocase = ns->vol->vbr.v1x ? key_cmp_v1x_nocase :
+					    refs_ns_key_cmp_nocase;
+		ret = refs_tree_lookup_range(&t, nocase, key, 4 + 2 * name_len,
+					     nocase_row, &sc, NULL);
+		if (!ret && f.nocase > 1) {
+			ambiguous(dir_id, f.nocase);
+			ret = -ENOENT;
+		}
 	}
 	if (ret)
 		return ret;

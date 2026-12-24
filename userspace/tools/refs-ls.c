@@ -363,8 +363,8 @@ static void json_markers(const struct refs_entry *e)
  * by refs_tool_text_name(), see on_entry())
  * @name: the stored name, display form
  * The file ID shown (id=, JSON "file_number" and "dir_id") is the one
- * Windows reports, refs_entry_id(): for a file moved on 3.4 its original
- * ID (F-REC-023), else the location as before.
+ * Windows reports, refs_entry_id(): for a file moved on 3.4 or on 1.x its
+ * original ID (F-REC-023, F-V1X-019), else the location as before.
  */
 static void print_entry(const char *path, const char *spath,
 			const char *name, const struct refs_entry *e)

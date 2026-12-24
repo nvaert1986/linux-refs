@@ -443,10 +443,24 @@ static void attr_value_rules(struct kunit *test)
 	rb_put64(v + 0x20, 41);
 	KUNIT_EXPECT_EQ(test, val_of(v, len, REFS_ATTR_DATA, &val),
 			-REFS_EFSCORRUPTED);	/* data past the body */
+	/* integrity flags (F-REC-048): 1 = enforcement off, with a type */
 	len = rb_value(v, 0, data, 40, true);
 	rb_put64(v + 0x10, 1);
 	KUNIT_EXPECT_EQ(test, val_of(v, len, REFS_ATTR_DATA, &val),
-			-REFS_EFSCORRUPTED);	/* F-REC-048 */
+			-REFS_EFSCORRUPTED);	/* 1 without a type */
+	rb_put32(v + 0x38, 0x10002);
+	KUNIT_EXPECT_EQ(test, val_of(v, len, REFS_ATTR_DATA, &val), 0);
+	rb_put64(v + 0x10, 2);
+	KUNIT_EXPECT_EQ(test, val_of(v, len, REFS_ATTR_DATA, &val),
+			-REFS_EFSCORRUPTED);	/* another bit */
+	rb_put64(v + 0x10, 3);
+	KUNIT_EXPECT_EQ(test, val_of(v, len, REFS_ATTR_DATA, &val),
+			-REFS_EFSCORRUPTED);
+	rb_put64(v + 0x10, 0x100000001ULL);
+	KUNIT_EXPECT_EQ(test, val_of(v, len, REFS_ATTR_DATA, &val),
+			-REFS_EFSCORRUPTED);	/* a bit in the high half */
+	rb_put64(v + 0x10, 0);
+	KUNIT_EXPECT_EQ(test, val_of(v, len, REFS_ATTR_DATA, &val), 0);
 	len = rb_value(v, 0, data, 40, true);
 	rb_put32(v + 0x38, 3);
 	KUNIT_EXPECT_EQ(test, val_of(v, len, REFS_ATTR_DATA, &val),

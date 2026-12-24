@@ -91,6 +91,9 @@ int refs_tree_floor(const struct refs_tree *t, const u8 *key, u16 klen,
 		    refs_row_fn fn, void *ctx, struct refs_tree_info *info);
 int refs_tree_next(const struct refs_tree *t, const u8 *key, u16 klen,
 		   refs_row_fn fn, void *ctx, struct refs_tree_info *info);
+int refs_tree_lookup_range(const struct refs_tree *t, refs_key_cmp scmp,
+			   const u8 *key, u16 klen, refs_row_fn fn, void *ctx,
+			   struct refs_tree_info *info);
 
 /**
  * struct refs_tree_pair - a table with a second copy (F-CKPT-043)

@@ -1739,11 +1739,14 @@ u64 rb_vlcn_real(const struct refs_bparams *bp, u64 vlcn)
  * The extent rows of @e as compact rows in @buf: checksummed rows (0x80
  * or 0x100) get one digest per unit (F-FEAT-004 to F-FEAT-008: CRC-32C
  * per 4 KiB on 4 KiB clusters, CRC-64 per 16 KiB on 64 KiB clusters),
- * computed from @vol, or zeros without it. Returns false without room.
+ * computed from @vol, or zeros without it; @extra (or NULL) gives per row
+ * groups of leftover digests (0xA5 bytes, one group per cluster) after the
+ * count's, as 3.14 leaves them after a cut (F-FEAT-025, Q-119). Returns
+ * false without room.
  */
 static bool rb_ext_rows(const struct refs_bparams *bp, const struct rb_ext *e,
-			u32 n, const u8 *vol, u8 *buf, u32 size,
-			struct rb_row *rows)
+			u32 n, const u8 *vol, const u32 *extra, u8 *buf,
+			u32 size, struct rb_row *rows)
 {
 	u32 cs = bp->cluster_size, unit = cs == 4096 ? 4096 : 16384;
 	u32 ds = cs == 4096 ? 4 : 8, used = 0, i, u;
@@ -1757,10 +1760,12 @@ static bool rb_ext_rows(const struct refs_bparams *bp, const struct rb_ext *e,
 		if (e[i].flags & 0x180) {
 			u32 units = e[i].count * (cs / unit);
 
-			dlen = units * ds;
+			dlen = (units + (extra ? extra[i] * (cs / unit) : 0)) *
+			       ds;
 			if (dlen > 0xFFFF - 0x18)
 				goto fail;
-			memset(dig, 0, dlen);
+			memset(dig, 0, units * ds);
+			memset(dig + units * ds, 0xA5, dlen - units * ds);
 			for (u = 0; vol && u < units; u++) {
 				u64 c = e[i].vlcn + (u64)u * unit / cs;
 				const u8 *p = vol + rb_vlcn_real(bp, c) * cs +
@@ -1799,13 +1804,26 @@ u32 rb_stream_table_vol(u8 *out, const struct refs_bparams *bp, bool form34,
 			const struct rb_ext *e, u32 n, const struct rb_sum *sum,
 			const u8 *vol)
 {
+	return rb_stream_table_extra(out, bp, form34, e, n, sum, vol, NULL);
+}
+
+/*
+ * rb_stream_table_vol() with @extra[i] groups of leftover digests after
+ * row i's (F-FEAT-025, Q-119)
+ */
+u32 rb_stream_table_extra(u8 *out, const struct refs_bparams *bp, bool form34,
+			  const struct rb_ext *e, u32 n,
+			  const struct rb_sum *sum, const u8 *vol,
+			  const u32 *extra)
+{
 	static const u64 lcns[4] = { 1, 2, 3, 4 };
 	struct rb_iroot ir = { rb_stream_schema(bp), 0, n };
 	u32 size = rb_page_size(bp), len = 0;
 	u8 *page = refs_zalloc(size), *rv = refs_zalloc(size);
 	struct rb_row *rows = refs_zalloc((n ? n : 1) * sizeof(*rows));
 
-	if (page && rv && rows && rb_ext_rows(bp, e, n, vol, rv, size, rows)) {
+	if (page && rv && rows &&
+	    rb_ext_rows(bp, e, n, vol, extra, rv, size, rows)) {
 		rb_page(page, bp, lcns, 1, 0, &ir, rows, n);
 		len = rb_embed_root(out, page);
 		rb_summary(out, form34, sum);
@@ -1845,7 +1863,7 @@ int rb_stream_table_ml(u8 *vol, const struct refs_bparams *bp, bool form34,
 	u32 np = 0;
 	int ret = -ENOMEM;
 
-	if (rv && rows && rb_ext_rows(bp, e, n, vol, rv, size, rows))
+	if (rv && rows && rb_ext_rows(bp, e, n, vol, NULL, rv, size, rows))
 		ret = rb_tree_rows(vol, &a, rows, n, ref, &np);
 	if (!ret) {
 		u64 root = refs_le64(ref) - vdelta;
@@ -2493,7 +2511,8 @@ struct rb_lastkey {
 
 /*
  * A B+ tree from caller-built leaf rows in key order (any key layout),
- * bottom up as rb_tree_build(): separators are the child's last key, the
+ * bottom up as rb_tree_build(): separators are the child's last key or
+ * those of @a->seps, the
  * last row of an inner node has flag 0x0002 and an empty key, or with
  * @a->keyed_last the parent's separator for non-rightmost nodes
  * (F-BTREE-046, F-BTREE-061). Pages go to consecutive real LCNs from
@@ -2568,7 +2587,10 @@ int rb_tree_rows(u8 *vol, const struct rb_tree_args *a,
 				last[i] = (struct rb_lastkey){
 					k ? pr[k - 1].key : NULL,
 					k ? pr[k - 1].klen : 0 };
-			else
+			if (leaf && a->seps && i < up - 1 && a->seps[i].klen)
+				last[i] = (struct rb_lastkey){
+					a->seps[i].key, a->seps[i].klen };
+			if (!leaf)
 				last[i] = last[i * pi + k - 1];
 			rb_page_ref(refs[i], REFS_REF_SIZE_SMALL, bp, page, lcns);
 			total++;
@@ -2963,6 +2985,30 @@ static u32 rb_ns_dir_rows(const struct refs_bparams *bp, const u16 *map,
 	return n;
 }
 
+#define RB_NS_MAX_SEPS	8
+
+/* RB_NS_SEP_CASE: the separators of a directory's leaves, short names only */
+static const struct rb_row *ns_case_seps(const u16 *map,
+					 const struct rb_row *rows, u32 n,
+					 u32 per_leaf, struct rb_row *seps,
+					 u8 (*keys)[16])
+{
+	u32 i, j;
+
+	for (i = 0; i < RB_NS_MAX_SEPS && (i + 1) * per_leaf < n; i++) {
+		const struct rb_row *l = &rows[(i + 1) * per_leaf - 1];
+
+		if (refs_le16(l->key) != 0x30 || l[1].klen > 16)
+			continue;
+		memcpy(keys[i], l[1].key, l[1].klen);
+		for (j = 4; j < l[1].klen; j += 2)
+			rb_put16(keys[i] + j, map[refs_le16(keys[i] + j)]);
+		seps[i].key = keys[i];
+		seps[i].klen = l[1].klen;
+	}
+	return seps;
+}
+
 /* The directory trees of a namespace volume, largest first (Many) */
 static int rb_ns_directories(u8 *vol, const struct refs_bparams *bp,
 			     struct rb_region *rg, int nrg, const u64 *ids,
@@ -2974,6 +3020,8 @@ static int rb_ns_directories(u8 *vol, const struct refs_bparams *bp,
 	u8 *keys = refs_zalloc(2 * RB_NS_MAX * RB_NS_KEY_MAX);
 	u8 *vals = refs_zalloc(2 * RB_NS_MAX * RB_NS_VAL_MAX);
 	u16 *map = refs_zalloc(RB_UC_BYTES);
+	struct rb_row seps[RB_NS_MAX_SEPS] = {};
+	u8 sepkeys[RB_NS_MAX_SEPS][16];
 	struct rb_tree_args a = { .bp = bp, .schema = REFS_SCHEMA_DIRECTORY,
 				  .per_leaf = 60, .per_inner = 16,
 				  .keyed_last = true };
@@ -2997,6 +3045,9 @@ static int rb_ns_directories(u8 *vol, const struct refs_bparams *bp,
 			goto out;
 		}
 		a.table_id = rb_ns_dirs[d];
+		a.seps = fault == RB_NS_SEP_CASE && rb_ns_dirs[d] == 0x702 ?
+			 ns_case_seps(map, rows, n, a.per_leaf, seps, sepkeys) :
+			 NULL;
 		ret = rb_place(vol, rg, nrg, &a, rows, n, refs[k]);
 		if (ret)
 			goto out;

@@ -502,13 +502,25 @@ static int check_ext(void *ctx, const struct refs_row *row)
 		break;
 	case 0xD0:
 	case 0x150:		/* with data checksums (F-FEAT-025) */
+	/*
+	 * a zeroed range of an integrity file (F-WR-135): the old data's
+	 * digests are kept, the clusters read as zeros (no 0x10) and the
+	 * digests are never verified (find_run())
+	 */
+	case 0xC0:
 		s->checksummed = true;
 		if (!s->unit)
 			return st_unsup(s, "this data checksum type");
-		/* 0x18 + units x digest size, exactly (F-FEAT-025) */
-		if ((u64)e.count * (s->cs / s->unit) * s->dsize >
-		    U16_MAX - EXT_SIZE ||
-		    e.len != EXT_SIZE + e.count * (s->cs / s->unit) * s->dsize)
+		/*
+		 * 0x18 + n groups of units per cluster x digest size, n at
+		 * least the count: group i is VCN + i's for i below the count,
+		 * the rest are leftovers of a cut on 3.14, never used
+		 * (F-FEAT-025, Q-119)
+		 */
+		if (e.len < EXT_SIZE ||
+		    (u32)(e.len - EXT_SIZE) % ((s->cs / s->unit) * s->dsize) ||
+		    (u64)e.count * (s->cs / s->unit) * s->dsize >
+		    (u32)(e.len - EXT_SIZE))
 			return st_bad(s, "checksummed extent row length");
 		break;
 	default:
@@ -963,6 +975,15 @@ static int take_ext(void *ctx, const struct refs_row *row)
 	if (x->dig && (x->e.flags & EXT_F_CSUM)) {
 		if (row->val_len < x->e.len || x->e.len < EXT_SIZE)
 			return -REFS_EFSCORRUPTED;
+		/* the count's groups only, never the leftovers (Q-119) */
+		if (x->s && x->s->unit) {
+			u64 used = (u64)x->e.count *
+				   (x->s->cs / x->s->unit) * x->s->dsize;
+
+			if (used > (u32)(x->e.len - EXT_SIZE))
+				return -REFS_EFSCORRUPTED;
+			x->e.len = EXT_SIZE + used;
+		}
 		memcpy(x->dig, row->val + EXT_SIZE, x->e.len - EXT_SIZE);
 	}
 	x->found = true;

@@ -1,3 +1,46 @@
+# linux-refs 1.6.2 release notes
+
+Release date: 2026-12-24. Release gate: a reduced one for a fix release,
+passed on 2026-12-24. In full: the builds on Linux 6.18, 6.18.64, 7.0.14,
+7.3.5 and 7.4, `make quality` and `make test`, the kernel driver on 204 lab
+volumes on four of these kernels (a smaller set on 6.18) and with KASAN, and
+ReFS on Storage Spaces (39 volumes on four kernel builds). New: every file
+of every lab volume is also looked up in another case, 692,012 lookups per
+kernel. Fuzzing was limited to what reaches the changed code: four harnesses
+of 15 minutes each and half of the usual kernel campaign (16,896 damaged
+volumes on each of two kernels), no findings.
+A fix release of the 1.6 series: five reader fixes, no new features.
+Linux 7.4 final is supported. Updating is recommended for everyone, above
+all for ReFS volumes of Windows Server 2012 and 2012 R2.
+
+Fixed:
+- **Wrong file content on mounted ReFS 1.1 and 1.2 volumes** (Windows
+  Server 2012 and 2012 R2; since 1.2.0, kernel driver and refs-fuse). After
+  a file was moved to another folder, it and a file of that folder could be
+  taken for the same file: the mount then showed the size and content of one
+  under both names, without an error. Files are now told apart by the ID
+  Windows gives them. refs-cat and refs-extract always gave the right
+  content; refs-ls showed a wrong file ID for moved files. ReFS 3.x is not
+  affected.
+- **Names typed in another case** (since 1.0.0, every ReFS version). In some
+  larger folders a file asked for in other upper or lower case than it is
+  stored was not found, or the lookup reported a damaged volume although
+  nothing was wrong. The exact name always worked.
+- **Resident data with integrity on and enforcement off.** A 3.14 file with
+  integrity enabled, enforcement off and its data inside its record was
+  refused as damaged; it now reads.
+- **Zeroed integrity ranges (0xC0 rows).** Zeroing whole clusters of an
+  integrity file leaves rows flagged 0xC0 with the digests of the old data.
+  The reader now accepts them, reads them as zeros and never verifies their
+  digests.
+- **Checksummed rows longer than their clusters (Q-119).** On 3.14 a
+  checksummed row that Windows cuts keeps its old digest array. The reader
+  now verifies only the digest groups that belong to the row's clusters and
+  ignores the leftovers; rows with too few groups, or a length that is not
+  whole groups, stay refused.
+
+---
+
 # linux-refs 1.6.1 release notes
 
 Release date: 2026-12-14. Release gate: carried from 1.6.0 (passed on

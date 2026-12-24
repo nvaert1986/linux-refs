@@ -1100,3 +1100,135 @@ int refs_cmp_extent_key(const void *ctx, const u8 *a, u16 alen, const u8 *b,
 	*res = x < y ? -1 : x > y;
 	return 0;
 }
+
+static int tree_range_frames(const struct refs_tree *t, refs_key_cmp scmp,
+			     const u8 *key, u16 klen, refs_row_fn fn, void *ctx,
+			     struct refs_tree_info *info,
+			     struct walk_frame *path)
+{
+	struct refs_tree_info ti = {};
+	struct refs_tree s = *t;	/* @t with the order of the search */
+	struct refs_row r;
+	int ret, c, d = 0;
+	u32 pos = 0;
+
+	if (!t->cmp || !scmp)
+		return -EINVAL;
+	s.cmp = scmp;
+	memset(path, 0, REFS_MAX_DEPTH * sizeof(*path));
+	ret = read_root(t, &path[0].pg);
+	if (ret)
+		return ret;
+	ti.schema = path[0].pg->schema;
+	ti.root_level = path[0].pg->level;
+	ti.pages = 1;
+	ret = check_page_order(t, path[0].pg);
+
+	/* down to the first place an equal key can have */
+	while (!ret && path[d].pg->level) {
+		struct refs_page *pg = path[d].pg;
+
+		if (!pg->nrows) {
+			ret = tree_bad(t, "empty inner node");
+			break;
+		}
+		ret = lower_bound(&s, pg, pg->nrows - 1, key, klen, &pos);
+		if (!ret)
+			ret = descend(t, path, &d, pos, &ti);
+	}
+	if (!ret)
+		ret = lower_bound(&s, path[d].pg, path[d].pg->nrows, key, klen,
+				  &pos);
+
+	while (!ret) {
+		struct walk_frame *f = &path[d];
+
+		for (; pos < f->pg->nrows; pos++) {
+			refs_page_row(f->pg, pos, &r);
+			ret = scmp(t->cmp_ctx, r.key, r.key_len, key, klen, &c);
+			if (ret || c)
+				break;
+			ret = leaf_row_ok(t, &r);
+			if (ret)
+				break;
+			ti.rows++;
+			ret = fn(ctx, &r);
+			if (ret)
+				break;
+		}
+		if (ret || pos < f->pg->nrows)
+			break;
+		/*
+		 * The leaf's end. The rows behind it are above the separator,
+		 * so equal keys can follow only when that one is equal too:
+		 * no other search reads a page more.
+		 */
+		if (!f->has_hi)
+			break;
+		ret = scmp(t->cmp_ctx, f->hi.key, f->hi.key_len, key, klen, &c);
+		if (ret || c)
+			break;
+		while (d > 0 && path[d - 1].next == path[d - 1].pg->nrows - 1) {
+			refs_page_put(path[d].pg);
+			path[d--].pg = NULL;
+		}
+		if (!d)
+			break;
+		refs_page_put(path[d].pg);
+		path[d--].pg = NULL;
+		ret = descend(t, path, &d, path[d].next + 1, &ti);
+		while (!ret && path[d].pg->level)
+			ret = descend(t, path, &d, 0, &ti);
+		pos = 0;
+	}
+	if (ret > 0)
+		ret = 0;
+	else if (!ret && !ti.rows)
+		ret = -ENOENT;
+	for (; d >= 0; d--)
+		refs_page_put(path[d].pg);
+	if (info)
+		*info = ti;
+	return ret;
+}
+
+/**
+ * refs_tree_lookup_range() - find every leaf row equal to a key in a
+ *	coarser order
+ * @t: the tree; its comparator is the order the tree is kept in
+ * @scmp: the order of the search, with the context of @t's comparator: it
+ *	must agree with @t's, but may call different keys equal (names that
+ *	differ only in case)
+ * @key: the key
+ * @klen: its length
+ * @fn: called for each row equal to @key by @scmp, in the tree's order; may
+ *	return REFS_ITER_STOP to end the search
+ * @ctx: passed to @fn
+ * @info: filled with the root's schema, the pages read and the rows
+ *	delivered; may be NULL
+ *
+ * Only the place of @key is looked for by @scmp. The checks refs_tree_lookup()
+ * makes are made here in the tree's own order: by @scmp a separator can equal
+ * the first key of the page to its right, which is no damage, and rows equal
+ * by @scmp can lie on both sides of it (F-BTREE-061). So the
+ * search starts at the first row that can be equal and follows the rows over
+ * the end of the leaf while the separator there is equal.
+ *
+ * Return: 0 when a row was found (or @fn's return when it is negative),
+ * -ENOENT when there is none, or a negative errno for the tree.
+ */
+int refs_tree_lookup_range(const struct refs_tree *t, refs_key_cmp scmp,
+			   const u8 *key, u16 klen, refs_row_fn fn, void *ctx,
+			   struct refs_tree_info *info)
+{
+	struct walk_frame *path;
+	int ret;
+
+	/* the per-level state off the stack (spec 010 T006) */
+	path = refs_zalloc(REFS_MAX_DEPTH * sizeof(*path));
+	if (!path)
+		return -ENOMEM;
+	ret = tree_range_frames(t, scmp, key, klen, fn, ctx, info, path);
+	refs_free(path);
+	return ret;
+}

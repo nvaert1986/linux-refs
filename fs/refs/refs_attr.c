@@ -34,7 +34,8 @@
 #define VAL_BODY_OFF_OFF	0x08
 #define VAL_DATA_OFF_OFF	0x0C	/* F-REC-047: 0x30 */
 #define VAL_DATA_OFF		0x30
-#define VAL_ZERO_OFF		0x10	/* F-REC-048 */
+#define VAL_IFLAGS_OFF		0x10	/* F-REC-048: integrity flags */
+#define VAL_IFLAG_NOENF		0x1	/* checksum enforcement off */
 #define VAL_ALLOC_OFF		0x18	/* F-REC-049 */
 #define VAL_SIZE_OFF		0x20	/* F-REC-050 */
 #define VAL_VDL_OFF		0x28	/* F-REC-051 */
@@ -444,8 +445,9 @@ static int val_bad(const char *what)
  * +0x4C, F-FEAT-016; 0x9C000000 for a snapshot of a sparse file,
  * F-FEAT-062). Resident and reference values have the data offset
  * 0x30 (F-REC-047, F-STRM-006); resident data must fit the body; resident
- * 0x80 values also have F-REC-048 zero and at +0x38 the low half 2 and the
- * high half 0 or @data_csum (F-REC-053).
+ * 0x80 values also have the integrity flags (F-REC-048) 0, or 1
+ * (enforcement off) with a checksum type, and at +0x38 the low half 2 and
+ * the high half 0 or @data_csum (F-REC-053).
  *
  * Return: 0, -EOPNOTSUPP for other flags, -REFS_EFSCORRUPTED, or -EINVAL
  * for another attribute type.
@@ -503,8 +505,12 @@ int refs_attr_value(const struct refs_attr *a, u16 data_csum,
 	if (v->size > body - (VAL_DATA - VAL_HDR))
 		return val_bad("resident data outside the body");
 	if (a->type == REFS_ATTR_DATA) {
+		u64 iflags = refs_le64(p + VAL_IFLAGS_OFF);
+
 		unk = refs_le32(p + VAL_UNKNOWN_OFF);
-		if (refs_le64(p + VAL_ZERO_OFF) || (unk & 0xFFFF) != 2 ||
+		/* F-REC-048: bit 0x1 (enforcement off) only with a type */
+		if (iflags > VAL_IFLAG_NOENF ||
+		    (iflags && !(unk >> 16)) || (unk & 0xFFFF) != 2 ||
 		    ((unk >> 16) && (unk >> 16) != data_csum))
 			return val_bad("resident data header");
 	}

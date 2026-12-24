@@ -134,6 +134,10 @@ u32 rb_stream_table(u8 *out, const struct refs_bparams *bp, bool form34,
 u32 rb_stream_table_vol(u8 *out, const struct refs_bparams *bp, bool form34,
 			const struct rb_ext *e, u32 n, const struct rb_sum *sum,
 			const u8 *vol);
+u32 rb_stream_table_extra(u8 *out, const struct refs_bparams *bp, bool form34,
+			  const struct rb_ext *e, u32 n,
+			  const struct rb_sum *sum, const u8 *vol,
+			  const u32 *extra);
 u64 rb_vlcn_real(const struct refs_bparams *bp, u64 vlcn);
 u8 *rb_data_volume(const struct refs_bparams *bp);
 u32 rb_seed_record(u8 *out, const struct refs_bparams *bp, int kind,
@@ -235,6 +239,9 @@ enum rb_fault {
  * @per_leaf: rows per leaf
  * @per_inner: children per inner node (at least 2)
  * @fault: enum rb_fault
+ * @seps: rb_tree_rows(): the separator behind every leaf but the last, by
+ *	leaf number, instead of the leaf's last key (F-BTREE-061: a made-up
+ *	one); an entry without a key leaves the last key; or NULL
  * @limit_lcn: pages must end below this real LCN (0: the volume end)
  * @keyed_last: non-rightmost inner nodes end with a last row that carries
  *	the parent's separator for them, as on Windows volumes (F-BTREE-061)
@@ -253,6 +260,7 @@ struct rb_tree_args {
 	u32 per_inner;
 	int fault;
 	bool keyed_last;
+	const struct rb_row *seps;
 	u64 limit_lcn;
 	void (*val)(void *ctx, u64 id, u8 *buf, u32 *len);
 	void *ctx;
@@ -413,6 +421,12 @@ enum rb_ns_fault {
 	RB_NS_LINK_ON_34,	/* hard links also on 3.4 layouts */
 	RB_NS_CYCLE,		/* Many holds "loop", a reference to the root */
 	RB_NS_CASE_DUP,		/* Case: case duplicates on all, no flag */
+	/*
+	 * Many: every separator between two names is the next leaf's first
+	 * name in capitals, which sorts before it (F-BTREE-061). No defect:
+	 * Windows leaves these.
+	 */
+	RB_NS_SEP_CASE,
 	RB_NS_BAD_ORDER,	/* the first two name rows swapped */
 	RB_NS_SPOOF,		/* Readme.txt and Docs hold '>' and '/' in the name */
 	/*

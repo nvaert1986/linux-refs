@@ -69,7 +69,9 @@ struct refs_entry {
  * @number: low half: the file number; 0 for a directory
  * @moved: a file moved to another directory on 3.4: @dir and @number are
  *	its original file ID (F-REC-023). Moved files form a key space of
- *	their own, so they never share an identity with an unmoved file.
+ *	their own, so they never share an identity with an unmoved file. Not
+ *	set for a moved 1.x file, whose ID is unique as it is (F-V1X-019);
+ *	set for a 1.x record without a file ID, known by its location only.
  */
 struct refs_file_id {
 	u64 dir;

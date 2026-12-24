@@ -46,13 +46,22 @@ int refs_record_parse(const u8 *val, u32 len, enum refs_rec_kind kind,
 	return refs_record_parse_ex(val, len, kind, false, r);
 }
 
+/* Object IDs of folders: the system folder, the root, every other one */
+static bool folder_id(u64 id)
+{
+	/* F-OBJ-019, F-OBJ-022, F-OBJ-023 */
+	return id == 0x520 || id == 0x600 || id >= 0x701;
+}
+
 /*
  * ReFS 1.x (spec 016 T005; F-V1X-017, F-V1X-018, F-V1X-036, F-V1X-037):
  * files and directories both have schema 0x110, so @kind tells them apart
  * (REFS_REC_ANY: a file). The standard information has the 3.4 times and
- * attributes, the file number at +0x30 (0 in a directory's own record,
- * whose +0x28 is its own ID), the size at +0x40, the allocated size at
- * +0x48, the reparse tag at +0x64 and a u16 link count at +0x70.
+ * attributes, the ID of the folder a file was created in at +0x28 and its
+ * number there at +0x30, both kept when it moves (F-V1X-018, F-V1X-019; a
+ * directory's own record has its own ID and 0), the size at +0x40, the
+ * allocated size at +0x48, the reparse tag at +0x64 and a u16 link count at
+ * +0x70.
  */
 static int record_v1x(const u8 *val, const struct refs_iroot *ir,
 		      enum refs_rec_kind kind, struct refs_record *r)
@@ -61,6 +70,7 @@ static int record_v1x(const u8 *val, const struct refs_iroot *ir,
 
 	if (ir->schema != REFS_SCHEMA_REC_V1X)
 		return -EOPNOTSUPP;
+	r->v1x = true;
 	r->schema = ir->schema;
 	r->is_dir = kind == REFS_REC_DIR;
 	r->t.creation = refs_le64(si + REFS_SI_CREATION_OFF);
@@ -75,8 +85,13 @@ static int record_v1x(const u8 *val, const struct refs_iroot *ir,
 		return -REFS_EFSCORRUPTED;
 	r->reparse_tag = refs_le32(si + REFS_V1X_SI_REPARSE_OFF);
 	r->link_count = refs_le16(si + REFS_V1X_SI_LINKS_OFF);
-	if (!r->is_dir)
+	if (!r->is_dir) {
+		u64 home = refs_le64(si + REFS_V1X_SI_HOME_OFF);
+
 		r->file_number = refs_le64(si + REFS_V1X_SI_FILENO_OFF);
+		if (folder_id(home))
+			r->home_dir = home;
+	}
 	return 0;
 }
 

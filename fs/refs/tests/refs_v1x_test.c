@@ -633,6 +633,48 @@ static void v1x_volume_faults(struct kunit *test)
 	bvol_close(b);
 }
 
+/*
+ * The identity of one 1.x row by what its record names as first folder:
+ * the system folder, the root and every other folder's ID are taken; 0 and
+ * an object that is no folder (F-OBJ-019 to F-OBJ-023) are not, and the
+ * location stands in, marked as no ID of Windows so that it never equals
+ * another file's.
+ */
+static void v1x_first_folder(struct kunit *test)
+{
+	static const struct {
+		u64 first;
+		bool taken;
+	} t[] = {
+		{ 0x704, true }, { 0x701, true }, { 0x600, true },
+		{ 0x520, true }, { ~0ULL, true }, { 0, false }, { 1, false },
+		{ 0x500, false }, { 0x530, false }, { 0x541, false },
+		{ 0x700, false },
+	};
+	u8 *val = kunit_kzalloc(test, 0x200, GFP_KERNEL);
+	u8 key[6] = { 0x30, 0, 1, 0, 'f', 0 };
+	struct refs_row row = { .key = key, .key_len = 6, .val = val };
+	struct refs_file_id id;
+	struct refs_entry e;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, val);
+	row.val_len = rb_v1x_record(val, 7);
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		rb_put64(val + REFS_REC_STDINFO_OFF + 0x28, t[i].first);
+		KUNIT_ASSERT_EQ(test, refs_ns_row_entry_ex(&row, 0x702, true,
+							   &e), 0);
+		KUNIT_ASSERT_EQ(test, e.rec_err, 0);
+		KUNIT_EXPECT_EQ(test, e.dir_id, 0x702ULL);
+		KUNIT_EXPECT_EQ(test, e.file_number, 7ULL);
+		refs_entry_id(&e, &id);
+		KUNIT_EXPECT_EQ(test, id.dir,
+				t[i].taken ? t[i].first : 0x702ULL);
+		KUNIT_EXPECT_EQ(test, id.number, 7ULL);
+		KUNIT_EXPECT_EQ(test, id.moved, !t[i].taken);
+	}
+}
+
 static struct kunit_case refs_v1x_test_cases[] = {
 	KUNIT_CASE(v1x_pages),
 	KUNIT_CASE(v1x_refs),
@@ -641,6 +683,7 @@ static struct kunit_case refs_v1x_test_cases[] = {
 	KUNIT_CASE(v1x_objects),
 	KUNIT_CASE(v1x_volumes),
 	KUNIT_CASE(v1x_volume_faults),
+	KUNIT_CASE(v1x_first_folder),
 	{}
 };
 

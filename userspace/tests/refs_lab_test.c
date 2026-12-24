@@ -511,8 +511,11 @@ static int lab_collect(void *ctx, const struct refs_entry *e)
 	return 0;
 }
 
-/* ASCII letters in the other case; false when the name has none */
-static bool lab_swap(const u8 *in, u16 len, u8 *out)
+/*
+ * The ASCII letters in the other case (@k 1), all large (2) or all small
+ * (3); false when that is the name itself
+ */
+static bool lab_recase(const u8 *in, u16 len, int k, u8 *out)
 {
 	bool any = false;
 	u16 i;
@@ -520,7 +523,8 @@ static bool lab_swap(const u8 *in, u16 len, u8 *out)
 	for (i = 0; i < len; i++) {
 		u16 c = refs_le16(in + 2 * i);
 
-		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+		if ((k != 3 && c >= 'a' && c <= 'z') ||
+		    (k != 2 && c >= 'A' && c <= 'Z')) {
 			c ^= 0x20;
 			any = true;
 		}
@@ -576,9 +580,9 @@ struct lab_xc {
 };
 
 /*
- * One name (@k 0: as stored, 1: ASCII letters in the other case) of entry
- * @j: the search must give the entry the listing says, and the scan the
- * same as the search
+ * One name (@k 0: as stored, else as lab_recase() writes it) of entry @j:
+ * the search must give the entry the listing says, and the scan the same
+ * as the search
  */
 static void lab_check_name(struct lab_xc *xc, const struct lab_dir *d,
 			   size_t j, int k)
@@ -589,7 +593,7 @@ static void lab_check_name(struct lab_xc *xc, const struct lab_dir *d,
 	struct refs_entry se, ce;
 	int want, sret, cret;
 
-	if (k && !lab_swap(x->name, x->len, var))
+	if (k && !lab_recase(x->name, x->len, k, var))
 		return;
 	xc->names++;
 	/*
@@ -608,7 +612,7 @@ static void lab_check_name(struct lab_xc *xc, const struct lab_dir *d,
 		return;
 	}
 	/* the scan guesses in case-sensitive directories; sample large ones */
-	if ((xc->cs && k) || (d->n > 2000 && j % 50))
+	if ((xc->cs && k) || ((d->n > 2000 || k > 1) && j % 50))
 		return;
 	xc->scans++;
 	cret = refs_ns_lookup_scan(xc->ns, xc->dir, nm, x->len, &ce, NULL);
@@ -622,16 +626,18 @@ static void lab_check_name(struct lab_xc *xc, const struct lab_dir *d,
 
 /*
  * Every name of every directory is looked up by search (refs_ns_lookup)
- * as stored and with its ASCII letters in the other case, and the result
- * must be the entry the listing says (case-sensitive directories: exact
- * names only, F-NS-024). The scan (refs_ns_lookup_scan) must agree with
- * the search for every name in directories of up to 2,000 entries and for
- * every 50th name in larger ones (spec 004 T016, FR-033).
+ * as stored and with its ASCII letters in the other case, all large and
+ * all small, and the result must be the entry the listing says
+ * (case-sensitive directories: exact names only, F-NS-024). The scan
+ * (refs_ns_lookup_scan) must agree with the search for every name in
+ * directories of up to 2,000 entries and for every 50th name in larger
+ * ones; all large and all small for every 50th in all (spec 004 T016,
+ * FR-033).
  */
 static void lab_ns_search_equals_scan(struct kunit *test)
 {
 	u64 *todo = calloc(65536, sizeof(u64));
-	int i;
+	int i, k;
 
 	need_images(test);
 	KUNIT_ASSERT_NOT_NULL(test, todo);
@@ -659,8 +665,8 @@ static void lab_ns_search_equals_scan(struct kunit *test)
 			for (j = 0; j < d.n; j++) {
 				if (d.e[j].is_dir && ntodo < 65536)
 					todo[ntodo++] = d.e[j].dir;
-				lab_check_name(&xc, &d, j, 0);
-				lab_check_name(&xc, &d, j, 1);
+				for (k = 0; k < 4; k++)
+					lab_check_name(&xc, &d, j, k);
 			}
 			free(d.e);
 		}

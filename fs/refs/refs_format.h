@@ -97,6 +97,7 @@
 #define REFS_V1X_CKPT_ROOT_BASE		0x60	/* F-V1X-032: + 4 x count */
 #define REFS_V1X_ROOT_COUNT		6	/* F-V1X-010, F-V1X-032 */
 #define REFS_V1X_VBR_FLAG_PC_DOOMED	0x10	/* F-V1X-029, F-V1X-033 */
+#define REFS_V1X_SI_HOME_OFF		0x28	/* F-V1X-018, F-V1X-019, u64 */
 #define REFS_V1X_SI_FILENO_OFF		0x30	/* F-V1X-018, u64 */
 #define REFS_V1X_SI_SIZE_OFF		0x40	/* F-V1X-018, u64 */
 #define REFS_V1X_SI_ALLOC_OFF		0x48	/* F-V1X-018, u64 */

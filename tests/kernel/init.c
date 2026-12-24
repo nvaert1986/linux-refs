@@ -824,6 +824,32 @@ static void fan_report(int fd)
 		events);
 }
 
+/* Every path walked, for other_case() */
+static struct {
+	char *path;
+	unsigned long long ino;
+} *oc_list;
+static size_t oc_n, oc_max;
+
+static void other_case_keep(const char *path, unsigned long long ino)
+{
+	if (!strncmp(path + walk_root, "/.refs-streams", 14))
+		return;
+	if (oc_n == oc_max) {
+		void *l;
+
+		oc_max = oc_max ? 2 * oc_max : 1024;
+		l = realloc(oc_list, oc_max * sizeof(*oc_list));
+		if (!l) {
+			check(walk_disk, 0, "no memory for the names");
+			_exit(1);
+		}
+		oc_list = l;
+	}
+	oc_list[oc_n].path = strdup(path);
+	oc_list[oc_n++].ino = ino;
+}
+
 static int walk_one(const char *path, const struct stat *st, int flag,
 		    struct FTW *ftw)
 {
@@ -858,6 +884,7 @@ static int walk_one(const char *path, const struct stat *st, int flag,
 	ts(listing, "btime", sx.stx_btime);
 	xattrs(path);
 	handle(path, sx.stx_ino, type);
+	other_case_keep(path, sx.stx_ino);
 	if (type == 'f') {
 		markers(path);
 		file_content(path, sx.stx_size);
@@ -1221,6 +1248,71 @@ static void bench_disk(const char *d, const char *serial)
 #define WALKERS		4	/* disks walked at once (4 vCPUs) */
 
 /* Walk disk @d (serial @serial) in a child; its listing in /walk-<d> */
+/*
+ * Every entry by its name in upper case, in lower case and with its last
+ * letter in the other case (ASCII letters): each must give the same inode.
+ * A mount of its own per spelling: a name the dentry cache holds in one case
+ * answers for every other, and the driver would not search the directory.
+ * One JSON line per failure ("oc": -errno, or -1 for another inode), and
+ * one with the number of lookups. Mounts disk @d, or device @pdev when set
+ * (a space).
+ */
+static void other_case(const char *d, const char *pdev, const char *mnt)
+{
+	unsigned long long asked = 0;
+	char dev[32];
+	size_t i;
+	int m;
+
+	for (m = 0; m < 3; m++) {
+		if (pdev ? mount(pdev, mnt, "refs", MS_RDONLY, "driveletter=D") :
+			   mount_disk(d, dev, sizeof(dev), mnt)) {
+			check(walk_disk, 0, "no mount for the other case");
+			return;
+		}
+		for (i = 0; i < oc_n; i++) {
+			const char *path = oc_list[i].path;
+			char *v = strdup(path), *last = NULL, *p;
+			struct stat st;
+			int res = 0;
+
+			if (!v)
+				_exit(1);
+			(*progress)++;
+			for (p = strrchr(v, '/') + 1; *p; p++) {
+				int low = *p >= 'a' && *p <= 'z';
+				int up = *p >= 'A' && *p <= 'Z';
+
+				if (low || up)
+					last = p;
+				if ((m == 0 && low) || (m == 1 && up))
+					*p ^= 0x20;
+			}
+			if (m == 2 && last)
+				*last ^= 0x20;
+			if (strcmp(v, path)) {
+				asked++;
+				if (lstat(v, &st))
+					res = -errno;
+				else if (st.st_ino != oc_list[i].ino)
+					res = -1;
+			}
+			if (res) {
+				fprintf(listing, "{\"disk\":\"%s\",\"oc_path\":",
+					walk_disk);
+				json_str(listing, path + walk_root + 1);
+				fputs(",\"oc_name\":", listing);
+				json_str(listing, strrchr(v, '/') + 1);
+				fprintf(listing, ",\"oc\":%d}\n", res);
+			}
+			free(v);
+		}
+		umount(mnt);
+	}
+	fprintf(listing, "{\"disk\":\"%s\",\"oc_asked\":%llu}\n", walk_disk,
+		asked);
+}
+
 static pid_t walk_child(const char *d, const char *serial)
 {
 	char dev[32], mnt[32], path[32];
@@ -1260,6 +1352,7 @@ static pid_t walk_child(const char *d, const char *serial)
 			close(walk_mfd);
 			walk_mfd = -1;
 			umount(mnt);
+			other_case(d, NULL, mnt);
 		}
 	}
 	fclose(listing);
@@ -1539,6 +1632,7 @@ static pid_t space_child(char *line, int idx)
 		close(walk_mfd);
 		walk_mfd = -1;
 		check(name, umount(mnt) == 0, strerror(errno));
+		other_case(NULL, pdev, mnt);
 	}
 	dm_remove(part);
 	argv[0] = "/sspaces-setup";

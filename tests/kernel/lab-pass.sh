@@ -19,13 +19,19 @@
 #      0 to 2, f: 3 to 5, h: the 3.1 layouts 6 and 7, spec 011): mounted
 #      and walked, no report, oops, hang or write (spec 008 SC-004)
 #   k  ReFS 1.1 and 1.2 (spec 016 T012): cache/refs-1.1, cache/refs-1.2,
-#      cache/move1x (VBR 1.1 with 1.2 checkpoints among them)
+#      cache/move1x (VBR 1.1 with 1.2 checkpoints among them), and EXP-912
+#      and EXP-913 (files moved between folders: some share folder and file
+#      number with another file, F-V1X-019; each must read as itself)
+#   n  names in another case (1.6.2): the folders of EXP-925 to
+#      EXP-928 (3.4, 3.14, 3.7, 3.1), whose page separators equal a name
+#      but for the case
 #   o  1.6 (spec 091): the six 3.x captures of cache/unclean mounted with
 #      checkpoint=older, compared with the tools' view of that checkpoint
 #
-# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g k o c d e f h j)
+# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g k n o c d e f h j)
 # A batch holds at most 25 images (with the output disk, vda to vdz).
-# Cache from REFS_CACHE (default ~/Projects/linux-refs-images/cache);
+# Cache from REFS_CACHE (default ~/Projects/linux-refs-images/cache),
+# experiments from REFS_EXP_DIR (default /mnt/vm/linux-refs/exp);
 # damaged copies in /mnt/vm/linux-refs-work, made on first use.
 # Exit status: 0 every batch passed, 1 not.
 set -uo pipefail
@@ -33,6 +39,7 @@ bz=${1:?usage: lab-pass.sh BZIMAGE [BATCH...]}
 shift
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
+X=${REFS_EXP_DIR:-/mnt/vm/linux-refs/exp}
 W=/mnt/vm/linux-refs-work
 L=${REFS_LOG_DIR:-/mnt/vm/linux-refs-logs}
 # shellcheck source=tests/kernel/workvol.sh
@@ -107,6 +114,24 @@ k=()
 for r in "$C"/refs-1.1/*.vhd "$C"/refs-1.2/*.vhd "$C"/move1x/*.raw; do
 	[[ -f $r ]] && k+=("$r$(meta_opts "$r")")
 done
+# moved files (s2 to s5; the experiments' meta.json is per experiment)
+for r in "$X"/EXP-91[23]/s[2-5].raw; do
+	if [[ -f $r ]]; then
+		k+=("$r::manifest=${r%.raw}.manifest.json")
+	else
+		echo "lab-pass: skip, no $r"
+	fi
+done
+
+# shellcheck disable=SC2034 # used through the nameref below
+n=()
+for r in "$X"/EXP-92[5-8]/s3.raw; do
+	if [[ -f $r ]]; then
+		n+=("$r::manifest=${r%.raw}.manifest.json")
+	else
+		echo "lab-pass: skip, no $r"
+	fi
+done
 
 # shellcheck disable=SC2034 # used through the nameref below
 o=()
@@ -121,8 +146,8 @@ d=()
 for r in "$C"/capped/*.raw; do
 	[[ -f $r ]] || continue
 	m=${r%.raw}.manifest.json
-	n=$(basename "$r" .raw)
-	[[ -f $m ]] || m=$(dirname "$r")/${n%_*}_before.manifest.json
+	nm=$(basename "$r" .raw)
+	[[ -f $m ]] || m=$(dirname "$r")/${nm%_*}_before.manifest.json
 	d+=("$r::manifest=$m$(meta_opts "$r")")
 done
 
@@ -156,7 +181,7 @@ for m in v11 v12 v12-badsupb v12-badckpt v12-badobj v12-badcsum v12-baddir \
 done
 
 fail=0
-for x in "${@:-a b g k o c d e f h j}"; do
+for x in "${@:-a b g k n o c d e f h j}"; do
 	for y in $x; do
 		declare -n arr=$y
 		t=900

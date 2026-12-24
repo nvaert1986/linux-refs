@@ -27,6 +27,7 @@ struct refs_times {
 /**
  * struct refs_record - the standard information of a record
  * @is_dir: a directory record (F-REC-004), else a file record (F-REC-003)
+ * @v1x: a 1.x record; its schema ID does not tell, 3.1 files have the same
  * @schema: the record's schema ID
  * @t: times
  * @attributes: Windows attributes as Windows reports them (F-NS-022)
@@ -42,6 +43,10 @@ struct refs_times {
  *	otherwise, and always 0 for directory and 1.x records
  * @orig_dir: original directory (F-REC-023): that first directory's
  *	object ID; 0 as @orig_number
+ * @home_dir: 1.x files only: object ID of the folder the file was created
+ *	in, which stays when the file moves (F-V1X-018, F-V1X-019): with
+ *	@file_number the file ID Windows reports. 0 when the record names no
+ *	folder there, and always 0 for directory and 3.x records
  * @link_count: number of names (F-REC-024)
  * @sec_hash: hash of the record's security descriptor row (F-REC-016,
  *	F-WR-044); 0 on ReFS 1.x (not read there)
@@ -49,6 +54,7 @@ struct refs_times {
  */
 struct refs_record {
 	bool is_dir;
+	bool v1x;
 	u32 schema;
 	struct refs_times t;
 	u32 attributes;
@@ -60,6 +66,7 @@ struct refs_record {
 	u64 file_number;
 	u64 orig_number;
 	u64 orig_dir;
+	u64 home_dir;
 	u32 link_count;
 	u32 sec_hash;
 	u32 sec_index;

@@ -253,6 +253,30 @@ sys.exit(c["failures"] != 0 or c["warnings"] != 0)' "$tmp/j"; then
 		fails=$((fails + 1))
 done
 
+# One mount per image, all its files in it: no two files may share an inode
+# (their identity), which the checks above miss, as each compares one file
+# at a time with a reader that needs none. EXP-912 (1.2) and EXP-913 (1.1):
+# moved files with the folder and number of another file (F-V1X-019). What
+# cannot be read (encrypted, damaged on purpose) the other checks judge.
+X=${REFS_EXP_DIR:-/mnt/vm/linux-refs/exp}
+idl=()
+for d in "$cache"/refs-* "$cache"/{move1x,upgrade,upgrade31,upgrade32,4kn} \
+	"$cache"/{win11,compression,snapshots,reparse,ea,efs} \
+	"$X"/EXP-912 "$X"/EXP-913; do
+	if [[ -d "$d" ]]; then
+		idl+=("$d")
+	else
+		echo "itest: skip identity check, no $d"
+	fi
+done
+if [[ -z "$FUSE_SKIP" ]] && ((${#idl[@]})) &&
+	! python3 -I tests/lab/identity-check.py -j 8 --quiet --allow UNREAD \
+		--build "$B" "${idl[@]}" >"$tmp/id"; then
+	echo "itest: FAIL identity of files:"
+	grep -v '^skip' "$tmp/id" | head -20 | sed 's/^/    /'
+	fails=$((fails + 1))
+fi
+
 # Windows 11 (cache/win11, Dev Drive, F-VBR-034): the VHDs through the
 # tools only (the lab suite's values are those of the server images; the
 # object 0xE140 is absent there, F-OBJ-017): check, partition, tree, every

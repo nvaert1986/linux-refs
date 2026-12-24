@@ -7,10 +7,10 @@
 #   checks       make quality, test, itest (from 1.5 with the older
 #                checkpoint and refs-recover on cache/forensics),
 #                itest-containers (1.5), itest-large;
-#                every kernel built (6.18, 6.18.64, 7.0.14, 7.3.5 built in
+#                every kernel built (6.18, 6.18.64, 7.0.14, 7.3.5, 7.4 built in
 #                and as a module; 6.18.64 kasan and fuzz); REFS_FS_FUZZ off
 #                in every release configuration; lab passes: 6.18 batch a,
-#                6.18.64/7.0.14/7.3.5 all batches, the modules batch a, KASAN
+#                6.18.64/7.0.14/7.3.5/7.4 all batches, the modules batch a, KASAN
 #                all batches (panic_on_warn)
 #                The userspace checks run on the harness CPUs side by side
 #                with the kernel work: the four versions build side by side,
@@ -20,6 +20,10 @@
 #                kernel, the same + 40,000 more on the fuzz kernel; VMS VMs
 #                per kernel) and in parallel the userspace harnesses of
 #                that segment (one at a time, 8 workers on CPUs 12-19)
+#   short        a fix release's fuzzing (owner 2026-12-24, 1.6.2): the
+#                harnesses that reach the changed code (SHORT) and the
+#                first quarter of the kernel campaign, instead of the four
+#                segments
 #   spaces       ReFS on Storage Spaces (specs 019, 020; from 1.4): the
 #                linux-storage-spaces tools (SSPACES_DIR), make
 #                itest-spaces, the kernel driver on the exported spaces
@@ -88,6 +92,10 @@ mkdir -p "$G"
 SEGMENTS=4
 HARNESSES=("fuzz_btree fuzz_ckpt fuzz_data" "fuzz_dev fuzz_ns fuzz_open fuzz_globals"
 	   "fuzz_page fuzz_part fuzz_compress fuzz_img fuzz_log" "fuzz_supb fuzz_vbr fuzz_ea fuzz_efs fuzz_recover fuzz_usn")
+
+# the harnesses of part "short": whole volumes with every name looked up in
+# the other case, tree walk and lookup, records and names, streams
+SHORT="fuzz_open fuzz_btree fuzz_ns fuzz_data"
 
 report='' fail=0
 step() {	# step NAME COMMAND...: runs, logs, one report line
@@ -185,7 +193,7 @@ lab() {		# lab KERNEL [BATCH...] with the environment given
 }
 
 checks() {
-	local b="a b g c d e f h" upid kpid
+	local b="a b g k n o c d e f h j" upid kpid
 	((quick)) && b="a"
 	begin checks
 	# the userspace checks on the E-cores (ucpus), side by side with the
@@ -215,10 +223,10 @@ checks() {
 		# shellcheck disable=SC2086 # the batch list is words
 		{
 			echo "lab 6.18.64 kasan|env REFS_APPEND=panic_on_warn=1 tests/kernel/lab-pass.sh $K/6.18.64-kasan/arch/x86/boot/bzImage $b"
-			for v in 6.18.64 7.0.14 7.3.5; do
+			for v in 6.18.64 7.0.14 7.3.5 7.4; do
 				echo "lab $v builtin|tests/kernel/lab-pass.sh $K/$v-builtin/arch/x86/boot/bzImage $b"
 			done
-			for v in 6.18.64 7.0.14 7.3.5; do
+			for v in 6.18.64 7.0.14 7.3.5 7.4; do
 				echo "lab $v module|env REFS_MODULE=$K/$v-module/fs/refs/refs.ko tests/kernel/lab-pass.sh $K/$v-module/arch/x86/boot/bzImage a"
 			done
 		} | {
@@ -245,7 +253,8 @@ checks() {
 kernels() {
 	local v
 	for v in "6.18 builtin" "6.18.64 builtin module kasan fuzz perf" \
-		 "7.0.14 builtin module" "7.3.5 builtin module"; do
+		 "7.0.14 builtin module" "7.3.5 builtin module" \
+		 "7.4 builtin module"; do
 		(
 			# shellcheck disable=SC2086 # v is words
 			set -- $v
@@ -297,10 +306,15 @@ uharness() {	# one userspace harness for utime seconds on the E-cores
 	echo "$h: $(cat "$d"/fuzz-*.log 2>/dev/null | grep -o 'number_of_executed_units: [0-9]*' | awk '{s += $2} END {print s + 0}') runs, no findings"
 }
 
-segment() {
-	local n=$1 total upid h rng
+segment() {	# segment N, or: segment short
+	local n=$1 total upid h rng run name=segment-$1
+	if [[ $n == short ]]; then
+		n=1 name=short run=$SHORT
+	else
+		run=${HARNESSES[n - 1]:-}
+	fi
 	((n >= 1 && n <= SEGMENTS)) || { echo "release-gate: segment 1 to $SEGMENTS"; exit 2; }
-	begin "segment-$n"
+	begin "$name"
 	step "build harnesses and tools" make -s -C userspace fuzz-build tools
 	# the kernel campaign: the corpus + COUNT per kernel, fixed seeds per
 	# commit (KASAN 1.., fuzz kernel 1000001..). The fuzz_open corpus grows
@@ -312,10 +326,10 @@ segment() {
 	rng=$(chunks_of "$n" "$total")
 	echo "- kernel campaign chunks $rng of each kernel's $(((total + 23) / 24))" >>"$report"
 	(
-		for h in ${HARNESSES[n - 1]}; do
+		for h in $run; do
 			uharness "$h" || exit 1
 		done
-	) >"$G/segment-$n-userspace.log" 2>&1 &
+	) >"$G/$name-userspace.log" 2>&1 &
 	upid=$!
 	step "kernel campaign (KASAN kernel)" tests/kernel/campaign.sh \
 		--corpus-dir "$G/corpus-fuzz_open" \
@@ -328,13 +342,13 @@ segment() {
 		"$K/6.18.64-fuzz/arch/x86/boot/bzImage" "$G/campaign-fuzz"
 	wait "$kpid" || fail=1
 	if wait "$upid"; then
-		echo "- ok   userspace ${HARNESSES[n - 1]}" >>"$report"
+		echo "- ok   userspace $run" >>"$report"
 	else
-		echo "- FAIL userspace ${HARNESSES[n - 1]} ($G/segment-$n-userspace.log)" >>"$report"
+		echo "- FAIL userspace $run ($G/$name-userspace.log)" >>"$report"
 		fail=1
 	fi
-	sed 's/^/  /' "$G/segment-$n-userspace.log" >>"$report"
-	finish "segment-$n"
+	sed 's/^/  /' "$G/$name-userspace.log" >>"$report"
+	finish "$name"
 }
 
 # carried REV N: segment N passed on gate commit REV and what it tests is
@@ -397,6 +411,7 @@ case $part in
 checks) checks ;;
 spaces) spaces ;;
 segment) segment "${2:?segment N}" ;;
+short) segment short ;;
 status) status ;;
 all)	# checks, then the segments, back to back, up to the first failure
 	for p in checks spaces "segment 1" "segment 2" "segment 3" "segment 4"; do
@@ -412,5 +427,5 @@ all)	# checks, then the segments, back to back, up to the first failure
 		"$repo/scripts/release-gate.sh" "${opts[@]}" $p || exit 1
 	done
 	status ;;
-*) echo "usage: release-gate.sh [options] checks|spaces|segment N|all|status"; exit 2 ;;
+*) echo "usage: release-gate.sh [options] checks|spaces|short|segment N|all|status"; exit 2 ;;
 esac

@@ -9,6 +9,8 @@
 
 #include "../refs_btree.h"
 #include "../refs_le.h"
+#include "../refs_ns.h"
+#include "../refs_upcase.h"
 #include "../refs_util.h"
 #include "refs_build.h"
 #include "refs_overlay.h"
@@ -725,6 +727,199 @@ static void btree_any_dir_ids(struct kunit *test)
 	}
 }
 
+/*
+ * Names in the order of a directory (upcased, then by raw units), three to
+ * a leaf. nc_seps: the separator behind each leaf where it is not the
+ * leaf's last name. Leaves 1 and 2 end in one that equals the next leaf's
+ * first name without case but sorts before it (F-BTREE-061); names that
+ * are equal without case also lie on both sides of a leaf's and of an
+ * inner node's border (F-NS-024).
+ */
+static const char *const nc_names[] = {
+	"a1", "a2", "a3",	"n01", "n02", "n03",	"n04", "n05", "n06",
+	"n07", "n08", "n09",	"o1", "o2", "Pa",	"pA", "pa", "Q1",
+	"q1", "r1", "r2",	"s1", "s2", "s3",	"t1" };
+static const char *const nc_seps[] = {
+	NULL, "N04", "N07", NULL, NULL, NULL, NULL, "S4", NULL };
+
+#define NC_KEY	12
+
+static u16 nc_key(u8 *k, const char *name)
+{
+	u16 n;
+
+	rb_put16(k, 0x30);
+	rb_put16(k + 2, 1);
+	for (n = 0; name[n]; n++)
+		rb_put16(k + 4 + 2 * n, name[n]);
+	return 4 + 2 * n;
+}
+
+/* The rows a search delivered, by their index in nc_names */
+struct nc_got {
+	u32 n;
+	u32 first;
+	bool gap;
+	u32 stop_at;
+};
+
+static int nc_row(void *ctx, const struct refs_row *row)
+{
+	struct nc_got *g = ctx;
+	u32 i = (u32)refs_le64(row->val);
+
+	if (!g->n)
+		g->first = i;
+	else if (i != g->first + g->n)
+		g->gap = true;
+	g->n++;
+	return g->stop_at && g->n == g->stop_at ? REFS_ITER_STOP : 0;
+}
+
+/* Both searches for one name against a look at every name */
+static void nc_check(struct kunit *test, const struct refs_tree *t,
+		     refs_key_cmp nocase, const char *name)
+{
+	struct nc_got g = {}, x = {};
+	u32 i, n = 0, first = 0, exact = 0;
+	u8 key[NC_KEY], k[NC_KEY];
+	u16 kl, l;
+	int c;
+
+	kl = nc_key(key, name);
+	for (i = 0; i < ARRAY_SIZE(nc_names); i++) {
+		l = nc_key(k, nc_names[i]);
+		KUNIT_ASSERT_EQ(test, nocase(t->cmp_ctx, k, l, key, kl, &c), 0);
+		if (!c && !n++)
+			first = i;
+		if (l == kl && !memcmp(k, key, l))
+			exact = i + 1;
+	}
+	KUNIT_EXPECT_EQ_MSG(test, refs_tree_lookup_range(t, nocase, key, kl,
+							 nc_row, &g, NULL),
+			    n ? 0 : -ENOENT, "%s", name);
+	KUNIT_EXPECT_EQ_MSG(test, g.n, n, "%s", name);
+	KUNIT_EXPECT_EQ_MSG(test, g.first, first, "%s", name);
+	KUNIT_EXPECT_FALSE(test, g.gap);
+	KUNIT_EXPECT_EQ_MSG(test, refs_tree_lookup(t, key, kl, nc_row, &x, NULL),
+			    exact ? 0 : -ENOENT, "%s", name);
+	KUNIT_EXPECT_EQ_MSG(test, x.n ? x.first + 1 : 0, exact, "%s", name);
+}
+
+/* Pages read for one name by the search ignoring case */
+static u64 nc_pages(const struct refs_tree *t, refs_key_cmp nocase,
+		    const char *name)
+{
+	struct refs_tree_info ti = {};
+	struct nc_got g = {};
+	u8 key[NC_KEY];
+	u16 kl = nc_key(key, name);
+
+	refs_tree_lookup_range(t, nocase, key, kl, nc_row, &g, &ti);
+	return ti.pages;
+}
+
+static void nc_tree(struct kunit *test, const struct refs_bparams *bp,
+		    const u16 *map, refs_key_cmp cmp, refs_key_cmp nocase,
+		    u32 per_inner)
+{
+	static const char *const missing[] = {
+		"a", "A0", "n", "N03x", "n04X", "N07_", "n10", "Oz", "P", "PAA",
+		"q", "S4", "s4", "T0", "T2", "zz" };
+	const u32 n = ARRAY_SIZE(nc_names), levels = per_inner < 9 ? 3 : 2;
+	u8 *vol = kunit_kzalloc(test, rb_bytes(bp), GFP_KERNEL);
+	u8 (*k)[NC_KEY] = kunit_kzalloc(test, 2 * n * NC_KEY, GFP_KERNEL);
+	u8 (*val)[8] = kunit_kzalloc(test, n * 8, GFP_KERNEL);
+	struct rb_row *rows = kunit_kzalloc(test, n * sizeof(*rows), GFP_KERNEL);
+	struct rb_row *seps = kunit_kzalloc(test, 9 * sizeof(*seps), GFP_KERNEL);
+	struct rb_tree_args a = { .bp = bp, .first_lcn = 1, .table_id = TID,
+				  .schema = REFS_SCHEMA_DIRECTORY,
+				  .per_leaf = 3, .per_inner = per_inner,
+				  .keyed_last = true };
+	u8 ref[REFS_REF_SIZE_SMALL], key[NC_KEY];
+	struct refs_tree_info ti = {};
+	struct nc_got g = {}, one = { .stop_at = 1 };
+	struct refs_tree t;
+	struct tv tv = {};
+	char nm[4];
+	u32 i, j;
+	u16 kl;
+
+	KUNIT_ASSERT_TRUE(test, vol && k && val && rows && seps);
+	for (i = 0; i < n; i++) {
+		rb_put64(val[i], i);
+		rows[i] = (struct rb_row){ k[i], nc_key(k[i], nc_names[i]),
+					   val[i], 8, 0, false };
+	}
+	for (i = 0; i < 9; i++)
+		if (nc_seps[i])
+			seps[i] = (struct rb_row){ k[n + i],
+						   nc_key(k[n + i], nc_seps[i]),
+						   NULL, 0, 0, false };
+	a.seps = seps;
+	KUNIT_ASSERT_EQ(test, rb_tree_rows(vol, &a, rows, n, ref, &tv.npages[0]),
+			0);
+	KUNIT_ASSERT_EQ(test, tv_open(&tv, bp, vol), 0);
+	KUNIT_ASSERT_EQ(test, refs_pageref_parse(ref, sizeof(ref), sizeof(ref),
+						 rb_cpp(bp), &tv.root[0]), 0);
+	tree_of(&tv, 0, &t);
+	t.cmp = cmp;
+	t.cmp_ctx = map;
+
+	/* the tree is sound: a full walk in the exact order has every row */
+	KUNIT_ASSERT_EQ(test, refs_tree_iter(&t, nc_row, &g, &ti), 0);
+	KUNIT_ASSERT_EQ(test, g.n, n);
+	KUNIT_ASSERT_EQ(test, ti.root_level + 1, levels);
+
+	for (i = 0; i < n; i++) {
+		size_t len = strlen(nc_names[i]);
+
+		nc_check(test, &t, nocase, nc_names[i]);
+		/* every other way to write its (at most two) letters */
+		memcpy(nm, nc_names[i], len + 1);
+		for (j = 0; j < 4; j++) {
+			nm[0] ^= 0x20;
+			if (j == 2 && nm[1] >= 'A')
+				nm[1] ^= 0x20;
+			nc_check(test, &t, nocase, nm);
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(missing); i++)
+		nc_check(test, &t, nocase, missing[i]);
+
+	/* one page per level, unless equal names may follow the leaf's end */
+	KUNIT_EXPECT_EQ(test, nc_pages(&t, nocase, "N02"), levels);
+	KUNIT_EXPECT_EQ(test, nc_pages(&t, nocase, "N03x"), levels);
+	KUNIT_EXPECT_EQ(test, nc_pages(&t, nocase, "N05"), levels);
+	KUNIT_EXPECT_EQ(test, nc_pages(&t, nocase, "T1"), levels);
+	KUNIT_EXPECT_EQ(test, nc_pages(&t, nocase, "zz"), levels);
+	KUNIT_EXPECT_EQ(test, nc_pages(&t, nocase, "N04"), levels + 1);
+	/* leaf 3 has its own inner node in the tree of three levels */
+	KUNIT_EXPECT_EQ(test, nc_pages(&t, nocase, "N07"),
+			levels == 3 ? 5 : 3);
+
+	/* the caller stops at the first; no order to search by, no search */
+	kl = nc_key(key, "PA");
+	KUNIT_EXPECT_EQ(test, refs_tree_lookup_range(&t, nocase, key, kl, nc_row,
+						     &one, NULL), 0);
+	KUNIT_EXPECT_EQ(test, one.n, 1);
+	KUNIT_EXPECT_EQ(test, refs_tree_lookup_range(&t, NULL, key, kl, nc_row,
+						     &one, NULL), -EINVAL);
+	refs_dev_put(tv.ov);
+}
+
+/* Separators and names that differ only in case (F-BTREE-061) */
+static void btree_nocase_range(struct kunit *test)
+{
+	u16 *map = kunit_kzalloc(test, 2 * REFS_UPCASE_ENTRIES, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, map);
+	rb_upcase_map(map);
+	nc_tree(test, &b4, map, refs_ns_key_cmp, refs_ns_key_cmp_nocase, 3);
+	nc_tree(test, &b4, map, refs_ns_key_cmp, refs_ns_key_cmp_nocase, 16);
+	nc_tree(test, &b64, map, refs_ns_key_cmp, refs_ns_key_cmp_nocase, 3);
+}
+
 static struct kunit_case refs_btree_test_cases[] = {
 	KUNIT_CASE(btree_shapes_iter_and_lookup),
 	KUNIT_CASE(btree_faults),
@@ -733,6 +928,7 @@ static struct kunit_case refs_btree_test_cases[] = {
 	KUNIT_CASE(btree_embedded),
 	KUNIT_CASE(btree_floor),
 	KUNIT_CASE(btree_next),
+	KUNIT_CASE(btree_nocase_range),
 	KUNIT_CASE(btree_extent_key),
 	KUNIT_CASE(btree_any_dir_ids),
 	{}
