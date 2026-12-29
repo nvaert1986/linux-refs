@@ -369,6 +369,15 @@ static void v1x_vbr(u8 *s, u8 minor, u32 spc, u64 bytes, u32 flags)
 	rb_vbr_fix_csum(s);
 }
 
+/* The same on 4096-byte sectors: only the sector fields differ (F-WR-092) */
+static void v1x_vbr_4kn(u8 *s, u8 minor, u32 spc, u64 bytes, u32 flags)
+{
+	v1x_vbr(s, minor, spc, bytes, flags);
+	rb_put64(s + REFS_VBR_SECTORS_OFF, bytes / 4096);
+	rb_put32(s + REFS_VBR_SECTOR_SIZE_OFF, 4096);
+	rb_vbr_fix_csum(s);
+}
+
 /* ReFS 1.1 and 1.2 (spec 016 T001; F-V1X-002, F-V1X-003, F-V1X-025,
  * F-V1X-029, F-V1X-030, F-V1X-040)
  */
@@ -430,6 +439,72 @@ static void vbr_v1x(struct kunit *test)
 			-REFS_EFSCORRUPTED);
 }
 
+/*
+ * ReFS 1.1 and 1.2 on 4096-byte sectors (spec 057 FR-003; F-WR-092
+ * "4096-byte sectors", V): 16 sectors per 64 KiB cluster and the volume
+ * length in 4096-byte sectors, the rest as on 512-byte sectors
+ */
+static void vbr_v1x_4kn(struct kunit *test)
+{
+	static const u32 bad_spc[] = { 0, 1, 2, 4, 8, 15, 17, 32, 64, 128,
+				       256, 512 };
+	const u64 vol = 1984 * V1X_MIB;
+	u8 s[REFS_VBR_SECTOR_SIZE];
+	struct refs_vbr v, w;
+	u8 minor;
+	u32 i;
+
+	for (minor = 1; minor <= 2; minor++) {
+		u32 flags = minor == 1 ? 0x00 : 0x0A;
+
+		v1x_vbr(s, minor, 128, vol, flags);
+		KUNIT_ASSERT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART,
+						     false, &w), 0);
+		v1x_vbr_4kn(s, minor, 16, vol, flags);
+		KUNIT_ASSERT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART,
+						     false, &v), 0);
+		KUNIT_EXPECT_TRUE(test, v.v1x);
+		KUNIT_EXPECT_EQ(test, v.minor, minor);
+		KUNIT_EXPECT_EQ(test, v.sector_size, 4096);
+		KUNIT_EXPECT_EQ(test, v.sectors, vol / 4096);
+		KUNIT_EXPECT_EQ(test, v.cluster_size, 65536);
+		KUNIT_EXPECT_EQ(test, v.page_size, 16384);
+		KUNIT_EXPECT_EQ(test, v.clusters, w.clusters);
+		KUNIT_EXPECT_EQ(test, v.v1x_blocks, w.v1x_blocks);
+		KUNIT_EXPECT_TRUE(test, v.exact_clusters);
+		/* no other cluster size (F-V1X-003) */
+		for (i = 0; i < ARRAY_SIZE(bad_spc); i++) {
+			v1x_vbr_4kn(s, minor, bad_spc[i], vol, flags);
+			KUNIT_EXPECT_EQ(test,
+					refs_vbr_parse(s, sizeof(s), V1X_PART,
+						       false, &v), -EOPNOTSUPP);
+		}
+		/* 16 sectors per cluster of 512 bytes: 8 KiB clusters */
+		v1x_vbr(s, minor, 16, vol, flags);
+		KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART,
+						     false, &v), -EOPNOTSUPP);
+	}
+	/* the length rules count bytes, whatever the sector size */
+	v1x_vbr_4kn(s, 2, 16, vol, 0x0A);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), vol - 1, false, &v),
+			-REFS_EFSCORRUPTED);
+	v1x_vbr_4kn(s, 2, 16, 32 * V1X_MIB, 0x0A);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, false, &v),
+			-REFS_EFSCORRUPTED);
+	v1x_vbr_4kn(s, 2, 16, vol, 0x0A);
+	rb_put64(s + REFS_VBR_SECTORS_OFF, U64_MAX / 4096 + 1);
+	rb_vbr_fix_csum(s);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, false, &v),
+			-REFS_EFSCORRUPTED);
+	/* 1.0 and 1.3 stay refused */
+	v1x_vbr_4kn(s, 0, 16, vol, 0x0A);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, true, &v),
+			-EOPNOTSUPP);
+	v1x_vbr_4kn(s, 3, 16, vol, 0x0A);
+	KUNIT_EXPECT_EQ(test, refs_vbr_parse(s, sizeof(s), V1X_PART, true, &v),
+			-EOPNOTSUPP);
+}
+
 static struct kunit_case refs_vbr_test_cases[] = {
 	KUNIT_CASE(vbr_valid_layouts),
 	KUNIT_CASE(vbr_not_refs),
@@ -440,6 +515,7 @@ static struct kunit_case refs_vbr_test_cases[] = {
 	KUNIT_CASE(vbr_cont_size_31),
 	KUNIT_CASE(vbr_read_cluster_bounds),
 	KUNIT_CASE(vbr_v1x),
+	KUNIT_CASE(vbr_v1x_4kn),
 	{}
 };
 

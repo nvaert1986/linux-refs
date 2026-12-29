@@ -275,11 +275,13 @@ static void run_check(struct refs_volume *vol, struct check *c)
 	c->backup_vbr_same = !c->backup_vbr_err && !memcmp(a, b, sizeof(a));
 	/*
 	 * 1.x: Server 2012 put the backup in the partition's last sector
-	 * instead (F-V1X-025 (b)); look there too (F-V1X-029, F-V1X-040)
+	 * instead (F-V1X-025 (b), F-WR-092: the last 4096-byte one on such a
+	 * disk); look there too (F-V1X-029, F-V1X-040)
 	 */
 	if (vol->vbr.v1x && !c->backup_vbr_err && !c->backup_vbr_same &&
-	    vol->dev->size >= sizeof(b) &&
-	    !refs_dev_read(vol->dev, vol->dev->size - sizeof(b), b, sizeof(b)))
+	    vol->dev->size >= vol->vbr.sector_size &&
+	    !refs_dev_read(vol->dev, vol->dev->size - vol->vbr.sector_size, b,
+			   sizeof(b)))
 		c->backup_vbr_same = !memcmp(a, b, sizeof(a));
 	c->backup_vbr_upgraded = !c->backup_vbr_same && !c->backup_vbr_err &&
 				 backup_of_upgrade(a, b, vol->vbr.vbr_len);

@@ -19,7 +19,8 @@
 #      0 to 2, f: 3 to 5, h: the 3.1 layouts 6 and 7, spec 011): mounted
 #      and walked, no report, oops, hang or write (spec 008 SC-004)
 #   k  ReFS 1.1 and 1.2 (spec 016 T012): cache/refs-1.1, cache/refs-1.2,
-#      cache/move1x (VBR 1.1 with 1.2 checkpoints among them), and EXP-912
+#      cache/move1x (VBR 1.1 with 1.2 checkpoints among them), cache/4kn1x
+#      (both on 4096-byte sectors, 1.6.3), and EXP-912
 #      and EXP-913 (files moved between folders: some share folder and file
 #      number with another file, F-V1X-019; each must read as itself)
 #   n  names in another case (1.6.2): the folders of EXP-925 to
@@ -111,7 +112,8 @@ g+=(ZERO)
 # ReFS 1.x (spec 016 T012)
 # shellcheck disable=SC2034 # used through the nameref below
 k=()
-for r in "$C"/refs-1.1/*.vhd "$C"/refs-1.2/*.vhd "$C"/move1x/*.raw; do
+ls "$C"/4kn1x/*.raw >/dev/null 2>&1 || echo "lab-pass: skip, no $C/4kn1x"
+for r in "$C"/refs-1.1/*.vhd "$C"/refs-1.2/*.vhd "$C"/move1x/*.raw "$C"/4kn1x/*.raw; do
 	[[ -f $r ]] && k+=("$r$(meta_opts "$r")")
 done
 # moved files (s2 to s5; the experiments' meta.json is per experiment)

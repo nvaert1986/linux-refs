@@ -70,7 +70,7 @@ static int write_v1x(const char *mode, const char *file, unsigned long prefix)
 {
 	static const char *const faults[RB_V1X_NFAULTS] = {
 		"", "-badsupb", "-badckpt", "-badobj", "-badcsum", "-baddir",
-		"-unclean" };
+		"-unclean", "-oldfolder" };
 	u8 minor = mode[2] == '1' ? 1 : mode[2] == '2' ? 2 : 0;
 	u64 bytes;
 	u8 *vol, *zeros;

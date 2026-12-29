@@ -142,15 +142,17 @@ static int inner_child(const struct refs_tree *t, const struct refs_page *pg,
  * a record moved to another folder keeps the pages below it (an embedded
  * table: a multi-level record or a stream table inside one) with the old
  * folder's table ID, and pages written after the move get the new
- * folder's, so one table can mix them (F-REC-008 exception). Volumes with
- * the flag set keep the exact check.
+ * folder's, so one table can mix them (F-REC-008 exception). ReFS 1.x does
+ * the same on every volume (F-V1X-005). Volumes with the flag set keep the
+ * exact check.
  */
 static bool any_dir_below_record(const struct refs_tree *t)
 {
 	const struct refs_vbr *v = t->pc->v;
 
-	return t->emb && !v->v1x && v->major == 3 &&
-	       !(v->flags & REFS_VBR_FLAG_LINKS);
+	if (!t->emb)
+		return false;
+	return v->v1x || (v->major == 3 && !(v->flags & REFS_VBR_FLAG_LINKS));
 }
 
 static unsigned int page_flags(const struct refs_tree *t)

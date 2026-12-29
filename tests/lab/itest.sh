@@ -222,9 +222,12 @@ done
 # ReFS 1.1 and 1.2 (spec 016 T011): the Server 2012 and 2012 R2 lab VHDs
 # (cache/refs-1.1, cache/refs-1.2) and the 1.x volumes moved to newer
 # Windows (cache/move1x, EXP-061 to EXP-065, EXP-111: VBR 1.1 with 1.2
-# checkpoints among them): refs-info --check clean, the whole tree, every
-# file and stream, extraction and refs-fuse equal to the manifest
-for img in "$cache"/refs-1.1/*.vhd "$cache"/refs-1.2/*.vhd "$cache"/move1x/*.raw; do
+# checkpoints among them), and both versions on 4096-byte sectors
+# (cache/4kn1x, F-WR-092, 1.6.3): refs-info --check clean, the whole tree,
+# every file and stream, extraction and refs-fuse equal to the manifest
+ls "$cache"/4kn1x/*.raw >/dev/null 2>&1 || echo "itest: skip, no $cache/4kn1x"
+for img in "$cache"/refs-1.1/*.vhd "$cache"/refs-1.2/*.vhd "$cache"/move1x/*.raw \
+	"$cache"/4kn1x/*.raw; do
 	[[ -f "$img" ]] || continue
 	base=${img%.*}
 	name=$(basename "$base")
@@ -260,7 +263,7 @@ done
 # cannot be read (encrypted, damaged on purpose) the other checks judge.
 X=${REFS_EXP_DIR:-/mnt/vm/linux-refs/exp}
 idl=()
-for d in "$cache"/refs-* "$cache"/{move1x,upgrade,upgrade31,upgrade32,4kn} \
+for d in "$cache"/refs-* "$cache"/{move1x,upgrade,upgrade31,upgrade32,4kn,4kn1x} \
 	"$cache"/{win11,compression,snapshots,reparse,ea,efs} \
 	"$X"/EXP-912 "$X"/EXP-913; do
 	if [[ -d "$d" ]]; then

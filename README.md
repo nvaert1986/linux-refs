@@ -15,7 +15,7 @@ files off them, without Windows. It comes as:
 
 All three share the same core code, so they see a volume the same way.
 
-**Status:** release 1.6.2 (1.6.1 plus five reader fixes): forensics tools, disk images and more read
+**Status:** release 1.6.3 (1.6.2 plus three fixes for ReFS 1.1 and 1.2): forensics tools, disk images and more read
 support; still read-only. 1.5 is the long-term-support
 series (security fixes for 1.5.x, [SECURITY.md](SECURITY.md)). Release
 gate: passed ([docs/TESTING.md](docs/TESTING.md), sections 14 and 15).
@@ -52,7 +52,8 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 ## What it reads
 
 - ReFS 1.1 and 1.2: Windows Server 2012 and 2012 R2, also volumes those
-  versions left on newer Windows (new in 1.2).
+  versions left on newer Windows (new in 1.2; disks with 4096-byte sectors
+  new in 1.6.3).
 - ReFS 3.1 to 3.14: Windows Server 2016, 2019, 2022 and 2025, Windows 10
   (3.2 and 3.3 from versions 1703 and 1709) and Windows 11 (Dev Drives). Volumes upgraded from older versions, and volumes that were
   not shut down cleanly, read too.

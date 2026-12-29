@@ -94,8 +94,9 @@ HARNESSES=("fuzz_btree fuzz_ckpt fuzz_data" "fuzz_dev fuzz_ns fuzz_open fuzz_glo
 	   "fuzz_page fuzz_part fuzz_compress fuzz_img fuzz_log" "fuzz_supb fuzz_vbr fuzz_ea fuzz_efs fuzz_recover fuzz_usn")
 
 # the harnesses of part "short": whole volumes with every name looked up in
-# the other case, tree walk and lookup, records and names, streams
-SHORT="fuzz_open fuzz_btree fuzz_ns fuzz_data"
+# the other case, tree walk and lookup, records and names, streams, the boot
+# sector (1.6.3)
+SHORT="fuzz_open fuzz_btree fuzz_ns fuzz_data fuzz_vbr"
 
 report='' fail=0
 step() {	# step NAME COMMAND...: runs, logs, one report line

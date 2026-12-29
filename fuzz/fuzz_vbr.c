@@ -23,15 +23,17 @@ int LLVMFuzzerTestOneInput(const u8 *data, size_t size)
 			   size > sizeof(sec) && (data[sizeof(sec)] & 1), &v))
 		return 0;
 	/*
-	 * ReFS 1.x (spec 016 T001): 512-byte sectors, 64 KiB clusters, 16 KiB
-	 * metadata blocks counted in whole 4,096s inside the volume, no
-	 * containers, the volume inside the device rounded down to 64 MiB
+	 * ReFS 1.x (spec 016 T001): 512- or 4096-byte sectors (F-WR-092), 64
+	 * KiB clusters, 16 KiB metadata blocks counted in whole 4,096s inside
+	 * the volume, no containers, the volume inside the device rounded down
+	 * to 64 MiB
 	 */
 	if (v.v1x) {
 		FUZZ_ASSERT(v.major == REFS_MAJOR_V1X &&
 			    (v.minor == REFS_MINOR_V11 ||
 			     v.minor == REFS_MINOR_V12));
-		FUZZ_ASSERT(v.sector_size == 512 && v.cluster_size == 65536);
+		FUZZ_ASSERT((v.sector_size == 512 || v.sector_size == 4096) &&
+			    v.cluster_size == 65536);
 		FUZZ_ASSERT(v.page_size == REFS_V1X_BLOCK_SIZE &&
 			    !v.clusters_per_page && !v.clusters_per_container);
 		FUZZ_ASSERT(v.v1x_blocks &&

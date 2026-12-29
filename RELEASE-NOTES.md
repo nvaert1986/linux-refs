@@ -1,3 +1,33 @@
+# linux-refs 1.6.3 release notes
+
+Release date: 2026-12-30. Release gate: a reduced one for a fix release,
+passed on 2026-12-30. In full: the builds on Linux 6.18, 6.18.64, 7.0.14,
+7.3.5 and 7.4, `make quality` and `make test`, the kernel driver on 208 lab
+volumes on four of these kernels (a smaller set on 6.18) and with KASAN, and
+ReFS on Storage Spaces (39 volumes on four kernel builds). Fuzzing was
+limited to what reaches the changed code: five harnesses of 15 minutes each
+and half of the usual kernel campaign (16,944 damaged volumes on each of two
+kernels), no findings.
+A fix release of the 1.6 series for ReFS 1.1 and 1.2 (Windows Server 2012
+and 2012 R2). ReFS 3.x reads exactly as in 1.6.2: if you have no 1.1 or 1.2
+volumes, there is no need to update.
+
+Fixed, in the tools, refs-fuse and the kernel driver:
+- **ReFS 1.1 and 1.2 on disks with 4096-byte sectors** were refused
+  ("4096-byte sectors on ReFS 1.2 not supported"). They are read now
+  (issue #3). Checked against the file lists and checksums that Windows
+  Server 2012 and 2012 R2 made of four such volumes. Not tested: this sector
+  size on a Storage Spaces virtual disk, integrity streams at this sector
+  size, and damaged volumes of this kind.
+- **Fragmented files that Windows had moved to another folder could not be
+  opened** (since 1.2.0). They were reported as damaged although nothing was
+  wrong with them.
+- **Named streams on ReFS 1.2 that were made longer without writing to them**
+  could not be read ("Operation not supported"). The part never written now
+  reads as zeros, as in Windows.
+
+---
+
 # linux-refs 1.6.2 release notes
 
 Release date: 2026-12-24. Release gate: a reduced one for a fix release,

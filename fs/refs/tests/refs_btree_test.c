@@ -709,7 +709,10 @@ static void btree_any_dir_ids(struct kunit *test)
 		{ 14, 0x66, false, true, false },	/* native 3.14 */
 		{ 14, 0x26, false, true, false },	/* 3.7 upgraded to 3.14 */
 		{ 4, 0x06, false, false, false },	/* a table of its own */
-		{ 2, 0x00, true, true, false },		/* ReFS 1.x */
+		/* ReFS 1.x: a move never rewrites them (F-V1X-005) */
+		{ 1, 0x00, true, true, true },
+		{ 2, 0x0A, true, true, true },
+		{ 2, 0x0A, true, false, false },	/* a table of its own */
 	};
 	static const u8 emb[8];
 	unsigned int i;

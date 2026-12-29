@@ -559,11 +559,13 @@ enum rb_v1x_fault {
 	RB_V1X_BAD_DATA_CSUM,	/* a block of integrity.bin damaged: EIO */
 	RB_V1X_BAD_DIRPAGE,	/* the page of Docs damaged: Docs refused */
 	RB_V1X_UNCLEAN,		/* no checkpoint payload: reported */
+	RB_V1X_OLD_FOLDER,	/* no fault: a file's page has another folder's ID */
 	RB_V1X_NFAULTS
 };
 
 u8 rb_v1x_data_byte(u64 block, u32 off);
 u32 rb_v1x_record(u8 *v, u64 fno);
 u8 *rb_v1x_volume(u8 minor, int fault, u64 *bytes);
+void rb_v1x_to_4kn(u8 *vol, u64 bytes);
 
 #endif /* REFS_TEST_BUILD_H */

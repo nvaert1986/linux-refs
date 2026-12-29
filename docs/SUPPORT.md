@@ -1,6 +1,6 @@
 # What linux-refs 1.6 supports
 
-This is the exact list of what release 1.6.2 reads, what it refuses and
+This is the exact list of what release 1.6.3 reads, what it refuses and
 what it does not do. "Tested" means: on volumes made by Windows, every
 file compared byte for byte with what Windows recorded
 ([TESTING.md](TESTING.md)).
@@ -15,7 +15,7 @@ data it is not sure of.
 
 | ReFS version | Written by | Supported | Tested on |
 |---|---|---|---|
-| 1.1, 1.2 | Windows Server 2012, 2012 R2 | **Yes** (new in 1.2) | 64 KiB clusters (the only size Windows formats), base and feature volumes of both versions; 1.2 volumes used by Server 2016, 2019, 2022 and 2025 (they stay 1.2); a 1.1 volume Server 2025 wrote to (1.1 with 1.2 checkpoints and named streams); volumes not shut down cleanly (reported; renames of the last seconds can be missing) |
+| 1.1, 1.2 | Windows Server 2012, 2012 R2 | **Yes** (new in 1.2) | 64 KiB clusters (the only size Windows formats), base and feature volumes of both versions; volumes of both versions on 4096-byte sectors (new in 1.6.3); 1.2 volumes used by Server 2016, 2019, 2022 and 2025 (they stay 1.2); a 1.1 volume Server 2025 wrote to (1.1 with 1.2 checkpoints and named streams); volumes not shut down cleanly (reported; renames of the last seconds can be missing) |
 | 3.1 | Windows Server 2016 | **Yes** (new in 1.1) | 4 KiB and 64 KiB clusters, base and feature volumes, and volumes captured before an upgrade, on 512- and 4096-byte sectors |
 | 3.1 upgraded by newer Windows | a Server 2016 volume attached to Server 2019, 2022, 2025 or Windows 10 22H2 (raised to 3.4, 3.7 or 3.14) | **Yes** | volumes captured before, during and after each upgrade |
 | 3.2, 3.3 | Windows 10 1703, 1709 | **Yes** (new in 1.5) | 4 KiB and 64 KiB clusters, base and feature volumes made by Windows 10 1703 and 1709 from their original media |
@@ -37,7 +37,7 @@ Insider (preview) builds of Windows are not followed.
 | Cluster size 64 KiB | Yes |
 | Other cluster sizes | No, volume refused |
 | 512-byte sectors | Yes, every supported version |
-| 4096-byte sectors | Yes on every version 3.1 to 3.14: formatted there on 3.1, 3.2, 3.3, 3.4, 3.7 and 3.14 with 4 KiB and 64 KiB clusters, and the intermediate versions 3.5, 3.6 and 3.8 to 3.13 reached by an upgrade there (3.2 to 3.13 and 64 KiB on 3.14 new in 1.5) |
+| 4096-byte sectors | Yes on 1.1 and 1.2 (new in 1.6.3) and on every version 3.1 to 3.14: formatted there on 3.1, 3.2, 3.3, 3.4, 3.7 and 3.14 with 4 KiB and 64 KiB clusters, and the intermediate versions 3.5, 3.6 and 3.8 to 3.13 reached by an upgrade there (3.2 to 3.13 and 64 KiB on 3.14 new in 1.5) |
 | Volume size | any; the largest tested is 10 GiB |
 | Containers with one range | Yes |
 | Containers with more than one range | No, refused per file |

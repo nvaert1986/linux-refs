@@ -31,6 +31,7 @@
 #define B_VOLTAB	0x50
 #define B_ROOTDIR	0x51
 #define B_DOCS		0x52
+#define B_NOTE		0x53	/* RB_V1X_OLD_FOLDER only */
 #define B_UPCASE	0x300	/* 8 blocks */
 
 struct v1x_row {
@@ -213,6 +214,33 @@ static u32 stream_table(u8 *v, const u8 *vol, const struct ext *e, u32 n,
 }
 
 /*
+ * The extent rows of the stream table @v, @len bytes, moved to a leaf page
+ * of their own at @block, with the table ID @table; the root keeps one row,
+ * the reference to it. Returns the value length.
+ */
+static u32 stream_leaf(u8 *v, u32 len, u8 *vol, u64 block, u64 table)
+{
+	u32 area = 0x30, ih = 0x28 + area;
+	u8 ref[REFLEN], *pg = vol + block * BS;
+	struct v1x_row up = { ref, 0, ref, REFLEN, 0x2 };
+
+	memset(pg, 0, BS);
+	rb_put64(pg, block);
+	rb_put64(pg + 0x08, 2);				/* a clock */
+	rb_put64(pg + REFS_V1X_HDR_TABLE_OFF, table);
+	pg[0x20] = 1;
+	rb_put32(pg + REFS_V1X_HDR_SIZE, 8);
+	memcpy(pg + REFS_V1X_HDR_SIZE + 8, v + ih, len - ih);
+	pg[REFS_V1X_HDR_SIZE + 8 + REFS_IHDR_NODE_FLAGS_OFF] = 0;
+	put_ref(ref, block, pg);
+	len = v1x_node(v, ih, true, &up, 1);
+	v[ih + REFS_IHDR_LEVEL_OFF] = 1;
+	v[ih + REFS_IHDR_NODE_FLAGS_OFF] = REFS_NODE_ROOT | 0x1;
+	rb_put64(v + 0x18, 1);			/* pages below */
+	return len;
+}
+
+/*
  * A 1.x record (schema 0x110, standard information at +0x28, F-V1X-017,
  * F-V1X-018, F-V1X-037) with attribute rows @r. Returns its length.
  */
@@ -333,6 +361,8 @@ static void flip(u8 *vol, u64 block, u32 off)
  * bytes); the volume table 0x500 with the upcase stream (an identity
  * table with a to z upper-cased). 1.1: VBR flags 0, 24-byte object values,
  * no named stream (F-V1X-025); 1.2: flags 0x0A, 48-byte values.
+ * RB_V1X_OLD_FOLDER, no fault, has the extent of note.txt in a page written
+ * while the file was in the root directory (F-V1X-005).
  *
  * Return: the image (refs_free()), or NULL when out of memory.
  */
@@ -385,6 +415,8 @@ u8 *rb_v1x_volume(u8 minor, int fault, u64 *bytes)
 
 		l = stream_table(sv, vol, &e, 1, 5000, 4 * BS, 4 * BS, false,
 				 false, false);
+		if (fault == RB_V1X_OLD_FOLDER)
+			l = stream_leaf(sv, l, vol, B_NOTE, 0x600);
 		ar[0] = (struct v1x_row){ ak, akey(ak, l, 0x80, NULL), sv, l,
 					  0x8 };
 		k = ws_get(&w, 4);
@@ -596,4 +628,25 @@ u8 *rb_v1x_volume(u8 minor, int fault, u64 *bytes)
 		flip(vol, 0x231, 100);
 	refs_free(w.buf);
 	return vol;
+}
+
+/**
+ * rb_v1x_to_4kn() - turn a builder volume into one on 4096-byte sectors
+ * @vol: the image of rb_v1x_volume()
+ * @bytes: its length
+ *
+ * Only the sector fields of the VBR change, and the backup is in the last
+ * 4096-byte sector (F-WR-092 "4096-byte sectors", V): 16 sectors per
+ * 64 KiB cluster, the volume length in 4096-byte sectors, every block
+ * where it was.
+ */
+void rb_v1x_to_4kn(u8 *vol, u64 bytes)
+{
+	/* the old backup, in the last 512 bytes, goes with the sector */
+	memset(vol + bytes - REFS_VBR_SECTOR_4KN, 0, REFS_VBR_SECTOR_4KN);
+	rb_put64(vol + REFS_VBR_SECTORS_OFF, bytes / REFS_VBR_SECTOR_4KN);
+	rb_put32(vol + REFS_VBR_SECTOR_SIZE_OFF, REFS_VBR_SECTOR_4KN);
+	rb_put32(vol + REFS_VBR_SECT_PER_CLUS_OFF, 16);
+	rb_vbr_fix_csum(vol);
+	memcpy(vol + bytes - REFS_VBR_SECTOR_4KN, vol, REFS_VBR_SECTOR_SIZE);
 }

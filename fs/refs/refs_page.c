@@ -198,18 +198,34 @@ static u32 kidx_off(const struct refs_page *pg, u32 i)
 }
 
 /*
+ * The table ID of a page (F-BTREE-008): the tree's own. Pages below a
+ * record on a volume with boot sector flag 0x20 clear, and on ReFS 1.x, may
+ * carry the ID of a folder the record was in before, and one table may mix
+ * IDs (F-REC-008 exception, F-V1X-005); there any directory
+ * ID is accepted: the root 0x600 or 0x701 and up (F-OBJ-022, F-OBJ-023).
+ */
+static bool table_id_ok(u64 id, u64 table_id, unsigned int flags)
+{
+	if (id == table_id)
+		return true;
+	return (flags & REFS_PAGE_ANY_DIR) &&
+	       (id == REFS_PAGE_ROOT_DIR_ID || id >= REFS_PAGE_FIRST_DIR_ID);
+}
+
+/*
  * ReFS 1.x (spec 016 T002): the 0x30-byte header (F-V1X-005) holds the
- * page's own block number and its table ID (+0x10 zero, +0x18 the ID;
- * the driver checks only the block, F-V1X-030, but every page of the lab
- * volumes carries both, so both are required); +0x08 (a clock) and
+ * page's own block number and its table ID (+0x10 zero, +0x18 the ID, see
+ * table_id_ok(); Windows checks only the block, F-V1X-030, but a page of a
+ * table of its own always carries the table's ID); +0x08 (a clock) and
  * +0x20 to +0x2F (a byte 1 and a counter of failed writes) are not
  * checked. The tree body starts at +0x30 (F-V1X-011): the u32 there
  * leads to the index header, 8 on pages that are not roots.
  */
 static int parse_header_v1x(struct refs_page *pg, u64 block, u64 table_id,
-			    bool expect_root)
+			    unsigned int flags)
 {
 	const u8 *d = pg->data, *h;
+	bool expect_root = flags & REFS_PAGE_ROOT;
 	u32 ptr;
 
 	if (pg->size < REFS_V1X_HDR_SIZE + 4 + REFS_V1X_IHDR_SIZE)
@@ -217,7 +233,7 @@ static int parse_header_v1x(struct refs_page *pg, u64 block, u64 table_id,
 	if (refs_le64(d + REFS_V1X_HDR_BLOCK_OFF) != block)
 		return page_bad(pg, "own block number");
 	if (refs_le64(d + REFS_V1X_HDR_TABLE_HI_OFF) ||
-	    refs_le64(d + REFS_V1X_HDR_TABLE_OFF) != table_id)
+	    !table_id_ok(refs_le64(d + REFS_V1X_HDR_TABLE_OFF), table_id, flags))
 		return page_bad(pg, "table ID");
 	ptr = refs_le32(d + REFS_V1X_HDR_SIZE);
 	if (!refs_in_bounds(pg->size, (u64)REFS_V1X_HDR_SIZE + ptr,
@@ -239,21 +255,6 @@ static int parse_header_v1x(struct refs_page *pg, u64 block, u64 table_id,
 		return page_bad(pg, "index header offset");
 	}
 	return parse_node(pg);
-}
-
-/*
- * The table ID of a page (F-BTREE-008): the tree's own. Pages below a
- * record on a volume with boot sector flag 0x20 clear may carry the ID of
- * a folder the record was in before, and one table may mix IDs (F-REC-008
- * exception); there any directory ID is accepted: the root 0x600 or 0x701
- * and up (F-OBJ-022, F-OBJ-023).
- */
-static bool table_id_ok(u64 id, u64 table_id, unsigned int flags)
-{
-	if (id == table_id)
-		return true;
-	return (flags & REFS_PAGE_ANY_DIR) &&
-	       (id == REFS_PAGE_ROOT_DIR_ID || id >= REFS_PAGE_FIRST_DIR_ID);
 }
 
 /**
@@ -286,7 +287,7 @@ int refs_page_parse(struct refs_page *pg, const u64 *lcns, u32 volsig,
 	pg->compact = flags & REFS_PAGE_COMPACT;
 	pg->v1x = flags & REFS_PAGE_V1X;
 	if (pg->v1x)
-		return parse_header_v1x(pg, lcns[0], table_id, expect_root);
+		return parse_header_v1x(pg, lcns[0], table_id, flags);
 	if (pg->size < REFS_HDR_SIZE + 4 + REFS_IHDR_SIZE)
 		return page_bad(pg, "page too small");
 	if (memcmp(d + REFS_HDR_SIG_OFF, REFS_SIG_PAGE, REFS_SIG_LEN))
