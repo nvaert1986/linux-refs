@@ -16,8 +16,9 @@ files off them, without Windows. It comes as:
 All three share the same core code, so they see a volume the same way.
 
 **Status:** release 1.6.3 (1.6.2 plus three fixes for ReFS 1.1 and 1.2): forensics tools, disk images and more read
-support; still read-only. 1.5 is the long-term-support
-series (security fixes for 1.5.x, [SECURITY.md](SECURITY.md)). Release
+support; still read-only. 1.6 is the long-term-support
+series (bug and security fixes for 1.6.x, [SECURITY.md](SECURITY.md));
+1.5.x gets no more fixes. Release
 gate: passed ([docs/TESTING.md](docs/TESTING.md), sections 14 and 15).
 
 ## Safe by design
@@ -112,8 +113,8 @@ Released: 1.0 (ReFS 3.4 to 3.14), 1.1 (ReFS 3.1, compressed files,
 faster metadata reads), 1.2 (ReFS 1.x, stream snapshots as files,
 extended attributes), 1.3 (EFS decryption with your own key in the
 tools and FUSE, Windows sockets), 1.4 (ReFS on Storage Spaces through
-the separate project linux-storage-spaces) and 1.5 (the long-term-support
-series: forensics in the userspace tools: the volume as of its older
+the separate project linux-storage-spaces) and 1.5
+(forensics in the userspace tools: the volume as of its older
 checkpoint, deleted files recovered where intact, timelines from the
 redo log and the change journal; VHDX, VHD and qcow2 images in the tools;
 4096-byte sectors on every ReFS version 3.1 to 3.14; ReFS 3.2 and 3.3).
