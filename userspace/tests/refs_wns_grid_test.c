@@ -1560,7 +1560,7 @@ static void rename_on(struct kunit *test, struct refs_dev *dev, u32 minor)
 		if (minor == 14) {
 			u64 n58 = U64_MAX;
 
-			KUNIT_EXPECT_EQ(test, refs_wrec_get_si(b.val, b.len,
+			KUNIT_EXPECT_EQ(test, refs_wrec_get_si(4, b.val, b.len,
 							       REFS_WREC_F_NUMBER,
 							       &n58), 0);
 			KUNIT_EXPECT_EQ(test, n58, 0ULL);
@@ -2407,7 +2407,7 @@ static void step_one(struct kunit *test, const struct wstep *w)
 		return;
 	KUNIT_ASSERT_EQ(test, step_open(next, &win), 0);
 	KUNIT_ASSERT_EQ(test, found_rec(&win, w->timeof, &e, nb, &rv), 0);
-	KUNIT_ASSERT_EQ(test, refs_wrec_get_si(rv.val, rv.len, w->tfield, &t),
+	KUNIT_ASSERT_EQ(test, refs_wrec_get_si(4, rv.val, rv.len, w->tfield, &t),
 			0);
 	refs_recval_free(&rv);
 	KUNIT_ASSERT_EQ(test, copy_image(prev, 0, tmp, sizeof(tmp)), 0);
@@ -2740,7 +2740,7 @@ static void multi_one(struct kunit *test, const struct wmulti *w)
 		u64 dir, t = 0;
 
 		KUNIT_ASSERT_EQ(test, found_rec(&win, o->timeof, &e, nb, &rv), 0);
-		KUNIT_ASSERT_EQ(test, refs_wrec_get_si(rv.val, rv.len, o->tfield,
+		KUNIT_ASSERT_EQ(test, refs_wrec_get_si(4, rv.val, rv.len, o->tfield,
 						       &t), 0);
 		/* the values Windows stored (F-WR-056, F-WR-063) */
 		op_times[0] = rv.rec.t.creation;
@@ -5139,9 +5139,9 @@ static void back_check(struct kunit *test, struct nopen *o, const char *path,
 	u8 nb[512];
 
 	KUNIT_ASSERT_EQ(test, found_rec(o, path, &e, nb, &rv), 0);
-	refs_wrec_get_si(rv.val, rv.len, REFS_WREC_F_NUMBER, &v58);
-	refs_wrec_get_si(rv.val, rv.len, REFS_WREC_F_ORIG_NUMBER, &v60);
-	refs_wrec_get_si(rv.val, rv.len, REFS_WREC_F_ORIG_DIR, &v68);
+	refs_wrec_get_si(4, rv.val, rv.len, REFS_WREC_F_NUMBER, &v58);
+	refs_wrec_get_si(4, rv.val, rv.len, REFS_WREC_F_ORIG_NUMBER, &v60);
+	refs_wrec_get_si(4, rv.val, rv.len, REFS_WREC_F_ORIG_DIR, &v68);
 	refs_recval_free(&rv);
 	KUNIT_EXPECT_EQ(test, v58, number);
 	KUNIT_EXPECT_EQ(test, v60, 0ULL);
@@ -5156,12 +5156,11 @@ static void back_check(struct kunit *test, struct nopen *o, const char *path,
 static void wns_move34(struct kunit *test)
 {
 	char prev[4000], tmp[4200], path[64];
-	struct btx *bt = calloc(1, sizeof(*bt));
+	struct btx *bt;
 	struct refs_dev *dev = NULL;
 	struct refs_wns_new nw;
 	struct nopen o = {};
-	u8 nm[64], sn[8], *pat = malloc(8192 + 256);
-	u8 *want = malloc(900 * 8192), *got = malloc(900 * 8192);
+	u8 nm[64], sn[8], *pat, *want, *got;
 	u64 a = 0, b = 0, c = 0, dir = 0, t = 0x01DD400000000000ULL;
 	u64 nums[ARRAY_SIZE(m34_files)];
 	u32 i, k, warn;
@@ -5170,6 +5169,10 @@ static void wns_move34(struct kunit *test)
 
 	if (step_path(203, 1, prev, sizeof(prev)))
 		kunit_skip(test, "REFS_W20_DIR not set or without EXP-203");
+	bt = calloc(1, sizeof(*bt));
+	pat = malloc(8192 + 256);
+	want = malloc(900 * 8192);
+	got = malloc(900 * 8192);
 	KUNIT_ASSERT_TRUE(test, bt && pat && want && got);
 	bt->al = calloc(1, sizeof(*bt->al));
 	bt->tx = calloc(1, sizeof(*bt->tx));
@@ -5418,9 +5421,9 @@ static void xm_ids(struct xm *x, struct nopen *o, const char *path, u64 *v)
 	v[1] = U64_MAX;
 	v[2] = U64_MAX;
 	KUNIT_ASSERT_EQ(x->test, found_rec(o, path, &e, nb, &rv), 0);
-	refs_wrec_get_si(rv.val, rv.len, REFS_WREC_F_NUMBER, &v[0]);
-	refs_wrec_get_si(rv.val, rv.len, REFS_WREC_F_ORIG_NUMBER, &v[1]);
-	refs_wrec_get_si(rv.val, rv.len, REFS_WREC_F_ORIG_DIR, &v[2]);
+	refs_wrec_get_si(4, rv.val, rv.len, REFS_WREC_F_NUMBER, &v[0]);
+	refs_wrec_get_si(4, rv.val, rv.len, REFS_WREC_F_ORIG_NUMBER, &v[1]);
+	refs_wrec_get_si(4, rv.val, rv.len, REFS_WREC_F_ORIG_DIR, &v[2]);
 	refs_recval_free(&rv);
 }
 
@@ -6044,7 +6047,7 @@ static void up_dir_get(struct kunit *test, struct refs_dev *dev,
 		e.dir_id = REFS_NS_ROOT;
 		KUNIT_ASSERT_EQ(test, refs_ns_record(o.ns, &e, &rv), 0);
 	}
-	KUNIT_EXPECT_EQ(test, refs_wrec_get_si(rv.val, rv.len,
+	KUNIT_EXPECT_EQ(test, refs_wrec_get_si(4, rv.val, rv.len,
 					       REFS_WREC_F_NUMBER, &d->n58), 0);
 	d->change = rv.rec.t.change;
 	refs_recval_free(&rv);

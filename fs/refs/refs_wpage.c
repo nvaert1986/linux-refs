@@ -25,9 +25,17 @@
  *    (F-FEAT-025) with n odd is followed by 4 bytes of padding, written
  *    as zeros (F-BTREE-069: a writer writes zeros);
  *  - dead rows are never written.
+ *
+ * ReFS 1.1 and 1.2 (spec 057) have their own page header, a shorter index
+ * header, 0x18-byte references and full u32 key index entries (F-V1X-005,
+ * F-V1X-006, F-V1X-011, F-V1X-034); their roots end their key index at a
+ * fixed place, behind which the table's own clusters stand (F-V1X-051). A
+ * root in a row value is built the same way, behind a page header that is
+ * not used. The failed-write counter of the header (+0x2F) is written as 0.
  */
 #include "refs_le.h"
 #include "refs_util.h"
+#include "refs_w1x_own.h"
 #include "refs_wpage.h"
 #include "refs_wver.h"
 
@@ -56,6 +64,10 @@
  * flag 0x08 (F-BTREE-038, F-WR-077)
  */
 #define REFS_KIDX_PLAIN_HIGH		0xFFFF0000U
+/* The byte that is 1 in every 1.x page header (F-V1X-005) */
+#define REFS_V1X_HDR_BYTE20		1
+/* Index root +0x08 bit 0: no second index root behind this one (F-V1X-051) */
+#define REFS_V1X_IROOT_ALONE		1U
 /* Name rows of records: the value is the key less its first 8 bytes */
 #define REFS_WPAGE_INKEY_SKIP		8U
 /* The key index holds 16-bit row offsets (F-BTREE-038) */
@@ -128,6 +140,75 @@ bool refs_wpage_schema_keyed(u32 schema)
 }
 
 /**
+ * refs_wpage_leaf_keyed() - refs_wpage_schema_keyed() for a version
+ * @vkey: version key (refs_wver_key())
+ * @schema: schema ID of the table
+ *
+ * On 1.x the extent rows of a stream table (0x120) are stored that way too
+ * (F-V1X-045 (b): a 32-byte row takes 52 bytes with its 16-byte key), and so
+ * are the rows of a second index root (F-V1X-051).
+ *
+ * Return: true when the leaf rows start their value with the key.
+ */
+bool refs_wpage_leaf_keyed(u8 vkey, u32 schema)
+{
+	return refs_wpage_schema_keyed(schema) ||
+	       (refs_wver_rf1x(vkey) && (schema == REFS_SCHEMA_STREAM_120 ||
+					 schema == REFS_W1X_OWN_SCHEMA));
+}
+
+/* F-V1X-049 (sizes, selectors), F-V1X-051 (ends), F-V1X-046, F-V1X-045 */
+static const struct refs_wpage_form_v1x forms_v1x[] = {
+	{ 0x110, 0xA8, 1, 0x278, 0x410, REFS_WPAGE_OWN_FILE },
+	{ 0x120, 0x88, 1, 0xD8, 0x160, REFS_WPAGE_OWN_NONE },
+	{ 0x130, 0xE8, 1, 0x3580, 0, REFS_WPAGE_OWN_ALWAYS },
+	{ 0x140, 0xE8, 1, 0x3580, 0, REFS_WPAGE_OWN_ALWAYS },
+	{ 0x150, 0xE8, 1, 0x3580, 0, REFS_WPAGE_OWN_ALWAYS },
+	{ 0xE010, 0x38, 0xE010, 0x3F98, 0, REFS_WPAGE_OWN_NONE },
+	{ 0xE030, 0xF0, 0, 0x3570, 0, REFS_WPAGE_OWN_ALWAYS },
+	{ 0xE040, 0xF0, 0, 0x3570, 0, REFS_WPAGE_OWN_ALWAYS },
+	{ 0xE060, 0xF0, 0, 0x3570, 0, REFS_WPAGE_OWN_ALWAYS },
+};
+
+/**
+ * refs_wpage_form_v1x() - what the root of a 1.x table looks like
+ * @schema: schema ID of the table
+ *
+ * Return: the form, or NULL for a schema no fact gives one for.
+ */
+const struct refs_wpage_form_v1x *refs_wpage_form_v1x(u32 schema)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(forms_v1x); i++)
+		if (forms_v1x[i].schema == schema)
+			return &forms_v1x[i];
+	return NULL;
+}
+
+/**
+ * refs_wpage_ihdr_size() - bytes of an index header, before the rows
+ * @vkey: version key (refs_wver_key())
+ *
+ * Return: 0x20 on 1.x (F-V1X-011), else 0x28 (F-BTREE-026).
+ */
+u32 refs_wpage_ihdr_size(u8 vkey)
+{
+	return refs_wver_rf1x(vkey) ? REFS_V1X_IHDR_SIZE : REFS_IHDR_SIZE;
+}
+
+/**
+ * refs_wpage_ref_size() - bytes of the page reference in an inner row
+ * @vkey: version key (refs_wver_key())
+ *
+ * Return: 0x18 on 1.x (F-V1X-006), else 0x30 (F-BTREE-055).
+ */
+u32 refs_wpage_ref_size(u8 vkey)
+{
+	return refs_wver_rf1x(vkey) ? REFS_V1X_REF_SIZE : REFS_REF_ROW_SIZE;
+}
+
+/**
  * refs_wpage_row_size() - size of a row in the row area
  * @key_len: key length
  * @val_len: value length
@@ -160,6 +241,77 @@ u32 refs_wpage_keyed_row_size(u32 val_len)
 	return size > 0x7fffffff ? 0x7fffffff : (u32)size;
 }
 
+/*
+ * refs_wpage_init() on 1.1 and 1.2: the arguments that differ, the page
+ * header (F-V1X-005) and the index root in the words of the table's kind
+ * (F-V1X-049). The rest of @pg is set by the caller.
+ */
+static int init_v1x(struct refs_wpage *pg, const struct refs_wpage_args *a)
+{
+	const struct refs_wpage_form_v1x *f = NULL;
+	const struct refs_vbr *v = a->v;
+	u8 *d, *ir;
+	u32 ptr;
+
+	if (v->page_size != REFS_V1X_BLOCK_SIZE || !v->v1x_blocks)
+		return -EINVAL;
+	/* no delta keys: the high half of a key index entry is 0 (F-V1X-034) */
+	if (a->delta_keys || a->base_key)
+		return -EINVAL;
+	if (a->root) {
+		bool alone = a->root_flags & REFS_V1X_IROOT_ALONE;
+
+		f = refs_wpage_form_v1x(a->schema);
+		if (!f)
+			return -EOPNOTSUPP;
+		if (a->tsa_len != f->root_size - (u32)REFS_IROOT_MIN_FIXED ||
+		    alone != !a->own ||
+		    (f->own == REFS_WPAGE_OWN_NONE && a->own) ||
+		    (f->own == REFS_WPAGE_OWN_ALWAYS && !a->own))
+			return -EINVAL;
+	}
+	pg->size = f && f->emb_len ? (u32)REFS_V1X_HDR_SIZE + f->emb_len :
+		   REFS_V1X_BLOCK_SIZE;
+	if (pg->size == REFS_V1X_BLOCK_SIZE && a->lcns[0] >= v->v1x_blocks)
+		return -EINVAL;
+	pg->real_addr = true;
+	pg->self[0] = a->lcns[0];
+	pg->own = a->own;
+	ptr = f ? f->root_size : REFS_PAGE_NONROOT_IHDR_PTR;
+	pg->ihdr = REFS_V1X_HDR_SIZE + ptr;
+	pg->kend = f ? pg->ihdr + f->kidx_end : pg->size;
+	if (a->own && a->own->len != pg->size - pg->kend)
+		return -EINVAL;
+
+	d = refs_zalloc(pg->size);
+	if (!d)
+		return -ENOMEM;
+	pg->data = d;
+	refs_put_le64(d + REFS_V1X_HDR_BLOCK_OFF, pg->self[0]);
+	refs_put_le64(d + REFS_V1X_HDR_CLOCK_OFF, a->clock);
+	refs_put_le64(d + REFS_V1X_HDR_TABLE_OFF, a->table_id);
+	d[REFS_V1X_HDR_BYTE20_OFF] = REFS_V1X_HDR_BYTE20;
+	ir = d + REFS_V1X_HDR_SIZE;
+	refs_put_le32(ir, ptr);
+	if (!f)
+		return 0;
+	refs_put_le16(ir + REFS_IROOT_FIXED_SIZE_OFF, REFS_IROOT_MIN_FIXED);
+	refs_put_le16(ir + REFS_V1X_IROOT_SEL_OFF, f->selector);
+	refs_put_le32(ir + REFS_IROOT_FLAGS_OFF, a->root_flags);
+	refs_put_le32(ir + REFS_IROOT_SCHEMA_OFF, a->schema);
+	refs_put_le32(ir + REFS_V1X_IROOT_SCHEMA2_OFF, a->schema);
+	refs_put_le16(ir + REFS_IROOT_VOLVAL_OFF,
+		      a->vol_value ? a->vol_value : REFS_IROOT_VOLVAL_DEFAULT);
+	refs_put_le16(ir + REFS_IROOT_ROOT16_OFF, a->root16);
+	refs_put_le64(ir + REFS_IROOT_PAGES_BELOW_OFF, a->pages_below);
+	/* a root in a row value counts its rows from level 1 on (F-V1X-045) */
+	refs_put_le64(ir + REFS_IROOT_ROW_COUNT_OFF,
+		      f->emb_len && !a->level ? 0 : a->tree_rows);
+	if (a->tsa)
+		memcpy(ir + REFS_IROOT_MIN_FIXED, a->tsa, a->tsa_len);
+	return 0;
+}
+
 /**
  * refs_wpage_init() - start a page
  * @pg: the page to set up; its contents are overwritten
@@ -172,8 +324,12 @@ u32 refs_wpage_keyed_row_size(u32 val_len)
  * F-BTREE-025). The pass count at +0x18 is written as 0 (F-BTREE-006).
  * Release with refs_wpage_free().
  *
+ * On 1.x the schema of a root decides whether it is a page or a row value
+ * (struct refs_wpage_form_v1x).
+ *
  * Return: 0, -EINVAL for a bad argument, -EOPNOTSUPP for a volume that is
- * not 3.1 to 3.4, 3.7 or 3.14 with CRC-64 metadata checksums, or -ENOMEM.
+ * not 1.1, 1.2, 3.1 to 3.4, 3.7 or 3.14 with CRC-64 metadata checksums or a
+ * 1.x root of a kind no fact describes, or -ENOMEM.
  */
 /*
  * 3.1 and 3.2 write 3.4's page headers, node flags and row flags: the
@@ -186,6 +342,7 @@ int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 	const struct refs_vbr *v;
 	u32 i, ptr;
 	u8 *d, *ir;
+	bool v1x;
 	int ret;
 
 	if (!pg)
@@ -195,13 +352,15 @@ int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 	if (!a || !a->v || !a->lcns)
 		return -EINVAL;
 	v = a->v;
-	if (v->v1x || !refs_wver_rf_built(v->minor))
+	v1x = refs_wver_rf1x(refs_wver_key(v));
+	if (!v1x && !refs_wver_rf_built(refs_wver_key(v)))
 		return -EOPNOTSUPP;
 	ret = refs_wr_vbr_csum_check(v);
 	if (ret)
 		return ret;
 	/* 16 KiB of four clusters at 4 KiB, one cluster of 64 KiB (F-BTREE-010) */
-	if (!((v->cluster_size == 4096 && v->clusters_per_page == 4 &&
+	if (!v1x &&
+	    !((v->cluster_size == 4096 && v->clusters_per_page == 4 &&
 	       v->page_size == 16384) ||
 	      (v->cluster_size == 65536 && v->clusters_per_page == 1 &&
 	       v->page_size == 65536)))
@@ -212,10 +371,26 @@ int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 	    (a->tsa && !a->tsa_len))
 		return -EINVAL;
 	if (!a->root && (a->tsa_len || a->pages_below || a->tree_rows ||
-			 a->vol_value))
+			 a->vol_value || a->own))
 		return -EINVAL;
 	/* the index header must lie behind the fixed part (F-BTREE-016) */
 	if (a->root && !a->tsa_len)
+		return -EINVAL;
+	pg->nclusters = v->clusters_per_page;
+	pg->table_id = a->table_id;
+	pg->level = a->level;
+	pg->root = a->root;
+	pg->vkey = refs_wver_key(v);
+	pg->keyed = !a->level && refs_wpage_leaf_keyed(pg->vkey, a->schema);
+	pg->rows_end = refs_wpage_ihdr_size(pg->vkey);
+	pg->node_flags = (a->root ? REFS_NODE_ROOT : 0) |
+			 (a->level ? REFS_NODE_INNER : 0);
+	pg->clock = a->clock;
+	pg->cmp = a->cmp;
+	pg->cmp_ctx = a->cmp_ctx;
+	if (v1x)
+		return init_v1x(pg, a);
+	if (a->own || a->root_flags)
 		return -EINVAL;
 	pg->real_addr = refs_wpage_table_real(a->table_id);
 	for (i = 0; i < v->clusters_per_page; i++) {
@@ -225,12 +400,7 @@ int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 	}
 
 	pg->size = v->page_size;
-	pg->nclusters = v->clusters_per_page;
-	pg->table_id = a->table_id;
-	pg->level = a->level;
-	pg->root = a->root;
-	pg->minor = v->minor;
-	pg->keyed = !a->level && refs_wpage_schema_keyed(a->schema);
+	pg->kend = pg->size;
 	/*
 	 * compact rows: leaves of stream tables only (F-BTREE-054, F-REC-005;
 	 * 0x120 on 3.1 and 3.2, F-V31-012, F-WR-087)
@@ -238,12 +408,7 @@ int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 	pg->compact_ok = !a->level &&
 			 (a->schema == 0x1A0 || a->schema == 0x200 ||
 			  a->schema == 0x120);
-	pg->clock = a->clock;
-	pg->cmp = a->cmp;
-	pg->cmp_ctx = a->cmp_ctx;
-	pg->node_flags = (a->root ? REFS_NODE_ROOT : 0) |
-			 (a->level ? REFS_NODE_INNER : 0) |
-			 refs_wpage_schema_flags(a->schema);
+	pg->node_flags |= refs_wpage_schema_flags(a->schema);
 	if (a->delta_keys) {
 		pg->delta = true;
 		pg->base_key = a->base_key;
@@ -255,7 +420,6 @@ int refs_wpage_init(struct refs_wpage *pg, const struct refs_wpage_args *a)
 	ptr = a->root ? REFS_IROOT_MIN_FIXED + a->tsa_len :
 			REFS_PAGE_NONROOT_IHDR_PTR;
 	pg->ihdr = REFS_PAGE_IHDR_PTR_OFF + ptr;
-	pg->rows_end = REFS_IHDR_SIZE;
 
 	d = refs_zalloc(pg->size);
 	if (!d)
@@ -310,7 +474,7 @@ u32 refs_wpage_room(const struct refs_wpage *pg)
 
 	if (!pg || !pg->data || pg->sealed)
 		return 0;
-	space = pg->size - pg->ihdr;
+	space = pg->kend - pg->ihdr;
 	used = (u64)pg->rows_end + 4ULL * (pg->nrows + 1);
 	return space > used ? (u32)(space - used) : 0;
 }
@@ -382,8 +546,8 @@ static int add_row(struct refs_wpage *pg, const struct refs_row *row,
 		   bool inkey)
 {
 	struct refs_pageref ref;
-	bool inner, last;
-	u32 voff, rsize;
+	bool inner, last, v1x;
+	u32 voff, rsize, rlen;
 	u8 *r;
 	int res, ret;
 
@@ -393,17 +557,18 @@ static int add_row(struct refs_wpage *pg, const struct refs_row *row,
 		return -EINVAL;
 	if (row->flags & REFS_ROW_FLAG_COMPACT)
 		return inkey ? -EINVAL : add_compact(pg, row);
+	v1x = refs_wver_rf1x(pg->vkey);
+	rlen = refs_wpage_ref_size(pg->vkey);
 	inner = pg->level > 0;
 	last = row->flags & REFS_ROW_FLAG_LAST;
 	if (inner) {
-		if ((row->flags & ~REFS_ROW_FLAG_LAST) ||
-		    row->val_len != REFS_REF_ROW_SIZE)
+		if ((row->flags & ~REFS_ROW_FLAG_LAST) || row->val_len != rlen)
 			return -EINVAL;
 		/*
 		 * a page reference with digest offset 8 and the volume's
 		 * checksum type (F-BTREE-055, F-BTREE-062)
 		 */
-		if (refs_pageref_parse(row->val, row->val_len, REFS_REF_ROW_SIZE,
+		if (refs_pageref_parse(row->val, row->val_len, rlen,
 				       pg->nclusters, &ref) ||
 		    ref.csum_type != refs_wr_page_csum_type())
 			return -EINVAL;
@@ -412,10 +577,14 @@ static int add_row(struct refs_wpage *pg, const struct refs_row *row,
 		    (refs_le16(pg->data + pg->ihdr + pg->prev_row +
 			       REFS_ROW_FLAGS_OFF) & REFS_ROW_FLAG_LAST))
 			return -EINVAL;
+	} else if (v1x) {
+		/* a hint, kept as the row carries it (F-V1X-053) */
+		if (row->flags & ~REFS_V1X_ROW_FLAG_EMBEDDED)
+			return -EINVAL;
 	} else {
 		if ((row->flags & ~REFS_ROW_FLAG_EMBEDDED) ||
 		    ((row->flags & REFS_ROW_FLAG_EMBEDDED) &&
-		     refs_wver_rf34(pg->minor)))
+		     refs_wver_rf34(pg->vkey)))
 			return -EINVAL;
 		/* an embedded root: a multiple of 8, at least 0x28 (F-BTREE-062) */
 		if ((row->flags & REFS_ROW_FLAG_EMBEDDED) &&
@@ -427,7 +596,8 @@ static int add_row(struct refs_wpage *pg, const struct refs_row *row,
 		 * the name row of a record (F-BTREE-067): the value is the
 		 * key without its first 8 bytes and lies inside the key
 		 */
-		if (inner || pg->keyed || row->flags || pg->minor < 7 ||
+		if (inner || pg->keyed || row->flags ||
+		    !refs_wver_3x_from(pg->vkey, 7) ||
 		    row->key_len <= REFS_WPAGE_INKEY_SKIP ||
 		    row->val_len != row->key_len - REFS_WPAGE_INKEY_SKIP ||
 		    memcmp(row->key + REFS_WPAGE_INKEY_SKIP, row->val,
@@ -528,6 +698,25 @@ int refs_wpage_add_row_inkey(struct refs_wpage *pg, const struct refs_row *row)
 	return add_row(pg, row, true);
 }
 
+/*
+ * The end of refs_wpage_seal() on 1.x: the second index root, which must be
+ * as it will be on disk by now, and the reference over the block. A root in a
+ * row value gets a reference too, which means nothing.
+ */
+static int seal_v1x(struct refs_wpage *pg)
+{
+	int ret = 0;
+
+	if (pg->own)
+		ret = refs_w1x_own_encode(pg->own, pg->data + pg->kend,
+					  pg->size - pg->kend,
+					  pg->size != REFS_V1X_BLOCK_SIZE &&
+					  !pg->level);
+	pg->sealed = true;
+	return ret ? ret : refs_pageref_build(&pg->ref, refs_wr_page_csum_type(),
+					      pg->self, 1, pg->data, pg->size);
+}
+
 /**
  * refs_wpage_seal() - finish a page and make its reference
  * @pg: the page
@@ -547,24 +736,27 @@ int refs_wpage_add_row_inkey(struct refs_wpage *pg, const struct refs_row *row)
  */
 int refs_wpage_seal(struct refs_wpage *pg)
 {
-	u32 space, ks, off, i;
+	u32 space, ks, off, i, hsize;
+	bool v1x;
 	u8 *h;
 
 	if (!pg || !pg->data || pg->sealed)
 		return -EINVAL;
+	v1x = refs_wver_rf1x(pg->vkey);
+	hsize = refs_wpage_ihdr_size(pg->vkey);
 	if (pg->level && (!pg->nrows ||
 			  !(refs_le16(pg->data + pg->ihdr + pg->prev_row +
 				      REFS_ROW_FLAGS_OFF) & REFS_ROW_FLAG_LAST)))
 		return -EINVAL;
 	h = pg->data + pg->ihdr;
-	space = pg->size - pg->ihdr;
+	space = pg->kend - pg->ihdr;
 	ks = space - REFS_KIDX_ENTRY_SIZE * pg->nrows;
-	off = REFS_IHDR_SIZE;
+	off = hsize;
 	for (i = 0; i < pg->nrows; i++) {
 		const u8 *row = h + off;
 		bool compact = refs_le16(row + REFS_ROW_FLAGS_OFF) &
 			       REFS_ROW_FLAG_COMPACT;
-		u32 high = REFS_KIDX_PLAIN_HIGH;
+		u32 high = v1x ? 0 : REFS_KIDX_PLAIN_HIGH;
 
 		if (pg->delta && !(pg->level && i == pg->nrows - 1)) {
 			/*
@@ -587,13 +779,17 @@ int refs_wpage_seal(struct refs_wpage *pg)
 		off += compact ? align8(refs_le16(row + REFS_CROW_LEN_OFF)) :
 		       refs_le32(row + REFS_ROW_SIZE_OFF);
 	}
-	refs_put_le32(h + REFS_IHDR_ROWS_START_OFF, REFS_IHDR_SIZE);
+	refs_put_le32(h + REFS_IHDR_ROWS_START_OFF, hsize);
 	refs_put_le32(h + REFS_IHDR_ROWS_END_OFF, pg->rows_end);
 	refs_put_le32(h + REFS_IHDR_FREE_OFF, ks - pg->rows_end);
 	h[REFS_IHDR_LEVEL_OFF] = pg->level;
 	h[REFS_IHDR_NODE_FLAGS_OFF] = pg->node_flags;
 	refs_put_le32(h + REFS_IHDR_KIDX_START_OFF, ks);
 	refs_put_le32(h + REFS_IHDR_ROW_COUNT_OFF, pg->nrows);
+	if (v1x) {
+		refs_put_le32(h + REFS_V1X_IHDR_KIDX_END_OFF, space);
+		return seal_v1x(pg);
+	}
 	refs_put_le64(h + REFS_IHDR_BASE_KEY_OFF, pg->delta ? pg->base_key : 0);
 	refs_put_le32(h + REFS_IHDR_KIDX_END_OFF, space);
 	refs_put_le64(pg->data + REFS_HDR_PASS_OFF, pg->pass);

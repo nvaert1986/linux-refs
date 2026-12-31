@@ -1,0 +1,18 @@
+# class: errno:mkdir:ok:EROFS: the commit the writer makes itself to find room for
+#   a change meets a device error; the room check answered ENOSPC for it,
+#   so the stopped mount looked full and the next change got EROFS without
+#   a cause. The changes since the last commit are lost as at any failed
+#   commit. refs_wroom_test.c fails each event of such a commit
+# found: 2026-12-26, wfuzz seed 90002744 (profile journal, 1.2-64k-journal-full), cut
+#   down by hand to the calls that matter; no 1.x matter: the unit test
+#   failed on 3.1, 3.4, 3.7 and 3.14 as well
+# fixed: refs_wsess.c refs_wsess_no_room(), in the kernel driver, refs-fuse
+#   and the executor
+# image: /mnt/vm/linux-refs-w21/wfuzz-1x/1.2-64k-journal-full/seed.raw
+# version: 1.2
+# profile: journal
+# fault: 14
+step v2 seed=90002744 gen=3
+mkdir   /wf90002744
+create  /wf90002744/f1 size=3000 pattern=lab seed=101
+mkdir   /wf90002744/d1

@@ -16,6 +16,7 @@
 #include "../refs_wdirrow.h"
 #include "../refs_ns.h"
 #include "../refs_wrec.h"
+#include "../refs_wver.h"
 
 #define T_TIME		0x01D9A1B2C3D4E5F6ULL
 #define T_HOLDER	0x705
@@ -318,25 +319,115 @@ static void wrec_patch(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, refs_wrec_new_file(&v, &in, r, REFS_WREC_MAX,
 						 &len), 0);
 	for (f = 0; f < REFS_WREC_F_COUNT; f++) {
+		if (f == REFS_WREC_F_HOME) {	/* 1.x alone has it */
+			KUNIT_EXPECT_EQ(test, refs_wrec_patch_si(7, r, len, f, 1),
+					-EOPNOTSUPP);
+			continue;
+		}
 		memcpy(o, r, len);
-		KUNIT_ASSERT_EQ(test, refs_wrec_patch_si(r, len, f,
-							 0xA1B2C3D4), 0);
-		KUNIT_ASSERT_EQ(test, refs_wrec_get_si(r, len, f, &val), 0);
-		KUNIT_EXPECT_EQ(test, val, 0xA1B2C3D4ull);
+		KUNIT_ASSERT_EQ(test, refs_wrec_patch_si(7, r, len, f,
+							 0xA1B2C3D4 + f), 0);
+		KUNIT_ASSERT_EQ(test, refs_wrec_get_si(7, r, len, f, &val), 0);
+		KUNIT_EXPECT_EQ(test, val, 0xA1B2C3D4ull + f);
 		for (i = 0, changed = 0; i < len; i++)
 			changed += r[i] != o[i];
 		KUNIT_EXPECT_LE(test, changed, 8u);
 		KUNIT_EXPECT_GE(test, changed, 1u);
 	}
-	KUNIT_EXPECT_EQ(test, refs_wrec_patch_si(r, len, REFS_WREC_F_ATTR,
+	KUNIT_EXPECT_EQ(test, refs_wrec_patch_si(7, r, len, REFS_WREC_F_ATTR,
 						 0x100000000ULL), -ERANGE);
-	KUNIT_EXPECT_EQ(test, refs_wrec_patch_si(r, len, REFS_WREC_F_COUNT, 0),
+	KUNIT_EXPECT_EQ(test, refs_wrec_patch_si(7, r, len, REFS_WREC_F_COUNT, 0),
 			-EINVAL);
 	r[0] = 0xA0;
-	KUNIT_EXPECT_EQ(test, refs_wrec_patch_si(r, len, REFS_WREC_F_SIZE, 1),
+	KUNIT_EXPECT_EQ(test, refs_wrec_patch_si(7, r, len, REFS_WREC_F_SIZE, 1),
 			-REFS_EFSCORRUPTED);
-	KUNIT_EXPECT_EQ(test, refs_wrec_get_si(r, 0x40, REFS_WREC_F_SIZE, &val),
+	KUNIT_EXPECT_EQ(test, refs_wrec_get_si(7, r, 0x40, REFS_WREC_F_SIZE, &val),
 			-REFS_EFSCORRUPTED);
+}
+
+/*
+ * 057 T041: where each field is, 3.x (F-REC-010 to F-REC-025) and 1.x
+ * (F-V1X-018, F-V1X-036, F-V1X-037, F-V1X-046, F-V1X-053). A field written
+ * to another version's place damages what is there, so the places are
+ * written out here once more.
+ */
+static void wrec_places(struct kunit *test)
+{
+	static const struct {
+		u8 f, old, new, w_old, w_new;	/* no width: not there */
+	} c[] = {
+		{ REFS_WREC_F_CTIME, 0x00, 0x00, 8, 8 },
+		{ REFS_WREC_F_WTIME, 0x08, 0x08, 8, 8 },
+		{ REFS_WREC_F_CHTIME, 0x10, 0x10, 8, 8 },
+		{ REFS_WREC_F_ATIME, 0x18, 0x18, 8, 8 },
+		{ REFS_WREC_F_ATTR, 0x20, 0x20, 4, 4 },
+		{ REFS_WREC_F_FLAGS, 0x24, 0x24, 4, 4 },
+		{ REFS_WREC_F_HOME, 0x28, 0, 8, 0 },
+		{ REFS_WREC_F_NUMBER, 0x30, 0x58, 8, 8 },
+		{ REFS_WREC_F_SEC, 0x38, 0x28, 8, 8 },
+		{ REFS_WREC_F_SIZE, 0x40, 0x30, 8, 8 },
+		{ REFS_WREC_F_ALLOC, 0x48, 0x38, 8, 8 },
+		{ REFS_WREC_F_USN, 0x50, 0x40, 8, 8 },
+		{ REFS_WREC_F_JOURNAL, 0x58, 0x48, 8, 8 },
+		{ REFS_WREC_F_EA, 0x60, 0x50, 4, 4 },
+		{ REFS_WREC_F_REPARSE, 0x64, 0x54, 4, 4 },
+		{ REFS_WREC_F_COUNTER, 0x68, 0x58, 8, 8 },
+		{ REFS_WREC_F_ORIG_NUMBER, 0, 0x60, 0, 8 },
+		{ REFS_WREC_F_ORIG_DIR, 0, 0x68, 0, 8 },
+		{ REFS_WREC_F_LINKS, 0x70, 0x70, 2, 4 },
+		{ REFS_WREC_F_STREAM_ID, 0, 0x74, 0, 4 },
+	};
+	static const u8 keys[] = { 1, 2, 4, 7, 14, REFS_WVER_11, REFS_WVER_12 };
+	u8 *r = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	u8 *o = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	u32 i, k, b;
+	u64 val;
+
+	KUNIT_ASSERT_TRUE(test, r && o);
+	KUNIT_EXPECT_EQ(test, (int)ARRAY_SIZE(c), (int)REFS_WREC_F_COUNT);
+	for (i = 0; i < ARRAY_SIZE(c) * ARRAY_SIZE(keys); i++) {
+		const u32 f = c[i / ARRAY_SIZE(keys)].f;
+		const u8 key = keys[i % ARRAY_SIZE(keys)];
+		const bool old = refs_wver_rf1x(key);
+		const u32 off = old ? c[i / ARRAY_SIZE(keys)].old :
+				      c[i / ARRAY_SIZE(keys)].new;
+		const u32 w = old ? c[i / ARRAY_SIZE(keys)].w_old :
+				    c[i / ARRAY_SIZE(keys)].w_new;
+
+		for (k = 0; k < 0x100; k++)
+			o[k] = (u8)(k * 7 + 1);
+		refs_put_le32(o, REFS_REC_IHDR_OFF);
+		refs_put_le16(o + 4, REFS_WREC_SI0);
+		memcpy(r, o, 0x100);
+		if (!w) {
+			KUNIT_EXPECT_EQ(test, refs_wrec_patch_si(key, r, 0x100, f,
+								 1), -EOPNOTSUPP);
+			KUNIT_EXPECT_EQ(test, refs_wrec_get_si(key, r, 0x100, f,
+							       &val), -EOPNOTSUPP);
+			refs_wrec_poke_si(key, r, f, 1);
+			KUNIT_EXPECT_EQ(test, refs_wrec_peek_si(key, r, f), 0ULL);
+			KUNIT_EXPECT_EQ(test, memcmp(r, o, 0x100), 0);
+			continue;
+		}
+		if (w < 8)
+			KUNIT_EXPECT_EQ(test, refs_wrec_patch_si(key, r, 0x100, f,
+								 1ULL << (8 * w)),
+					-ERANGE);
+		KUNIT_ASSERT_EQ(test, refs_wrec_get_si(key, r, 0x100, f, &val), 0);
+		for (k = 0, b = 0; k < w; k++)
+			b += (u8)(val >> (8 * k)) != o[REFS_WREC_SI0 + off + k];
+		KUNIT_EXPECT_EQ(test, b, 0U);
+		/* every byte of the field and no other one changes */
+		KUNIT_ASSERT_EQ(test, refs_wrec_patch_si(key, r, 0x100, f,
+							 val ^ (w == 8 ? ~0ULL :
+							 (1ULL << (8 * w)) - 1)),
+				0);
+		for (k = 0, b = 0; k < 0x100; k++)
+			b += (r[k] != o[k]) != (k >= REFS_WREC_SI0 + off &&
+						k < REFS_WREC_SI0 + off + w);
+		KUNIT_EXPECT_EQ_MSG(test, b, 0U, "field %u of version key %u", f,
+				    key);
+	}
 }
 
 /* T011: each row read back by the reader (F-NS-003 to F-NS-017) */
@@ -405,6 +496,7 @@ static struct kunit_case refs_wrec_test_cases[] = {
 	KUNIT_CASE(wrec_new_dir),
 	KUNIT_CASE(wrec_rows),
 	KUNIT_CASE(wrec_patch),
+	KUNIT_CASE(wrec_places),
 	KUNIT_CASE(wdir_rows),
 	{}
 };

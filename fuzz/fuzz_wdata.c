@@ -238,7 +238,7 @@ struct wp_alloc {
 };
 
 static int wp_take(void *ctx, enum refs_walloc_kind k, u32 n,
-		   struct refs_walloc_place *out)
+		   struct refs_w1x_own *own, struct refs_walloc_place *out)
 {
 	struct wp_alloc *a = ctx;
 	u32 l, c;
@@ -259,7 +259,8 @@ static int wp_take(void *ctx, enum refs_walloc_kind k, u32 n,
 	return -ENOSPC;
 }
 
-static int wp_free(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n)
+static int wp_free(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n,
+		   struct refs_w1x_own *own)
 {
 	struct wp_alloc *a = ctx;
 	u32 c;

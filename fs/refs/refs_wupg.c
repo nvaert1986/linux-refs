@@ -32,6 +32,7 @@
 #include "refs_wobj.h"
 #include "refs_wupg.h"
 #include "refs_wusn.h"
+#include "refs_wver.h"
 
 /* A schema table key: the schema ID as u32 (F-BTREE-068) */
 #define WUPG_KEY_LEN	4
@@ -88,7 +89,7 @@ static int schema_one(struct refs_wtx *tx, unsigned int idx,
 	u32 i;
 	int ret;
 
-	ret = refs_wpolicy_get(tx->pc->v->minor, &pol);
+	ret = refs_wpolicy_get(refs_wver_key(tx->pc->v), &pol);
 	if (!ret)
 		ret = refs_wtx_global_tbl(idx, &tbl);
 	if (ret)
@@ -214,7 +215,7 @@ static int volinfo_one(struct refs_wtx *tx, u64 obj,
 	u8 key[WUPG_VI_KEY_LEN];
 	int ret;
 
-	ret = refs_wpolicy_get(tx->pc->v->minor, &pol);
+	ret = refs_wpolicy_get(refs_wver_key(tx->pc->v), &pol);
 	if (ret)
 		return ret;
 	o = refs_zalloc(sizeof(*o));
@@ -477,7 +478,7 @@ int refs_wupg_journal(struct refs_wtx *tx, const struct refs_pageref *root,
 
 	if (!tx || tx->state != REFS_WTX_OPEN || !root || !upcase)
 		return -EINVAL;
-	ret = refs_wpolicy_get(tx->pc->v->minor, &pol);
+	ret = refs_wpolicy_get(refs_wver_key(tx->pc->v), &pol);
 	if (ret)
 		return ret;
 	o = refs_zalloc(sizeof(*o));

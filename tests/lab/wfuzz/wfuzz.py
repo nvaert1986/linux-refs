@@ -73,6 +73,12 @@ import opstate  # noqa: E402
 
 PROFILES = ("mixed", "namespace", "data", "streams", "links", "held",
             "fullvol", "journal")
+# ReFS 1.x (spec 057 T088): the same but links, which 1.x has not, and the
+# names in mixed case twice; named streams on 1.2 only (images()). A run of
+# 1.x versions only takes these by default. With --profiles, "names" is
+# there for 3.x too
+PROFILES_1X = ("mixed", "names", "namespace", "data", "held", "names",
+               "streams", "fullvol", "journal")
 COMMIT_OPS = ("fsync", "sync", "commit")
 DATA_OPS = ("create", "write", "append", "overwrite", "sparse", "stream",
             "extend", "falloc", "trunc")
@@ -102,7 +108,7 @@ def flat_lines(step):
     spec.loader.exec_module(mod)
     out = []
     for op in step["ops"]:
-        out.append("\t".join(str(f) for f in mod.flat(op)))
+        out.append("\t".join(str(f) for f in mod.flat(op, core=True)))
     return "\n".join(out) + "\n"
 
 
@@ -298,13 +304,16 @@ def wstep_bin(arg=None, repo=REPO):
 
 
 def execute(wstep, image, flat, out, cuts, cut_seed, fail_at=None,
-            timeout=600, extra=()):
+            timeout=600, extra=(), version=None):
     """refs-wstep on one step; (exit code, stderr text, seconds)."""
     argv = [wstep, "--image", image, "--ops", flat, "--out", out,
             "--every-commit", "--cuts", str(cuts), "--cut-seed",
             str(cut_seed)]
     if fail_at is not None:
         argv += ["--fail-at", str(fail_at)]
+    elif version in steplib.V1X_VERSIONS and cut_seed % 3 == 0:
+        # the row counts Windows leaves (F-V1X-045 (b)): no finding, no change
+        argv += ["--low-rows", str(cut_seed)]
     argv += list(extra)
     env = dict(os.environ)
     env.setdefault("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=0")
@@ -369,11 +378,12 @@ class Verdict:
 
 
 def errno_check(step, version, before, results, profile="mixed",
-                notes=None):
+                notes=None, partial=None):
     """The errno rule of a run of another executor (refs-fuse, the kernel:
     spec 044 FR-003, FR-009): @results maps an operation's index to "ok",
     "unsupported" or an errno name; the model of @before (a manifest)
-    follows the operations that worked.  Returns the mismatches as text
+    follows the operations that worked, and of a refused one what took effect
+    (@partial: opstate.partials()).  Returns the mismatches as text
     lines (empty: every operation ended as the rules say).  An operation
     the model cannot follow (an earlier unsupported operation changed
     what it meets, or a case the model leaves out: a held linked file, the
@@ -382,10 +392,20 @@ def errno_check(step, version, before, results, profile="mixed",
     model = steplib.load_manifest(before, steplib.RULES[version](),
                                   other_ok=True)
     out = []
+    unknown = opstate.Unknown()     # files a full volume left half written
     for i, op in enumerate(step["ops"]):
         got = results.get(i)
         if got is None:
             break
+        if profile == "fullvol" and unknown.note(
+                op, got, opstate.view(model.manifest())
+                if got == "ENOSPC" else {}):
+            try:
+                if got == "ok" and model.refusal(op) is None:
+                    model.apply(op)
+            except steplib.ModelError:
+                pass
+            continue
         if got in ("ENOTSUP", "unsupported"):
             got = "EOPNOTSUPP"
         try:
@@ -402,12 +422,17 @@ def errno_check(step, version, before, results, profile="mixed",
         if got == "ok" and pred is None:
             model.apply(op)
         elif got == "EOPNOTSUPP" or got == pred:
-            continue
+            for done in (partial or {}).get(i, []):
+                model.apply(done)
         elif got == "EACCES" and model.last_rule == "ro_write":
             # a caller without CAP_DAC_OVERRIDE: the VFS refuses the open
             # for writing by the mode (no write bit, 037 FR-014) first
             continue
-        elif got == "ENOSPC" and pred is None and profile == "fullvol":
+        elif got == "ENOSPC" and profile == "fullvol":
+            continue    # the drivers look at the space before the rules
+        elif got == "EPERM" and model.last_rule == "reparse1x":
+            # refs-fuse takes a reparse point from uid 0 only (051 FR-010)
+            # and looks at that first
             continue
         else:
             out.append("op %d (%s): %s, the rules give %s (%s)"
@@ -447,6 +472,35 @@ def check_image(v, where, line, leaks_max=None):
     return True
 
 
+def unclean_marks(v, version, lines, recs, events, fault):
+    """The mark of a 1.x volume (spec 057 CR-2, F-V1X-028; the payload words
+    of the newest checkpoint, as refs-wstep's "clean" tells them): unclean
+    after every commit and in every cut from the first commit to the
+    unmount, clean at the end of the log. 3.x has a log and its own rule."""
+    if version not in steplib.V1X_VERSIONS:
+        return
+    first = min((c["events"] for c in lines if c["kind"] == "commit"),
+                default=None)
+    last = recs[-1]["end_ns"] if recs else 0
+    for c in lines:
+        clean = c["check"].get("clean")
+        if not c["check"].get("opened"):
+            continue
+        if c["kind"] == "commit" and clean:
+            v.fail("payload:commit", "commit %d: the newest checkpoint has "
+                   "the clean payload (CR-2)" % c["n"])
+        if c["kind"] != "cut" or first is None or c["n"] < first:
+            continue
+        if clean and c["n"] <= last:
+            v.fail("payload:cut", "cut %d: after the first commit (event "
+                   "%d) and before the unmount (event %d) the newest "
+                   "checkpoint has the clean payload (CR-2)"
+                   % (c["n"], first, last))
+        elif not clean and not fault and c["n"] >= events:
+            v.fail("payload:cut", "cut %d: the whole log with the unmount, "
+                   "and no clean payload (CR-2)" % c["n"])
+
+
 def without_other(man):
     return dict(man, entries=[e for e in man["entries"]
                               if e["type"] != "other"])
@@ -456,11 +510,40 @@ def without_other(man):
 OLD_VERSIONS = ("3.1", "3.2", "3.3")
 
 
+def op_names(model, op):
+    """The paths of an operation, as the folders have the names now."""
+    return {model.stored(p)[1:] for p in (op.get("path"), op.get("dst"))
+            if p}
+
+
+def new_file(model, op):
+    """Does the operation make its file (nothing has the name yet)?"""
+    try:
+        parent, name = model.split(op["path"])
+    except (steplib.Refused, steplib.ModelError):
+        return False
+    return model.child(parent, name) is None
+
+
 def cont0(got, rec, version):
     """An ENOSPC of the 3.1 to 3.3 page rule (refs-wstep's "why":
     "cont0": container 0 has no room for the pages)."""
     return got == errnomod.ENOSPC and rec.get("why") == "cont0" and \
         version in OLD_VERSIONS
+
+
+def fault_behind(ops, recs):
+    """The call with the write error in the commit behind it, or None. A
+    commit at a bound has no answer of its own: the call is ok and the next
+    one gets EROFS, with no EIO before it (ws_post(); wfuzz seed 58100448)."""
+    for i, rec in enumerate(recs):
+        if rec["errno"] == errnomod.EIO:
+            return None
+        if rec["errno"] == errnomod.EROFS:
+            while i and ops[i - 1]["op"] == "close":
+                i -= 1
+            return i - 1 if i and recs[i - 1]["errno"] == 0 else None
+    return None
 
 
 def judge(step, version, profile, run_dir, fault=False):
@@ -500,6 +583,7 @@ def judge(step, version, profile, run_dir, fault=False):
     poisoned = False
     diverged = None
     under_way = None
+    behind = fault_behind(ops, recs) if fault else None
     for i, op in enumerate(ops):
         rec = recs[i] if i < len(recs) else None
         got = rec["errno"] if rec else None
@@ -507,6 +591,8 @@ def judge(step, version, profile, run_dir, fault=False):
         # the commits inside this operation
         cl = commits.get(i, [])
         pre = model_view(model, orig) if cl else None
+        named = op_names(model, op) if cl else set()
+        short = set()       # the new file of a call refused for space
         if rec is None:
             break
         results[i] = errname(got)
@@ -522,7 +608,7 @@ def judge(step, version, profile, run_dir, fault=False):
                        "(038 FR-006)" % (i, steplib.format_op(op),
                                          errname(got), errname(want)))
             continue
-        if fault and got == errnomod.EIO:
+        if fault and (got == errnomod.EIO or i == behind):
             poisoned = True
             v.notes["poisoned_at"] = i
             # the failing call was under way at the fault, as at a crash:
@@ -555,13 +641,22 @@ def judge(step, version, profile, run_dir, fault=False):
         if pred is not None:
             rule = model.last_rule
             if got and errname(got) == pred or \
-                    got == errnomod.EOPNOTSUPP or cont0(got, rec, version):
+                    got == errnomod.EOPNOTSUPP or \
+                    cont0(got, rec, version) or \
+                    (got == errnomod.ENOSPC and profile == "fullvol" and
+                     (pred in ("EOPNOTSUPP", "EFBIG") or
+                      rule in ("badname", "link34", "busy_hidden"))):
                 # EOPNOTSUPP: refused as not supported yet before the
                 # rule's own check (a folder move, 034): still no change.
                 # ENOSPC for container 0 on 3.1 to 3.3: the writer's
                 # room check comes before every change, the rule's own
                 # check too (refs_wsess_check(); wfuzz seed 10000048, a
-                # bad name on a nearly full container 0): no change either
+                # bad name on a nearly full container 0): no change either.
+                # The same check on a full volume, before the refusal of
+                # what the version has not (1.x, wfuzz seeds 57002015 and
+                # 57010120), of a bad name, of a second name on 3.4 and of
+                # a name whose deleted file is still open (3.x, wfuzz seeds
+                # 130000044, 130000068 and 160000055)
                 if errname(got) == pred:
                     v.refused += 1
                     v.count("refuse:" + rule)
@@ -592,6 +687,11 @@ def judge(step, version, profile, run_dir, fault=False):
         elif pred_ok and got == errnomod.EOPNOTSUPP:
             v.unsupported += 1
             v.count("unsupported:" + kind)
+            # the zeros of a new file refused: it went again (op_sparse())
+            if op["op"] == "sparse" and new_file(model, op):
+                short = named
+                steplib.touch(model.split(op["path"])[0], steplib.DIR_TIMES,
+                              "any")
         elif pred_ok and cont0(got, rec, version):
             # (before the fullvol rule below: wfuzz seed 10000398, a
             # fullvol run on 3.1-cont0)
@@ -625,6 +725,22 @@ def judge(step, version, profile, run_dir, fault=False):
                 and op["op"] in DATA_OPS + ("mkdir", "link", "hold"):
             v.nospace += 1
             v.count("nospace:" + kind)
+            # A commit inside the call, to get back what a commit frees,
+            # shows what it did so far. A new file goes again with the
+            # refusal (op_create(), op_sparse()); a file that was there
+            # keeps the part the model does not follow: no model check
+            # from here, as for container 0 above
+            if op["op"] in ("create", "sparse") and new_file(model, op):
+                short = named
+                # but its folder keeps the times of both changes (wfuzz
+                # seed 57100372)
+                steplib.touch(model.split(op["path"])[0], steplib.DIR_TIMES,
+                              "any")
+            elif op["op"] in DATA_OPS and (rec.get("dirty") or cl):
+                v.count("nospace-partial:" + kind)
+                if diverged is None:
+                    diverged = ("op %d (%s): no space in a later call of it"
+                                % (i, steplib.format_op(op)))
         elif pred_ok:
             v.fail("errno:%s:ok:%s" % (kind, errname(got)),
                    "op %d (%s): the rules give ok, the writer %s"
@@ -638,12 +754,15 @@ def judge(step, version, profile, run_dir, fault=False):
             if diverged is not None or not c["manifest"]:
                 continue
             got_v = listing_view(c["manifest"])
+            if short:
+                got_v = {p: x for p, x in got_v.items() if p not in short or
+                         p in pre or x["type"] != "file" or
+                         x["size"] > op["size"]}
             if op["op"] in COMMIT_OPS:
                 diffs = compare_views(pre, got_v)
             else:
                 post = model_view(model, orig)
-                paths = {p.lstrip("/").split(":")[0]
-                         for p in (op.get("path"), op.get("dst")) if p}
+                paths = named | op_names(model, op)
                 # every name of a linked file changes with it
                 for p in list(paths):
                     for x in (post.get(p), pre.get(p)):
@@ -727,6 +846,7 @@ def judge(step, version, profile, run_dir, fault=False):
             results[len(ops) + j] = "ok"
             recs_os.append({"index": len(ops) + j, "return": "ok",
                             "end_ns": result.get("events", 0)})
+    unclean_marks(v, version, lines, recs, result.get("events", 0), fault)
     cuts = [x for x in lines if x["kind"] == "cut"]
     if fault:
         cuts.append(dict(fin, kind="cut", n=result["events"]))
@@ -776,7 +896,7 @@ def partial_views(step, states, seen, results):
         if op["op"] not in DATA_OPS or results.get(i) != "ok" or \
                 "via" in op or "stream" in op:
             continue
-        p = op["path"].lstrip("/")
+        p = opstate.stored(states[i + 1], op["path"].lstrip("/"))
         obs, new = seen.get(p), states[i + 1].get(p)
         if obs is None or new is None or obs[0] != "file" or \
                 obs[1] % 4096 or obs[1] > max(new[1], WS_CHUNK) or \
@@ -787,6 +907,26 @@ def partial_views(step, states, seen, results):
             v[m] = obs[:1] + (obs[1],) + new[2:] if not opstate.DATA_IN_PLACE \
                 else new[:1] + (obs[1],) + new[2:]
         out[i] = v
+    return out
+
+
+def without_short(step, states, seen, results, durable):
+    """The tree of a cut without the new files of calls that were refused
+    for space, or as not supported where a sparse file gets its zeros: a
+    commit inside such a call has the file, and its removal is on the disk
+    with the next commit only."""
+    out = dict(seen)
+    for i, op in enumerate(step["ops"]):
+        if op["op"] not in ("create", "sparse") or i in durable or \
+                results.get(i) not in (("ENOSPC", "EOPNOTSUPP")
+                                       if op["op"] == "sparse" else
+                                       ("ENOSPC",)):
+            continue
+        p = opstate.stored(seen, op["path"].lstrip("/"))
+        obs = out.get(p)
+        if obs and obs[0] == "file" and obs[1] <= op["size"] and \
+                opstate.stored(states[i], p) not in states[i]:
+            del out[p]
     return out
 
 
@@ -803,12 +943,14 @@ def classify_cut(step, recs, states, observed, cut):
         returned.append(bool(done and ends[i] <= cut))
     durable = opstate.durable_ops(step, results, returned)
     between = opstate.trunc_views(step, states)
+    whole = seen
     partial = False
     for attempt in (0, 1):
         if attempt:
+            seen = without_short(step, states, seen, results, durable)
             extra = partial_views(step, states, seen, results)
             extra = {i: x for i, x in extra.items() if i not in durable}
-            if not extra:
+            if not extra and seen == whole:
                 break
             between = dict(between)
             between.update(extra)
@@ -893,12 +1035,22 @@ def pick(seed, rset, profiles, versions):
     rng = random.Random(seed * 7919 + 17)
     profile = profiles[seed % len(profiles)]
     imgs = images(rset, versions)
+    if profile == "streams":
+        # not a version without named streams (1.1)
+        imgs = [x for x in imgs if steplib.RULES[x[1]].stream_max != 0] or \
+            imgs
+    if profile == "links":
+        imgs = [x for x in imgs if not steplib.RULES[x[1]].v1x] or imgs
     if profile == "journal":
         jimgs = [x for x in imgs if x[2] == "journal"]
         if jimgs:
             imgs = jimgs
         else:
             profile = "mixed"
+    elif all(v in steplib.V1X_VERSIONS for v in versions):
+        # on 1.x every profile runs with a journal too: its records are made
+        # by other code for holes, streams, checksums and moves
+        imgs = [x for x in imgs if not full_journal(x[0])] or imgs
     else:
         imgs = [x for x in imgs if x[2] != "journal"] or imgs
     if profile == "fullvol":
@@ -922,7 +1074,7 @@ def images(rset, versions):
             continue
         base = name[5:] if name.startswith("mkfs-") else name
         version = base.split("-")[0]
-        if (version not in steplib.VERSIONS + steplib.EXTRA_VERSIONS or
+        if (version not in steplib.ALL_VERSIONS or
                 version not in versions):
             continue
         # a 3.4 volume Windows upgraded (spec 045): 3.4's link rule
@@ -940,7 +1092,9 @@ def gen_for(seed, args, version, profile, image):
     """The v2 step of a seed: below a new top folder "wf<seed>"; on a
     version where the writer makes no folder (3.1, 3.2: no_mkdir) at the
     root, the folders the seed image has (dirs.txt beside seed.raw, one
-    path a line) used as parents."""
+    path a line) used as parents. top.txt beside seed.raw names a folder
+    of the image: the new top folder is made in it, which is how a run
+    works below a folder with integrity."""
     rules = steplib.RULES[version]
     prefix, dirs = "wf%d" % seed, ()
     if rules.no_mkdir:
@@ -949,9 +1103,19 @@ def gen_for(seed, args, version, profile, image):
         if os.path.exists(lst):
             with open(lst, encoding="utf-8") as f:
                 dirs = [x.strip() for x in f if x.strip()]
-    return steplib.gen_step(seed, args.ops, version, args.max_size,
+    ops = max(40, args.ops // 8) if full_journal(image) else args.ops
+    step = steplib.gen_step(seed, ops, version, args.max_size,
                             prefix, fmt="v2", profile=profile,
                             refuse=args.refuse, dirs=dirs)
+    top = os.path.join(os.path.dirname(image), "top.txt")
+    if os.path.exists(top):
+        with open(top, encoding="utf-8") as f:
+            top = f.read().strip()
+        for op in step["ops"]:
+            for k in ("path", "dst"):
+                if k in op:
+                    op[k] = top + op[k]
+    return step
 
 
 def run_one(args, seed, keep=False, min_budget=None):
@@ -987,8 +1151,23 @@ def run_one(args, seed, keep=False, min_budget=None):
         with open(flat, "w", encoding="utf-8") as f:
             f.write(flat_lines(step))
         execute(args.wstep, image, flat, os.path.join(d, "exec"), 0, seed,
-                fail_at, 900, ["--save-image", os.path.join(d, "final.raw")])
+                fail_at, 900, ["--save-image", os.path.join(d, "final.raw")],
+                version)
     return res
+
+
+def full_journal(image):
+    """The 1.x journal-full seeds: 381 MiB of data that every check reads,
+    five minutes for a run of 300 operations, so shorter ones (gen_for())
+    of the journal profile only: they took two thirds of the time"""
+    name = os.path.basename(os.path.dirname(os.path.abspath(image)))
+    return name.endswith("-journal-full")
+
+
+def judge_profile(image, profile):
+    """ENOSPC is no failure on a full volume, whatever profile runs on it:
+    the 1.x journal-full seeds of the journal profile (seed 57810014)"""
+    return "fullvol" if full_journal(image) else profile
 
 
 def run_step(args, step, image, version, profile, work, fail_at=None):
@@ -1001,9 +1180,10 @@ def run_step(args, step, image, version, profile, work, fail_at=None):
     out = os.path.join(work, "exec")
     shutil.rmtree(out, ignore_errors=True)
     extra = ["--max-mem", str(args.max_mem)]
-    timeout = max(300, 60 + len(step["ops"]) // 2)
+    # every check reads all data: 381 MiB on the 1.x journal-full seeds
+    timeout = max(1200, 60 + len(step["ops"]) // 2)
     rc, err, secs = execute(args.wstep, image, flat, out, args.cuts,
-                            step["seed"], fail_at, timeout, extra)
+                            step["seed"], fail_at, timeout, extra, version)
     with open(os.path.join(work, "stderr.txt"), "w", encoding="utf-8") as f:
         f.write(err or "")
     res = {"ok": False, "signature": None, "text": "", "ops": len(step["ops"]),
@@ -1024,7 +1204,8 @@ def run_step(args, step, image, version, profile, work, fail_at=None):
         res.update(signature="crash:%d" % rc, text=(err or "")[-2000:])
         return res
     try:
-        v = judge(step, version, profile, out, fail_at is not None)
+        v = judge(step, version, judge_profile(image, profile), out,
+                  fail_at is not None)
     except (OSError, ValueError, KeyError, StopIteration) as e:
         res.update(signature="harness", text="the run's outputs: %r" % e)
         return res
@@ -1079,7 +1260,7 @@ def keep_failure(args, step, image, version, profile, res, work, budget):
     else:
         extra += ["--save-image", os.path.join(d, "final.img")]
     execute(args.wstep, image, flat, os.path.join(d, "relog"), args.cuts,
-            seed, res.get("fault"), 900, extra)
+            seed, res.get("fault"), 900, extra, version)
     shutil.rmtree(os.path.join(d, "relog"), ignore_errors=True)
     with open(os.path.join(d, "report.txt"), "w", encoding="utf-8") as f:
         f.write("seed %d generator v2 gen=%d profile %s executor core\n"
@@ -1260,21 +1441,23 @@ def summarize(args, results, secs):
             per[r["version"]][k] += c
     for ver in sorted(per):
         # hdelete counts as delete (the step line is the same)
+        rules = steplib.RULES[ver]
         low = [k for k in steplib.KINDS_V2 if k != "hdelete" and
-               not (k == "link" and ver in ("3.1", "3.2", "3.3", "3.4")) and
+               not (k == "link" and not rules.hard_links) and
+               k not in rules.left_out and
                per[ver].get("kind:" + k, 0) < args.floor]
-        low += ["refuse:" + k for k in steplib.REFUSE_KINDS
+        low += ["refuse:" + k for k in steplib.refuse_kinds(rules)
                 if per[ver].get("refuse:" + k, 0) < args.floor and
                 k not in steplib.ACCEPTED_KINDS and
-                not (k == "special" and
-                     ver not in ("3.1", "3.2", "3.3")) and
-                not (k == "link34" and
-                     ver not in ("3.1", "3.2", "3.3", "3.4"))]
+                not (k == "special" and rules.specials)]
         out.append("  coverage %s: %s" % (ver, ", ".join(
             "%s %d" % kv for kv in sorted(per[ver].items()))))
         if low:
             out.append("  below the floor of %d on %s (reported, Q-005): %s"
                        % (args.floor, ver, ", ".join(low)))
+        if rules.left_out:
+            out.append("  left out by rule on %s: %s" % (ver, "; ".join(
+                "%s (%s)" % kv for kv in sorted(rules.left_out.items()))))
     out.append("  unchecked fields (FR-005): %s" % ", ".join(
         steplib.UNCHECKED))
     return out
@@ -1349,7 +1532,8 @@ def cmd_agree(args):
 
 
 def cmd_list(args):
-    """One line per corpus step: path, image, version, profile (tabs).
+    """One line per corpus step: path, image, version, the profile it is
+    judged by (tabs).
     A step whose seed image is missing (e.g. its round-trip set folder
     was never linked) is left out and named on stderr, and the exit
     status is 1, so a caller does not run it on a path that is not there
@@ -1375,7 +1559,8 @@ def cmd_list(args):
                 missing += 1
                 continue
             print("\t".join((path, image, meta.get("version", "-"),
-                             meta.get("profile", "mixed"))))
+                             judge_profile(image,
+                                           meta.get("profile", "mixed")))))
     return 1 if missing else 0
 
 
@@ -1396,7 +1581,8 @@ def add_sizes(p, quick_ops=300):
     p.add_argument("--min-budget", type=int, default=600)
     p.add_argument("--wstep")
     p.add_argument("--floor", type=int, default=FLOOR_CORE)
-    p.add_argument("--profiles", default=",".join(PROFILES))
+    p.add_argument("--profiles", help="comma-separated (default: all of the "
+                   "3.x list, or of the 1.x list with --versions of 1.x only)")
     p.add_argument("--versions", default=",".join(steplib.VERSIONS))
     p.add_argument("--rset", default="/mnt/vm/linux-refs-w21/roundtrip-2")
     p.add_argument("--out", required=True)
@@ -1442,10 +1628,14 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd == "list-corpus":
         return cmd_list(args)
-    args.profiles = [x for x in args.profiles.split(",") if x]
     args.versions = [x for x in args.versions.split(",") if x]
+    if args.profiles is None:
+        args.profiles = list(PROFILES_1X if args.versions and all(
+            x in steplib.V1X_VERSIONS for x in args.versions) else PROFILES)
+    else:
+        args.profiles = [x for x in args.profiles.split(",") if x]
     for x in args.profiles:
-        if x not in PROFILES:
+        if x not in steplib.PROFILES:
             ap.error("unknown profile %s" % x)
     args.wstep = wstep_bin(args.wstep)
     args.out = os.path.abspath(args.out)

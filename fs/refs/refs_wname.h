@@ -12,6 +12,7 @@
 
 int refs_wname_from_utf8(const u8 *s, u32 len, u8 *out, u16 *units);
 int refs_wname_check(const u8 *name, u16 units);
+bool refs_wname_lower_pair(const u8 *name, u16 units);
 bool refs_wname_equal(const u16 *upcase, const u8 *a, u16 alen, const u8 *b,
 		      u16 blen, bool case_sensitive);
 

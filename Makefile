@@ -43,7 +43,7 @@ FUSE_OK := $(shell pkg-config --atleast-version=3.10 fuse3 2>/dev/null && echo y
 TOOLS := refs-info refs-ls refs-cat refs-extract refs-recover refs-log refs-usn $(if $(FUSE_OK),refs-fuse)
 JOBS ?= $(shell nproc)
 
-.PHONY: all lib test tools itest itest-spaces itest-spaces-dm itest-spaces-rw itest-large itest-replay itest-containers kmod ktest quality fuzz clean \
+.PHONY: all lib test tools itest itest-spaces itest-spaces-dm itest-spaces-rw itest-large itest-replay itest-containers kmod ktest quality set-version check-version fuzz clean \
 	install uninstall
 all: lib test tools kmod
 
@@ -71,8 +71,10 @@ test:
 	tests/tools/refs-fuse-copy-test.sh $(TESTB)
 	tests/tools/refs-fuse-dmg-test.sh $(TESTB)
 	tests/tools/install-test.sh
+	tests/tools/gate-scripts-test.sh
 	tests/tools/refs-upgrade-man-test.sh userspace/build
 	tests/upgrade/exit-codes.sh userspace/build
+	tests/upgrade/old-records.sh userspace/build
 	tests/mkfs/exit-codes.sh $(TESTB)
 	tests/mkfs/testvals-gate.sh userspace/build
 	cd tests/lab/w20 && python3 -I -m unittest discover -s . -p test_wincheck.py
@@ -152,6 +154,13 @@ ktest:
 
 quality:
 	KDIR=$(KDIR) scripts/check-quality.sh
+
+# the version of RELEASE-NOTES.md in the tools, the module and the manual
+# pages; check-version only compares and fails when they differ
+set-version:
+	scripts/set-version.sh
+check-version:
+	scripts/set-version.sh --check
 
 clean:
 	$(MAKE) -C userspace clean

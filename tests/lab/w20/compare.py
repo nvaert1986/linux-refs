@@ -197,10 +197,17 @@ def parse_leaks(text):
     return nums
 
 
-def check_refsutil(result):
+def is_1x(version):
+    return str(version or "").startswith("1.")
+
+
+def check_refsutil(result, version=None):
     if result is None:
         return check("refsutil", "fail", "no result.json")
     d = stage_data(result, "refsutil")
+    if d is None and is_1x(version):
+        return check("refsutil", "skip", "Windows has no refsutil for ReFS %s "
+                     "(F-WR-092)" % version)
     if d is None:
         return check("refsutil", "fail", "no refsutil stage in result.json")
     fails, warns, notes = [], [], []
@@ -284,10 +291,15 @@ def strict(refs_info, image):
 DIR_TIME_SLACK = 5
 
 
-def check_reader(rundir, build, after):
+def first_scan(version):
+    """Windows' scan before anything was changed (1.x: no read-only mount)"""
+    return "manifest-rw.json" if is_1x(version) else "manifest-ro.json"
+
+
+def check_reader(rundir, build, after, version=None):
     man = os.path.join(rundir, "manifest-after.json")
     if not os.path.exists(man):
-        man = os.path.join(rundir, "manifest-ro.json")
+        man = os.path.join(rundir, first_scan(version))
     if not os.path.exists(man):
         return check("reader-vs-windows", "skip", "no manifest in the run directory")
     if not os.path.exists(after):
@@ -303,8 +315,12 @@ def check_reader(rundir, build, after):
         # a directory's times can differ a little from the online scan, later
         # (Windows updates them after it) or earlier (F-WR-113): the same
         # bound both ways, directories only
-        rc, o, e = run([sys.executable, "-I", os.path.join(LAB, "manifest-check.py"),
-                        "--dir-time-slack", str(DIR_TIME_SLACK), man, listing])
+        cmd = [sys.executable, "-I", os.path.join(LAB, "manifest-check.py"),
+               "--dir-time-slack", str(DIR_TIME_SLACK)]
+        ops = os.path.join(rundir, "ops.json")
+        if man.endswith("manifest-after.json") and os.path.exists(ops):
+            cmd += ["--windows-ops", ops]
+        rc, o, e = run(cmd + [man, listing])
     finally:
         try:
             os.unlink(listing)
@@ -385,12 +401,14 @@ def main(argv=None):
 
     checks = [check_guest(result),
               check_events(result, before_clean, before_version),
-              check_refsutil(result),
+              check_refsutil(result, before_version),
               check("strict-before", sb_status, sb_ev),
               check("strict-after", sa_status, sa_ev),
-              check_reader(a.rundir, a.build, os.path.join(a.rundir, "after.raw"))]
+              check_reader(a.rundir, a.build, os.path.join(a.rundir, "after.raw"),
+                           before_version)]
     if a.expected:
-        checks.append(check_model(a.rundir, a.expected))
+        checks.append(check_model(a.rundir, a.expected,
+                                  first_scan(before_version)))
     if a.expected_after:
         checks.append(check_model(a.rundir, a.expected_after,
                                   "manifest-after.json", "model-after-step"))

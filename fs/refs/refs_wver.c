@@ -42,7 +42,7 @@
 bool refs_wver_test_old;
 
 static const struct {
-	u8 minor;
+	u8 vkey;
 	enum refs_recform rf;
 	bool ready;
 	bool old_layout;
@@ -54,47 +54,57 @@ static const struct {
 	{ 4, REFS_RF_34, true, false, NULL },
 	{ 7, REFS_RF_37, true, false, NULL },
 	{ 14, REFS_RF_314, true, false, NULL },
+	/*
+	 * spec 057 FR-001: on (T099, T100). What the spec's open questions
+	 * leave uncovered is refused per operation
+	 */
+	{ REFS_WVER_11, REFS_RF_1X, true, false, NULL },
+	{ REFS_WVER_12, REFS_RF_1X, true, false, NULL },
 };
 
-static int wver_row(unsigned int minor)
+static int wver_row(unsigned int vkey)
 {
 	u32 i;
 
 	for (i = 0; i < ARRAY_SIZE(wver_rows); i++)
-		if (wver_rows[i].minor == minor)
+		if (wver_rows[i].vkey == vkey)
 			return (int)i;
 	return -1;
 }
 
 /**
  * refs_wver_recform() - the record form a version writes
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  *
  * Return: REFS_RF_31 for 3.1 and 3.2, REFS_RF_34 for 3.3 and 3.4,
- * REFS_RF_37, REFS_RF_314; REFS_RF_NONE for every other version.
+ * REFS_RF_37, REFS_RF_314, REFS_RF_1X for 1.1 and 1.2; REFS_RF_NONE for
+ * every other version.
  */
-enum refs_recform refs_wver_recform(unsigned int minor)
+enum refs_recform refs_wver_recform(unsigned int vkey)
 {
-	int i = wver_row(minor);
+	int i = wver_row(vkey);
 
 	return i < 0 ? REFS_RF_NONE : wver_rows[i].rf;
 }
 
 /**
  * refs_wver_known() - is a version one the writer has tables for
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
+ *
+ * 1.1 and 1.2 have a row here, but no rows in the tables of the parts yet
+ * (spec 057): not known, so what asks this refuses them.
  *
  * Return: true for 3.1, 3.2, 3.3, 3.4, 3.7 and 3.14.
  */
-bool refs_wver_known(unsigned int minor)
+bool refs_wver_known(unsigned int vkey)
 {
-	return wver_row(minor) >= 0;
+	return refs_wver_rf_built(vkey);
 }
 
 /**
  * refs_wver_old_layout() - does a version have the allocator layout of 3.1
  *	to 3.3
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  *
  * The metadata runs of tables 0x22 and 0x20 (F-WR-103 "Per-size layout"),
  * container states that never change after writes (F-WR-130), flags 0x6
@@ -102,26 +112,26 @@ bool refs_wver_known(unsigned int minor)
  *
  * Return: true for 3.1, 3.2 and 3.3.
  */
-bool refs_wver_old_layout(unsigned int minor)
+bool refs_wver_old_layout(unsigned int vkey)
 {
-	int i = wver_row(minor);
+	int i = wver_row(vkey);
 
 	return i >= 0 && wver_rows[i].old_layout;
 }
 
 /**
  * refs_wver_ready() - is writing a version switched on
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @gaps: set to the open items of a version that is not, for the message;
  *	NULL when none (may be NULL)
  *
- * Return: true for every known version whose switch is on (all of them
- * since 2026-12-15), or when a test build set refs_wver_test_old; false for
- * unknown versions.
+ * Return: true for every version whose switch is on (now each one with a
+ * row), or when a test build set refs_wver_test_old; false for unknown
+ * versions.
  */
-bool refs_wver_ready(unsigned int minor, const char **gaps)
+bool refs_wver_ready(unsigned int vkey, const char **gaps)
 {
-	int i = wver_row(minor);
+	int i = wver_row(vkey);
 
 	if (gaps)
 		*gaps = NULL;

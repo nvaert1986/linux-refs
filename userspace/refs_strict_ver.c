@@ -4,7 +4,10 @@
  * ReFS 3.1, 3.2 and 3.3 (spec 049 FR-002, FR-003, FR-008): one table, each
  * value with the fact it comes from. No value is read from an image.
  */
+#include <stdarg.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "refs_strict.h"
 #include "refs_util.h"
@@ -84,4 +87,39 @@ const struct refs_strict_ver *refs_strict_ver_get(u32 minor)
 		if (vers[i].minor == minor)
 			return &vers[i];
 	return NULL;
+}
+
+/**
+ * refs_strict_vadd() - append one finding to a report
+ * @r: the report
+ * @sev: severity; errors and warnings are counted
+ * @check: the check's name
+ * @fact: the fact it rests on
+ * @fmt: what was found
+ * @ap: its arguments
+ */
+void refs_strict_vadd(struct refs_strict_report *r, enum refs_strict_sev sev,
+		      const char *check, const char *fact, const char *fmt,
+		      va_list ap)
+{
+	struct refs_strict_finding *f;
+
+	if (sev == REFS_STRICT_ERR)
+		r->errors++;
+	else if (sev == REFS_STRICT_WARN)
+		r->warnings++;
+	if (r->n == r->cap) {
+		u32 cap = r->cap ? 2 * r->cap : 64;
+		void *p = realloc(r->f, cap * sizeof(*r->f));
+
+		if (!p)
+			return;		/* counted, not listed */
+		r->f = p;
+		r->cap = cap;
+	}
+	f = &r->f[r->n++];
+	f->sev = sev;
+	f->check = check;
+	f->fact = fact;
+	vsnprintf(f->text, sizeof(f->text), fmt, ap);
 }

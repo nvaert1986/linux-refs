@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 2.0.0-beta6
+VERSION ?= 2.0.0-beta7
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -40,7 +40,7 @@ CORE_SRC := $(CORE)/refs_dev.c $(CORE)/refs_copy.c $(CORE)/refs_crc.c $(CORE)/re
 	    $(CORE)/refs_upcase.c $(CORE)/refs_ns.c $(CORE)/refs_attr.c \
 	    $(CORE)/refs_stream.c $(CORE)/refs_reparse.c $(CORE)/refs_name.c \
 	    $(CORE)/refs_map.c $(CORE)/refs_compress.c $(CORE)/refs_refcount.c $(CORE)/refs_volinfo.c $(CORE)/refs_ea.c \
-	    $(CORE)/refs_efs.c $(CORE)/refs_efsraw.c $(CORE)/refs_wpage.c \
+	    $(CORE)/refs_efs.c $(CORE)/refs_efsraw.c $(CORE)/refs_wpage.c $(CORE)/refs_w1x_own.c $(CORE)/refs_w1x_alloc.c $(CORE)/refs_w1x_ext.c $(CORE)/refs_w1x_rec.c $(CORE)/refs_w1x_walk.c \
 	    $(CORE)/refs_alloc_row.c $(CORE)/refs_alloc_map.c \
 	    $(CORE)/refs_alloc_txn.c $(CORE)/refs_alloc_chk.c
 # the B+ tree writer (spec 032)
@@ -56,7 +56,7 @@ CORE_SRC += $(CORE)/refs_alloc_cls.c $(CORE)/refs_alloc_hold.c \
 	    $(CORE)/refs_alloc_sum.c $(CORE)/refs_alloc_fmt.c \
 	    $(CORE)/refs_alloc_settle.c
 # the write transaction, checkpoint builder and commit (spec 030 D to F)
-CORE_SRC += $(CORE)/refs_wckpt.c $(CORE)/refs_wtx.c $(CORE)/refs_wcommit.c
+CORE_SRC += $(CORE)/refs_wckpt.c $(CORE)/refs_w1x_ckpt.c $(CORE)/refs_wtx.c $(CORE)/refs_wtx_own.c $(CORE)/refs_wcommit.c
 # objects and IDs (spec 033)
 CORE_SRC += $(CORE)/refs_wpolicy_obj.c $(CORE)/refs_wids.c $(CORE)/refs_wobj.c \
 	    $(CORE)/refs_wpc.c $(CORE)/refs_wobjroot.c $(CORE)/refs_wfmt.c
@@ -93,7 +93,7 @@ LIB_EXTRA_W += refs_upgrade_opt.c refs_upgrade_step.c refs_upgrade_class.c \
 # has the writer
 LIB_EXTRA_W += $(if $(findstring REFS_TEST_WRITE_LOG,$(CFLAGS)),refs_wlog.c)
 LIB_SRC  := $(CORE_SRC) refs_user.c refs_pcache.c refs_codec.c refs_sha256.c refs_part.c refs_tool.c \
-	    refs_img.c refs_vhdx.c refs_vhd.c refs_qcow2.c refs_recover.c refs_log.c refs_usn.c refs_strict.c refs_strict_ver.c $(LIB_EXTRA_W) \
+	    refs_img.c refs_vhdx.c refs_vhd.c refs_qcow2.c refs_recover.c refs_log.c refs_usn.c refs_strict.c refs_strict_ver.c refs_strict_v1x.c $(LIB_EXTRA_W) \
 	    $(if $(EFS_OK),efs/refs_efs_key.c)
 TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c $(CORE)/tests/refs_copy_test.c \
 	    $(CORE)/tests/refs_util_test.c $(CORE)/tests/refs_crc_test.c \
@@ -114,6 +114,7 @@ TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c $(CORE)/tests/refs_copy
 	    $(CORE)/tests/refs_alloc_map_test.c $(CORE)/tests/refs_alloc_tx_test.c \
 	    tests/refs_user_test.c tests/refs_part_test.c tests/refs_img_test.c tests/refs_lab_test.c \
 	    tests/refs_recover_test.c tests/refs_usn_test.c tests/refs_strict_test.c \
+	    tests/refs_strict_v1x_test.c tests/refs_w1x_page_test.c \
 	    tests/refs_strict_old_test.c \
 	    tests/refs_wdev_test.c tests/refs_wcommit_test.c tests/refs_wckpt_lab_test.c \
 	    tests/refs_alloc_grid_test.c tests/refs_alloc_fmt_grid_test.c \
@@ -125,7 +126,7 @@ TEST_SRC += $(CORE)/tests/refs_wchk.c $(CORE)/tests/refs_wnode_test.c \
 	    tests/refs_wnode_grid_test.c
 TEST_SRC += $(CORE)/tests/refs_wbulk_test.c $(CORE)/tests/refs_wemb_test.c tests/refs_wtree_tx_test.c \
 	    tests/refs_wtree_lab_test.c tests/refs_wbulk_lab_test.c
-TEST_SRC += $(CORE)/tests/refs_wfix.c $(CORE)/tests/refs_wtx_test.c $(CORE)/tests/refs_wckpt_test.c
+TEST_SRC += $(CORE)/tests/refs_wfix.c $(CORE)/tests/refs_wtx_test.c $(CORE)/tests/refs_wckpt_test.c $(CORE)/tests/refs_w1x_ckpt_test.c
 # the model test of the tree writer (spec 032 T040, T041)
 TEST_SRC += tests/refs_wmodel.c tests/refs_wtree_model_test.c
 TEST_SRC += $(CORE)/tests/refs_wids_test.c $(CORE)/tests/refs_wobj_test.c \
@@ -134,6 +135,11 @@ TEST_SRC += $(CORE)/tests/refs_wids_test.c $(CORE)/tests/refs_wobj_test.c \
 TEST_SRC += $(CORE)/tests/refs_wgate_test.c tests/refs_wgate_grid_test.c
 # the version profile (spec 046)
 TEST_SRC += $(CORE)/tests/refs_wver_test.c
+TEST_SRC += $(CORE)/tests/refs_w1x_own_test.c $(CORE)/tests/refs_w1x_alloc_test.c \
+	    $(CORE)/tests/refs_w1x_ext_test.c $(CORE)/tests/refs_w1x_rec_test.c \
+	    tests/refs_w1x_session_test.c tests/refs_w1x_steps_test.c \
+	    tests/refs_w1x_cut_test.c \
+	    tests/refs_wstep_v1x_test.c
 TEST_SRC += $(CORE)/tests/refs_wname_test.c $(CORE)/tests/refs_wrec_test.c \
 	    $(CORE)/tests/refs_wpend_test.c $(CORE)/tests/refs_wsd_test.c \
 	    tests/refs_wns_grid_test.c
@@ -143,8 +149,8 @@ TEST_SRC += $(CORE)/tests/refs_wdata_test.c tests/refs_wdata_grid_test.c tests/r
 TEST_SRC += $(CORE)/tests/refs_wusn_test.c tests/refs_wusn_grid_test.c
 # the 2.4 feature writers (specs 050 to 055)
 TEST_SRC += $(CORE)/tests/refs_wea_test.c $(CORE)/tests/refs_wrc_test.c \
-	    tests/refs_wrc_grid_test.c tests/refs_wea_grid_test.c \
-	    tests/refs_wea_steps_test.c tests/refs_wstep.c \
+	    tests/refs_wrc_grid_test.c tests/refs_wea_grid_test.c tests/refs_wroom_test.c \
+	    tests/refs_wea_steps_test.c tests/refs_wlong_steps_test.c tests/refs_wstep.c tests/refs_wcase_test.c \
 	    $(CORE)/tests/refs_wsnap_test.c $(CORE)/tests/refs_wrp_test.c
 TEST_SRC += $(CORE)/tests/refs_alloc_cls_test.c $(CORE)/tests/refs_alloc_hold_test.c \
 	    $(CORE)/tests/refs_alloc_fixed_test.c $(CORE)/tests/refs_alloc_load_test.c \

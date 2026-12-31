@@ -10,6 +10,7 @@
 #include "../refs_ns.h"
 #include "../refs_upcase.h"
 #include "../refs_util.h"
+#include "../refs_wver.h"
 #include "refs_build.h"
 
 static struct refs_bparams ns_layout(unsigned int i)
@@ -376,6 +377,7 @@ static void ns_file_id(struct kunit *test)
 	struct refs_row row = { key, 6, val, RB_REC_LEN, 0 };
 	struct refs_entry e;
 	struct refs_file_id id;
+	unsigned int i;
 
 	memset(key, 0, sizeof(key));
 	rb_put16(key, 0x30);
@@ -419,6 +421,29 @@ static void ns_file_id(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, id.number, 1);
 	KUNIT_EXPECT_EQ(test, id.dir, 0x702);
 	KUNIT_EXPECT_TRUE(test, id.moved);
+	/*
+	 * every layout, moved and not: 3.1 records have the schema of
+	 * 1.x ones, whose identity comes from other fields
+	 */
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		src.orig_number = 1;
+		src.orig_dir = 0x702;
+		rb_record(val, &rb_layouts[i], false, &src);
+		KUNIT_ASSERT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
+		refs_entry_id(&e, &id);
+		KUNIT_EXPECT_EQ(test, id.number, 1);
+		KUNIT_EXPECT_EQ(test, id.dir, 0x702);
+		KUNIT_EXPECT_TRUE(test, id.moved);
+		src.orig_number = 0;
+		src.orig_dir = 0;
+		rb_record(val, &rb_layouts[i], false, &src);
+		KUNIT_ASSERT_EQ(test, refs_ns_row_entry(&row, 0x600, &e), 0);
+		refs_entry_id(&e, &id);
+		KUNIT_EXPECT_EQ(test, id.number, 3);
+		KUNIT_EXPECT_EQ(test, id.dir, 0x600);
+		KUNIT_EXPECT_FALSE(test, id.moved);
+	}
+	src.orig_number = 1;
 	/* only one half set: the entry's own pair */
 	src.orig_dir = 0;
 	rb_record(val, &rb_layouts[2], false, &src);
@@ -640,6 +665,77 @@ static void ns_key_order(struct kunit *test)
 	KUNIT_EXPECT_LT(test, c, 0);
 }
 
+/* A 1.x file-ID key (F-V1X-043) */
+static void idkey_v1x(u8 *k, u64 dir, u64 number)
+{
+	memset(k, 0, 24);
+	rb_put16(k, 0x20);
+	rb_put16(k + 2, 0x8000);
+	rb_put64(k + 8, dir);
+	rb_put64(k + 16, number);
+}
+
+/* The comparator of a volume (spec 057 FR-015), 1.x by F-V1X-043 */
+static void ns_key_order_v1x(struct kunit *test)
+{
+	static const u16 names[][4] = {
+		{ 'a' }, { 'a', '_' }, { 'c', 's' }, { 'h', '1' }, { 'x' },
+		{ 'x', '0' }, { '[' }, { '_' }, { 0xE4 }, { 0xFF41 } };
+	static const u16 ties[][4] = {
+		{ 'A' }, { 'a' }, { 'A', 'B' }, { 'A', 'b' }, { 'a', 'B' },
+		{ 'a', 'b' } };
+	/* (directory, number) ascending as u32 words, low word first */
+	static const u64 ids[][2] = {
+		{ 0x100000001ULL, 5 },	/* word 1 is below 0x701 */
+		{ 0x701, 1 }, { 0x701, 0x100000001ULL }, { 0x701, 2 },
+		{ 0x701, 0x10000 }, { 0x701, 0xffffffffULL }, { 0x702, 1 } };
+	static const u8 keys[] = { REFS_WVER_11, REFS_WVER_12 };
+	static const u8 v3[] = { 1, 2, 3, 4, 7, 14 };
+	u16 *map = kunit_kzalloc(test, 2 * REFS_UPCASE_ENTRIES, GFP_KERNEL);
+	u8 a[32], b[32];
+	u16 al, bl;
+	u32 i, j;
+	int c;
+
+	KUNIT_ASSERT_NOT_NULL(test, map);
+	rb_upcase_map(map);
+	for (i = 0; i < ARRAY_SIZE(v3); i++) {
+		KUNIT_EXPECT_PTR_EQ(test, refs_ns_cmp_of(v3[i], false),
+				    &refs_ns_key_cmp);
+		KUNIT_EXPECT_PTR_EQ(test, refs_ns_cmp_of(v3[i], true),
+				    &refs_ns_key_cmp_nocase);
+	}
+	for (i = 0; i < ARRAY_SIZE(keys); i++) {
+		refs_key_cmp ex = refs_ns_cmp_of(keys[i], false);
+		refs_key_cmp nc = refs_ns_cmp_of(keys[i], true);
+
+		KUNIT_ASSERT_TRUE(test, ex && nc && ex != nc);
+		expect_ascending(test, map, ex, names, ARRAY_SIZE(names), -1);
+		expect_ascending(test, map, nc, names, ARRAY_SIZE(names), -1);
+		expect_ascending(test, map, ex, ties, ARRAY_SIZE(ties), -1);
+		/* one name when case does not count; the sub-type never does */
+		al = dkey(a, 0x30, ties[0]);
+		bl = dkey(b, 0x30, ties[1]);
+		rb_put16(b + 2, 2);
+		KUNIT_ASSERT_EQ(test, nc(map, a, al, b, bl, &c), 0);
+		KUNIT_EXPECT_EQ(test, c, 0);
+		KUNIT_ASSERT_EQ(test, ex(map, a, al, b, bl, &c), 0);
+		KUNIT_EXPECT_LT(test, c, 0);
+		/* file-ID rows: before every name, by words, not by number */
+		idkey_v1x(a, ~0ULL, ~0ULL);
+		KUNIT_ASSERT_EQ(test, ex(map, a, 24, b, bl, &c), 0);
+		KUNIT_EXPECT_LT(test, c, 0);
+		for (j = 1; j < ARRAY_SIZE(ids); j++) {
+			idkey_v1x(a, ids[j - 1][0], ids[j - 1][1]);
+			idkey_v1x(b, ids[j][0], ids[j][1]);
+			KUNIT_ASSERT_EQ(test, ex(map, a, 24, b, 24, &c), 0);
+			KUNIT_EXPECT_EQ_MSG(test, c < 0, true, "id %u", j);
+			KUNIT_ASSERT_EQ(test, nc(map, b, 24, a, 24, &c), 0);
+			KUNIT_EXPECT_EQ_MSG(test, c > 0, true, "id %u", j);
+		}
+	}
+}
+
 /* Order faults and case duplicates without the flag are refused */
 static void ns_order_faults(struct kunit *test)
 {
@@ -662,19 +758,74 @@ static void ns_order_faults(struct kunit *test)
 		nsvol_close(&v);
 
 		/*
-		 * A directory without the flag holds one name per upcased
-		 * name: the search ignoring case refuses it; exact names are
-		 * found before that search
+		 * Names equal without case in a directory without the flag
+		 * are not damage (F-V1X-057): each is found by its exact name,
+		 * a name that is none of them is not guessed, and the other
+		 * names are found as ever
 		 */
 		KUNIT_ASSERT_EQ(test, nsvol_open(&v, &bp, RB_NS_CASE_DUP), 0);
-		KUNIT_EXPECT_EQ(test, look(&v, 0x703, "SOLO.TXT", &e, nb),
-				-REFS_EFSCORRUPTED);
+		KUNIT_EXPECT_EQ(test, look(&v, 0x703, "SOLO.TXT", &e, nb), 0);
+		KUNIT_EXPECT_EQ(test, e.file_number, 5);
 		KUNIT_EXPECT_EQ(test, look(&v, 0x703, "Solo.txt", &e, nb), 0);
+		KUNIT_EXPECT_EQ(test, look(&v, 0x703, "README.TXT", &e, nb), 0);
+		KUNIT_EXPECT_EQ(test, e.file_number, 2);
+		KUNIT_EXPECT_EQ(test, look(&v, 0x703, "ReadMe.txt", &e, nb), 0);
+		KUNIT_EXPECT_EQ(test, e.file_number, 3);
+		KUNIT_EXPECT_EQ(test, look(&v, 0x703, "readme.txt", &e, nb), 0);
+		KUNIT_EXPECT_EQ(test, e.file_number, 4);
+		KUNIT_EXPECT_EQ(test, look(&v, 0x703, "README.txt", &e, nb),
+				-ENOENT);
+		KUNIT_EXPECT_EQ(test, look(&v, 0x703, "README.TXU", &e, nb),
+				-ENOENT);
 		/* the exact key order still holds: a full read lists them */
 		KUNIT_EXPECT_EQ(test, refs_ns_lookup_scan(v.ns, 0x703, nb,
 							  u16s(nb, "Solo.txt"),
 							  &e, NULL), 0);
 		KUNIT_EXPECT_EQ(test, e.file_number, 5);
+		nsvol_close(&v);
+	}
+}
+
+/*
+ * A separator that equals the next name without case (F-BTREE-061): every
+ * name is found in every case, as by reading all rows, and a name that
+ * does not exist is just absent
+ */
+static void ns_lookup_sep_case(struct kunit *test)
+{
+	unsigned int i, j, k;
+
+	for (i = 0; i < RB_NLAYOUTS; i++) {
+		struct refs_bparams bp = ns_layout(i);
+		u8 nb[2 * REFS_NS_NAME_MAX], nm[8];
+		struct refs_entry e, s;
+		struct nsvol v;
+		u16 len;
+		int ret;
+
+		KUNIT_ASSERT_EQ(test, nsvol_open(&v, &bp, RB_NS_SEP_CASE), 0);
+		for (j = 0; j < RB_NS_MANY; j++) {
+			char name[8] = { 'f', '0' + j / 100, '0' + j / 10 % 10,
+					 '0' + j % 10, 0, 0 };
+
+			for (k = 0; k < 2; k++) {
+				name[0] = k ? 'F' : 'f';
+				KUNIT_EXPECT_EQ_MSG(test, look(&v, 0x702, name,
+							       &e, nb), 0,
+						    "%s", name);
+				KUNIT_EXPECT_EQ(test, e.file_number, 2 + j);
+				len = u16s(nm, name);
+				ret = refs_ns_lookup_scan(v.ns, 0x702, nm, len,
+							  &s, NULL);
+				KUNIT_EXPECT_EQ(test, ret, 0);
+				KUNIT_EXPECT_EQ(test, s.file_number, 2 + j);
+			}
+			name[4] = 'X';
+			KUNIT_EXPECT_EQ_MSG(test, look(&v, 0x702, name, &e, nb),
+					    -ENOENT, "%s", name);
+		}
+		KUNIT_EXPECT_EQ(test, look(&v, 0x702, "F100", &e, nb), -ENOENT);
+		KUNIT_EXPECT_EQ(test, look(&v, 0x702, "E", &e, nb), -ENOENT);
 		nsvol_close(&v);
 	}
 }
@@ -839,8 +990,6 @@ static void ns_moved_files(struct kunit *test)
 	for (i = 0; i < RB_NLAYOUTS; i++) {
 		struct refs_bparams bp = ns_layout(i);
 
-		if (bp.minor < 4)
-			continue;	/* 1.x records have no +0x60 */
 		for (f = 0; f < ARRAY_SIZE(faults); f++) {
 			struct refs_file_id m, a, f0, f1, want;
 			struct got g = { .all = all, .dir = 0x701 };
@@ -1120,7 +1269,9 @@ static struct kunit_case refs_ns_test_cases[] = {
 	KUNIT_CASE(ns_file_id),
 	KUNIT_CASE(ns_lookup),
 	KUNIT_CASE(ns_key_order),
+	KUNIT_CASE(ns_key_order_v1x),
 	KUNIT_CASE(ns_order_faults),
+	KUNIT_CASE(ns_lookup_sep_case),
 	KUNIT_CASE(ns_record_copy),
 	KUNIT_CASE(ns_hard_links),
 	KUNIT_CASE(ns_hard_link_faults),

@@ -113,6 +113,7 @@
 #include "refs_le.h"
 #include "refs_shim.h"
 #include "refs_util.h"
+#include "refs_wver.h"
 
 static const char * const refs_aq_text[REFS_AQ_COUNT] = {
 	[REFS_AQ_NONE] = "no open question",
@@ -149,15 +150,15 @@ const char *refs_alloc_qtext(enum refs_aq q)
 
 /**
  * refs_arow_fmt() - the row format a table has on a version
- * @minor: 4, 7 or 14
+ * @vkey: version key (refs_wver_key())
  * @tbl: the table
  *
  * Return: 2 for table 0x21 on 3.7 and 3.14, else 1 (D, F-WR-016: the
  * driver reads +0x16 only for 2).
  */
-u8 refs_arow_fmt(unsigned int minor, enum refs_atab tbl)
+u8 refs_arow_fmt(unsigned int vkey, enum refs_atab tbl)
 {
-	return tbl == REFS_AT_MEDIUM && minor >= 7 ? 2 : 1;
+	return tbl == REFS_AT_MEDIUM && refs_wver_3x_from(vkey, 7) ? 2 : 1;
 }
 
 /**
@@ -254,9 +255,9 @@ u64 refs_arow_set_bits(const struct refs_arow *a)
  * without a bitmap (an all-free reserved range, never used). Anything else
  * is unknown.
  */
-static bool flags_known(u16 flags, bool bitmap, unsigned int minor)
+static bool flags_known(u16 flags, bool bitmap, unsigned int vkey)
 {
-	const struct refs_ver_rules *vr = refs_ver_rules(minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(vkey);
 
 	if (vr && vr->old)
 		return bitmap ? flags == REFS_AF_BITMAP :
@@ -266,12 +267,12 @@ static bool flags_known(u16 flags, bool bitmap, unsigned int minor)
 		return flags == REFS_AF_WHOLE;
 	return flags == REFS_AF_BITMAP ||
 	       flags == (REFS_AF_BITMAP | REFS_AF_RESERVE4) ||
-	       (minor == 14 && flags == (REFS_AF_BITMAP | REFS_AF_RESERVE8));
+	       (vkey == 14 && flags == (REFS_AF_BITMAP | REFS_AF_RESERVE8));
 }
 
 /**
  * refs_arow_make_bitmap() - give an all-free row without bitmap its bitmap
- * @r: the row, without bitmap; @r->len and @r->minor set
+ * @r: the row, without bitmap; @r->len and @r->vkey set
  *
  * A zeroed bitmap of refs_arow_bm_bytes() bytes. When the length is not a
  * multiple of 8 the bits behind it are set, as Windows writes the
@@ -286,7 +287,7 @@ static bool flags_known(u16 flags, bool bitmap, unsigned int minor)
  */
 int refs_arow_make_bitmap(struct refs_arow *r)
 {
-	const struct refs_ver_rules *vr = refs_ver_rules(r->minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(r->vkey);
 	u32 bl = refs_arow_bm_bytes(r->len);
 	u64 i, padend = r->len;
 	u8 *bm = refs_zalloc(bl);
@@ -294,7 +295,7 @@ int refs_arow_make_bitmap(struct refs_arow *r)
 	if (!bm)
 		return -ENOMEM;
 	if (r->len % 8 && !(vr && vr->old)) {
-		u64 unit = r->minor == 4 ? 32 : 8;
+		u64 unit = r->vkey == 4 ? 32 : 8;
 
 		padend = (r->len + unit - 1) / unit * unit;
 		if (padend > (u64)bl * 8)
@@ -310,7 +311,7 @@ int refs_arow_make_bitmap(struct refs_arow *r)
 /**
  * refs_arow_decode() - decode one leaf row of table 0x20, 0x21 or 0x22
  * @row: the row; its value starts with the key (F-BTREE-066)
- * @minor: minor version of the volume: 1, 2, 3, 4, 7 or 14
+ * @vkey: version key (refs_wver_key())
  * @cont_clusters: clusters per container, the longest a bitmap row can be
  *	(V, F-WR-016); 0 when not known (REFS_AROW_BM_MAX)
  * @tbl: the table the row is from
@@ -331,7 +332,7 @@ int refs_arow_make_bitmap(struct refs_arow *r)
  * allocator rules (refs_ver_rules()), -EINVAL for a table that does not
  * exist, -ENOMEM.
  */
-int refs_arow_decode(const struct refs_row *row, unsigned int minor,
+int refs_arow_decode(const struct refs_row *row, unsigned int vkey,
 		     u64 cont_clusters, enum refs_atab tbl,
 		     struct refs_arow *out)
 {
@@ -343,7 +344,7 @@ int refs_arow_decode(const struct refs_row *row, unsigned int minor,
 	memset(out, 0, sizeof(*out));
 	if ((unsigned int)tbl >= REFS_AT_COUNT)
 		return -EINVAL;
-	if (!refs_ver_rules(minor))
+	if (!refs_ver_rules(vkey))
 		return -EOPNOTSUPP;
 	if (row->key_len != REFS_AROW_KEY_LEN ||
 	    row->val_len < REFS_AROW_BM_OFF)
@@ -355,7 +356,7 @@ int refs_arow_decode(const struct refs_row *row, unsigned int minor,
 	len = refs_le64(v + 8);
 	if (!len || check_add_overflow(start, len, &end))
 		return -REFS_EFSCORRUPTED;
-	if (v[REFS_AROW_FMT_OFF] != refs_arow_fmt(minor, tbl))
+	if (v[REFS_AROW_FMT_OFF] != refs_arow_fmt(vkey, tbl))
 		return -REFS_EFSCORRUPTED;
 
 	out->start = start;
@@ -366,7 +367,7 @@ int refs_arow_decode(const struct refs_row *row, unsigned int minor,
 	out->fmt = v[REFS_AROW_FMT_OFF];
 	out->nc = refs_le16(v + REFS_AROW_NC_OFF);
 	out->table = tbl;
-	out->minor = minor;
+	out->vkey = vkey;
 	out->bmax = cont_clusters > U32_MAX ? 0 : (u32)cont_clusters;
 
 	if (out->bmoff == REFS_AROW_BMOFF_BITMAP) {
@@ -396,7 +397,7 @@ int refs_arow_decode(const struct refs_row *row, unsigned int minor,
 	} else {
 		return -REFS_EFSCORRUPTED;
 	}
-	if (!flags_known(out->flags, bitmap, minor)) {
+	if (!flags_known(out->flags, bitmap, vkey)) {
 		refs_arow_release(out);
 		return -REFS_EFSCORRUPTED;
 	}

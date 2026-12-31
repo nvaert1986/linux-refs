@@ -558,6 +558,7 @@ static int tx_walk(struct ra_walk *w)
 
 	w->wctx.tx = w->c->tx;
 	w->wctx.table_id = w->t->table_id;
+	w->wctx.own = NULL;
 	ret = refs_node_embedded(&rp, w->t->emb, w->t->emb_len,
 				 w->t->table_id, refs_tree_page_flags(w->t));
 	if (!ret)
@@ -888,7 +889,7 @@ static int obj_create(struct ra_ctx *c, const struct ra_elt *e)
 	id = refs_le64(e->key + REFS_OBJ_KEY_ID_OFF);
 	if (id < REFS_WOBJ_ID_FLOOR)
 		return -EOPNOTSUPP;
-	ret = refs_wobj_policy_get(c->tx->pc->v->minor, &wp);
+	ret = refs_wobj_policy_get(refs_wver_key(c->tx->pc->v), &wp);
 	if (ret)
 		return ret;
 	wtc.tx = c->tx;
@@ -966,7 +967,7 @@ static int emb_new(struct ra_ctx *c, u64 holder, const struct ra_elt *e,
 	out->klen = e->klen + pre;
 	out->val = val;
 	out->vlen = len;
-	out->flags = refs_wver_rf34(v->minor) ? 0 : REFS_ROW_FLAG_EMBEDDED;
+	out->flags = refs_wver_rf34(refs_wver_key(v)) ? 0 : REFS_ROW_FLAG_EMBEDDED;
 	out->found = true;
 	return 0;
 }
@@ -1554,7 +1555,7 @@ static int rec_rows(struct ra_ctx *c, struct ra_tgt *tg)
 	u32 klen;
 	int ret;
 
-	op.tset = r->op == 0x01 && c->tx->pc->v->minor != 4 &&
+	op.tset = r->op == 0x01 && refs_wver_key(c->tx->pc->v) != 4 &&
 		  (last->schema == REFS_SCHEMA_FILE_37 ||
 		   last->schema == REFS_SCHEMA_FILE_314) &&
 		  !refs_mlog_value(r, 0, &key, &klen) &&
@@ -2676,7 +2677,7 @@ static int rec_payload(struct ra_ctx *c, u64 id)
 	}
 	ret = refs_mlog_value(c->r, 0, &v0, &l0) || l0 != 8 ? -EINVAL : 0;
 	if (!ret)
-		ret = refs_wobj_policy_get(c->tx->pc->v->minor, &wp);
+		ret = refs_wobj_policy_get(refs_wver_key(c->tx->pc->v), &wp);
 	if (!ret)
 		ret = refs_wobj_get(c->tx, id, val, RA_OBJ_VAL_MAX, &len,
 				    &flags);
@@ -3001,7 +3002,7 @@ static int finish(struct ra_ctx *c)
 		refs_free(o);
 		return -ENOMEM;
 	}
-	ret = refs_wobj_policy_get(c->tx->pc->v->minor, &wp);
+	ret = refs_wobj_policy_get(refs_wver_key(c->tx->pc->v), &wp);
 	if (!ret && wp->root_fields && c->max_new) {
 		ret = refs_wobjroot_get(c->tx, REFS_ROOT_OBJECT, &wr);
 		last = !ret && c->max_new > wr.last_id;
@@ -3080,7 +3081,7 @@ int refs_rapply_run(struct refs_volume *vol, struct refs_rplan *p,
 	 */
 	c->ml_rec = true;
 	c->geom = refs_wext_geom_ck(&vol->vbr, vol->ck.flags, &c->g);
-	ret = refs_wpolicy_get(vol->vbr.minor, &c->pol);
+	ret = refs_wpolicy_get(refs_wver_key(&vol->vbr), &c->pol);
 	if (ret) {
 		refs_free(c);
 		return ret;
@@ -3122,7 +3123,7 @@ int refs_rapply_run(struct refs_volume *vol, struct refs_rplan *p,
 	if (!ret)
 		ret = finish(c);
 	if (!ret && (c->tx->changed || c->tx->ndirty)) {
-		vr = refs_ver_rules(vol->vbr.minor);
+		vr = refs_ver_rules(refs_wver_key(&vol->vbr));
 		ret = refs_wtx_touch_required(c->tx, vr ? vr->roots : 0);
 	}
 	if (!ret)
@@ -3257,7 +3258,7 @@ int refs_rapply_journal(struct refs_volume *vol, const u16 *upcase, u64 clock,
 	}
 	c->upcase = upcase;
 	c->ml_rec = true;
-	ret = refs_wpolicy_get(vol->vbr.minor, &c->pol);
+	ret = refs_wpolicy_get(refs_wver_key(&vol->vbr), &c->pol);
 	if (!ret)
 		ret = refs_alloc_open(vol, NULL, al);
 	if (ret)
@@ -3302,7 +3303,7 @@ int refs_rapply_journal(struct refs_volume *vol, const u16 *upcase, u64 clock,
 	if (!ret)
 		ret = store_up(c, tg, 1, &cur);
 	if (!ret) {
-		const struct refs_ver_rules *vr = refs_ver_rules(vol->vbr.minor);
+		const struct refs_ver_rules *vr = refs_ver_rules(refs_wver_key(&vol->vbr));
 
 		ret = refs_wtx_touch_required(c->tx, vr ? vr->roots : 0);
 	}

@@ -6,7 +6,8 @@ has a manual page (`man refs-ls`, or `man -l man/refs-ls.1` in the source
 tree).
 
 **2.0.x is a beta.** Reading works as in the 1.6.x series, which stays the
-recommended version for reading (1.5.x is the long-term-support series). `mkfs.refs` and writing to existing
+recommended version for reading and is the long-term-support series.
+`mkfs.refs` and writing to existing
 volumes are beta: read-only stays the default, and nothing is written
 unless you run `mkfs.refs` or mount with `-o rw` (from 2.0.0-beta3; the
 2.0.0-beta1 and beta2 opt-in `experimental_write` is an alias of `rw`
@@ -19,7 +20,7 @@ without root:
 
 | Tool | What it does |
 |---|---|
-| `refs-info` | Version, geometry, checkpoints and table roots; `--check` walks and verifies all metadata; `--strict` (ReFS 3.4, 3.7, 3.14) also checks what Windows does not: sizes, link counts, table copies, allocation counts |
+| `refs-info` | Version, geometry, checkpoints and table roots; `--check` walks and verifies all metadata; `--strict` (ReFS 1.1, 1.2, 3.1 to 3.4, 3.7, 3.14) also checks what Windows does not: sizes, link counts, table copies, allocation counts |
 | `refs-ls` | Lists directories, with `-l` attributes, link targets and named streams, `-R`, `--json` |
 | `refs-cat` | Writes a file, named stream or snapshot to stdout, or its SHA-256 |
 | `refs-extract` | Copies files or whole trees out of a volume: data, holes, times, hard links, links, named streams |
@@ -84,7 +85,9 @@ Writing works on raw images, partitions of raw disk images (`partition=`,
 `offset=`) and block devices of ReFS 3.4, 3.7 and 3.14, and of ReFS 3.1,
 3.2 and 3.3 made by Windows Server 2016, Windows 10 1703 and 1709 (from
 2.0.0-beta4), that were shut down cleanly; the image is opened
-exclusively. On ReFS 3.1 and 3.2 (beta; Windows accepted the first two
+exclusively. ReFS 1.1 and 1.2 are written from 2.0.0-beta7, with rules
+and limits of their own: see [Writing to ReFS 1.1 and
+1.2](#writing-to-refs-11-and-12-200-beta7). On ReFS 3.1 and 3.2 (beta; Windows accepted the first two
 rounds of written volumes, the third is being checked) the operations
 the format facts do not cover yet fail with "Operation not supported",
 logged with the open question: a file with so many named streams that
@@ -137,7 +140,9 @@ default 5), when a batch grows large, at `fsync` and at the unmount; the
 unmount then marks the volume clean. `sync` does not reach a FUSE file
 system: `fsync` a file (or the mount's root directory) to commit at once. A crash or `kill -9` keeps the last
 commit: the volume reads as not shut down cleanly, Windows mounts it as it
-is, and refs-fuse refuses `rw` on it until Windows has mounted it once. A
+is, and refs-fuse refuses `rw` on it until Windows has mounted it once (ReFS
+1.1 and 1.2 can be written on, see [Volumes that were not shut down
+cleanly](#volumes-that-were-not-shut-down-cleanly)). A
 write error stops writing for the mount (later changes fail with `EIO`,
 reading goes on, the changes since the last commit are lost).
 
@@ -157,8 +162,7 @@ in WSL's EAs; `EOPNOTSUPP` on 3.4 and 3.7; the mount stays `nodev`).
 Refused: other mode changes and owner changes (`EPERM`; owner and modes come from the
 mount options), `RENAME_EXCHANGE`, names Windows cannot open (a trailing
 dot or space, `CON`, `NUL`, `COM1`, ..., `\ : * ? " < > |`: `EINVAL`),
-renames and folders inside `.refs-streams`, punching holes (except on
-sparse files, below), and changes the writer does not support yet on that entry
+renames and folders inside `.refs-streams`, some holes (below), and changes the writer does not support yet on that entry
 (`EOPNOTSUPP`, logged once with the operation): files that are
 EFS-encrypted or have a reparse point stay read-only (unlink and rename
 of junctions work); files with extended attributes are written like
@@ -172,13 +176,43 @@ instead of freeing it; clusters deduplication touched are never written
 or freed ("deduplicated clusters"), and volumes Windows deduplicated
 stay read-only.
 
-**Punching holes (2.4).** `fallocate --punch-hole` (with `KEEP_SIZE`) works
-on a sparse file without integrity streams, as Windows'
-`FSCTL_SET_ZERO_DATA` does: the whole clusters of the range are freed
-and their extent rows removed, the bytes of a cluster the range covers
-only in part are written as zeros, the size stays. Files that are not
-sparse, integrity files, compressed files and files with resident data
-are `EOPNOTSUPP`; `fallocate --zero-range` is `EOPNOTSUPP`.
+**Names and folders.**
+
+- Names of files and folders: up to 255 characters on every version. Up to
+  2.0.0-beta6 `mkdir` and the `rename` of a folder failed with `E2BIG` for
+  longer names: on 3.3 and 3.4 from about 52 characters on, on 3.7 from 97
+  (on a 3.7 volume that was 3.4 before, from about 55).
+- A folder cannot move to another folder and get a new name in one step on
+  ReFS 3.x: `mv a/dir b/other` fails with `EOPNOTSUPP`. Do it in two steps:
+  `mv a/dir b/dir`, then `mv b/dir b/other`. Files can, and on ReFS 1.1 and
+  1.2 folders can too.
+- Upper and lower case: as in Windows, a name is found in any case, and a
+  folder never gets a second name that differs only in case (`EEXIST`),
+  unless Windows marked the folder as case-sensitive. A
+  rename over an existing file (on ReFS 1.1 and 1.2 also over an empty
+  folder) works only when the target is given as it is stored: with `to.txt` in the folder, `mv from.txt To.txt` fails with
+  `EOPNOTSUPP` and `mv from.txt to.txt` replaces it. From 2.0.0-beta7 both
+  drivers answer the same here, whatever was looked up before.
+- On a read-write mount refs-fuse asks for a name again at each use (from
+  2.0.0-beta7), so that a deleted or renamed file is gone under every
+  spelling of its name. That makes many small lookups slower: 10,000 `stat`
+  calls three folders deep took 0.6 to 0.8 s instead of 0.03 s. Read-only
+  mounts and the kernel driver are not affected.
+
+**Punching holes and zeroing a range (2.4).** `fallocate --punch-hole` and
+`fallocate --zero-range` make a range of a file read as zeros, as Windows'
+`FSCTL_SET_ZERO_DATA` does, in both drivers. In a sparse file the whole
+clusters of the range are freed. In a file that is not sparse they stay
+allocated, so no space is gained (ReFS 1.1 and 1.2 are different: the file
+becomes sparse and the clusters are freed). The bytes of a cluster the range
+covers only in part are written as zeros. The size stays, except that
+`--zero-range` without `--keep-size` past the end of the file makes it larger.
+Files with integrity streams can be zeroed too on ReFS 3.x. Refused with
+`EOPNOTSUPP`: small files whose data are kept in the file record; compressed
+files that are sparse, and compressed clusters the range covers only in part
+in a file without integrity streams; on ReFS 1.1 and 1.2 files with integrity
+streams. The other modes of `fallocate` (collapse, insert, unshare) are
+`EOPNOTSUPP`.
 
 **Files with stream snapshots (new in 2.0.0-beta5, ReFS 3.7 and 3.14).**
 They are written like other files: writes, appends, `truncate`, renames,
@@ -289,15 +323,17 @@ The module must be built with `CONFIG_REFS_FS_WRITE` (the default); a
 module built without it refuses every request for writing with "refs:
 DEV: read-write: built without write support (CONFIG_REFS_FS_WRITE)",
 and its plain mounts are read-only. Writing covers the same volumes,
-operations and refusals as refs-fuse (above): ReFS 3.3, 3.4, 3.7 and 3.14
-that were shut down cleanly; everything the writer does not support fails the
+operations and refusals as refs-fuse (above): ReFS 1.1 and 1.2 (from
+2.0.0-beta7), 3.1 to 3.4, 3.7 and 3.14 that were shut down cleanly (for others
+see [Volumes that were not shut down
+cleanly](#volumes-that-were-not-shut-down-cleanly)); everything the writer does not support fails the
 mount with `EROFS` and one kernel log line, "refs: DEV: read-write
 refused: not supported yet: ITEM; mount with -o ro to read" (`nocsum`,
 `force_version` and `checkpoint=older` with writing among them). A
 request for writing never turns into a read-only mount silently; mount(8)
 does not retry read-only after an explicit `rw`. The device stays as it
 was, and a read-only mount still works. A read-write mount logs "refs:
-DEV: mounted read-write (ReFS 3.N, commit=N s)", and `/proc/mounts`
+DEV: mounted read-write (ReFS N.N, commit=N s)", and `/proc/mounts`
 shows `rw` and `commit=N` for it (never the alias): those options can be
 given to a remount unchanged.
 
@@ -308,9 +344,9 @@ given to a remount unchanged.
   and is made durable by the next commit.
 - Remount: `ro` to `rw` when the remount asks for writing (`mount -o
   remount,rw`; a `mount(2)` remount without `MS_RDONLY` asks by
-  definition; or the alias), with the same checks as a mount; a volume
-  that was not shut down cleanly is refused ("the volume needs its redo
-  log replayed: unmount it and mount it with -o rw"). A remount that
+  definition; or the alias), with the same checks as a mount; a ReFS 3.x
+  volume that was not shut down cleanly is refused ("the volume needs its
+  redo log replayed: unmount it and mount it with -o rw"). A remount that
   changes other options only (`commit=`, `cache_mb=`) keeps `ro` or
   `rw`. `rw` to `ro` writes everything back, commits and marks the volume
   clean (refused while a file unlinked while open is still open); `rw` to
@@ -319,15 +355,20 @@ given to a remount unchanged.
   frozen is a clean volume); `fsfreeze -u` goes on writing. Refused
   (`EBUSY`) while a file unlinked while open is still open.
 - Files: buffered writes, shared writable `mmap`, `truncate`,
-  `fallocate` mode 0 past the end, punch hole on sparse files (2.4;
+  `fallocate` mode 0 past the end, punch hole and zero range (2.4, above;
   other modes `EOPNOTSUPP`); `O_DIRECT`
   writes `EINVAL` (reads work). A write into an integrity-stream file
   whose units around the written range do not match their digests fails
   with `EIO` at the call.
 - Space: a write is accepted only when the free space covers it, the
   dirty data not yet written back and the writer's margin; otherwise
-  `ENOSPC` at the call (never a lost write at writeback). `df` shows the
-  free space less the margin and the dirty data.
+  `ENOSPC` at the call (never a lost write at writeback). `df` shows
+  what may still be written: the free space less what Windows holds back
+  ("Total Reserved" of `fsutil`; about 390 to 590 MiB on a small volume), the
+  margin and the dirty data. Where a write is refused it shows 0.
+- A file that is deleted while a program holds it only by an `O_PATH`
+  descriptor is gone at once, with data not yet written; opening it again
+  through `/proc/self/fd` fails with `ENOENT` (from 2.0.0-beta7).
 - An unlinked file that is still open keeps its data until the last
   close; its name is hidden at once and refused to new files (`EBUSY`),
   and a rename over it is `EBUSY`. A crash before the last close brings
@@ -457,7 +498,8 @@ system.refs_integrity -v 1 FILE` (or `-v 0`), as Windows'
 lose their checksums. Refused (`EOPNOTSUPP`), with nothing changed:
 folders, sparse, compressed, encrypted and hard-linked files, files with a
 reparse point or stream snapshots, files whose integrity is not enforced,
-a 3.14 file with data kept in its record (under 2 KiB) and ReFS 3.1/3.2;
+a 3.14 file with data kept in its record (under 2 KiB) and ReFS 1.1, 1.2,
+3.1 and 3.2;
 other users get `EPERM`. Since 2.0.0-beta6 the file's stream table may
 grow into child pages or shrink out of them; one switch writes at most 48
 pages of that table, so turning integrity on for more than about 290 MiB
@@ -551,6 +593,105 @@ metadata blocks instead of containers. A 1.x volume that was not shut
 down cleanly (the machine lost power or the disk was pulled) is read as
 of its newest checkpoint with a warning: data that was flushed is there,
 but renames of its last few seconds can be missing.
+
+### Writing to ReFS 1.1 and 1.2 (2.0.0-beta7)
+
+**Beta:** write only to volumes whose contents you can afford to lose;
+keep a copy.
+
+Both drivers write ReFS 1.1 (Windows Server 2012) and 1.2 (Windows Server
+2012 R2) with `-o rw`, as they write 3.x. The volume keeps its version.
+
+**Check the volume first.** Before the first writable mount, run
+
+```
+refs-info --check --strict volume.img
+```
+
+on the unmounted volume and mount it read-write only when it reports no
+errors. The writer checks everything it opens itself, but the mount of a
+cleanly shut down volume does not read all of it: clusters that are in use and
+yet marked free, in a folder or file the writer never opens, are not noticed,
+and new data could overwrite them. Only this check finds those.
+
+What works: creating, writing, extending, truncating and deleting files,
+`mkdir` and `rmdir`, renames and moves of files and folders (also a folder
+over an empty one, and a folder to another folder under a new name), times,
+the Windows attributes, sparse files and holes, files with integrity streams
+(checksums), named streams on 1.2, and renaming, moving and deleting existing
+symbolic links and junctions. `fallocate --punch-hole` also works on a file
+that is not sparse yet: it becomes sparse, as in Windows. New files and
+folders in a folder with integrity streams get them too. An active change
+journal gets the records Windows would write.
+
+**Volumes that are not written.** The read-write mount is refused (`EROFS`
+from the kernel driver, exit status 2 from refs-fuse), nothing is changed, and
+a read-only mount still works:
+
+- a volume that was not shut down cleanly, when it has an active change
+  journal ("writing a ReFS 1.x volume not shut down cleanly with an active
+  change journal") or when its last checkpoint is damaged ("... whose last
+  checkpoint is not whole"). Any other such volume is written; what to do with
+  these two is under [Volumes that were not shut down
+  cleanly](#volumes-that-were-not-shut-down-cleanly);
+- a 1.1 volume that a newer Windows has written to ("a mixed ReFS 1.1/1.2
+  volume (written by a newer Windows); writing is not supported");
+- a volume with a cluster size other than 64 KiB, or with anything on it the
+  writer does not know (the message names it).
+
+A volume whose change journal is not in the form Windows makes (32 MiB,
+written over its whole length) is not mounted read-write either.
+
+**What is refused.** Each of these fails with the error below before anything
+is changed, and the mount goes on writing:
+
+| Operation | 1.1 | 1.2 | Error |
+|---|---|---|---|
+| Hard links (`ln`) | refused | refused | `EPERM` |
+| Symbolic links, FIFOs, sockets, device nodes | refused | refused | `EOPNOTSUPP` |
+| Setting or removing a reparse point or an extended attribute of Windows | refused | refused | `EOPNOTSUPP` |
+| Making or changing a named stream | refused | up to 128 KiB (131,072 bytes) | `EOPNOTSUPP` on 1.1, `EFBIG` above the limit on 1.2 |
+| A named stream on a folder or on a file with integrity streams | refused | refused | `EOPNOTSUPP` |
+| Growing a file with integrity streams past about 12 MiB, or changing the data of one that is larger | refused | refused | `EFBIG` |
+| Turning integrity streams on or off for an existing file | refused | refused | `EOPNOTSUPP` |
+| Holes and zeroed ranges in a file with integrity streams | refused | refused | `EOPNOTSUPP` |
+| A change that would leave a file in too many pieces (more than about 300) | refused | refused | `EFBIG` |
+| A new name Windows cannot open (as on 3.x) | refused | refused | `EINVAL` |
+| A new file or folder name with one of 113 lower-case letters that Server 2012 R2 may not find (below) | works | refused | `EINVAL` |
+| Making a file or folder whose name exists in another case | refused | refused | `EEXIST` |
+| Renaming over an existing file or an empty folder whose name is given in another case | refused | refused | `EOPNOTSUPP` |
+| Changing, deleting or replacing a file with the Windows read-only attribute | refused | refused | `EPERM` |
+| The attribute bits 0x80000 and 0x100000 | refused | refused | `EINVAL` |
+
+The 12 MiB of files with integrity streams come from their list of pieces:
+one entry per 64 KiB, and the writer handles one page of them (somewhat over
+190). Larger files are read as before. The same kind of limit exists for
+folders, far away: by calculation more than 100,000 names in one folder
+(`EFBIG`).
+
+**Names on 1.2.** Windows Server 2012 R2 shows some names in a folder that
+it then cannot open. They hold the lower-case letter of one of 113 pairs of
+upper and lower case. Nearly all of these letters are rare: most are ancient
+Greek letters with accents or breathing marks (such as U+1F00), and the one
+most likely to turn up is the y with two dots (U+00FF). On 1.2 the writer
+gives no file or folder a new name with such a letter. Names that exist can be
+read, changed, deleted and renamed to another name, and a name with only the
+upper-case letters of these pairs is an ordinary one. Windows Server 2012 has
+no such fault, so on 1.1 all these names are allowed.
+
+**With an active change journal** every change gets its records. A named
+stream is always written as a whole, so changing a part of one through the
+stream folder is recorded as replacing it (named data truncation, then named
+data extend), as when a Windows program writes the file anew.
+
+**Free space.** Windows keeps a part of a 1.x volume free, and so does the
+writer: about 134 MiB on 1.1 and on 1.2 volumes up to 704 MiB, about 415 MiB
+on larger 1.2 volumes. `df` does not count it as free, and a write that
+needs it fails with `ENOSPC`. Deleting, truncating and other changes without
+new data still work on a full volume.
+
+`mkfs.refs` does not make ReFS 1.1 and 1.2 volumes, `refs-upgrade` does not
+upgrade them (Windows does not either), and there is no repair tool.
 
 ## EFS-encrypted files
 
@@ -694,7 +835,27 @@ down cleanly; log replay refused: REASON"; mount it in Windows once, or
 read it with `-o ro`. A remount of a read-only kernel mount to `rw` is
 refused for such a volume ("the volume needs its redo log replayed:
 unmount it and mount it with -o rw (log replay needs a fresh read-write
-mount)"). `refs-info` says which it is
+mount)").
+
+**ReFS 1.1 and 1.2** have no redo log: the newest checkpoint is all there is,
+for Windows too, and renames of the last few seconds before the crash can be
+missing. From 2.0.0-beta7 a read-write mount, or a remount to `rw`, goes on
+from that checkpoint when two things hold:
+
+- **No change journal is active.** Otherwise the mount is refused: mount the
+  volume once in Windows and shut it down there, or read it with `-o ro`.
+- **The checkpoint is intact.** To prove that, the mount first reads all file
+  system structures of the volume, not the contents of files; on a large
+  volume that takes time. If a page is damaged, or in use and yet marked free,
+  the mount is refused with the reason. Read such a volume with `-o ro` and
+  copy off what you need. Windows does not repair this damage: when Windows
+  has mounted the volume, run `refs-info --check --strict` before you write to
+  it from Linux.
+
+The mount itself changes nothing, and the unmount leaves the volume shut down
+cleanly, also when nothing was written.
+
+`refs-info` says which it is
 (`Shut down cleanly: no`, and `clean_shutdown` in `--json`; from 1.5 for
 ReFS 3.x too). Two ways to look further: the older checkpoint (below) and,
 for deleted files, `refs-recover`. `refs-log` (new in 1.5, ReFS 3.4, 3.7
@@ -829,7 +990,8 @@ When the change journal of a volume is on (backup, search and other
 applications turn it on; `fsutil usn createjournal` does too), Windows
 records every change to every file in it: creates, deletes, renames, data
 and attribute changes, each with a time. Deleted files stay in it until
-the journal is full. `refs-usn` (new in 1.5) lists it oldest first, as
+the journal is full. `refs-usn` (new in 1.5; ReFS 3.4, 3.7 and 3.14, and
+from 2.0.0-beta7 also 1.1 and 1.2) lists it oldest first, as
 `fsutil usn readjournal` would: the USN, the time (UTC), the reasons, the
 name and the path of its folder (a folder deleted since as the journal
 last named it). A file
@@ -1077,8 +1239,8 @@ the target as Windows stores it. WSL's types (2.4) show as `ls -l` does:
 ## mkfs.refs (2.0, experimental)
 
 **Experimental:** use `mkfs.refs` only on disks and images whose contents
-you can afford to lose. For reading, the read-only 1.6.x series (or the
-long-term-support 1.5.x series) stays the recommended version.
+you can afford to lose. For reading, the read-only 1.6.x series stays
+the recommended version.
 
 `mkfs.refs` makes an empty ReFS volume on an image file, a partition or a
 block device, as the Windows of the chosen version formats it, so that
@@ -1165,11 +1327,16 @@ Windows test runner refuses them.
 ### The strict check
 
 `refs-info --check --strict` runs the normal check and then the checks that
-Windows does not make (ReFS 3.4, 3.7 and 3.14; other versions are refused with
-exit status 2): sizes and link counts against the data, both object table
+Windows does not make (ReFS 3.1 to 3.4, 3.7 and 3.14, and from 2.0.0-beta7 also
+1.1 and 1.2; other versions are refused with exit status 2): sizes and link counts against the data, both object table
 copies equal, free counts against the bitmaps, the clean-dismount mark, the log
 position, the log control blocks, page clocks. Errors give exit status 1; it never repairs anything.
-Use it on any volume another program wrote:
+Warnings do not: on ReFS 1.1 and 1.2 Windows itself leaves some things that
+are reported as one, for example a row count of table 0x2 that is too low
+(after a folder was made and removed shortly after). That one does no harm,
+and the writer stores the right number with its first change.
+Use it on any volume another program wrote, and on a ReFS 1.1 or 1.2 volume
+before you mount it read-write for the first time:
 
 ```
 refs-info --check --strict volume.img
@@ -1300,6 +1467,14 @@ schema when it first opens it, and so does the volume's first mount on the
 target Windows: it converts as files are opened, and on 3.14 creates object
 0x30 (the volume's heat table) itself. Windows also adds its own things at
 the first mount, such as the System Volume Information folder.
+
+**Read-only disks in Windows.** After an upgrade to 3.7 or 3.14, Windows may not
+be able to read files it has not opened since, while the disk is read-only:
+Server 2022 reports error 793 ("The volume repair was not successful"), Server
+2025 error 2 ("The system cannot find the file specified"). Nothing is damaged,
+and Windows' own upgrade does the same. Attach the disk writable in Windows once
+and open every file there; mounting it is not enough by itself. The tool ends
+these steps with a warning about this.
 
 ### Writing the result with linux-refs
 

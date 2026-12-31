@@ -51,6 +51,8 @@ struct refs_cont {
 /**
  * struct refs_cmap - the container table, sorted by ID
  * @n: clusters per container (F-CONT-011)
+ * @ident: ReFS 1.x, which has no containers (@n is 0): the number of
+ *	addresses, each of which is its own place on disk
  * @vol_clusters: volume length in clusters
  * @max: room in @e
  * @count: containers in @e
@@ -61,6 +63,7 @@ struct refs_cont {
  */
 struct refs_cmap {
 	u64 n;
+	u64 ident;
 	u64 vol_clusters;
 	u32 max;
 	u32 count;
@@ -74,6 +77,7 @@ struct refs_cmap {
 #define REFS_XLAT_COMPRESSED	1
 
 int refs_cmap_init(struct refs_cmap *m, const struct refs_vbr *v);
+void refs_cmap_init_ident(struct refs_cmap *m, u64 count);
 void refs_cmap_free(struct refs_cmap *m);
 int refs_cmap_add_row(struct refs_cmap *m, const struct refs_row *row);
 int refs_cmap_load(struct refs_cmap *m, const struct refs_pctx *pc,

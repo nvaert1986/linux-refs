@@ -59,6 +59,8 @@ int refs_dev_write(struct refs_dev *dev, u64 off, const void *buf, size_t len);
 int refs_dev_flush(struct refs_dev *dev);
 int refs_dev_write_clusters(struct refs_dev *dev, const struct refs_vbr *v,
 			    u64 lcn, const void *buf, u32 n);
+int refs_dev_write_block(struct refs_dev *dev, const struct refs_vbr *v,
+			 u64 block, const void *buf);
 void refs_dev_put(struct refs_dev *dev);
 int refs_memdev_create(const void *data, size_t len, struct refs_dev **out);
 int refs_memdev_create_rw(const void *data, size_t len, struct refs_dev **out);

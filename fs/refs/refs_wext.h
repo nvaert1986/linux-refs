@@ -56,6 +56,8 @@ struct refs_vbr;
  * @cpc: clusters per container (F-CONT-011), 0 when not known: a
  *	container's virtual clusters lie in a window of 2 * @cpc of its own
  *	(refs_vlcn_map()), so no run is merged across such a window
+ * @rows1x: not 0 on 1.1 and 1.2: the rows are those of refs_w1x_ext.c; a u32
+ *	for the same reason as @layered
  */
 struct refs_wext_geom {
 	u32 cluster_size;
@@ -67,6 +69,7 @@ struct refs_wext_geom {
 	u32 layered;
 	u32 efs;
 	u32 cpc;
+	u32 rows1x;
 };
 
 /**

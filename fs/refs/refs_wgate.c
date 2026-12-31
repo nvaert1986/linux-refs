@@ -42,6 +42,7 @@
 #include "refs_le.h"
 #include "refs_obj.h"
 #include "refs_util.h"
+#include "refs_w1x_walk.h"
 #include "refs_wckpt.h"
 #include "refs_wconv.h"
 #include "refs_wgate.h"
@@ -62,6 +63,15 @@ static int say(char *msg, size_t len, const char *what)
 {
 	if (msg && len)
 		snprintf(msg, len, "not supported yet: %s", what);
+	return -EROFS;
+}
+
+/* Spec 057 FR-004: read, never written (owner decision 2026-12-02) */
+static int say_mixed(char *msg, size_t len)
+{
+	if (msg && len)
+		snprintf(msg, len,
+			 "a mixed ReFS 1.1/1.2 volume (written by a newer Windows); writing is not supported");
 	return -EROFS;
 }
 
@@ -146,7 +156,7 @@ static bool sys520_kept(const struct wg_rec *c, const struct refs_row *row,
 	size_t i, j, n;
 
 	if (c->cur != WG_OBJ_SYS520 || type != WG_KEY_NAME ||
-	    c->vol->vbr.minor != 14 || c->vol->vbr.flags != 0x6)
+	    refs_wver_key(&c->vol->vbr) != 14 || c->vol->vbr.flags != 0x6)
 		return false;
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		n = strlen(names[i]);
@@ -194,13 +204,13 @@ bool refs_wgate_old_record(const struct refs_vbr *v, u64 holder, u16 type,
 {
 	enum refs_wconv_from f;
 
-	f = refs_wconv_kind(v->minor, schema, type == WG_KEY_OWN);
+	f = refs_wconv_kind(refs_wver_key(v), schema, type == WG_KEY_OWN);
 	if (refs_wns_up37(v))
 		return f == REFS_WCONV_FROM37;
-	if (v->minor <= 4 || (v->flags & REFS_VBR_FLAG_LINKS) ||
+	if (!refs_wver_3x_from(refs_wver_key(v), 5) || (v->flags & REFS_VBR_FLAG_LINKS) ||
 	    type == WG_KEY_REC40)
 		return false;
-	if (holder == WG_OBJ_SYS520 || (v->minor == 14 &&
+	if (holder == WG_OBJ_SYS520 || (refs_wver_key(v) == 14 &&
 					f == REFS_WCONV_FROM37))
 		return f == REFS_WCONV_FROM34 || f == REFS_WCONV_FROM37;
 	return f == REFS_WCONV_FROM34 && (schema == 0x180 || schema == 0x190);
@@ -381,6 +391,33 @@ static int rec_dir(void *ctx, const struct refs_object *o)
 	return c->old || c->noname ? REFS_ITER_STOP : 0;
 }
 
+static int any_row(void *ctx, const struct refs_row *row)
+{
+	*(bool *)ctx = true;
+	return REFS_ITER_STOP;
+}
+
+/*
+ * The parent-child table of a 1.1 volume is empty; rows in it are a 1.2
+ * driver's (F-V1X-025 (d); spec 057 FR-057)
+ */
+static int v1x_parents(struct refs_volume *vol, char *msg, size_t len)
+{
+	struct refs_tree t = { .pc = &vol->pc,
+			       .root = &vol->ck.roots[REFS_V1X_ROOT_PARENT],
+			       .table_id =
+			       refs_global_roots_v1x[REFS_V1X_ROOT_PARENT].table_id };
+	bool rows = false;
+	int ret;
+
+	if (refs_wver_key(&vol->vbr) != REFS_WVER_11)
+		return 0;
+	ret = refs_tree_iter(&t, any_row, &rows, NULL);
+	if (ret < 0)
+		return ret;
+	return rows ? say_mixed(msg, len) : 0;
+}
+
 /**
  * refs_wgate_volume() - refuse a volume upgraded from an older version
  * @vol: the open volume
@@ -393,7 +430,9 @@ static int rec_dir(void *ctx, const struct refs_object *o)
  * does, on a 3.4 volume upgraded to 3.7 or 3.14, a directory record
  * without a name row (dir_has_name()). Exempt: the three 0x520 records
  * Server 2025 leaves at the old schema (sys520_kept()), and since spec 045
- * the older records old_ok() names, which the writer converts.
+ * the older records old_ok() names, which the writer converts. On 1.x no
+ * record is read (spec 057 FR-004), only the parent-child table of a 1.1
+ * volume (v1x_parents()).
  *
  * Return: 0, -EROFS with @msg set, -EOPNOTSUPP for a version other than
  * 3.4, 3.7, 3.14, or the reader's error.
@@ -403,17 +442,19 @@ int refs_wgate_volume(struct refs_volume *vol, char *msg, size_t len)
 	struct wg_rec c = { .vol = vol };
 	int ret;
 
-	if (!vol || vol->vbr.v1x || vol->vbr.major != 3)
+	if (!vol)
 		return -EOPNOTSUPP;
+	if (refs_wver_rf1x(refs_wver_key(&vol->vbr)))
+		return v1x_parents(vol, msg, len);
 	/*
 	 * spec 046 FR-022 to FR-028: the 3.1/3.2 record form is written since
 	 * W-1 and W-4 are answered (F-WR-087); what the facts do not cover is
 	 * refused per operation (a record tree past level 3, W-3a; W-7b)
 	 */
-	ret = refs_wns_policy_get(vol->vbr.minor, &c.pol);
+	ret = refs_wns_policy_get(refs_wver_key(&vol->vbr), &c.pol);
 	if (ret)
 		return ret;
-	c.upgraded34 = vol->vbr.minor > 4 &&
+	c.upgraded34 = refs_wver_3x_from(refs_wver_key(&vol->vbr), 5) &&
 		       !(vol->vbr.flags & REFS_VBR_FLAG_LINKS);
 	/*
 	 * spec 056 FR-012: an unreadable page of a directory table refuses
@@ -461,6 +502,7 @@ int refs_wgate_volume(struct refs_volume *vol, char *msg, size_t len)
  * does not know are refused there (refs_wallow_volume()).
  */
 #define WG_VBR_FROM31		0x0A	/* a 3.1 or 3.2 source (F-WR-067) */
+#define WG_VBR_MIXED		0x06	/* 1.1 after a newer driver (F-V1X-040) */
 #define WG_CK_2000		0x2000	/* F-CKPT-028 */
 #define WG_LOG_ANY		0	/* the log is not looked at */
 
@@ -470,6 +512,9 @@ static const struct {
 	u32 ck;
 	u32 log;
 } wg_paths[] = {
+	/* the native forms of 1.x (spec 057 FR-002): no word at +0x78 */
+	{ REFS_WVER_11, 0x00, 0x0, WG_LOG_ANY },	/* F-V1X-025 */
+	{ REFS_WVER_12, 0x0A, 0x0, WG_LOG_ANY },	/* F-V1X-002 */
 	{ 1, 0x0A, 0x0, WG_LOG_ANY },		/* F-V31-003, F-V31-009 */
 	{ 2, 0x0A, 0x2, WG_LOG_ANY },		/* F-V32-003, F-V32-004 */
 	{ 3, 0x06, 0x2, WG_LOG_ANY },		/* F-V32-003, F-V32-004 */
@@ -502,7 +547,7 @@ static const struct {
 
 /**
  * refs_wgate_path() - is a volume's form one of the paths the writer takes
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @vbr: boot sector flags
  * @ck: checkpoint flags
  * @log: payload offset of the log control records (0x38 or 0x40), or 0
@@ -514,34 +559,46 @@ static const struct {
  * not know); -EROFS with @msg set for a known path the writer does not
  * take and for any other combination of known values.
  */
-int refs_wgate_path(u8 minor, u32 vbr, u32 ck, u32 log, char *msg,
+int refs_wgate_path(u8 vkey, u32 vbr, u32 ck, u32 log, char *msg,
 		    size_t len)
 {
 	size_t i;
 
 	for (i = 0; i < ARRAY_SIZE(wg_paths); i++)
-		if (wg_paths[i].minor == minor && wg_paths[i].vbr == vbr &&
+		if (wg_paths[i].minor == vkey && wg_paths[i].vbr == vbr &&
 		    wg_paths[i].ck == ck &&
 		    (wg_paths[i].log == WG_LOG_ANY || wg_paths[i].log == log))
 			return 0;
 	if (msg && len)
 		msg[0] = 0;
-	if (vbr == WG_VBR_FROM31 && minor >= 4) {
+	/*
+	 * 1.x (spec 057 FR-004 item 1, FR-005): the flags a newer Windows
+	 * gives a 1.1 volume, or a value no fact has
+	 */
+	if (vkey == REFS_WVER_11 && vbr == WG_VBR_MIXED)
+		return say_mixed(msg, len);
+	if (refs_wver_rf1x(vkey)) {
+		if (msg && len)
+			snprintf(msg, len, "not supported yet: unknown VBR flags 0x%x",
+				 vbr);
+		return -EROFS;
+	}
+	if (vbr == WG_VBR_FROM31 && refs_wver_3x_from(vkey, 4)) {
 		if (msg && len)
 			snprintf(msg, len,
 				 "not supported yet: writing a 3.1 or 3.2 volume upgraded to 3.%u (boot sector flags 0x%x)",
-				 minor, vbr);
+				 vkey, vbr);
 		return -EROFS;
 	}
 	/* spec 046 FR-006: 3.1 to 3.3 only in their native form */
-	if (refs_wver_old_layout(minor)) {
+	if (refs_wver_old_layout(vkey)) {
 		if (msg && len)
 			snprintf(msg, len,
 				 "not supported yet: writing 3.%u with boot sector flags 0x%x, checkpoint flags 0x%x",
-				 minor, vbr, ck);
+				 vkey, vbr, ck);
 		return -EROFS;
 	}
-	if (minor == 14 && !(vbr & REFS_VBR_FLAG_LINKS) &&
+	if (vkey == 14 && !(vbr & REFS_VBR_FLAG_LINKS) &&
 	    (!(ck & WG_CK_2000) || log == 0x38)) {
 		if (msg && len)
 			snprintf(msg, len,
@@ -549,16 +606,16 @@ int refs_wgate_path(u8 minor, u32 vbr, u32 ck, u32 log, char *msg,
 				 ck);
 		return -EROFS;
 	}
-	if (minor == 14 && (vbr == 0x06 || vbr == 0x26) && ck == 0x2602)
+	if (vkey == 14 && (vbr == 0x06 || vbr == 0x26) && ck == 0x2602)
 		return say(msg, len,
 			   "writing a Server 2025 upgrade whose log is not in the 3.14 form");
-	if (!refs_wallow_vbr_flags(minor, vbr) ||
-	    !refs_wallow_ckpt_flags(minor, ck))
+	if (!refs_wallow_vbr_flags(vkey, vbr) ||
+	    !refs_wallow_ckpt_flags(vkey, ck))
 		return 0;
 	if (msg && len)
 		snprintf(msg, len,
 			 "not supported yet: writing 3.%u with boot sector flags 0x%x, checkpoint flags 0x%x",
-			 minor, vbr, ck);
+			 vkey, vbr, ck);
 	return -EROFS;
 }
 
@@ -624,6 +681,49 @@ u32 refs_wgate_log_poff(struct refs_volume *vol)
 	return poff;
 }
 
+/* How the messages of FR-009 begin, for the payload and for a torn slot */
+#define WG_1X_UNCLEAN	"writing a ReFS 1.x volume not shut down cleanly"
+
+/*
+ * 1.x, not shut down cleanly: the checkpoint names no log to replay
+ * (F-V1X-009) and the newest one is consistent (F-V1X-026, F-V1X-027). What
+ * Windows does with an active change journal then is not known (spec 057
+ * OQ-02), so such a volume stays read-only.
+ */
+static int v1x_unclean(struct refs_volume *vol, char *msg, size_t len)
+{
+	bool on;
+	int ret;
+
+	if (!refs_w1x_dirty(vol))
+		return 0;
+	ret = refs_w1x_journal(vol, &on);
+	if (ret)
+		return ret;
+	return on ? say(msg, len, WG_1X_UNCLEAN " with an active change journal") :
+		    0;
+}
+
+/*
+ * The rest of FR-009, after the other gates: they name a volume the writer does
+ * not know, and what is left is damage. The volume is taken when its last
+ * checkpoint is whole.
+ */
+static int v1x_last(struct refs_volume *vol, int ret, char *msg, size_t len)
+{
+	if (!refs_w1x_dirty(vol) || (ret && msg && len && msg[0]))
+		return ret;
+	if (!ret)
+		ret = refs_w1x_intact(vol);
+	if (!ret || ret == -ENOMEM)
+		return ret;
+	if (msg && len)
+		snprintf(msg, len, WG_1X_UNCLEAN
+			 " whose last checkpoint is not whole (error %d); copy the files off read-only (-o ro)",
+			 ret);
+	return -EROFS;
+}
+
 /**
  * refs_wgate_unclean() - a read-write mount of a volume that was not shut
  *	down cleanly (spec 042 FR-006), after spec 041's replay hook
@@ -644,6 +744,9 @@ u32 refs_wgate_log_poff(struct refs_volume *vol)
  *    does not cover (refs_replay_needed() false), one opened before the
  *    replay wrote, and every caller that did not replay (@clock 0).
  * A read-only mount never replays and still reads the last checkpoint.
+ * 1.x has no log (F-V1X-041): never replayed, @clock says nothing. Such a
+ * volume is refused here when it has an active change journal; the gates after
+ * this one must prove its last checkpoint whole (v1x_last(), spec 057 FR-009).
  * See specs/042-plain-rw/IMPL-NOTES.md, "The merged flow".
  *
  * Return: 0 for a clean volume or the replay's own checkpoint; -EROFS
@@ -652,6 +755,8 @@ u32 refs_wgate_log_poff(struct refs_volume *vol)
 int refs_wgate_unclean(struct refs_volume *vol, u64 clock, char *msg,
 		       size_t len)
 {
+	if (refs_wver_rf1x(refs_wver_key(&vol->vbr)))
+		return v1x_unclean(vol, msg, len);
 	if (!vol->ck.unclean)
 		return 0;
 	if (clock && vol->ck.clock == clock)
@@ -668,8 +773,8 @@ static int wg_path(struct refs_volume *vol, char *msg, size_t len)
 {
 	const struct refs_vbr *v = &vol->vbr;
 
-	return refs_wgate_path(v->minor, v->flags, vol->ck.flags,
-			       v->minor == 14 &&
+	return refs_wgate_path(refs_wver_key(v), v->flags, vol->ck.flags,
+			       refs_wver_key(v) == 14 &&
 			       (!(v->flags & REFS_VBR_FLAG_LINKS) ||
 				refs_wns_up37(v)) ?
 			       refs_wgate_log_poff(vol) : WG_LOG_ANY, msg, len);
@@ -698,7 +803,7 @@ static int wg_ckpt_layout(struct refs_volume *vol, char *msg, size_t len)
 	u8 *b;
 	int ret;
 
-	if (vol->vbr.minor != 14)
+	if (refs_wver_key(&vol->vbr) != 14)
 		return 0;
 	b = refs_zalloc(REFS_WCKPT_W11_END);
 	if (!b)
@@ -722,6 +827,161 @@ static int wg_ckpt_layout(struct refs_volume *vol, char *msg, size_t len)
 	return -EROFS;
 }
 
+#define WG_CLUSTER_1X		65536	/* F-V1X-003, V */
+
+/* The words of the 1.x boot sector that are zero (spec 057 FR-002) */
+static int v1x_vbr(struct refs_volume *vol, char *msg, size_t len)
+{
+	u8 b[REFS_VBR_CONT_SIZE_OFF + 8];
+	u64 size;
+	u16 type;
+	int ret;
+
+	ret = refs_dev_read(vol->dev, 0, b, sizeof(b));
+	if (ret)
+		return ret;
+	type = refs_le16(b + REFS_VBR_CSUM_TYPE_OFF);
+	size = refs_le64(b + REFS_VBR_CONT_SIZE_OFF);
+	if (!type && !size)
+		return 0;
+	if (msg && len && type)
+		snprintf(msg, len,
+			 "not supported yet: unknown VBR checksum type 0x%x", type);
+	else if (msg && len)
+		snprintf(msg, len,
+			 "not supported yet: unknown VBR container size 0x%llx",
+			 (unsigned long long)size);
+	return -EROFS;
+}
+
+/*
+ * All three superblocks valid, the same checkpoints and key in each (spec
+ * 057 FR-006, F-V1X-031); the reader is content with the first valid one
+ */
+static int v1x_supbs(struct refs_volume *vol, u8 *buf, char *msg, size_t len)
+{
+	const struct refs_vbr *v = &vol->vbr;
+	const u64 blocks[3] = { REFS_V1X_SUPB_BLOCK,
+				v->v1x_blocks - REFS_SUPB_BACKUP1_FROM_END,
+				v->v1x_blocks - REFS_SUPB_BACKUP2_FROM_END };
+	struct refs_supb sb;
+	int i, ret;
+
+	for (i = 0; i < 3; i++) {
+		ret = refs_read_v1x_block(vol->dev, v, blocks[i], buf);
+		if (!ret)
+			ret = refs_supb_parse(buf, v, blocks[i], &sb);
+		if (ret || sb.key != vol->sb.key ||
+		    memcmp(sb.ckpt_lcn, vol->sb.ckpt_lcn, sizeof(sb.ckpt_lcn)))
+			return say(msg, len, "superblock copies differ");
+	}
+	return 0;
+}
+
+/*
+ * Both checkpoints valid, of the boot sector's version, in the driver's
+ * layout and with a payload the facts have (spec 057 FR-004 items 2 and 3,
+ * FR-007, FR-056). The first one with a wrong checksum is only counted in
+ * @torn: a cut while it was written, or a bad sector, and the other one is
+ * the volume (F-V1X-032): one not shut down cleanly (refs_w1x_dirty()).
+ */
+static int v1x_ckpt(struct refs_volume *vol, u64 block, u8 *buf,
+		    struct refs_ckpt *ck, u32 *torn, char *msg, size_t len)
+{
+	const struct refs_vbr *v = &vol->vbr;
+	int ret;
+
+	ret = refs_read_v1x_block(vol->dev, v, block, buf);
+	if (ret)
+		return say(msg, len, "a damaged checkpoint copy");
+	ret = refs_ckpt_parse(buf, v, block, ck);
+	if (ret == -REFS_EFSBADCRC && !(*torn)++)
+		return 0;
+	if (!ret && ck->minor != v->minor)
+		return say_mixed(msg, len);
+	/* the reader finds a length without an offset invalid */
+	if ((!ret || ret == -REFS_EFSCORRUPTED) &&
+	    !refs_w1x_ckpt_payload_known(buf)) {
+		if (msg && len)
+			snprintf(msg, len,
+				 "not supported yet: unknown checkpoint payload 0x%x/0x%x",
+				 refs_le32(buf + REFS_V1X_CKPT_PAYLOAD_OFF),
+				 refs_le32(buf + REFS_V1X_CKPT_PAYLOAD_LEN));
+		return -EROFS;
+	}
+	if (ret)
+		return say(msg, len, "a damaged checkpoint copy");
+	if (!refs_w1x_ckpt_layout(buf))
+		return say(msg, len, "unknown checkpoint layout");
+	return 0;
+}
+
+/* The 1.x part of refs_wgate_early(), in the plan's order (spec 057) */
+static int v1x_early(struct refs_volume *vol, char *msg, size_t len)
+{
+	const struct refs_vbr *v = &vol->vbr;
+	struct refs_ckpt *ck;
+	u32 torn = 0;
+	int i, ret;
+	u8 *buf;
+
+	ret = refs_wgate_path(refs_wver_key(v), v->flags, vol->ck.flags,
+			      WG_LOG_ANY, msg, len);
+	if (ret)
+		return ret;
+	/* no Windows makes another one (F-V1X-003; FR-003) */
+	if (v->cluster_size != WG_CLUSTER_1X) {
+		if (msg && len)
+			snprintf(msg, len,
+				 "not supported yet: ReFS 1.x with %u KiB clusters",
+				 v->cluster_size / 1024);
+		return -EROFS;
+	}
+	ret = v1x_vbr(vol, msg, len);
+	if (ret)
+		return ret;
+	buf = refs_alloc(v->page_size);
+	ck = refs_zalloc(sizeof(*ck));
+	ret = buf && ck ? v1x_supbs(vol, buf, msg, len) : -ENOMEM;
+	for (i = 0; !ret && i < REFS_SUPB_CKPT_COUNT; i++)
+		ret = v1x_ckpt(vol, vol->sb.ckpt_lcn[i], buf, ck, &torn, msg,
+			       len);
+	refs_free(ck);
+	refs_free(buf);
+	return ret;
+}
+
+/*
+ * The writer needs no backup boot sector and writes none (spec 057 FR-054):
+ * one line when it is not there. 1.1 has it in the last sector of the
+ * partition, 1.2 of the volume (F-V1X-025 (b), F-V1X-002).
+ */
+static void v1x_backup_note(struct refs_volume *vol)
+{
+	const struct refs_vbr *v = &vol->vbr;
+	u64 end = refs_wver_key(v) == REFS_WVER_11 ?
+		  vol->dev->size / v->sector_size : v->sectors;
+	u8 *b = refs_alloc(REFS_VBR_SECTOR_SIZE);
+	u16 vlen;
+
+	if (!b)
+		return;
+	if (!refs_dev_read(vol->dev, (end - 1) * v->sector_size, b,
+			   REFS_VBR_SECTOR_SIZE) &&
+	    !memcmp(b + REFS_VBR_FSNAME_OFF, REFS_VBR_FSNAME,
+		    REFS_VBR_FSNAME_LEN)) {
+		vlen = refs_le16(b + REFS_VBR_LEN_OFF);
+		if (vlen >= REFS_VBR_MIN_LEN && vlen <= REFS_VBR_SECTOR_SIZE &&
+		    refs_vbr_checksum(b, vlen) ==
+		    refs_le16(b + REFS_VBR_CSUM_OFF)) {
+			refs_free(b);
+			return;
+		}
+	}
+	refs_free(b);
+	refs_warn("the backup boot sector is missing or damaged; it is left as it is");
+}
+
 /**
  * refs_wgate_early() - the mount gates a replay cannot change
  * @vol: the volume, opened by the reader
@@ -737,7 +997,8 @@ static int wg_ckpt_layout(struct refs_volume *vol, char *msg, size_t len)
  * FR-022); a
  * read-only device (spec 056 FR-002); a metadata checksum other
  * than CRC-64 (F-VBR-012); a 3.14 checkpoint in a layout other than
- * Server 2025's and Windows 11's (wg_ckpt_layout(), F-CKPT-052).
+ * Server 2025's and Windows 11's (wg_ckpt_layout(), F-CKPT-052). 1.x has
+ * neither an upgrade nor that checksum word: v1x_early() instead.
  *
  * Return: 0, -EROFS with @msg set, -EINVAL without a volume, or a read
  * error.
@@ -747,6 +1008,8 @@ int refs_wgate_early(struct refs_volume *vol, unsigned int flags, char *msg,
 {
 	const struct refs_vbr *v;
 	const char *gaps;
+	bool ready;
+	u8 vkey;
 
 	if (msg && len)
 		msg[0] = 0;
@@ -758,22 +1021,30 @@ int refs_wgate_early(struct refs_volume *vol, unsigned int flags, char *msg,
 	if (!vol)
 		return -EINVAL;
 	v = &vol->vbr;
-	if (v->v1x || v->major != 3 || !refs_wckpt_ver_get(v->minor)) {
+	/*
+	 * spec 046 FR-001, FR-042, spec 057 FR-001: a version with a row in
+	 * the writer's tables, its readiness switch on
+	 */
+	vkey = refs_wver_key(v);
+	ready = refs_wver_ready(vkey, &gaps);
+	if (!refs_wckpt_ver_get(vkey)) {
 		if (msg && len)
-			snprintf(msg, len, "not supported yet: writing ReFS %u.%u",
-				 v->major, v->minor);
+			snprintf(msg, len, "not supported yet: writing ReFS %u.%u%s%s%s",
+				 v->major, v->minor, gaps ? " (" : "",
+				 gaps ? gaps : "", gaps ? ")" : "");
 		return -EROFS;
 	}
-	/* spec 046 FR-001, FR-042: the version's readiness switch */
-	if (!(flags & REFS_WGATE_UPGRADE) && !refs_wver_ready(v->minor, &gaps)) {
+	/* refs-upgrade reads a 3.x source only, 1.x keeps its switch */
+	if ((!(flags & REFS_WGATE_UPGRADE) || refs_wver_rf1x(vkey)) && !ready) {
 		if (msg && len)
 			snprintf(msg, len,
-				 "not supported yet: writing ReFS 3.%u (%s)",
-				 v->minor, gaps ? gaps : "not ready");
+				 "not supported yet: writing ReFS %u.%u (%s)",
+				 v->major, v->minor, gaps ? gaps : "not ready");
 		return -EROFS;
 	}
 	/* the newest checkpoint of a half-done refs-upgrade (spec 043 FR-022) */
-	if (vol->ck.major != v->major || vol->ck.minor != v->minor)
+	if (!refs_wver_rf1x(vkey) &&
+	    (vol->ck.major != v->major || vol->ck.minor != v->minor))
 		return say(msg, len,
 			   "half-done refs-upgrade; run refs-upgrade again");
 	if (flags & REFS_WGATE_RODEV) {
@@ -781,6 +1052,8 @@ int refs_wgate_early(struct refs_volume *vol, unsigned int flags, char *msg,
 			snprintf(msg, len, "%s", REFS_WGATE_RODEV_MSG);
 		return -EROFS;
 	}
+	if (refs_wver_rf1x(vkey))
+		return v1x_early(vol, msg, len);
 	if (refs_wr_vbr_csum_check(v))
 		return say(msg, len, "metadata checksum other than CRC-64");
 	return wg_ckpt_layout(vol, msg, len);
@@ -800,7 +1073,7 @@ static int wg_old_ckpt(struct refs_volume *vol, char *msg, size_t len)
 	u32 self;
 	int ret;
 
-	if (!refs_wver_old_layout(vol->vbr.minor))
+	if (!refs_wver_old_layout(refs_wver_key(&vol->vbr)))
 		return 0;
 	ret = refs_dev_read(vol->dev, vol->sb.ckpt_lcn[vol->ck.copy] *
 			    vol->vbr.cluster_size, b, sizeof(b));
@@ -809,7 +1082,7 @@ static int wg_old_ckpt(struct refs_volume *vol, char *msg, size_t len)
 	self = refs_le32(b + REFS_CKPT_SELF_REF_OFF);
 	if (self == WG_CK_SELF_OLD)
 		return 0;
-	if (self == WG_CK_SELF_CAPPED && vol->vbr.minor == 3)
+	if (self == WG_CK_SELF_CAPPED && refs_wver_key(&vol->vbr) == 3)
 		return say(msg, len,
 			   "a 3.3 volume a newer Windows wrote under an upgrade cap");
 	if (msg && len)
@@ -833,7 +1106,10 @@ static int wg_old_ckpt(struct refs_volume *vol, char *msg, size_t len)
  * (refs_wgate_unclean()); the other refusals of 030 (3.4 and 3.7 at
  * 64 KiB clusters; a log position a writer cannot keep, F-WR-003); an
  * upgrade path the writer does not take (refs_wgate_path()); an upgraded
- * volume (FR-002); then the allow-list (FR-035). Nothing is written; a
+ * volume (FR-002); then the allow-list (FR-035). 1.x has no log position
+ * and no upgrade path; of a volume not shut down cleanly the last checkpoint is
+ * proven whole (v1x_last()), and a missing backup boot sector is noted once,
+ * when nothing refuses. Nothing is written; a
  * refused volume can still be mounted read-only.
  *
  * Return: 0 when writing may start; -EROFS with @msg set; or the reader's
@@ -852,6 +1128,15 @@ int refs_wgate_mount_replayed(struct refs_volume *vol, unsigned int flags,
 	ret = refs_wgate_unclean(vol, clock, msg, len);
 	if (ret)
 		return ret;
+	if (refs_wver_rf1x(refs_wver_key(v))) {
+		ret = refs_wgate_volume(vol, msg, len);
+		if (!ret)
+			ret = refs_wallow_volume(vol, msg, len);
+		ret = v1x_last(vol, ret, msg, len);
+		if (!ret)
+			v1x_backup_note(vol);
+		return ret;
+	}
 	/* 64 KiB clusters on 3.4 and 3.7 are written as at 4 KiB (F-WR-115) */
 	if (refs_wckpt_log_ok(vol->ck.log_lsn, 0))
 		return say(msg, len, "log position");
@@ -863,7 +1148,7 @@ int refs_wgate_mount_replayed(struct refs_volume *vol, unsigned int flags,
 		return ret;
 	/* refs-upgrade converts no record: the 3.1 form is no reason there */
 	if (!(flags & REFS_WGATE_UPGRADE) ||
-	    refs_wver_recform(v->minor) != REFS_RF_31) {
+	    refs_wver_recform(refs_wver_key(v)) != REFS_RF_31) {
 		ret = refs_wgate_volume(vol, msg, len);
 		if (ret)
 			return ret;
@@ -954,6 +1239,9 @@ int refs_wgate_check(const struct refs_wgate *g)
 #define WG_SCHEMA_FILE31	0x110
 #define WG_SCHEMA_DIR31		0x170
 #define WG_TAG_DEDUP		0x80000013U
+#define WG_ATTR_NAMED		0xB0
+#define WG_JOURNAL_FNO		0x500	/* F-V1X-054 (b) */
+#define WG_SCHEMA_STREAM1X	0x120	/* F-V1X-014 */
 
 struct wg_entry {
 	unsigned int found;
@@ -1045,9 +1333,116 @@ const char *refs_wgate_feature(unsigned int bit)
 		return "a record of another version";
 	case REFS_WGATE_F_DEDUPTAG:
 		return "a deduplicated file";
+	case REFS_WGATE_F_NOENFORCE:
+		return "integrity checks turned off";
+	case REFS_WGATE_F_INTEGRITY:
+		return "an unknown integrity state";
 	default:
 		return "an unknown feature";
 	}
+}
+
+/* The gate of a 1.x record (spec 057 FR-008, FR-053, FR-055) */
+struct v1x_entry {
+	const struct refs_pctx *pc;
+	const struct refs_cmap *cmap;
+	u64 holder;
+	u8 vkey;
+	bool journal;
+	bool mixed;
+	unsigned int found;
+};
+
+static int v1x_extent(void *ctx, const struct refs_row *row)
+{
+	struct v1x_entry *g = ctx;
+
+	if (row->val_len < REFS_V1X_EXT_SIZE ||
+	    !refs_wallow_extent_csum(g->vkey, row->val[REFS_V1X_EXT_CSUM_TYPE]))
+		g->found |= REFS_WGATE_F_UNKNOWN;
+	return 0;
+}
+
+/* The stream table in the value of an 0x80 row (F-V1X-038) */
+static int v1x_stream(struct v1x_entry *g, const struct refs_row *row)
+{
+	struct refs_tree t = { .pc = g->pc, .cmap = g->cmap,
+			       .table_id = g->holder, .emb = row->val,
+			       .emb_len = row->val_len };
+	struct refs_iroot ir;
+	u16 state;
+	int ret;
+
+	ret = refs_iroot_parse_ex(row->val, row->val_len, true, &ir);
+	if (ret == -EOPNOTSUPP || (!ret && ir.schema != WG_SCHEMA_STREAM1X)) {
+		g->found |= REFS_WGATE_F_SCHEMA;
+		return 0;
+	}
+	if (ret)
+		return ret;
+	if (!refs_wallow_root2(g->vkey, row->val, row->val_len))
+		g->found |= REFS_WGATE_F_UNKNOWN;
+	if (refs_le32(row->val + REFS_V1X_IROOT_CHAIN_OFF) &
+	    REFS_V1X_IROOT_NOENFORCE)
+		g->found |= REFS_WGATE_F_NOENFORCE;
+	state = refs_le16(row->val + REFS_V1X_IROOT_INTEGRITY_OFF);
+	if (state && state != REFS_V1X_INTEGRITY_CRC64)
+		g->found |= REFS_WGATE_F_INTEGRITY;
+	ret = refs_tree_iter(&t, v1x_extent, g, NULL);
+	return ret < 0 ? ret : 0;
+}
+
+static int v1x_attr(void *ctx, const struct refs_row *row)
+{
+	struct v1x_entry *g = ctx;
+	u16 type = wg_row_type(row);
+
+	if (!refs_wallow_attr(g->vkey, type, g->journal)) {
+		/* 1.1 has no named streams (FR-004 item 4) */
+		if (type == WG_ATTR_NAMED)
+			g->mixed = true;
+		else
+			g->found |= REFS_WGATE_F_UNKNOWN;
+		return 0;
+	}
+	if (type == 0xC0)
+		g->found |= REFS_WGATE_F_REPARSE;
+	return type == 0x80 ? v1x_stream(g, row) : 0;
+}
+
+/* The bits of a 1.x record in @found; -EROFS on a mixed volume */
+static int entry_v1x(struct v1x_entry *g, const u8 *rec, u32 len, bool dir)
+{
+	const u8 *si = rec + REFS_REC_STDINFO_OFF;
+	struct refs_tree t = { .pc = g->pc, .cmap = g->cmap,
+			       .table_id = g->holder, .emb = rec,
+			       .emb_len = len };
+	u32 attr;
+	int ret;
+
+	if (len < REFS_REC_IHDR_OFF + REFS_V1X_IHDR_SIZE ||
+	    refs_le32(rec) != REFS_REC_IHDR_OFF)
+		return -REFS_EFSCORRUPTED;
+	if (refs_le32(rec + REFS_IROOT_SCHEMA_OFF) != REFS_SCHEMA_REC_V1X) {
+		g->found |= REFS_WGATE_F_SCHEMA;
+		return 0;
+	}
+	if (!refs_wallow_root2(g->vkey, rec, len))
+		g->found |= REFS_WGATE_F_UNKNOWN;
+	/* the change journal's file has a number of its own (F-V1X-054 (b)) */
+	g->journal = g->holder == WG_OBJ_SYS520 && !dir &&
+		     refs_le64(si + REFS_V1X_SI_FILENO_OFF) == WG_JOURNAL_FNO;
+	attr = refs_le32(si + WG_SI_ATTR);
+	if ((attr & WG_ATTR_REPARSE) || refs_le32(si + REFS_V1X_SI_REPARSE_OFF))
+		g->found |= REFS_WGATE_F_REPARSE;
+	if (attr & WG_ATTR_EA)
+		g->found |= REFS_WGATE_F_EA;
+	if (attr & WG_ATTR_EFS)
+		g->found |= REFS_WGATE_F_EFS;
+	ret = refs_tree_iter(&t, v1x_attr, g, NULL);
+	if (ret < 0)
+		return ret;
+	return g->mixed ? -EROFS : 0;
 }
 
 /**
@@ -1066,7 +1461,12 @@ const char *refs_wgate_feature(unsigned int bit)
  * (refs_wpolicy_feat_get(): 3.14, spec 054 FR-001); there an operation
  * that may not meet an encrypted entry needs its key (054 FR-004).
  *
- * Return: 0 when the entry may be changed; -EOPNOTSUPP with @feature for
+ * A 1.x record is judged by spec 057 FR-008, FR-053 and FR-055
+ * (entry_v1x()); a named stream on 1.1 is a mixed volume (FR-004 item 4)
+ * whatever @allow says.
+ *
+ * Return: 0 when the entry may be changed; -EROFS with @feature for a
+ * record of a mixed 1.x volume; -EOPNOTSUPP with @feature for
  * a feature the operation does not allow; -EACCES with @feature when that
  * feature is EFS on a version that writes EFS entries; a reader error.
  */
@@ -1083,11 +1483,23 @@ int refs_wgate_entry(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 	int ret;
 
 	*feature = NULL;
-	ret = refs_wns_policy_get(pc->v->minor, &pol);
+	if (refs_wver_rf1x(refs_wver_key(pc->v))) {
+		struct v1x_entry v = { .pc = pc, .cmap = cmap, .holder = holder,
+				       .vkey = refs_wver_key(pc->v) };
+
+		ret = entry_v1x(&v, rec, len, dir);
+		if (ret == -EROFS)
+			*feature = "a named stream on ReFS 1.1 (a mixed volume)";
+		if (ret)
+			return ret;
+		g.found = v.found;
+		goto judge;
+	}
+	ret = refs_wns_policy_get(refs_wver_key(pc->v), &pol);
 	if (!ret) {
 		fs = pol->file_schema;
 		ds = pol->dir_schema;
-	} else if (refs_wver_recform(pc->v->minor) == REFS_RF_31) {
+	} else if (refs_wver_recform(refs_wver_key(pc->v)) == REFS_RF_31) {
 		/* no writer table: the 3.1 form (F-V31-006, F-V31-007) */
 		fs = WG_SCHEMA_FILE31;
 		ds = WG_SCHEMA_DIR31;
@@ -1104,7 +1516,7 @@ int refs_wgate_entry(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 	if (refs_le32(rec + WG_SI0 + WG_SI_REPARSE) == WG_TAG_DEDUP)
 		g.found |= REFS_WGATE_F_DEDUPTAG;
 	if ((attr & WG_ATTR_EA) ||
-	    (pc->v->minor == 14 && refs_le32(rec + WG_SI0 + WG_SI_EA)))
+	    (refs_wver_key(pc->v) == 14 && refs_le32(rec + WG_SI0 + WG_SI_EA)))
 		g.found |= REFS_WGATE_F_EA;
 	if (attr & WG_ATTR_EFS)
 		g.found |= REFS_WGATE_F_EFS;
@@ -1122,7 +1534,7 @@ int refs_wgate_entry(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 	 * a record of another schema keeps its refusal (F-WR-129: old-form
 	 * records with EAs are not covered)
 	 */
-	if (!refs_wpolicy_feat_get(pc->v->minor, &fp)) {
+	if (!refs_wpolicy_feat_get(refs_wver_key(pc->v), &fp)) {
 		if (fp->ea_write && !(g.found & REFS_WGATE_F_SCHEMA))
 			g.found &= ~REFS_WGATE_F_EA;
 		efs = fp->efs_write;
@@ -1132,6 +1544,7 @@ int refs_wgate_entry(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 	 * FR-002 and FR-003 where EFS exists (3.14, F-FEAT-038, F-WR-084);
 	 * elsewhere 0x4000 stays a refused feature
 	 */
+judge:
 	if (!efs)
 		allow &= ~REFS_WGATE_F_EFS;
 	g.found &= ~allow;

@@ -9,12 +9,18 @@
 # The manifest's excluded top-level folders are skipped on both sides.
 # Test tooling only (reads our own lab manifests and tool output).
 #
-# Usage: manifest-check.py [--dir-time-slack SECONDS] MANIFEST.json LISTING.json
+# Usage: manifest-check.py [--dir-time-slack SECONDS] [--windows-ops OPS.json]
+#                          MANIFEST.json LISTING.json
 # --dir-time-slack: a directory's last write, change or last access time on
 # disk may differ from the manifest's by up to SECONDS in either direction
 # (F-WR-113: Windows can update a directory's times after its online scan,
 # later on disk, and a folder rename was seen 8 ms earlier on disk); used by
 # the Windows check runner only, never for the lab images' manifests.
+# --windows-ops: what Windows did before the scan (Invoke-RefsStep.ps1 -OpsJson).
+# On 3.14 Windows writes the time of a folder's rename as the change time in the
+# parent's row only and reports that one; the folder's own record, which refs-ls
+# lists, keeps the older time (F-WR-113). So an older change time is accepted on
+# the folders these operations renamed or moved, on 3.14, and nowhere else.
 # Exit status: 0 equal, 1 differences (printed), 2 usage.
 
 import json
@@ -31,22 +37,39 @@ TIME_KEYS = (("creation", "creation"), ("last_write", "last_write"),
              ("change", "change"), ("last_access", "last_access"))
 
 
+def renamed_paths(ops):
+    """Where the paths that OPS renamed or moved are now"""
+    now = set()
+    for op in ops:
+        if op["op"] not in ("rename", "move") or op.get("return") != "ok":
+            continue
+        src, dst = (op["args"][k].strip("/") for k in ("path", "dst"))
+        now = {dst + p[len(src):] if p == src or p.startswith(src + "/")
+               else p for p in now} | {dst}
+    return now
+
+
 def main():
     args = sys.argv[1:]
     slack = 0
-    if len(args) == 4 and args[0] == "--dir-time-slack":
-        try:
-            slack = int(float(args[1]) * 10_000_000)  # FILETIME units
-        except ValueError:
-            slack = -1
+    ops = []
+    while len(args) > 2 and args[0] in ("--dir-time-slack", "--windows-ops"):
+        if args[0] == "--windows-ops":
+            ops = json.load(open(args[1], encoding="utf-8-sig"))
+        else:
+            try:
+                slack = int(float(args[1]) * 10_000_000)  # FILETIME units
+            except ValueError:
+                slack = -1
         args = args[2:]
     if len(args) != 2 or slack < 0:
         print("usage: manifest-check.py [--dir-time-slack SECONDS] "
-              "MANIFEST LISTING")
+              "[--windows-ops OPS] MANIFEST LISTING")
         return 2
     man = json.load(open(args[0], encoding="utf-8"))
     got = json.load(open(args[1], encoding="utf-8"))
     late = []
+    in_row = []
     excl = set(man.get("excluded", []))
 
     def kept(path):
@@ -54,6 +77,9 @@ def main():
 
     want = {e["path"]: e for e in man["entries"] if kept(e["path"])}
     v1x = str((man.get("volume") or {}).get("refs_version", "")).startswith("1.")
+    renamed = set()
+    if str((man.get("volume") or {}).get("refs_version", "")) == "3.14":
+        renamed = renamed_paths(ops)
     have = {e["path"]: e for e in got if kept(e["path"])}
     diffs = {}
 
@@ -122,6 +148,9 @@ def main():
                 if is_dir and mk != "creation" and abs(ahead) <= slack:
                     late.append(f"{path}: {mk} {ahead / 1e7:+.3f} s")
                     continue
+                if mk == "change" and ahead < 0 and is_dir and path in renamed:
+                    in_row.append(f"{path}: change {ahead / 1e7:+.3f} s")
+                    continue
                 diff("time " + mk, path, w["times"][mk], h["times"][hk])
 
     n = len(want)
@@ -129,6 +158,11 @@ def main():
         print(f"manifest-check: {len(late)} directory times differ from the "
               "scan, within the slack (F-WR-113)")
         for line in late[:5]:
+            print(f"    {line}")
+    if in_row:
+        print(f"manifest-check: {len(in_row)} renamed folders have the new "
+              "change time in the parent's row only (3.14, F-WR-113)")
+        for line in in_row[:5]:
             print(f"    {line}")
     if not diffs:
         print(f"manifest-check: {n} entries equal")

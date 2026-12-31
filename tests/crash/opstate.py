@@ -4,7 +4,7 @@
 
 Usage:
   opstate.py classify --step STEP --ops OPS.json --before MANIFEST|-
-              --observed MANIFEST --version 3.4|3.7|3.14
+              --observed MANIFEST --version 1.1|1.2|3.1|...|3.14
               [--log LOG --cut N] [--json]
 
 STEP is the step file the writer ran (tests/lab/w20/step.py), OPS.json the
@@ -32,9 +32,13 @@ operation; every path is then compared with all of those states:
     shows old or mixed, and any mixed operation, fails the check.
 
 Operations that failed in the executor (any result but ok or unsupported) are
-not applied by the model.  Named streams are not compared (a POSIX scan has
-none).  Python 3 standard library and tests/lab/w20/step.py.  Exit status: 0
-no violation, 1 a violation, 2 usage or an unusable input.
+not applied by the model, except the first one that found refs-fuse killed: it
+was under way and may be there in part.  A file whose create, write, append,
+overwrite or truncate ran out of space (ENOSPC) may show any part of it and is
+left out, under its later names too (the UNKNOWN lines).  Named streams are not
+compared (a POSIX scan has none).  Python 3 standard library and
+tests/lab/w20/step.py.  Exit status: 0 no violation, 1 a violation, 2 usage or
+an unusable input.
 """
 
 import argparse
@@ -77,6 +81,16 @@ def view(man):
     return table
 
 
+def stored(table, path):
+    """The name @table has for @path: a step may give a path in another
+    case than the folder has it (step.py's fold_name()); @path when it has
+    none."""
+    if path in table:
+        return path
+    want = steplib.fold_name(path)
+    return next((p for p in table if steplib.fold_name(p) == want), path)
+
+
 def op_paths(op):
     """The paths an operation names (the file, and the target of a rename or
     link)."""
@@ -100,7 +114,7 @@ def trunc_views(step, states):
     for i, op in enumerate(step["ops"]):
         if op["op"] != "overwrite":
             continue
-        path = op["path"].lstrip("/")
+        path = stored(states[i], op["path"].lstrip("/"))
         cur = states[i].get(path)
         if cur is None or cur[0] != "file":
             continue
@@ -133,24 +147,97 @@ def file_ids(model, alive, serial):
     return out
 
 
-def build_history(step, before, version, results):
+# the operations that may leave a part of their work when the volume is full
+SPACE_OPS = ("create", "sparse", "write", "append", "overwrite", "trunc",
+             "extend", "falloc")
+
+
+# what a call gets from a refs-fuse that was killed: the one it had begun, and
+# those after it
+GONE = ("ECONNABORTED", "ENOTCONN")
+
+
+class Unknown:
+    """The files a call that ran out of space touched.  POSIX does not say
+    how much of a refused create, write, append, overwrite or truncate is
+    there, so what such a file is from then on is not known, under its later
+    names too: classify() leaves these paths out and names them in the
+    report."""
+
+    def __init__(self):
+        self.folded = {}
+
+    def add(self, path):
+        self.folded.setdefault(steplib.fold_name(path), path)
+
+    def has(self, path):
+        return steplib.fold_name(path) in self.folded
+
+    def note(self, op, result, tree):
+        """Operation @op ended with @result on @tree (a view()); True when
+        it names an unknown path, so that the model need not follow it."""
+        paths = op_paths(op)
+        if result == "ENOSPC" and op["op"] in SPACE_OPS and \
+                "stream" not in op:
+            p = stored(tree, paths[0])
+            for m in (tree[p][5] if p in tree else None) or (p,):
+                self.add(m)
+        if len(paths) == 2 and result in ("ok", None):
+            src, dst = paths
+            for a, b in ((src, dst), (dst, src)):
+                top = steplib.fold_name(a)
+                for f, p in list(self.folded.items()):
+                    if f == top or f.startswith(top + "/"):
+                        self.add(b + p[len(a):])
+                if op["op"] != "move":
+                    break               # only an exchange goes both ways
+        # a folder with such a file in it: does its rmdir find it empty?
+        below = tuple(steplib.fold_name(p) + "/" for p in paths)
+        return any(self.has(p) for p in paths) or \
+            any(f.startswith(below) for f in self.folded)
+
+    def without(self, tree):
+        return {p: e for p, e in tree.items() if not self.has(p)}
+
+    def names(self):
+        return sorted(self.folded.values())
+
+
+def partials(records):
+    """The operations refused after their first system call (run-step.py,
+    init.c: a sparse file whose zeros were refused is there with its data):
+    index -> what took effect, as operations."""
+    return {r["index"]: [steplib.parse_line(line.split(), 0, True)
+                         for line in r["partial"]]
+            for r in records if r.get("partial")}
+
+
+def build_history(step, before, version, results, unknown=None, partial=None):
     """The tree after each operation (as view()) and, per state, which file
-    each path names (file_ids())."""
+    each path names (file_ids()).  @unknown (an Unknown) gets the files that
+    a refused call left in a state not known; @partial: partials()."""
     rules = steplib.RULES[version]()
-    model = steplib.load_manifest(before, rules)
+    model = steplib.load_manifest(before, rules, other_ok=True)
     alive, serial = [], {}
     states = [view(model.manifest())]
     ids = [file_ids(model, alive, serial)]
     for i, op in enumerate(step["ops"]):
         res = results.get(i)
-        if res in ("ok", "unsupported", None):
+        lost = unknown is not None and unknown.note(op, res, states[-1])
+        if res == "unsupported" and op.get("expect"):
+            # not tried (a stream too big for an xattr), and to be refused
+            pass
+        elif res in ("ok", "unsupported", None):
             try:
                 model.apply(op)
             except steplib.ModelError as e:
-                if res is not None:
+                if res is not None and not lost:
                     raise steplib.ModelError("op %d (%s): %s"
                                              % (i, steplib.format_op(op), e))
                 # never ran, and an earlier failure made it invalid: no state
+        elif not lost:
+            for done in (partial or {}).get(i, []):
+                model.apply(done)
         states.append(view(model.manifest()))
         ids.append(file_ids(model, alive, serial))
     return states, ids
@@ -250,9 +337,11 @@ def durable_ops(step, records, returned):
         if op["op"] in ("sync", "commit"):   # commit: step v2 (spec 044)
             covered.update(range(s))
         elif op["op"] == "fsync":
-            want = steplib.op_path(op).lstrip("/").split(":")[0]
+            want = steplib.fold_name(
+                steplib.op_path(op).lstrip("/").split(":")[0])
             for i in range(min(s, n)):
-                if want in op_paths(step["ops"][i]):
+                if want in [steplib.fold_name(p)
+                            for p in op_paths(step["ops"][i])]:
                     covered.add(i)
     return covered
 
@@ -279,7 +368,10 @@ def legal_paths(states, ids, between, observed, durable, last):
     did not return or is not durable may show the source's content at the
     target or the target's own earlier content.  Data not written back may
     also show the file at size 0 or a whole number of pages, no larger than
-    F was in the window (037 Open 2, the kernel's writeback granularity).
+    F was in the window (037 Open 2, the kernel's writeback granularity);
+    only where an operation of the window changed F's content (a file
+    whose content was durable before it has no such data), and, unless F
+    was made in the window, no smaller than F ever was in it.
     Nothing else: no content of another file, nothing older than a durable
     point, no synced data lost.
 
@@ -292,7 +384,7 @@ def legal_paths(states, ids, between, observed, durable, last):
         content.append({f: states[k][p][:4] for p, f in ids[k].items()})
     alt = {}                # serial -> [(k, content)] of overwrites under way
     for i, v in (between or {}).items():
-        if i + 1 < nst:
+        if i + 1 < nst and i not in durable:
             for p, f in ids[i].items():
                 if v.get(p) is not None and v[p] != states[i].get(p):
                     alt.setdefault(f, []).append((i + 1, v[p][:4]))
@@ -333,7 +425,13 @@ def legal_paths(states, ids, between, observed, durable, last):
                            "after op %d" % (f, hit[0] - 1, k - 1))
                     break
                 top = max([c[1] for _, c in cands] + [0])
-                if obs[1] % PAGE == 0 and \
+                unwritten = any(c[0] >= lo for c in alt.get(f, [])) or any(
+                    f in content[j] and (content[j - 1].get(f) or ())[:3] !=
+                    content[j][f][:3] for j in range(lo + 1, nst))
+                made = any(f in content[j] and f not in content[j - 1]
+                           for j in range(lo + 1, nst))
+                low = 0 if made else min([c[1] for _, c in cands] + [top])
+                if unwritten and obs[1] >= low and obs[1] % PAGE == 0 and \
                         obs[1] <= (top + PAGE - 1) // PAGE * PAGE and \
                         any(c[3] == obs[3] for _, c in cands):
                     why = ("file %d with its data not written back (%d "
@@ -356,11 +454,17 @@ def classify(step, ops_records, before, observed, version, log=None, cut=None,
     """The report: a dict with per-op lines and the violations."""
     results = {r["index"]: r["return"] for r in ops_records}
     ends = {r["index"]: r["end_ns"] for r in ops_records}
-    states, ids = build_history(step, before, version, results)
-    seen = view(observed)
-    between = trunc_views(step, states)
-    per_op, unexplained, drifted, mode = verdicts(states, seen, between)
-
+    # the first operation whose file system was gone was under way when the
+    # session was killed: a commit may have some or all of it
+    dead = [i for i in sorted(results) if results[i] in GONE]
+    if dead:
+        results[dead[0]] = None
+    unknown = Unknown()
+    states, ids = build_history(step, before, version, results, unknown,
+                                partials(ops_records))
+    states = [unknown.without(s) for s in states]
+    ids = [unknown.without(s) for s in ids]
+    seen = unknown.without(view(observed))
     cut_time = cut_ns   # a cut of several member logs (spec 056 T016)
     if log is not None and cut is not None and cut < len(log.events):
         cut_time = log.events[cut].time_ns
@@ -370,6 +474,10 @@ def classify(step, ops_records, before, observed, version, log=None, cut=None,
         returned.append(bool(done and (cut_time is None or
                                        ends[i] <= cut_time)))
     durable = durable_ops(step, results, returned)
+    # an overwrite a later sync covers has its data: emptied is no state
+    between = {i: v for i, v in trunc_views(step, states).items()
+               if i not in durable}
+    per_op, unexplained, drifted, mode = verdicts(states, seen, between)
     # the first operation after the last one that ended before the cut may
     # be under way (whatever it returned); the later ones never started.
     # The operations run one after the other, so one without a record
@@ -381,6 +489,8 @@ def classify(step, ops_records, before, observed, version, log=None, cut=None,
     first = max(ended) + 1 if ended else 0
     last = min(first + 1, len(step["ops"]))
 
+    explained, illegal = legal_paths(states, ids, between, seen, durable,
+                                     last)
     lines, violations = [], []
     for i, op in enumerate(step["ops"]):
         verdict, paths = per_op[i]
@@ -391,6 +501,14 @@ def classify(step, ops_records, before, observed, version, log=None, cut=None,
         if verdict == "mixed":
             violations.append("op %d (%s): half done, paths %s"
                               % (i, line["op"], ", ".join(paths)))
+        elif verdict == "old" and i in durable and \
+                not set(paths) & set(illegal):
+            # a later operation, not durable, gives its paths this state
+            # too: a name made again whose data is not written back looks
+            # as the name's first file did when it was empty
+            violations.append("op %d (%s): its paths look older than its "
+                              "sync, and legal after a later operation"
+                              % (i, line["op"]))
         elif verdict == "old" and i in durable:
             violations.append("op %d (%s): returned before a sync or fsync "
                               "but is not present" % (i, line["op"]))
@@ -399,10 +517,9 @@ def classify(step, ops_records, before, observed, version, log=None, cut=None,
     for p in drifted:
         violations.append("path %s changed but no operation touches it" % p)
     rep = {"cut": cut, "mode": mode, "ops": lines,
+           "unknown": unknown.names(),
            "violations": sorted(set(violations)), "ok": not violations}
     if violations:
-        explained, illegal = legal_paths(states, ids, between, seen, durable,
-                                         last)
         rep["unsynced"] = {"explained": explained, "illegal": illegal,
                            "ok": not illegal}
     return rep
@@ -414,6 +531,8 @@ def print_report(rep):
               % (line["index"], line["op"][:48],
                  "yes" if line["returned"] else "no",
                  "yes" if line["durable"] else "no", line["state"]))
+    for p in rep["unknown"]:
+        print("UNKNOWN: path %s: a call on it ran out of space" % p)
     for v in rep["violations"]:
         print("VIOLATION: %s" % v)
     u = rep.get("unsynced")
@@ -442,7 +561,7 @@ def main(argv=None):
     c.add_argument("--ops", required=True)
     c.add_argument("--before", required=True)
     c.add_argument("--observed", required=True)
-    c.add_argument("--version", choices=steplib.VERSIONS, required=True)
+    c.add_argument("--version", choices=sorted(steplib.RULES), required=True)
     c.add_argument("--log")
     c.add_argument("--cut", type=int)
     c.add_argument("--cut-time", type=int,

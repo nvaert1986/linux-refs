@@ -37,7 +37,7 @@ bool wfx_free_at(const struct wfx *w, u64 lcn)
 }
 
 static int fa_take(void *ctx, enum refs_walloc_kind k, u32 n,
-		   struct refs_walloc_place *out)
+		   struct refs_w1x_own *own, struct refs_walloc_place *out)
 {
 	struct wfx_alloc *al = ctx;
 	u32 r, c;
@@ -70,7 +70,8 @@ static int fa_take(void *ctx, enum refs_walloc_kind k, u32 n,
 	return -ENOSPC;
 }
 
-static int fa_free_at(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n)
+static int fa_free_at(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n,
+		      struct refs_w1x_own *own)
 {
 	struct wfx_alloc *al = ctx;
 	u32 c;

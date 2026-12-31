@@ -38,12 +38,11 @@
 #include "refs_util.h"
 #include "refs_wtx_int.h"
 #include "refs_wrc.h"
+#include "refs_wtree.h"
+#include "refs_wver.h"
 
 /* VBR flag: an upgrade is pending (F-VBR-031, F-WR-012) */
 #define REFS_WTX_VBR_UPGRADE	0x80
-/* The row's reference inside an inner node or an object table row */
-#define REF_LEN			REFS_REF_ROW_SIZE
-
 /**
  * refs_wtx_fail() - fail the handle for good
  * @tx: the transaction
@@ -127,6 +126,77 @@ int refs_wtx_global_tbl(unsigned int idx, struct refs_wtx_tbl *tbl)
 		break;
 	}
 	return 0;
+}
+
+/**
+ * refs_wtx_role() - where a volume has the global table of a role
+ * @tx: the transaction
+ * @role: REFS_ROOT_*, the index of the table's root on 3.x
+ *
+ * ReFS 1.x has six global roots in an order of its own (F-V1X-010), with no
+ * second copy of any.
+ *
+ * Return: the root's index on this volume, or -ENOENT when it has no such
+ * table.
+ */
+int refs_wtx_role(const struct refs_wtx *tx, unsigned int role)
+{
+	if (!refs_wtx_1x(tx))
+		return role < REFS_CKPT_ROOT_COUNT ? (int)role : -ENOENT;
+	switch (role) {
+	case REFS_ROOT_OBJECT:
+		return REFS_V1X_ROOT_OBJ;
+	case REFS_ROOT_PARENT_CHILD:
+		return REFS_V1X_ROOT_PARENT;
+	case REFS_ROOT_SCHEMA:
+		return REFS_V1X_ROOT_SCHEMA;
+	}
+	return -ENOENT;
+}
+
+/**
+ * refs_wtx_tbl() - the table of a global root of the volume
+ * @tx: the transaction
+ * @idx: the root's index on this volume (refs_wtx_role())
+ * @tbl: filled as by refs_wtx_global_tbl()
+ *
+ * Return: 0, -EINVAL for an index outside the volume's list.
+ */
+int refs_wtx_tbl(const struct refs_wtx *tx, unsigned int idx,
+		 struct refs_wtx_tbl *tbl)
+{
+	if (!refs_wtx_1x(tx))
+		return refs_wtx_global_tbl(idx, tbl);
+	if (idx >= REFS_V1X_ROOT_COUNT || !tbl)
+		return -EINVAL;
+	memset(tbl, 0, sizeof(*tbl));
+	tbl->table_id = refs_global_roots_v1x[idx].table_id;
+	tbl->schema = refs_global_roots_v1x[idx].schema;
+	if (idx == REFS_V1X_ROOT_OBJ)
+		tbl->cmp = refs_cmp_obj_key;
+	else if (idx != REFS_V1X_ROOT_SCHEMA && idx != REFS_V1X_ROOT_PARENT)
+		tbl->cmp = refs_cmp_u64_pair;	/* F-WR-092 */
+	return 0;
+}
+
+/*
+ * What a page of a table is for: refs_wtx_kind() for 3.x; on 1.x the three
+ * allocator tables have the runs to themselves (F-V1X-051)
+ */
+static enum refs_walloc_kind kind_of(const struct refs_wtx *tx, u64 table_id)
+{
+	if (!refs_wtx_1x(tx))
+		return refs_wtx_kind(table_id);
+	return table_id == refs_global_roots_v1x[1].table_id ||
+	       table_id == refs_global_roots_v1x[2].table_id ||
+	       table_id == refs_global_roots_v1x[3].table_id ?
+	       REFS_WA_PAGE_ALLOC : REFS_WA_PAGE;
+}
+
+/* What the allocator is told about the owner of a page */
+static struct refs_w1x_own *rows_of(struct refs_wtx_own *own)
+{
+	return own ? &own->rows : NULL;
 }
 
 /* The entry whose page this transaction replaced (key: old first LCN) */
@@ -326,6 +396,7 @@ void refs_wtx_reset(struct refs_wtx *tx)
 	tx->nfreed = 0;
 	tx->changed = 0;
 	memset(tx->roots, 0, sizeof(tx->roots));
+	refs_wtx_own_reset(tx);
 }
 
 /* Check a reference a caller hands in */
@@ -336,7 +407,7 @@ static int ref_ok(const struct refs_wtx *tx, const struct refs_pageref *r)
 	if (r->csum_type != refs_wr_page_csum_type() || r->digest_len != 8)
 		return -EINVAL;
 	for (i = 0; i < REFS_REF_LCNS; i++) {
-		bool used = i < tx->pc->v->clusters_per_page;
+		bool used = i < refs_wver_page_units(tx->pc->v);
 
 		if (used != !!r->lcn[i])
 			return -EINVAL;
@@ -355,9 +426,10 @@ static int record_freed(struct refs_wtx *tx, enum refs_walloc_kind kind,
  * freed on its own. A page in one run is one free, as before.
  */
 static int free_page_at(struct refs_wtx *tx, enum refs_walloc_kind kind,
-			bool real, const struct refs_pageref *ref)
+			bool real, const struct refs_pageref *ref,
+			struct refs_wtx_own *own)
 {
-	u32 cpp = tx->pc->v->clusters_per_page, i, n = 0;
+	u32 cpp = refs_wver_page_units(tx->pc->v), i, n = 0;
 	u64 start = 0, r, count;
 	u32 ci;
 	int ret;
@@ -378,7 +450,8 @@ static int free_page_at(struct refs_wtx *tx, enum refs_walloc_kind kind,
 			continue;
 		}
 		if (n) {
-			ret = tx->al->free_at(tx->al_ctx, kind, start, n);
+			ret = tx->al->free_at(tx->al_ctx, kind, start, n,
+					       rows_of(own));
 			if (!ret)
 				ret = record_freed(tx, kind, start, n);
 			if (ret)
@@ -387,7 +460,7 @@ static int free_page_at(struct refs_wtx *tx, enum refs_walloc_kind kind,
 		start = r;
 		n = 1;
 	}
-	ret = tx->al->free_at(tx->al_ctx, kind, start, n);
+	ret = tx->al->free_at(tx->al_ctx, kind, start, n, rows_of(own));
 	return ret ? ret : record_freed(tx, kind, start, n);
 }
 
@@ -412,7 +485,7 @@ static void make_pref(const struct refs_wtx *tx, struct refs_wdirty *e)
 	u32 i;
 
 	memset(&e->pref, 0, sizeof(e->pref));
-	for (i = 0; i < tx->pc->v->clusters_per_page; i++)
+	for (i = 0; i < refs_wver_page_units(tx->pc->v); i++)
 		e->pref.lcn[i] = e->place.vlcn + i;
 	e->pref.csum_type = refs_wr_page_csum_type();
 	e->pref.digest_len = 8;
@@ -455,6 +528,7 @@ int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
 {
 	const struct refs_wckpt_ver *ver;
 	const struct refs_vbr *v;
+	bool one;
 	u8 *buf;
 	int ret;
 
@@ -473,12 +547,12 @@ int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
 	v = pc->v;
 	if (!pc->dev->writable)
 		return -EROFS;
-	if (v->v1x)
-		return -EOPNOTSUPP;
-	ver = refs_wckpt_ver_get(v->minor);
+	ver = refs_wckpt_ver_get(refs_wver_key(v));
 	if (!ver)
 		return -EOPNOTSUPP;
-	ret = refs_wr_vbr_csum_check(v);
+	/* 1.x has CRC-64 pages and no word for it in the VBR (F-V1X-030) */
+	one = refs_wver_rf1x(refs_wver_key(v));
+	ret = one ? 0 : refs_wr_vbr_csum_check(v);
 	if (ret)
 		return ret;
 	if (v->flags & REFS_WTX_VBR_UPGRADE)
@@ -487,13 +561,21 @@ int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
 		tx->opts = *opts;
 	if (tx->opts.payload > REFS_WCKPT_PL_NONE)
 		return -EINVAL;
+	/* 1.x: no log, no format, one checkpoint form (spec 057 FR-027) */
+	if (one && (tx->opts.payload != REFS_WCKPT_PL_NONE ||
+		    (tx->opts.flags & ~(u32)REFS_WTX_SESSION) ||
+		    tx->opts.log_floor || tx->opts.log_pos || tx->opts.ctl ||
+		    tx->opts.ckpt || tx->opts.roots_extra))
+		return -EINVAL;
 
 	ret = refs_ckpt_read_which(pc->dev, v, sb, false, &tx->base);
 	if (ret)
 		return ret;
 	if (tx->base.ref_size != ver->ref_size ||
-	    tx->base.nroots != REFS_CKPT_ROOT_COUNT ||
-	    tx->base.groots != refs_global_roots)
+	    tx->base.nroots != (one ? REFS_V1X_ROOT_COUNT :
+				      REFS_CKPT_ROOT_COUNT) ||
+	    tx->base.groots != (one ? refs_global_roots_v1x :
+				      refs_global_roots))
 		return -EINVAL;
 	/* a half-done refs-upgrade (refs_ckpt.c): never written as either version */
 	if (tx->base.major != v->major || tx->base.minor != v->minor)
@@ -507,14 +589,15 @@ int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
 	if (((tx->opts.flags & REFS_WTX_REPLAY) || tx->opts.log_pos) &&
 	    tx->opts.log_pos <= tx->base.log_lsn)
 		return -EINVAL;
-	if (refs_wckpt_log_ok(tx->base.log_lsn, tx->opts.log_floor))
+	if (!one && refs_wckpt_log_ok(tx->base.log_lsn, tx->opts.log_floor))
 		return -EINVAL;
 	if (tx->base.clock == U64_MAX)
 		return -EOVERFLOW;
-	buf = refs_zalloc(v->cluster_size);
+	buf = refs_zalloc(refs_wver_ckpt_size(v));
 	if (!buf)
 		return -ENOMEM;
-	ret = refs_read_cluster(pc->dev, v, tx->base.lcn, buf);
+	ret = one ? refs_read_v1x_block(pc->dev, v, tx->base.lcn, buf) :
+		    refs_read_cluster(pc->dev, v, tx->base.lcn, buf);
 	if (ret) {
 		refs_free(buf);
 		return ret;
@@ -591,16 +674,18 @@ void refs_wtx_release(struct refs_wtx *tx)
 	refs_free(tx->fix);
 	refs_free(tx->fix_head);
 	refs_free(tx->freed);
+	refs_free(tx->own);
 	refs_free(tx->base_buf);
 	memset(tx, 0, sizeof(*tx));
 }
 
 /* Take the node's place away and make the entry's data final */
 static int entry_new(struct refs_wtx *tx, struct refs_wnode *node,
-		     const struct refs_pageref *old, struct refs_wdirty **out)
+		     const struct refs_pageref *old, struct refs_wtx_own *own,
+		     struct refs_wdirty **out)
 {
-	enum refs_walloc_kind kind = refs_wtx_kind(node->table_id);
-	u32 cpp = tx->pc->v->clusters_per_page;
+	enum refs_walloc_kind kind = kind_of(tx, node->table_id);
+	u32 cpp = refs_wver_page_units(tx->pc->v);
 	struct refs_wdirty *e, **d;
 	int ret;
 
@@ -613,17 +698,21 @@ static int entry_new(struct refs_wtx *tx, struct refs_wnode *node,
 		return -ENOMEM;
 	}
 	tx->dirty = d;
-	ret = tx->al->take(tx->al_ctx, kind, cpp, &e->place);
+	ret = tx->al->take(tx->al_ctx, kind, cpp, rows_of(own), &e->place);
 	if (ret)
 		goto fail;
-	e->real = refs_wpage_table_real(node->table_id);
-	if (e->place.n != cpp || e->place.lcn >= tx->pc->v->clusters ||
+	if (own)
+		own->changed = true;
+	e->own = own;
+	e->real = refs_wtx_real(tx, node->table_id);
+	if (e->place.n != cpp ||
+	    e->place.lcn >= refs_wver_page_end(tx->pc->v) ||
 	    (e->real && e->place.vlcn != e->place.lcn)) {
 		ret = -EINVAL;
 		goto fail;
 	}
 	if (old) {
-		ret = free_page_at(tx, kind, e->real, old);
+		ret = free_page_at(tx, kind, e->real, old, own);
 		if (ret)
 			goto fail;
 		e->has_old = true;
@@ -654,7 +743,8 @@ fail:
  * The first put of a page takes a place of the kind of the node's table
  * from the allocator (spec 031 take) and hands the old place to it
  * (free_at); a second put of the same page replaces the rows and keeps the
- * place (FR-007). Nothing is written yet.
+ * place (FR-007). Nothing is written yet. On 1.x this is a page of the table
+ * itself (refs_wtx_put_own()).
  *
  * Return: 0; -EINVAL for a refused argument (the handle stays open and
  * unchanged); -EIO on a handle that failed; any other error (-ENOSPC from
@@ -662,6 +752,26 @@ fail:
  */
 int refs_wtx_put(struct refs_wtx *tx, struct refs_wnode *node,
 		 const struct refs_pageref *old, struct refs_pageref *out)
+{
+	return refs_wtx_put_own(tx, node, old, NULL, out);
+}
+
+/**
+ * refs_wtx_put_own() - refs_wtx_put() with the owner of the page
+ * @tx: the transaction
+ * @node: as for refs_wtx_put()
+ * @old: as for refs_wtx_put()
+ * @own: 1.x: in whose clusters the page lies (refs_wtx_own_table(),
+ *	refs_wtx_own_file()); NULL for the table itself, which is refused for
+ *	a new page that is not a root. NULL on 3.x and for allocator tables
+ * @out: as for refs_wtx_put()
+ *
+ * Return: as refs_wtx_put(); also the errors of refs_wtx_own_table() when the
+ * put of a root page opens its table, with nothing changed.
+ */
+int refs_wtx_put_own(struct refs_wtx *tx, struct refs_wnode *node,
+		     const struct refs_pageref *old, struct refs_wtx_own *own,
+		     struct refs_pageref *out)
 {
 	struct refs_wdirty *e = NULL;
 	bool real;
@@ -679,16 +789,23 @@ int refs_wtx_put(struct refs_wtx *tx, struct refs_wnode *node,
 	 * allocate the node with GFP_KERNEL, so they may sleep.
 	 */
 	refs_cond_resched();
-	real = refs_wpage_table_real(node->table_id);
+	if (!refs_wtx_1x(tx))
+		own = NULL;
+	real = refs_wtx_real(tx, node->table_id);
 	if (old)
 		e = find_ref(tx, real, old);
+	if (!e) {
+		ret = refs_wtx_own_page(tx, node, old, &own);
+		if (ret)
+			return ret;
+	}
 	if (e) {
-		if (e->node.table_id != node->table_id)
+		if (e->node.table_id != node->table_id || (own && own != e->own))
 			return -EINVAL;
 		refs_wnode_release(&e->node);
 		e->node = *node;
 	} else {
-		ret = entry_new(tx, node, old, &e);
+		ret = entry_new(tx, node, old, own, &e);
 		if (ret)
 			return refs_wtx_fail(tx, ret);
 	}
@@ -735,27 +852,49 @@ static void fix_orphan(struct refs_wtx *tx, const struct refs_wdirty *e)
 int refs_wtx_drop(struct refs_wtx *tx, u64 table_id,
 		  const struct refs_pageref *old)
 {
-	enum refs_walloc_kind kind = refs_wtx_kind(table_id);
-	bool real = refs_wpage_table_real(table_id);
+	return refs_wtx_drop_own(tx, table_id, old, NULL);
+}
+
+/**
+ * refs_wtx_drop_own() - refs_wtx_drop() with the owner of the page
+ * @tx: the transaction
+ * @table_id: as for refs_wtx_drop()
+ * @old: as for refs_wtx_drop()
+ * @own: 1.x: as for refs_wtx_put_own(); a page that is dirty knows its own
+ *
+ * Return: as refs_wtx_drop().
+ */
+int refs_wtx_drop_own(struct refs_wtx *tx, u64 table_id,
+		      const struct refs_pageref *old, struct refs_wtx_own *own)
+{
+	enum refs_walloc_kind kind;
+	bool real;
 	u32 cpp, i;
 	struct refs_wdirty *e;
 	int ret;
 
 	if (!tx || tx->state != REFS_WTX_OPEN)
 		return tx ? not_open(tx) : -EINVAL;
+	if (!refs_wtx_1x(tx))
+		own = NULL;
+	kind = kind_of(tx, table_id);
+	real = refs_wtx_real(tx, table_id);
 	if (!old || ref_ok(tx, old))
 		return -EINVAL;
 	/* spec 056 FR-012: never free a page of a refused directory */
 	if (refs_dmg_blocked(tx->pc, table_id))
 		return -EIO;
-	cpp = tx->pc->v->clusters_per_page;
+	cpp = refs_wver_page_units(tx->pc->v);
 	e = find_ref(tx, real, old);
 	if (e) {
-		if (e->node.table_id != table_id)
+		if (e->node.table_id != table_id || (own && own != e->own))
 			return -EINVAL;
-		ret = tx->al->free_at(tx->al_ctx, kind, e->place.lcn, cpp);
+		ret = tx->al->free_at(tx->al_ctx, kind, e->place.lcn, cpp,
+				      rows_of(e->own));
 		if (ret)
 			return refs_wtx_fail(tx, ret);
+		if (e->own)
+			e->own->changed = true;
 		fix_orphan(tx, e);
 		for (i = 0; i < tx->ndirty && tx->dirty[i] != e; i++)
 			;
@@ -765,7 +904,16 @@ int refs_wtx_drop(struct refs_wtx *tx, u64 table_id,
 		entry_free(e);
 		return 0;
 	}
-	ret = free_page_at(tx, kind, real, old);
+	if (kind == REFS_WA_PAGE && refs_wtx_1x(tx)) {
+		if (!own)
+			own = refs_wtx_own_find(tx, table_id, NULL, 0);
+		if (!own || own->table_id != table_id)
+			return -EINVAL;
+		own->changed = true;
+	} else if (own) {
+		return -EINVAL;
+	}
+	ret = free_page_at(tx, kind, real, old, own);
 	return ret ? refs_wtx_fail(tx, ret) : 0;
 }
 
@@ -789,7 +937,7 @@ const struct refs_wnode *refs_wtx_peek(const struct refs_wtx *tx, u64 table_id,
 
 	if (!tx || !ref)
 		return NULL;
-	e = find_ref(tx, refs_wpage_table_real(table_id), ref);
+	e = find_ref(tx, refs_wtx_real(tx, table_id), ref);
 	return e ? &e->node : NULL;
 }
 
@@ -814,58 +962,8 @@ struct refs_wnode *refs_wtx_dirty_node(struct refs_wtx *tx, u64 table_id,
 
 	if (!tx || !ref || tx->state != REFS_WTX_OPEN)
 		return NULL;
-	e = find_ref(tx, refs_wpage_table_real(table_id), ref);
+	e = find_ref(tx, refs_wtx_real(tx, table_id), ref);
 	return e ? &e->node : NULL;
-}
-
-/* A node copied row by row; needs no key order */
-static int node_clone(struct refs_wnode *dst, const struct refs_wnode *src)
-{
-	u32 i;
-	int ret;
-
-	ret = refs_wnode_init(dst, src->v, src->table_id, src->schema,
-			      src->level, src->root, src->tsa, src->tsa_len,
-			      src->cmp, src->cmp_ctx);
-	if (ret)
-		return ret;
-	dst->vol_value = src->vol_value;
-	dst->root16 = src->root16;
-	dst->pages_below = src->pages_below;
-	dst->tree_rows = src->tree_rows;
-	dst->ref = src->ref;
-	dst->has_ref = src->has_ref;
-	dst->dead_rows = src->dead_rows;
-	dst->dead_bytes = src->dead_bytes;
-	dst->delta = src->delta;
-	dst->base = src->base;
-	if (!src->nrows)
-		return 0;
-	dst->rows = refs_zalloc(sizeof(*dst->rows) * src->nrows);
-	if (!dst->rows) {
-		refs_wnode_release(dst);
-		return -ENOMEM;
-	}
-	dst->cap = src->nrows;
-	for (i = 0; i < src->nrows; i++) {
-		const struct refs_wrow *s = &src->rows[i];
-		struct refs_wrow *d = &dst->rows[i];
-		u8 *b = refs_alloc((size_t)s->key_len + s->val_len ?
-				   (size_t)s->key_len + s->val_len : 1);
-
-		if (!b) {
-			refs_wnode_release(dst);
-			return -ENOMEM;
-		}
-		memcpy(b, s->key, s->key_len);
-		memcpy(b + s->key_len, s->val, s->val_len);
-		*d = *s;
-		d->key = b;
-		d->val = b + s->key_len;
-		dst->nrows = i + 1;
-	}
-	dst->used = src->used;
-	return 0;
 }
 
 /**
@@ -900,10 +998,10 @@ int refs_wtx_load(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 	 */
 	if (refs_dmg_blocked(tx->pc, tbl->table_id))
 		return -EIO;
-	real = refs_wpage_table_real(tbl->table_id);
+	real = refs_wtx_real(tx, tbl->table_id);
 	e = find_ref(tx, real, ref);
 	if (e)
-		return node_clone(out, &e->node);
+		return refs_wnode_clone(out, &e->node);
 	ret = refs_page_read(tx->pc, real ? NULL : tx->cmap, ref,
 			     tbl->table_id, root ? REFS_PAGE_ROOT : 0, &pg);
 	if (ret)
@@ -914,16 +1012,90 @@ int refs_wtx_load(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 	return ret;
 }
 
+/**
+ * refs_wtx_obj_count() - the real counters of the object table of 1.x
+ * @tx: a transaction on a 1.x volume
+ * @root: the table's root in the base checkpoint, not changed by @tx
+ * @pages: set to the pages below the root
+ * @rows: set to the leaf rows
+ *
+ * Windows takes a row off the count of the root page for each folder it
+ * removes, also when the folder's row never reached the table: the count is
+ * too low then, for good, and can be below zero (F-V1X-045 (b)). The writer
+ * changes it by differences, so it starts from the rows that are there. They
+ * are counted by a walk of the table the first time only; the commits keep the
+ * result up to date (refs_wtx_obj_counted()).
+ *
+ * Return: 0, or the reader's error.
+ */
+int refs_wtx_obj_count(struct refs_wtx *tx, const struct refs_pageref *root,
+		       u64 *pages, u64 *rows)
+{
+	const struct refs_tree t = { .pc = tx->pc, .cmap = tx->cmap,
+				     .root = root,
+				     .table_id = REFS_TID_OBJECT };
+	int ret;
+
+	if (!tx->obj_counted) {
+		ret = refs_wtree_recount(&t, &tx->obj_pages, &tx->obj_rows);
+		if (ret)
+			return ret;
+		tx->obj_counted = true;
+	}
+	*pages = tx->obj_pages;
+	*rows = tx->obj_rows;
+	return 0;
+}
+
+/**
+ * refs_wtx_obj_counted() - keep the counters of 1.x's object table
+ * @tx: the transaction, before the commit drops its pages
+ *
+ * A root page this transaction made has the real ones.
+ */
+void refs_wtx_obj_counted(struct refs_wtx *tx)
+{
+	const struct refs_wnode *n;
+	int idx;
+
+	if (!refs_wtx_1x(tx))
+		return;
+	idx = refs_wtx_role(tx, REFS_ROOT_OBJECT);
+	if (!(tx->changed & REFS_WCKPT_ROOT(idx)))
+		return;
+	n = refs_wtx_peek(tx, REFS_TID_OBJECT, &tx->roots[idx]);
+	tx->obj_counted = !!n;
+	if (n) {
+		tx->obj_pages = n->pages_below;
+		tx->obj_rows = n->tree_rows;
+	}
+}
+
+/*
+ * @n was read from the device and is about to be written anew: the root of
+ * 1.x's object table gets its real row count
+ */
+static int obj_exact(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
+		     const struct refs_pageref *root, struct refs_wnode *n)
+{
+	u64 pages;
+
+	if (!refs_wtx_1x(tx) || tbl->table_id != REFS_TID_OBJECT)
+		return 0;
+	return refs_wtx_obj_count(tx, root, &pages, &n->tree_rows);
+}
+
 /* The row of an inner node that names @a or @b (a page's old or new LCN) */
-static int find_child_row(const struct refs_wnode *n, u32 cpp, u64 a, u64 b)
+static int find_child_row(const struct refs_wtx *tx, const struct refs_wnode *n,
+			  u64 a, u64 b)
 {
 	u32 i;
 
 	for (i = 0; i < n->nrows; i++) {
 		struct refs_pageref r;
 
-		if (n->rows[i].val_len != REF_LEN ||
-		    refs_pageref_parse(n->rows[i].val, REF_LEN, REF_LEN, cpp, &r))
+		if (n->rows[i].val_len != refs_wtx_ref_len(tx) ||
+		    refs_wtx_ref_get(tx, n->rows[i].val, &r))
 			continue;
 		if (r.lcn[0] == a || r.lcn[0] == b)
 			return i;
@@ -956,7 +1128,8 @@ int refs_wtx_cow(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 		 const struct refs_tree_step *steps, u32 depth,
 		 struct refs_wnode *leaf, struct refs_pageref *root_out)
 {
-	u32 cpp, i;
+	struct refs_wtx_own *own;
+	u32 i;
 	bool real;
 	struct refs_pageref child_new;
 	int ret;
@@ -968,16 +1141,18 @@ int refs_wtx_cow(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 		return -EINVAL;
 	if (!steps[0].ref.lcn[0])
 		return -EOPNOTSUPP;
-	cpp = tx->pc->v->clusters_per_page;
-	real = refs_wpage_table_real(tbl->table_id);
-	ret = refs_wtx_put(tx, leaf, &steps[depth - 1].ref, &child_new);
+	real = refs_wtx_real(tx, tbl->table_id);
+	ret = refs_wtx_own_table(tx, tbl, &steps[0].ref, &own);
+	if (ret)
+		return ret;
+	ret = refs_wtx_put_own(tx, leaf, &steps[depth - 1].ref, own, &child_new);
 	if (ret)
 		return ret;
 	for (i = depth - 1; i-- > 0;) {
 		struct refs_wdirty *pe = find_ref(tx, real, &steps[i].ref);
 		struct refs_wnode loaded, *pn;
 		struct refs_pageref pnew;
-		u8 val[REF_LEN];
+		u8 val[REFS_WTX_REF_MAX];
 		int row;
 
 		if (pe) {
@@ -988,20 +1163,26 @@ int refs_wtx_cow(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 			if (ret)
 				return refs_wtx_fail(tx, ret);
 			pn = &loaded;
+			ret = i ? 0 : obj_exact(tx, tbl, &steps[0].ref, pn);
+			if (ret) {
+				refs_wnode_release(&loaded);
+				return refs_wtx_fail(tx, ret);
+			}
 		}
-		row = pn->level ? find_child_row(pn, cpp,
+		row = pn->level ? find_child_row(tx, pn,
 						 steps[i + 1].ref.lcn[0],
 						 child_new.lcn[0]) : -EINVAL;
-		if (row < 0 || refs_pageref_put(val, REF_LEN, &child_new)) {
+		if (row < 0 || refs_wtx_ref_put(tx, val, &child_new)) {
 			if (!pe)
 				refs_wnode_release(&loaded);
 			return refs_wtx_fail(tx, -EINVAL);
 		}
-		memcpy(pn->rows[row].val, val, REF_LEN);
+		memcpy(pn->rows[row].val, val, refs_wtx_ref_len(tx));
 		if (pe) {
 			pnew = pe->pref;
 		} else {
-			ret = refs_wtx_put(tx, &loaded, &steps[i].ref, &pnew);
+			ret = refs_wtx_put_own(tx, &loaded, &steps[i].ref, own,
+					       &pnew);
 			if (ret) {
 				refs_wnode_release(&loaded);
 				return ret;
@@ -1034,7 +1215,7 @@ int refs_wtx_touch_required(struct refs_wtx *tx, u32 skip)
 
 	if (!tx || tx->state != REFS_WTX_OPEN)
 		return -EINVAL;
-	need = refs_wckpt_required(tx->pc->v->minor);
+	need = refs_wckpt_required(refs_wver_key(tx->pc->v));
 	for (i = 0; !ret && i < REFS_CKPT_ROOT_COUNT; i++) {
 		struct refs_wtx_tbl tbl;
 		struct refs_wnode n;
@@ -1043,12 +1224,14 @@ int refs_wtx_touch_required(struct refs_wtx *tx, u32 skip)
 		if (!(need & REFS_WCKPT_ROOT(i)) || (skip & (1U << i)) ||
 		    (tx->changed & REFS_WCKPT_ROOT(i)))
 			continue;
-		ret = refs_wtx_global_tbl(i, &tbl);
+		ret = refs_wtx_tbl(tx, i, &tbl);
 		old = *refs_wtx_root(tx, i);
 		if (!ret)
 			ret = refs_wtx_load(tx, &tbl, &old, true, &n);
 		if (!ret) {
-			ret = refs_wtx_put(tx, &n, &old, &nw);
+			ret = obj_exact(tx, &tbl, &old, &n);
+			if (!ret)
+				ret = refs_wtx_put(tx, &n, &old, &nw);
 			if (ret)
 				refs_wnode_release(&n);
 		}
@@ -1078,7 +1261,7 @@ int refs_wtx_set_root(struct refs_wtx *tx, unsigned int idx,
 	if (!tx || tx->state != REFS_WTX_OPEN)
 		return tx ? not_open(tx) : -EINVAL;
 	if (!ref || idx >= REFS_CKPT_ROOT_COUNT ||
-	    (!refs_wckpt_root_allowed(tx->pc->v->minor, idx) &&
+	    (!refs_wckpt_root_allowed(refs_wver_key(tx->pc->v), idx) &&
 	     !(tx->opts.roots_extra & REFS_WCKPT_ROOT(idx))) ||
 	    ref_ok(tx, ref))
 		return -EINVAL;
@@ -1111,7 +1294,7 @@ const struct refs_pageref *refs_wtx_root(const struct refs_wtx *tx,
  * @page: the dirty page that holds the row (old or provisional reference)
  * @key: the row's key
  * @klen: its length
- * @voff: offset of the 0x30-byte reference inside the row value
+ * @voff: offset of the reference inside the row value
  * @target: the provisional reference stored there (its LCNs name the dirty
  *	page); the digest is patched into the row at the commit
  * @target_real: the target's LCNs are real (a real-addressed table)
@@ -1135,7 +1318,7 @@ int refs_wtx_slot(struct refs_wtx *tx, u64 table_id,
 		return tx ? not_open(tx) : -EINVAL;
 	if (!page || !key || !target)
 		return -EINVAL;
-	e = find_ref(tx, refs_wpage_table_real(table_id), page);
+	e = find_ref(tx, refs_wtx_real(tx, table_id), page);
 	if (!e)
 		return -EINVAL;
 	for (i = 0; i < e->node.nrows; i++) {
@@ -1145,7 +1328,7 @@ int refs_wtx_slot(struct refs_wtx *tx, u64 table_id,
 			break;
 	}
 	if (i == e->node.nrows || voff > e->node.rows[i].val_len ||
-	    e->node.rows[i].val_len - voff < REF_LEN)
+	    e->node.rows[i].val_len - voff < refs_wtx_ref_len(tx))
 		return -EINVAL;
 	f = grow_array(tx->fix, &tx->fix_cap, sizeof(*f), tx->nfix + 1);
 	if (!f)
@@ -1166,7 +1349,7 @@ int refs_wtx_slot(struct refs_wtx *tx, u64 table_id,
 	tx->fix[tx->nfix].klen = klen;
 	tx->fix[tx->nfix].voff = voff;
 	tx->fix[tx->nfix].target_lcn = target->lcn[0];
-	tx->fix[tx->nfix].target_real = target_real;
+	tx->fix[tx->nfix].target_real = target_real || refs_wtx_1x(tx);
 	fix_link(tx, tx->nfix);
 	tx->nfix++;
 	return 0;
@@ -1257,7 +1440,7 @@ void refs_wtx_unslot_page(struct refs_wtx *tx, u64 table_id,
 
 	if (!tx || !tx->fix_head || !page)
 		return;
-	e = find_ref(tx, refs_wpage_table_real(table_id), page);
+	e = find_ref(tx, refs_wtx_real(tx, table_id), page);
 	if (!e)
 		return;
 	for (i = 0; i < tx->nfix; i++) {
@@ -1321,7 +1504,7 @@ int refs_wtx_path(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 		return -EINVAL;
 	if (tx->state != REFS_WTX_OPEN && tx->state != REFS_WTX_COMMITTED)
 		return not_open(tx);
-	real = refs_wpage_table_real(tbl->table_id);
+	real = refs_wtx_real(tx, tbl->table_id);
 	ref = *root;
 	for (d = 0; d < max; d++) {
 		struct refs_wdirty *e = find_ref(tx, real, &ref);
@@ -1367,13 +1550,11 @@ int refs_wtx_path(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 				pos = n->nrows - 1;
 			steps[d].pos = pos;
 			expect = n->level - 1;
-			if (n->rows[pos].val_len != REF_LEN)
+			if (n->rows[pos].val_len != refs_wtx_ref_len(tx))
 				ret = -REFS_EFSCORRUPTED;
 			else
-				ret = refs_pageref_parse(n->rows[pos].val, REF_LEN,
-							 REF_LEN,
-							 tx->pc->v->clusters_per_page,
-							 &child);
+				ret = refs_wtx_ref_get(tx, n->rows[pos].val,
+						       &child);
 		}
 		if (!e)
 			refs_wnode_release(&loaded);
@@ -1382,6 +1563,167 @@ int refs_wtx_path(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 		ref = child;
 	}
 	return -ENOSPC;
+}
+
+/* refs_wtx_lookup_range(): what is looked for, and a level of the walk */
+struct range_walk {
+	const struct refs_wtx_tbl *tbl;
+	refs_key_cmp scmp;
+	const u8 *key;
+	u16 klen;
+	bool seek;	/* the way down to the first equal row */
+	refs_wtx_row_fn fn;
+	void *ctx;
+};
+
+struct range_step {
+	struct refs_pageref ref;
+	u32 pos;	/* the row taken */
+	u32 nrows;
+	u8 level;
+	bool more;	/* the separator above the child taken equals the key */
+};
+
+/* 0 in @c when @r equals the key looked for */
+static int range_cmp(const struct range_walk *w, const struct refs_wrow *r,
+		     int *c)
+{
+	return w->scmp(w->tbl->cmp_ctx, r->key, r->key_len, w->key, w->klen, c);
+}
+
+/*
+ * One page of the walk, @st[@d]: its pos is the row to take, or on the way
+ * down the first that can equal the key. An inner page gives the @child to
+ * go to; the equal rows of a leaf go to the caller.
+ */
+static int range_page(struct refs_wtx *tx, const struct range_walk *w,
+		      struct range_step *st, u32 d, struct refs_pageref *child)
+{
+	struct refs_wdirty *e = find_ref(tx, refs_wtx_real(tx, w->tbl->table_id),
+					 &st[d].ref);
+	struct refs_wnode loaded;
+	const struct refs_wnode *n = e ? &e->node : &loaded;
+	struct range_step *s = &st[d];
+	int c, ret = 0;
+	u32 nb;
+
+	if (!e)
+		ret = refs_wtx_load(tx, w->tbl, &s->ref, !d, &loaded);
+	if (ret)
+		return ret;
+	if ((d && n->level != s->level) || (n->level && !n->nrows)) {
+		ret = -REFS_EFSCORRUPTED;
+		goto out;
+	}
+	s->level = n->level;
+	s->nrows = n->nrows;
+	if (w->seek)
+		ret = refs_wnode_search_by(n, w->scmp, w->key, w->klen, &s->pos,
+					   NULL);
+	if (ret)
+		goto out;
+	if (!n->level) {
+		for (; s->pos < n->nrows; s->pos++) {
+			ret = range_cmp(w, &n->rows[s->pos], &c);
+			if (!ret && !c)
+				ret = w->fn(w->ctx, &n->rows[s->pos], !!e);
+			if (ret || c)
+				break;
+		}
+		goto out;
+	}
+	/* the last row takes every key above the others' */
+	nb = (n->rows[n->nrows - 1].flags & REFS_ROW_FLAG_LAST) ?
+	     n->nrows - 1 : n->nrows;
+	if (s->pos < nb) {
+		ret = range_cmp(w, &n->rows[s->pos], &c);
+		if (ret)
+			goto out;
+		s->more = !c;
+	} else {
+		s->pos = n->nrows - 1;
+		s->more = d && st[d - 1].more;
+	}
+	if (n->rows[s->pos].val_len != refs_wtx_ref_len(tx))
+		ret = -REFS_EFSCORRUPTED;
+	else
+		ret = refs_wtx_ref_get(tx, n->rows[s->pos].val, child);
+out:
+	if (!e)
+		refs_wnode_release(&loaded);
+	return ret;
+}
+
+/**
+ * refs_wtx_lookup_range() - every row equal to a key in a coarser order, as
+ *	the transaction sees the tree
+ * @tx: the transaction
+ * @tbl: the table of the tree, with the order the tree is kept in
+ * @root: as for refs_wtx_path()
+ * @scmp: the order of the search, with the context of @tbl's comparator: it
+ *	must agree with @tbl's, but may call different keys equal (names that
+ *	differ only in case)
+ * @key: the key
+ * @klen: its length
+ * @fn: called for each row equal to @key by @scmp, in the tree's order
+ * @ctx: passed to @fn
+ *
+ * The counterpart of refs_tree_lookup_range() for an open transaction. A
+ * page of the dirty set keeps the comparator of its table, so handing
+ * refs_wtx_path() a table with another one would search the changed pages
+ * and the others in different orders. And equal rows can lie on both sides
+ * of an equal separator (F-BTREE-061): the walk goes on into the next leaf
+ * while the separator at the leaf's end is equal, and no further.
+ *
+ * Return: 0 (also when no row is equal, or @fn stopped the walk), @fn's
+ * negative return, -EINVAL for a missing argument, or as refs_wtx_path().
+ */
+int refs_wtx_lookup_range(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
+			  const struct refs_pageref *root, refs_key_cmp scmp,
+			  const u8 *key, u16 klen, refs_wtx_row_fn fn, void *ctx)
+{
+	struct range_walk w = { tbl, scmp, key, klen, true, fn, ctx };
+	struct refs_pageref child;
+	struct range_step *st;
+	u32 d = 0;
+	int ret;
+
+	if (!tx || !tbl || !tbl->cmp || !root || !scmp || !key || !fn)
+		return -EINVAL;
+	if (tx->state != REFS_WTX_OPEN && tx->state != REFS_WTX_COMMITTED)
+		return not_open(tx);
+	st = refs_zalloc(REFS_MAX_DEPTH * sizeof(*st));
+	if (!st)
+		return -ENOMEM;
+	st[0].ref = *root;
+	for (;;) {
+		ret = range_page(tx, &w, st, d, &child);
+		if (ret)
+			break;
+		if (st[d].level) {
+			if (d + 1 == REFS_MAX_DEPTH) {
+				ret = -REFS_EFSCORRUPTED;
+				break;
+			}
+			d++;
+			memset(&st[d], 0, sizeof(st[d]));
+			st[d].ref = child;
+			st[d].level = st[d - 1].level - 1;
+			continue;
+		}
+		if (st[d].pos < st[d].nrows || !d || !st[d - 1].more)
+			break;
+		/* up to the nearest page with a child to the right */
+		do {
+			d--;
+		} while (d && st[d].pos + 1 >= st[d].nrows);
+		if (st[d].pos + 1 >= st[d].nrows)
+			break;
+		st[d].pos++;
+		w.seek = false;
+	}
+	refs_free(st);
+	return ret == REFS_ITER_STOP ? 0 : ret;
 }
 
 /*
@@ -1398,10 +1740,18 @@ static int obj_copy(struct refs_wtx *tx, unsigned int idx, u64 obj_id,
 	struct refs_pageref new_root;
 	struct refs_pageref page;
 	u32 depth, pos, voff;
-	bool found;
+	u64 pages, rows = 0;
+	bool found, clean;
 	int ret;
 
-	ret = refs_wtx_global_tbl(idx, &tbl);
+	ret = refs_wtx_tbl(tx, idx, &tbl);
+	if (ret)
+		return ret;
+	/* the root's real row count first: an error of the walk changes nothing */
+	clean = refs_wtx_1x(tx) &&
+		!refs_wtx_peek(tx, tbl.table_id, refs_wtx_root(tx, idx));
+	if (clean)
+		ret = refs_wtx_obj_count(tx, refs_wtx_root(tx, idx), &pages, &rows);
 	if (ret)
 		return ret;
 	steps = refs_zalloc(REFS_MAX_DEPTH * sizeof(*steps));
@@ -1420,26 +1770,33 @@ static int obj_copy(struct refs_wtx *tx, unsigned int idx, u64 obj_id,
 	ret = refs_wtx_load(tx, &tbl, &steps[depth - 1].ref, depth == 1, &leaf);
 	if (ret)
 		goto out;
+	if (clean && depth == 1)
+		leaf.tree_rows = rows;
 	ret = refs_wnode_search(&leaf, key, sizeof(key), &pos, &found);
 	if (ret || !found) {
 		refs_wnode_release(&leaf);
 		ret = ret ? ret : -ENOENT;
 		goto out;
 	}
-	/* the root reference sits at value + A + 8 (F-OBJ-005, F-OBJ-010) */
-	if (leaf.rows[pos].val_len < REFS_OBJ_POS_A_OFF + 4 ||
-	    refs_le32(leaf.rows[pos].val + REFS_OBJ_POS_A_OFF) != REFS_OBJ_POS_A) {
+	/*
+	 * the root reference sits at value + A + 8 (F-OBJ-005, F-OBJ-010), on
+	 * 1.x at its start (F-V1X-047 (a))
+	 */
+	if (!refs_wtx_1x(tx) &&
+	    (leaf.rows[pos].val_len < REFS_OBJ_POS_A_OFF + 4 ||
+	     refs_le32(leaf.rows[pos].val + REFS_OBJ_POS_A_OFF) !=
+	     REFS_OBJ_POS_A)) {
 		refs_wnode_release(&leaf);
 		ret = -REFS_EFSCORRUPTED;
 		goto out;
 	}
-	voff = REFS_OBJ_POS_A + REFS_OBJ_ROOT_FROM_A;
-	if (leaf.rows[pos].val_len < voff + REF_LEN) {
+	voff = refs_wtx_1x(tx) ? 0 : REFS_OBJ_POS_A + REFS_OBJ_ROOT_FROM_A;
+	if (leaf.rows[pos].val_len < voff + refs_wtx_ref_len(tx)) {
 		refs_wnode_release(&leaf);
 		ret = -REFS_EFSCORRUPTED;
 		goto out;
 	}
-	ret = refs_pageref_put(leaf.rows[pos].val + voff, REF_LEN, root);
+	ret = refs_wtx_ref_put(tx, leaf.rows[pos].val + voff, root);
 	if (ret) {
 		refs_wnode_release(&leaf);
 		goto out;
@@ -1491,12 +1848,13 @@ int refs_wtx_obj_root(struct refs_wtx *tx, u64 obj_id,
 		return -EINVAL;
 	ndirty = tx->ndirty;
 	nfix = tx->nfix;
-	ret = obj_copy(tx, REFS_ROOT_OBJECT, obj_id, root);
+	ret = obj_copy(tx, refs_wtx_role(tx, REFS_ROOT_OBJECT), obj_id, root);
 	/* an object or a row that is not there changes nothing: refused */
 	if ((ret == -ENOENT || ret == -REFS_EFSCORRUPTED) &&
 	    ndirty == tx->ndirty && nfix == tx->nfix)
 		return ret;
-	if (!ret)
+	/* 1.x has one object table (F-V1X-010) */
+	if (!ret && !refs_wtx_1x(tx))
 		ret = obj_copy(tx, REFS_ROOT_OBJECT2, obj_id, root);
 	/* a half-made change (one copy only) is never committed */
 	return ret ? refs_wtx_fail(tx, ret) : 0;

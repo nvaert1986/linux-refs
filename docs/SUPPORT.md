@@ -31,7 +31,11 @@ Server 2022 converted, those the 3.7 to 3.14 rule covers, Q-120). From
 keeps Windows 11's own checkpoint layout on a 3.14 volume Windows 11
 mounted read-write last, so such a volume is shut down cleanly at the
 unmount (2.0.0-beta3 wrote it but could not mark it clean; format question
-Q-119). Read-only stays the default: a mount writes
+Q-119). From 2.0.0-beta7 ReFS 1.1 and 1.2 (Windows Server 2012 and 2012 R2)
+are written too. Two kinds of them stay read-only: a 1.1 volume a newer
+Windows wrote to, and a volume that was not shut down cleanly when it has an
+active change journal or its last checkpoint is damaged.
+Read-only stays the default: a mount writes
 only when it asks with `-o rw` (from 2.0.0-beta3; 2.0.0-beta2 needed
 `-o rw,experimental_write`, and `experimental_write` stays an alias of
 `rw`). What it writes, what it refuses and its known limits are in
@@ -42,7 +46,7 @@ tables below describe reading; back up a volume before writing to it.
 
 | ReFS version | Written by | Supported | Tested on |
 |---|---|---|---|
-| 1.1, 1.2 | Windows Server 2012, 2012 R2 | **Yes** (new in 1.2) | 64 KiB clusters (the only size Windows formats), base and feature volumes of both versions; 1.2 volumes used by Server 2016, 2019, 2022 and 2025 (they stay 1.2); a 1.1 volume Server 2025 wrote to (1.1 with 1.2 checkpoints and named streams); volumes not shut down cleanly (reported; renames of the last seconds can be missing) |
+| 1.1, 1.2 | Windows Server 2012, 2012 R2 | **Yes** (new in 1.2) | 64 KiB clusters (the only size Windows formats), base and feature volumes of both versions; 1.2 volumes used by Server 2016, 2019, 2022 and 2025 (they stay 1.2); a 1.1 volume Server 2025 wrote to (1.1 with 1.2 checkpoints and named streams); from 2.0.0-beta7 volumes with 4096-byte sectors are no longer refused (tried on volumes Windows Server 2012 and 2012 R2 made); volumes not shut down cleanly (reported; renames of the last seconds can be missing) |
 | 3.1 | Windows Server 2016 | **Yes** (new in 1.1) | 4 KiB and 64 KiB clusters, base and feature volumes, and volumes captured before an upgrade, on 512- and 4096-byte sectors |
 | 3.1 upgraded by newer Windows | a Server 2016 volume attached to Server 2019, 2022, 2025 or Windows 10 22H2 (raised to 3.4, 3.7 or 3.14) | **Yes** | volumes captured before, during and after each upgrade |
 | 3.2, 3.3 | Windows 10 1703, 1709 | **Yes** (new in 1.5) | 4 KiB and 64 KiB clusters, base and feature volumes made by Windows 10 1703 and 1709 from their original media |
@@ -64,7 +68,7 @@ Insider (preview) builds of Windows are not followed.
 | Cluster size 64 KiB | Yes |
 | Other cluster sizes | No, volume refused |
 | 512-byte sectors | Yes, every supported version |
-| 4096-byte sectors | Yes on every version 3.1 to 3.14: formatted there on 3.1, 3.2, 3.3, 3.4, 3.7 and 3.14 with 4 KiB and 64 KiB clusters, and the intermediate versions 3.5, 3.6 and 3.8 to 3.13 reached by an upgrade there (3.2 to 3.13 and 64 KiB on 3.14 new in 1.5) |
+| 4096-byte sectors | Yes on 1.1 and 1.2 (from 2.0.0-beta7) and on every version 3.1 to 3.14: formatted there on 3.1, 3.2, 3.3, 3.4, 3.7 and 3.14 with 4 KiB and 64 KiB clusters, and the intermediate versions 3.5, 3.6 and 3.8 to 3.13 reached by an upgrade there (3.2 to 3.13 and 64 KiB on 3.14 new in 1.5) |
 | Formatting with `mkfs.refs` (2.0.0-beta4, experimental) | 3.1, 3.2 and 3.3 at 4 KiB and 64 KiB clusters at the sizes Windows' own formats were captured at (listed in `mkfs.refs(8)`), 3.4, 3.7 and 3.14; Windows Server 2016, 10 1703 and 10 1709 accepted the 3.1, 3.2 and 3.3 test volumes |
 | Volume size | any; the largest tested is 10 GiB |
 | Containers with one range | Yes |
@@ -108,7 +112,7 @@ Insider (preview) builds of Windows are not followed.
 | Block-cloned and deduplicated files | Yes | Yes | Yes |
 | Data checksums (integrity streams) | verified | verified | verified |
 | Size, link count | Yes | Yes | Yes |
-| Last write, last access and change time | Yes | Yes | Yes |
+| Last write, last access and change time (on 3.14 a folder that Windows renamed can show an older change time than in Windows) | Yes | Yes | Yes |
 | Creation time | Yes | as birth time with libfuse 3.18 or later | as birth time (`statx`) |
 | Times before 1970 | Yes | Yes | Yes |
 | Hard links | Yes (`refs-extract` recreates them) | one inode | one inode |
@@ -162,7 +166,7 @@ refused (`EOPNOTSUPP` without a key, `EACCES` with a wrong key).
 | The older checkpoint | See "Volume state" |
 | Deleted files (`refs-recover`) | **Yes** on ReFS 3.4, 3.7 and 3.14, 4 KiB and 64 KiB clusters: found in the old copies of directory pages; status complete only with matching integrity checksums, otherwise unverified, partial or overwritten. Tested on 18 lab captures taken after deletes, new writes and filling to 95 %: every file whose row survived was found, and no copy said complete or unverified held wrong bytes |
 | The redo log as a timeline (`refs-log`) | **Yes** on ReFS 3.4, 3.7 and 3.14: the records after the newest checkpoint (creates, deletes, renames, sizes, times, allocation), listed, not applied. On six volumes cut off while being written to, every file the writer had changed after the checkpoint is named (one rename at the very moment of the cut excepted) |
-| The change journal (USN, `refs-usn`) | **Yes** on ReFS 3.4, 3.7 and 3.14, 4 KiB and 64 KiB clusters, also after the journal wraps: every record of Windows' own `fsutil usn readjournal` on 23 lab captures (up to 319,472 records each, two of them after one and two wraps) equal field by field, and every live file's path right |
+| The change journal (USN, `refs-usn`) | **Yes** on ReFS 3.4, 3.7 and 3.14, 4 KiB and 64 KiB clusters, also after the journal wraps: every record of Windows' own `fsutil usn readjournal` on 23 lab captures (up to 319,472 records each, two of them after one and two wraps) equal field by field, and every live file's path right; also on 1.2 (64 KiB clusters): 13 more captures, two of them wrapped, equal in the same way; on 1.1, whose Windows cannot list the journal, the file IDs and paths of 10 captures |
 | Reading with the redo log applied | No (backlog): the tools read as of the newest checkpoint; `refs-log` lists the later changes |
 
 ## refs-upgrade (2.2, beta)
@@ -205,7 +209,7 @@ the target Windows are open).
 
 | Item | Supported |
 |---|---|
-| Kernel driver | Linux 6.18 and later; tested on 6.18.64, 7.0.14 and 7.3.5 (built in and as a module, and under KASAN and UBSAN), built and partly tested on 6.18.0 |
+| Kernel driver | Linux 6.18 and later; tested on 6.18.64, 7.0.14 and 7.3.5 (built in and as a module; 6.18.64 also under KASAN and UBSAN); the write tests also on 6.18.71 and 7.3.11 (both LTS, built in and as a module) and 7.4 (built in); built and partly tested on 6.18.0 |
 | FUSE driver | libfuse 3.10 or later; tested with 3.10.5 and 3.18.3 |
 | Tools | any Linux with a C compiler (gcc or clang) |
 | Architecture | tested on x86-64 only; other architectures are untested |

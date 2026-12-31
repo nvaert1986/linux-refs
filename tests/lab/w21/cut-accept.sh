@@ -35,9 +35,10 @@ rm -f "$log"
 [[ -z $msgs ]] || { echo "cut-accept: failed: $msgs"; exit 1; }
 [[ -z $refused ]] || { echo "cut-accept: failed: refusals (see refusals.txt)"; exit 1; }
 [[ -d $out/cuts ]] || { echo "cut-accept: no $out/cuts"; exit 1; }
-# every cut's strict checker, reader and replay must have passed
-if grep -qE '(strict|reader|replay)=FAIL' "$out/cuts/report.txt" 2>/dev/null; then
-	echo "cut-accept: failed: a cut failed the strict checker, the reader or the replay"
+# every cut's strict checker, reader, replay and (1.x) payload words must
+# have passed
+if grep -qE '(strict|reader|replay|payload)=FAIL' "$out/cuts/report.txt" 2>/dev/null; then
+	echo "cut-accept: failed: a cut failed the strict checker, the reader, the replay or the payload words"
 	exit 1
 fi
 "$here/kernel-crash.sh" --classify "$out" >/dev/null 2>&1

@@ -65,17 +65,17 @@ static const struct refs_wpolicy_feat feat_pol[] = {
 
 /**
  * refs_wpolicy_feat_get() - the 2.4 feature rules of a version
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  * @out: set to the entry
  *
  * Return: 0, or -EOPNOTSUPP for any version but 3.4, 3.7 and 3.14.
  */
-int refs_wpolicy_feat_get(u8 minor, const struct refs_wpolicy_feat **out)
+int refs_wpolicy_feat_get(u8 vkey, const struct refs_wpolicy_feat **out)
 {
 	u32 i;
 
 	for (i = 0; i < ARRAY_SIZE(feat_pol); i++) {
-		if (feat_pol[i].minor == minor) {
+		if (feat_pol[i].minor == vkey) {
 			*out = &feat_pol[i];
 			return 0;
 		}

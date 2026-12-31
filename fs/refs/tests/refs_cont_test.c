@@ -459,12 +459,48 @@ static void cslot_capture(struct kunit *test)
 			refs_gf32_mul(0x22222222, 3));
 }
 
+/*
+ * Spec 057 T020: ReFS 1.x has no containers, its addresses are the places on
+ * disk (F-V1X-004): the map gives every address itself, and refuses the
+ * first one past the count it was made with
+ */
+static void cont_identity(struct kunit *test)
+{
+	struct refs_cmap m;
+	u64 lcn, count;
+	u32 ci;
+
+	refs_cmap_init_ident(&m, 100);
+	lcn = 1;
+	KUNIT_EXPECT_EQ(test, refs_vlcn_to_lcn(&m, 0, &lcn), 0);
+	KUNIT_EXPECT_EQ(test, lcn, 0);
+	KUNIT_EXPECT_EQ(test, refs_vlcn_to_lcn(&m, 99, &lcn), 0);
+	KUNIT_EXPECT_EQ(test, lcn, 99);
+	KUNIT_EXPECT_EQ(test, refs_vlcn_to_lcn(&m, 100, &lcn), -REFS_EFSCORRUPTED);
+	KUNIT_EXPECT_EQ(test, refs_vlcn_to_lcn(&m, U64_MAX, &lcn),
+			-REFS_EFSCORRUPTED);
+
+	/* a run, whole and cut at the end */
+	KUNIT_EXPECT_EQ(test, refs_vlcn_map(&m, 10, 20, &lcn, &count, &ci), 0);
+	KUNIT_EXPECT_EQ(test, lcn, 10);
+	KUNIT_EXPECT_EQ(test, count, 20);
+	KUNIT_EXPECT_EQ(test, refs_vlcn_map(&m, 90, U64_MAX, &lcn, &count, &ci), 0);
+	KUNIT_EXPECT_EQ(test, lcn, 90);
+	KUNIT_EXPECT_EQ(test, count, 10);
+	refs_cmap_free(&m);
+
+	/* a map nobody filled translates nothing, and does not divide by 0 */
+	memset(&m, 0, sizeof(m));
+	KUNIT_EXPECT_EQ(test, refs_vlcn_to_lcn(&m, 0, &lcn), -REFS_EFSCORRUPTED);
+}
+
 static struct kunit_case refs_cont_test_cases[] = {
 	KUNIT_CASE(cont_load_and_translate),
 	KUNIT_CASE(cont_row_refusals),
 	KUNIT_CASE(cont_load_refusals),
 	KUNIT_CASE(cont_pair_fallback),
 	KUNIT_CASE(cont_compressed_refused),
+	KUNIT_CASE(cont_identity),
 	KUNIT_CASE(cslot_gf32),
 	KUNIT_CASE(cslot_capture),
 	{}

@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-USN 1 2026-12-09 "linux-refs 2.0.0-beta6" "User Commands"
+.TH REFS-USN 1 2026-12-09 "linux-refs 2.0.0-beta7" "User Commands"
 .nh
 .SH NAME
 refs-usn \- list the change journal (USN journal) of a ReFS volume
@@ -22,6 +22,7 @@ Deleted files stay in the journal until it is full and its oldest
 records are dropped, so it is a timeline of what happened on the volume.
 .PP
 .B refs-usn
+(ReFS 3.4, 3.7 and 3.14; from 2.0.0-beta7 also 1.1 and 1.2)
 lists the journal oldest first, as Windows'
 .B fsutil usn readjournal
 would: one line per record with the USN (the record's position in the

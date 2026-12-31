@@ -47,6 +47,7 @@
 #include "refs_wrc.h"
 #include "refs_wtree.h"
 #include "refs_wtx.h"
+#include "refs_wver.h"
 
 #define WRC_ROOT	6	/* F-CKPT-035 */
 
@@ -68,7 +69,7 @@ enum refs_wrc_cls refs_wrc_class(u16 e)
 
 /**
  * refs_wrc_marks_void() - do the weak marks of root 6 no longer count
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  * @ckpt_flags: the flags of the checkpoint the transaction starts from
  *
  * A deduplicated 3.14 volume the write gate let in (F-CKPT-055, V): the
@@ -78,9 +79,9 @@ enum refs_wrc_cls refs_wrc_class(u16 e)
  *
  * Return: true on such a volume.
  */
-bool refs_wrc_marks_void(u8 minor, u32 ckpt_flags)
+bool refs_wrc_marks_void(u8 vkey, u32 ckpt_flags)
 {
-	return minor == 14 && (ckpt_flags == REFS_WCKPT_DEDUP_314 ||
+	return vkey == 14 && (ckpt_flags == REFS_WCKPT_DEDUP_314 ||
 			       ckpt_flags == REFS_WCKPT_DEDUP_314_CLEARED);
 }
 
@@ -104,7 +105,7 @@ enum refs_wrc_cls refs_wrc_cls_of(const struct refs_wrc *rc, u16 e)
 /**
  * refs_wrc_row_ok() - a root 6 row in a form the writer may change or meet
  *	(055 FR-001, FR-004)
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  * @key: the row's key
  * @klen: its length
  * @val: the row's value
@@ -117,7 +118,7 @@ enum refs_wrc_cls refs_wrc_cls_of(const struct refs_wrc *rc, u16 e)
  *
  * Return: true when the row may be met and changed.
  */
-bool refs_wrc_row_ok(u8 minor, const u8 *key, u16 klen, const u8 *val,
+bool refs_wrc_row_ok(u8 vkey, const u8 *key, u16 klen, const u8 *val,
 		     u32 len)
 {
 	const struct refs_wpolicy_feat *fp;
@@ -128,7 +129,7 @@ bool refs_wrc_row_ok(u8 minor, const u8 *key, u16 klen, const u8 *val,
 	    memcmp(val, key, REFS_WRC_KEY_LEN) ||
 	    !(refs_le32(val + REFS_WRC_HDR_OFF) & 1) ||
 	    refs_le32(val + REFS_WRC_ONE_OFF) != 1 ||
-	    refs_wpolicy_feat_get(minor, &fp))
+	    refs_wpolicy_feat_get(vkey, &fp))
 		return false;
 	for (i = 0; i < REFS_WRC_RANGE; i++) {
 		u16 e = refs_le16(val + REFS_WRC_ENT_OFF + 2 * i);
@@ -266,7 +267,7 @@ static int wrc_load_cb(void *ctx, const struct refs_row *row)
 	}
 	if (!wrc_overlaps(l, start) || wrc_row(l->rc, start))
 		return 0;	/* not touched, or held already */
-	if (!refs_wrc_row_ok(l->rc->minor, row->key, row->key_len, row->val,
+	if (!refs_wrc_row_ok(l->rc->vkey, row->key, row->key_len, row->val,
 			     row->val_len)) {
 		refs_log_ratelimited(REFS_LOG_WARN,
 				     "refs: write refused: a block reference count row at 0x%llx of another form",
@@ -299,7 +300,7 @@ static int wrc_load_cb(void *ctx, const struct refs_row *row)
 
 /**
  * refs_wrc_old_rule() - does release 2.3's root 6 rule refuse a change
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  * @m: the stream's runs
  * @vcn: first cluster of the range
  * @end: the cluster after it (U64_MAX: to the end)
@@ -309,15 +310,15 @@ static int wrc_load_cb(void *ctx, const struct refs_row *row)
  * inside [@vcn, @end)) is refused while root 6 holds any row; which
  * clusters are shared is not looked up there (F-WR-046).
  *
- * Return: true when @minor has no 2.4 rules and the range names clusters.
+ * Return: true when @vkey has no 2.4 rules and the range names clusters.
  */
-bool refs_wrc_old_rule(u8 minor, const struct refs_wext_map *m, u64 vcn,
+bool refs_wrc_old_rule(u8 vkey, const struct refs_wext_map *m, u64 vcn,
 		       u64 end)
 {
 	const struct refs_wpolicy_feat *fp;
 	u32 i;
 
-	if (!m || !refs_wpolicy_feat_get(minor, &fp))
+	if (!m || !refs_wpolicy_feat_get(vkey, &fp))
 		return false;
 	for (i = 0; i < m->n; i++) {
 		const struct refs_wext *e = &m->r[i];
@@ -362,12 +363,15 @@ int refs_wrc_load(struct refs_wrc *rc, struct refs_wtx *tx,
 
 	if (!rc || !tx || !m || vcn >= end)
 		return -EINVAL;
-	rc->minor = tx->pc->v->minor;
-	rc->marks_void = refs_wrc_marks_void(rc->minor, tx->base.flags);
+	rc->vkey = refs_wver_key(tx->pc->v);
+	rc->marks_void = refs_wrc_marks_void(rc->vkey, tx->base.flags);
+	/* 1.x has no root 6 of its kind, so not release 2.3's rule either */
+	if (refs_wver_rf1x(rc->vkey))
+		return -EOPNOTSUPP;
 	if (!m->n)
 		return 0;
-	if (refs_wpolicy_feat_get(rc->minor, &fp)) {
-		l.old = refs_wrc_old_rule(rc->minor, m, vcn, end);
+	if (refs_wpolicy_feat_get(rc->vkey, &fp)) {
+		l.old = refs_wrc_old_rule(rc->vkey, m, vcn, end);
 		if (!l.old)
 			return 0;	/* no cluster named in the range */
 	}
@@ -529,7 +533,7 @@ int refs_wrc_store(struct refs_wrc *rc, struct refs_wtx *tx)
 
 	if (!refs_wrc_dirty(rc))
 		return 0;
-	ret = refs_wpolicy_get(tx->pc->v->minor, &pol);
+	ret = refs_wpolicy_get(refs_wver_key(tx->pc->v), &pol);
 	if (!ret)
 		ret = refs_wtx_global_tbl(WRC_ROOT, &tbl);
 	if (ret)
@@ -655,7 +659,7 @@ int refs_wrc_deny(struct refs_volume *vol, struct refs_hold *deny,
 	int ret;
 
 	*clusters = 0;
-	if (refs_wpolicy_feat_get(vol->vbr.minor, &fp) || !fp->rc_alloc_skip)
+	if (refs_wpolicy_feat_get(refs_wver_key(&vol->vbr), &fp) || !fp->rc_alloc_skip)
 		return 0;
 	t.pc = &vol->pc;
 	t.cmap = refs_global_roots[WRC_ROOT].real ? NULL : &vol->cmap;

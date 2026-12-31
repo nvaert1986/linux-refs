@@ -31,11 +31,11 @@ REFS_W := $(if $(CONFIG_REFS_FS),$(CONFIG_REFS_FS_WRITE),$(if $(filter n,$(REFS_
 ccflags-$(REFS_W) += -DREFS_FS_WRITE
 # the writer's version profile (spec 046)
 refs-$(REFS_W) += refs_wver.o
-refs-$(REFS_W) += refs_wpage.o refs_alloc_row.o refs_alloc_map.o refs_alloc_txn.o refs_alloc_chk.o
+refs-$(REFS_W) += refs_wpage.o refs_w1x_own.o refs_w1x_alloc.o refs_w1x_ext.o refs_w1x_rec.o refs_w1x_walk.o refs_alloc_row.o refs_alloc_map.o refs_alloc_txn.o refs_alloc_chk.o
 refs-$(REFS_W) += refs_alloc_hold.o
 refs-$(REFS_W) += refs_wpolicy.o refs_wnode.o refs_wsplit.o refs_wtree.o refs_wedit.o
 refs-$(REFS_W) += refs_wbulk.o refs_wtree_tx.o
-refs-$(REFS_W) += refs_wckpt.o refs_wtx.o refs_wcommit.o
+refs-$(REFS_W) += refs_wckpt.o refs_w1x_ckpt.o refs_wtx.o refs_wtx_own.o refs_wcommit.o
 refs-$(REFS_W) += refs_wpolicy_obj.o refs_wids.o refs_wobj.o refs_wpc.o refs_wobjroot.o refs_wfmt.o
 refs-$(REFS_W) += refs_alloc_cls.o refs_alloc_fixed.o refs_alloc_load.o
 refs-$(REFS_W) += refs_alloc_sum.o refs_alloc_fmt.o refs_alloc_settle.o
@@ -77,11 +77,13 @@ refs-$(REFS_KTW) += \
 	tests/refs_alloc_fixed_test.o tests/refs_alloc_load_test.o \
 	tests/refs_alloc_sum_test.o tests/refs_alloc_fmt_test.o
 refs-$(REFS_KTW) += \
-	tests/refs_wfix.o tests/refs_wtx_test.o tests/refs_wckpt_test.o
+	tests/refs_wfix.o tests/refs_wtx_test.o tests/refs_wckpt_test.o \
+	tests/refs_w1x_ckpt_test.o
 refs-$(REFS_KTW) += \
 	tests/refs_wids_test.o tests/refs_wobj_test.o tests/refs_wpc_test.o \
 	tests/refs_wfmt_test.o
 refs-$(REFS_KTW) += tests/refs_wver_test.o
+refs-$(REFS_KTW) += tests/refs_w1x_own_test.o tests/refs_w1x_alloc_test.o tests/refs_w1x_ext_test.o tests/refs_w1x_rec_test.o
 refs-$(REFS_KTW) += tests/refs_wgate_test.o tests/refs_wdata_test.o tests/refs_wname_test.o tests/refs_wrec_test.o tests/refs_wconv_test.o tests/refs_wpend_test.o tests/refs_wsd_test.o
 refs-$(REFS_KTW) += tests/refs_wusn_test.o tests/refs_kresv_test.o
 refs-$(REFS_KTW) += tests/refs_wea_test.o tests/refs_wrc_test.o

@@ -33,6 +33,7 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_wobj.h"
+#include "refs_wver.h"
 
 /**
  * refs_wfmt_set() - the format set of a version
@@ -164,7 +165,7 @@ int refs_wfmt_objects(const struct refs_wfmt_args *a, struct refs_wfmt_result *r
 		return -EINVAL;
 	pol = a->pol;
 	if (!pol) {
-		ret = refs_wobj_policy_get(a->v->minor, &pol);
+		ret = refs_wobj_policy_get(refs_wver_key(a->v), &pol);
 		if (ret)
 			return ret;
 	}

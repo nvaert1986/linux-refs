@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <linux/fs.h>
 
+#include "refs_alloc.h"
 #include "refs_tool.h"
 #include "refs_upgrade.h"
 #include "refs_user.h"
@@ -68,6 +69,25 @@ static int ask(const struct refs_upg_class *c)
 	return yes;
 }
 
+/*
+ * Files and folders keep the record of the version before. On 3.7 and 3.14
+ * Windows converts one when it opens the file; from a read-only disk it does
+ * not read it (Server 2022: error 793, Server 2025: file not found), also
+ * after its own upgrade. On 3.4 it converts nothing.
+ */
+static void report_done(const struct refs_upg_class *c, bool no_check)
+{
+	printf(NAME ": done: the volume is 3.%u%s\n", c->step->to,
+	       no_check ? " (not checked: --no-check)" :
+	       ", the strict check passed");
+	if (c->step->to < 7)
+		return;
+	/* the name on every line: a script can tell them from the change list */
+	fputs(NAME ": warning: Windows may not read some files while the disk is read-only\n"
+	      NAME ": attach it writable in Windows once and open every file there\n"
+	      NAME ": Windows' own upgrade does the same; no data is damaged\n", stdout);
+}
+
 int main(int argc, char **argv)
 {
 	struct refs_tool t = { .name = NAME };
@@ -83,6 +103,8 @@ int main(int argc, char **argv)
 
 #ifdef REFS_UPG_TEST_VALUES
 	refs_upg_testvals_enable();
+	/* the counts beta3 to beta6 wrote, for tests/kernel/write-itest.sh */
+	refs_alloc_test_upg_clock = !!getenv("REFS_TEST_UPG_CLOCK");
 #endif
 	ret = refs_upg_opts_parse(argc, argv, &o, err, sizeof(err));
 	if (ret) {
@@ -182,9 +204,7 @@ int main(int argc, char **argv)
 		       ": stopped after line %u on request: the volume is %s; run refs-upgrade again to finish it\n",
 		       r.lines_done, refs_upg_state_name(r.state_after));
 	else
-		printf(NAME ": done: the volume is 3.%u%s\n", c.step->to,
-		       o.no_check ? " (not checked: --no-check)" :
-		       ", the strict check passed");
+		report_done(&c, o.no_check);
 out:
 	free(text);
 	refs_dev_put(dev);

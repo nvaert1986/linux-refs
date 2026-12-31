@@ -7,7 +7,9 @@
  * the standard transactions, as a prefix, as a seeded subset of the
  * unflushed writes and as a checkpoint write torn at each sector. After
  * every cut the reader opens the old or the new state, never a mix.
- * Userspace only; the volumes are the builder's, the data is invented.
+ * On ReFS 1.1 and 1.2 (spec 057 T029) also: in whose cluster a page is placed,
+ * the second index roots, which roots may change. Userspace only; the volumes
+ * are the builder's, the data is invented.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +20,9 @@
 #include "refs_pcache.h"
 #include "refs_strict.h"
 #include "refs_user.h"
+#include "refs_w1x_own.h"
 #include "refs_wdev.h"
+#include "refs_wtx_int.h"
 #include "tests/refs_wfix.h"
 
 #define NLAYOUT	6
@@ -1140,6 +1144,659 @@ static void wcommit_poison(struct kunit *test)
 	}
 }
 
+/* ---- ReFS 1.1 and 1.2 (spec 057 T029) ---- */
+
+#define V1_BS		REFS_V1X_BLOCK_SIZE
+#define V1_DOCS		0x701	/* a folder of one page with one file */
+#define V1_DEEP		0x702	/* its many.bin has a page of its own */
+#define V1_REC_OWN	0x320	/* a file's clusters in its record (F-V1X-051) */
+#define V1_REF_OFF	0x98	/* the root references of a checkpoint */
+#define V1_LOG		64
+
+/* What the allocator was asked, in order */
+struct v1_call {
+	bool take;
+	enum refs_walloc_kind k;
+	const struct refs_w1x_own *own;
+	u64 block;
+};
+
+/*
+ * The simplest allocator that keeps the rules of 1.x: a page goes to a clear
+ * block of a cluster of its owner that nothing left in this transaction, else
+ * to the next new cluster; an allocator page to the next block of the runs
+ */
+struct v1_alloc {
+	struct v1_call log[V1_LOG];
+	u32 n;
+	u64 next;	/* new cluster */
+	u64 run;	/* new block of the runs */
+	u32 checks;
+	u32 aborts;
+	u32 poisons;
+	u32 ckpts;
+	u32 durables;
+	bool keep_gone;	/* settle forgets the clusters without a page */
+};
+
+static bool v1_left(const struct v1_alloc *a, u64 block)
+{
+	u32 i;
+
+	for (i = 0; i < a->n; i++)
+		if (!a->log[i].take && a->log[i].block == block)
+			return true;
+	return false;
+}
+
+static int v1_take(void *ctx, enum refs_walloc_kind k, u32 n,
+		   struct refs_w1x_own *own, struct refs_walloc_place *out)
+{
+	struct v1_alloc *a = ctx;
+	u64 b = 0;
+	u32 i, c;
+
+	/* one block, and an owner exactly where F-V1X-051 has one */
+	if (n != 1 || !(k == REFS_WA_PAGE) != !own || k == REFS_WA_PAGE_CONT ||
+	    a->n == V1_LOG)
+		return -EINVAL;
+	if (!own)
+		b = a->run++;
+	for (i = 0; own && !b && i < own->n; i++)
+		for (c = 0; !b && c < 4; c++)
+			if (!(own->rows[i].set & (1U << c)) &&
+			    !v1_left(a, own->rows[i].start + c)) {
+				own->rows[i].set |= 1U << c;
+				own->rows[i].gone = false;
+				b = own->rows[i].start + c;
+			}
+	if (own && !b) {
+		if (own->n == own->cap)
+			return -EFBIG;
+		b = a->next;
+		a->next += 4;
+		own->rows[own->n].start = b;
+		own->rows[own->n].gone = false;
+		own->rows[own->n++].set = 1;
+	}
+	a->log[a->n++] = (struct v1_call){ true, k, own, b };
+	*out = (struct refs_walloc_place){ b, b, 1 };
+	return 0;
+}
+
+static int v1_free_at(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n,
+		      struct refs_w1x_own *own)
+{
+	struct v1_alloc *a = ctx;
+	u32 i;
+
+	if (n != 1 || !(k == REFS_WA_PAGE) != !own || a->n == V1_LOG)
+		return -EINVAL;
+	for (i = 0; own && i < own->n; i++)
+		if (own->rows[i].start == (lcn & ~3ULL))
+			break;
+	if (own && (i == own->n || !(own->rows[i].set & (1U << (lcn & 3)))))
+		return -EROFS;
+	if (own) {
+		own->rows[i].set &= ~(1U << (lcn & 3));
+		own->rows[i].gone = !own->rows[i].set;
+	}
+	a->log[a->n++] = (struct v1_call){ false, k, own, lcn };
+	return 0;
+}
+
+static int v1_settle(void *ctx, struct refs_wtx *tx)
+{
+	struct v1_alloc *a = ctx;
+	struct refs_w1x_own *own;
+	u32 i = 0, k, w;
+
+	while (!a->keep_gone && (own = refs_wtx_own_next(tx, &i))) {
+		for (k = 0, w = 0; k < own->n; k++)
+			if (!own->rows[k].gone)
+				own->rows[w++] = own->rows[k];
+		own->n = w;
+	}
+	return 0;
+}
+
+static void v1_durable(void *ctx, u64 clock)
+{
+	((struct v1_alloc *)ctx)->durables++;
+}
+
+static void v1_abort(void *ctx)
+{
+	((struct v1_alloc *)ctx)->aborts++;
+}
+
+static void v1_ckpted(void *ctx)
+{
+	((struct v1_alloc *)ctx)->ckpts++;
+	((struct v1_alloc *)ctx)->n = 0;
+}
+
+static void v1_poison(void *ctx)
+{
+	((struct v1_alloc *)ctx)->poisons++;
+}
+
+static int v1_status(void *ctx)
+{
+	return ((struct v1_alloc *)ctx)->poisons ? -EIO : 0;
+}
+
+static int v1_own_check(void *ctx, const struct refs_w1x_own *own)
+{
+	((struct v1_alloc *)ctx)->checks++;
+	return 0;
+}
+
+static const struct refs_walloc_ops v1_ops = {
+	.take = v1_take,
+	.free_at = v1_free_at,
+	.settle = v1_settle,
+	.durable = v1_durable,
+	.abort = v1_abort,
+	.checkpointed = v1_ckpted,
+	.poison = v1_poison,
+	.status = v1_status,
+	.own_check = v1_own_check,
+};
+
+struct v1env {
+	struct kunit *test;
+	u8 *img;	/* as built */
+	u8 *scratch;
+	u64 bytes;
+	struct refs_dev *mem;
+	struct refs_wdev *wd;
+	struct refs_volume *vol;
+	struct v1_alloc al;
+	struct refs_wtx tx;
+};
+
+static int v1_begin(struct v1env *e)
+{
+	struct refs_wtx_opts o = { .payload = REFS_WCKPT_PL_NONE };
+
+	return refs_wtx_begin(&e->tx, &e->vol->pc, &e->vol->cmap, &e->vol->sb,
+			      &v1_ops, &e->al, &o);
+}
+
+static void v1_open(struct kunit *test, struct v1env *e, u8 minor)
+{
+	memset(e, 0, sizeof(*e));
+	e->test = test;
+	e->img = rb_v1x_volume(minor, RB_V1X_MORE, &e->bytes);
+	KUNIT_ASSERT_NOT_NULL(test, e->img);
+	e->scratch = malloc(e->bytes);
+	KUNIT_ASSERT_NOT_NULL(test, e->scratch);
+	KUNIT_ASSERT_EQ(test, refs_memdev_create_rw(e->img, e->bytes, &e->mem), 0);
+	KUNIT_ASSERT_EQ(test, refs_wdev_create(e->mem, &e->wd), 0);
+	KUNIT_ASSERT_EQ(test, refs_volume_open(&e->wd->dev, NULL, &e->vol), 0);
+	e->al.next = 0x800;
+	e->al.run = 0x50;
+	KUNIT_ASSERT_EQ(test, v1_begin(e), 0);
+}
+
+static void v1_close(struct v1env *e)
+{
+	refs_wtx_release(&e->tx);
+	refs_volume_close(e->vol);
+	refs_wdev_free(e->wd);
+	refs_dev_put(e->mem);
+	refs_free(e->img);
+	free(e->scratch);
+}
+
+/* The root page of a folder as the transaction has it */
+static void v1_root(struct v1env *e, u64 dir, struct refs_wtx_tbl *tbl,
+		    struct refs_pageref *ref, struct refs_wnode *n)
+{
+	struct refs_object o;
+
+	KUNIT_ASSERT_EQ(e->test, refs_obj_lookup(e->vol, dir, &o), 0);
+	*tbl = (struct refs_wtx_tbl){ .table_id = dir, .schema = 0x130 };
+	*ref = o.root;
+	KUNIT_ASSERT_EQ(e->test, refs_wtx_load(&e->tx, tbl, ref, true, n), 0);
+}
+
+/* The root page of a folder of one page goes to a new place */
+static int v1_move(struct v1env *e, u64 dir)
+{
+	struct refs_pageref ref, nw;
+	struct refs_wtx_tbl tbl;
+	struct refs_wnode n;
+	int ret;
+
+	v1_root(e, dir, &tbl, &ref, &n);
+	ret = refs_wtx_put(&e->tx, &n, &ref, &nw);
+	if (ret)
+		refs_wnode_release(&n);
+	return ret ? ret : refs_wtx_obj_root(&e->tx, dir, &nw);
+}
+
+/* The row of the file whose record names the most, by its record's length */
+static struct refs_wrow *v1_file_row(struct refs_wnode *n, u32 nth)
+{
+	u32 i;
+
+	for (i = 0; i < n->nrows; i++)
+		if (n->rows[i].val_len == RB_V1X_REC_LEN &&
+		    !(refs_le32(n->rows[i].val + 8) & 1) && !nth--)
+			return &n->rows[i];
+	return NULL;
+}
+
+/* What a commit writes and in which order; what stays (FR-017, FR-024) */
+static void wcommit_v1x_page(struct kunit *test)
+{
+	struct v1env e;
+	u8 minor;
+
+	for (minor = 1; minor <= 2; minor++) {
+		const struct refs_w1x_own *own;
+		struct refs_object o, o2;
+		struct refs_volume *v2;
+		struct refs_ckpt base;
+		struct refs_dev *d;
+		struct refs_wtx_tbl tbl;
+		struct refs_pageref ref;
+		struct refs_wnode n;
+		u8 want[V1_BS];
+		u32 i, k;
+		u64 ck;
+
+		v1_open(test, &e, minor);
+		base = e.tx.base;
+		KUNIT_ASSERT_EQ(test, refs_obj_lookup(e.vol, V1_DOCS, &o), 0);
+		KUNIT_ASSERT_EQ(test, v1_move(&e, V1_DOCS), 0);
+		KUNIT_EXPECT_EQ(test, e.tx.changed, REFS_WCKPT_ROOT(0));
+		/* the folder's page beside its old place, in its own cluster */
+		KUNIT_ASSERT_EQ(test, e.al.n, 4);
+		KUNIT_EXPECT_TRUE(test, e.al.log[0].take && e.al.log[2].take);
+		KUNIT_EXPECT_EQ(test, e.al.log[0].block, o.root.lcn[0] + 1);
+		KUNIT_EXPECT_EQ(test, e.al.log[1].block, o.root.lcn[0]);
+		KUNIT_EXPECT_EQ(test, e.al.log[2].block, base.roots[0].lcn[0] + 1);
+		KUNIT_EXPECT_NE(test, (long)e.al.log[0].own, (long)e.al.log[2].own);
+		KUNIT_EXPECT_EQ(test, e.al.checks, 2);
+		KUNIT_ASSERT_EQ(test, refs_wdev_nevents(e.wd), 0);
+		KUNIT_ASSERT_EQ(test, refs_wtx_commit(&e.tx, true), 0);
+
+		/* two pages, flush, the older checkpoint, flush: one block each */
+		KUNIT_ASSERT_EQ(test, refs_wdev_nevents(e.wd), 5);
+		for (i = 0; i < 5; i++) {
+			const struct refs_wev *ev = refs_wdev_event(e.wd, i);
+
+			KUNIT_ASSERT_EQ(test, ev->kind, i == 2 || i == 4 ?
+					REFS_WEV_FLUSH : REFS_WEV_WRITE);
+			if (ev->kind == REFS_WEV_WRITE)
+				KUNIT_ASSERT_EQ(test, ev->len, V1_BS);
+		}
+		KUNIT_EXPECT_EQ(test, refs_wdev_event(e.wd, 0)->off,
+				(o.root.lcn[0] + 1) * V1_BS);
+		KUNIT_EXPECT_EQ(test, refs_wdev_event(e.wd, 1)->off,
+				(base.roots[0].lcn[0] + 1) * V1_BS);
+		ck = e.vol->sb.ckpt_lcn[1 - base.copy];
+		KUNIT_EXPECT_EQ(test, refs_wdev_event(e.wd, 3)->off, ck * V1_BS);
+		KUNIT_EXPECT_EQ(test, e.al.ckpts, 1);
+		KUNIT_EXPECT_EQ(test, e.al.durables, 1);
+
+		/* the checkpoint: the base with a clock, a root, no payload */
+		KUNIT_ASSERT_EQ(test, refs_dev_read(e.mem, ck * V1_BS, e.scratch,
+						    V1_BS), 0);
+		memcpy(want, e.img + base.lcn * V1_BS, V1_BS);
+		refs_put_le64(want, ck);
+		refs_put_le64(want + 0x08, base.clock + 1);
+		refs_put_le64(want + REFS_V1X_CKPT_CLOCK_OFF, base.clock + 1);
+		refs_put_le64(want + REFS_V1X_CKPT_PAYLOAD_OFF, 0);
+		memcpy(want + 0x80, e.scratch + 0x80, 0x18);
+		memcpy(want + V1_REF_OFF, e.scratch + V1_REF_OFF, 0x18);
+		KUNIT_EXPECT_MEMEQ(test, e.scratch, want, V1_BS);
+
+		/* the readers, and the second roots: one page, the new one */
+		KUNIT_ASSERT_EQ(test, refs_dev_read(e.mem, 0, e.scratch, e.bytes),
+				0);
+		KUNIT_ASSERT_EQ(test, refs_memdev_create(e.scratch, e.bytes, &d), 0);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(d, NULL, &v2), 0);
+		KUNIT_EXPECT_EQ(test, v2->ck.clock, base.clock + 1);
+		KUNIT_EXPECT_TRUE(test, v2->ck.unclean);
+		KUNIT_ASSERT_EQ(test, refs_obj_lookup(v2, V1_DOCS, &o2), 0);
+		KUNIT_EXPECT_EQ(test, o2.root.lcn[0], o.root.lcn[0] + 1);
+		refs_volume_close(v2);
+		refs_dev_put(d);
+		KUNIT_ASSERT_EQ(test, refs_wtx_next(&e.tx), 0);
+		tbl = (struct refs_wtx_tbl){ .table_id = V1_DOCS, .schema = 0x130 };
+		KUNIT_ASSERT_EQ(test, refs_wtx_load(&e.tx, &tbl, &o2.root, true, &n),
+				0);
+		own = n.own;
+		KUNIT_ASSERT_EQ(test, own->n, 1);
+		KUNIT_EXPECT_EQ(test, own->rows[0].set, 2);
+		refs_wnode_release(&n);
+		KUNIT_ASSERT_EQ(test, refs_wtx_tbl(&e.tx, 0, &tbl), 0);
+		ref = *refs_wtx_root(&e.tx, 0);
+		KUNIT_ASSERT_EQ(test, refs_wtx_load(&e.tx, &tbl, &ref, true, &n), 0);
+		KUNIT_EXPECT_EQ(test, n.own->rows[0].set, 2);
+		refs_wnode_release(&n);
+
+		/* nothing else changed on the volume */
+		for (k = 0; k < e.bytes / V1_BS; k++) {
+			bool may = k == ck || k == o.root.lcn[0] + 1 ||
+				   k == base.roots[0].lcn[0] + 1;
+
+			KUNIT_ASSERT_TRUE(test, may ||
+					  !memcmp(e.scratch + (u64)k * V1_BS,
+						  e.img + (u64)k * V1_BS, V1_BS));
+		}
+
+		/* the clean unmount: both slots, no root changed (FR-027) */
+		KUNIT_ASSERT_EQ(test, refs_wtx_dismount(&e.tx, NULL), 0);
+		KUNIT_ASSERT_EQ(test, refs_ckpt_read(&e.wd->dev, &e.vol->vbr,
+						     &e.vol->sb, &base), 0);
+		KUNIT_EXPECT_FALSE(test, base.unclean);
+		KUNIT_EXPECT_EQ(test, base.clock, e.tx.base.clock);
+		KUNIT_EXPECT_EQ(test, base.other_clock + 1, base.clock);
+		for (i = 0; i < 2; i++) {
+			KUNIT_ASSERT_EQ(test,
+					refs_dev_read(e.mem, e.vol->sb.ckpt_lcn[i] *
+						      V1_BS, e.scratch, V1_BS), 0);
+			KUNIT_EXPECT_EQ(test, refs_le32(e.scratch +
+							REFS_V1X_CKPT_PAYLOAD_OFF),
+					0x128);
+			KUNIT_EXPECT_EQ(test, refs_le32(e.scratch +
+							REFS_V1X_CKPT_PAYLOAD_LEN),
+					0x20);
+		}
+		v1_close(&e);
+	}
+}
+
+/* A page place is asked with the right owner, or not at all (FR-021) */
+static void wcommit_v1x_owner(struct kunit *test)
+{
+	static const u8 key[24] = { 1 };
+	struct refs_wtx_own *dir, *file, *none = NULL;
+	struct refs_pageref ref, leaf, nw;
+	struct refs_wtx_tbl tbl, at;
+	struct refs_wnode n, p;
+	struct refs_wrow *r;
+	struct v1env e;
+	u64 page;
+	u32 i;
+
+	v1_open(test, &e, 2);
+	/* a new page that is not a root: nobody can guess its owner */
+	KUNIT_ASSERT_EQ(test, refs_wnode_init(&p, &e.vol->vbr, V1_DOCS, 0x120, 0,
+					      false, NULL, 0, NULL, NULL), 0);
+	KUNIT_EXPECT_EQ(test, refs_wtx_put(&e.tx, &p, NULL, &nw), -EINVAL);
+	v1_root(&e, V1_DOCS, &tbl, &ref, &n);
+	KUNIT_ASSERT_EQ(test, refs_wtx_own_table(&e.tx, &tbl, &ref, &dir), 0);
+	KUNIT_ASSERT_NOT_NULL(test, dir);
+	KUNIT_EXPECT_EQ(test, refs_wtx_put(&e.tx, &p, NULL, &nw), -EINVAL);
+
+	/* its folder's page and its file's page: the same ID, other clusters */
+	r = v1_file_row(&n, 0);
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	KUNIT_ASSERT_EQ(test, refs_wtx_own_file(&e.tx, V1_DOCS, r->key, r->key_len,
+						r->val, r->val_len, &file), 0);
+	KUNIT_ASSERT_NOT_NULL(test, file);
+	KUNIT_EXPECT_NE(test, (long)dir, (long)file);
+	KUNIT_ASSERT_EQ(test, refs_wtx_put_own(&e.tx, &p, NULL, file, &leaf), 0);
+	KUNIT_EXPECT_EQ(test, leaf.lcn[0], 0x800);
+	KUNIT_ASSERT_EQ(test, refs_wnode_init(&p, &e.vol->vbr, V1_DOCS, 0x130, 0,
+					      false, NULL, 0, NULL, NULL), 0);
+	KUNIT_ASSERT_EQ(test, refs_wtx_put_own(&e.tx, &p, NULL, dir, &nw), 0);
+	KUNIT_EXPECT_EQ(test, nw.lcn[0], ref.lcn[0] + 1);
+	KUNIT_EXPECT_NE(test, (long)e.al.log[0].own, (long)e.al.log[1].own);
+	/* the owner of a dirty page is known, another one is refused */
+	KUNIT_EXPECT_EQ(test, refs_wtx_drop_own(&e.tx, V1_DOCS, &leaf, dir),
+			-EINVAL);
+	KUNIT_ASSERT_EQ(test, refs_wtx_drop(&e.tx, V1_DOCS, &leaf), 0);
+	KUNIT_EXPECT_EQ(test, (long)e.al.log[2].own, (long)e.al.log[0].own);
+
+	/* a record that is a folder's has no clusters, nor has other bytes */
+	for (i = 0; i < n.nrows; i++)
+		if (n.rows[i].val_len != RB_V1X_REC_LEN ||
+		    (refs_le32(n.rows[i].val + 8) & 1))
+			KUNIT_EXPECT_EQ(test,
+					refs_wtx_own_file(&e.tx, V1_DOCS, key, 24,
+							  n.rows[i].val,
+							  n.rows[i].val_len,
+							  &none), -EINVAL);
+	refs_wnode_release(&n);
+
+	/* the allocator tables have no owner; a put with one is refused */
+	KUNIT_ASSERT_EQ(test, refs_wtx_tbl(&e.tx, 2, &at), 0);
+	KUNIT_ASSERT_EQ(test, refs_wtx_own_table(&e.tx, &at,
+						 refs_wtx_root(&e.tx, 2), &none), 0);
+	KUNIT_EXPECT_NULL(test, none);
+	KUNIT_ASSERT_EQ(test, refs_wtx_load(&e.tx, &at, refs_wtx_root(&e.tx, 2),
+					    true, &p), 0);
+	KUNIT_EXPECT_EQ(test, refs_wtx_put_own(&e.tx, &p, refs_wtx_root(&e.tx, 2),
+					       dir, &nw), -EINVAL);
+	KUNIT_ASSERT_EQ(test, refs_wtx_put(&e.tx, &p, refs_wtx_root(&e.tx, 2),
+					   &nw), 0);
+	KUNIT_EXPECT_EQ(test, nw.lcn[0], 0x50);
+	refs_wtx_abort(&e.tx);
+
+	/*
+	 * the page of a stream table: the clusters are in the file's record,
+	 * not in the folder's root page, which has the page's ID
+	 */
+	KUNIT_ASSERT_EQ(test, refs_wtx_next(&e.tx), 0);
+	e.al.n = 0;
+	v1_root(&e, V1_DEEP, &tbl, &ref, &n);
+	KUNIT_ASSERT_EQ(test, n.level, 1);
+	page = 0;
+	for (i = 0; !page && i < n.nrows; i++) {
+		u32 k;
+
+		KUNIT_ASSERT_EQ(test, refs_pageref_parse(n.rows[i].val, 24, 24, 0,
+							 &leaf), 0);
+		KUNIT_ASSERT_EQ(test, refs_wtx_load(&e.tx, &tbl, &leaf, false, &p),
+				0);
+		for (k = 0; !page && (r = v1_file_row(&p, k)); k++) {
+			KUNIT_ASSERT_EQ(test,
+					refs_wtx_own_file(&e.tx, V1_DEEP, r->key,
+							  r->key_len, r->val,
+							  r->val_len, &file), 0);
+			if (e.tx.own[e.tx.nown - 1]->rows.n)
+				page = e.tx.own[e.tx.nown - 1]->rows.rows[0].start;
+		}
+		refs_wnode_release(&p);
+	}
+	refs_wnode_release(&n);
+	KUNIT_ASSERT_NE(test, page, 0);
+	KUNIT_ASSERT_EQ(test, refs_dev_read(e.mem, page * V1_BS, e.scratch, V1_BS),
+			0);
+	leaf = (struct refs_pageref){};
+	{
+		u64 lcn[REFS_REF_LCNS] = { page };
+
+		KUNIT_ASSERT_EQ(test, refs_pageref_build(&leaf, REFS_CSUM_CRC64, lcn,
+							 1, e.scratch, V1_BS), 0);
+	}
+	tbl.schema = 0x120;
+	KUNIT_ASSERT_EQ(test, refs_wtx_load(&e.tx, &tbl, &leaf, false, &p), 0);
+	KUNIT_ASSERT_EQ(test, refs_wtx_put_own(&e.tx, &p, &leaf, file, &nw), 0);
+	KUNIT_EXPECT_EQ(test, nw.lcn[0], page + 1);
+	refs_wtx_abort(&e.tx);
+	KUNIT_EXPECT_EQ(test, e.tx.nown, 0);
+	v1_close(&e);
+}
+
+/* The clusters reach the root page and the record before the seal */
+static void wcommit_v1x_stored(struct kunit *test)
+{
+	struct refs_pageref ref, nref, leaf;
+	struct refs_wtx_own *file;
+	struct refs_w1x_own own;
+	struct refs_wtx_tbl tbl;
+	struct refs_wnode n, p;
+	struct refs_wrow *r;
+	struct v1env e;
+	int mode;
+
+	/* 0: as it should; 1: the record is not put; 2: a cluster is kept */
+	for (mode = 0; mode < 3; mode++) {
+		v1_open(test, &e, 1);
+		e.al.keep_gone = mode == 2;
+		v1_root(&e, V1_DOCS, &tbl, &ref, &n);
+		r = v1_file_row(&n, 0);
+		KUNIT_ASSERT_NOT_NULL(test, r);
+		KUNIT_ASSERT_EQ(test, refs_wtx_own_file(&e.tx, V1_DOCS, r->key,
+							r->key_len, r->val,
+							r->val_len, &file), 0);
+		KUNIT_ASSERT_EQ(test, refs_wnode_init(&p, &e.vol->vbr, V1_DOCS,
+						      0x120, 0, false, NULL, 0,
+						      NULL, NULL), 0);
+		KUNIT_ASSERT_EQ(test, refs_wtx_put_own(&e.tx, &p, NULL, file, &leaf),
+				0);
+		if (mode == 2)
+			KUNIT_ASSERT_EQ(test, refs_wtx_drop(&e.tx, V1_DOCS, &leaf),
+					0);
+		if (mode != 1) {
+			KUNIT_ASSERT_EQ(test, refs_wtx_put(&e.tx, &n, &ref, &nref),
+					0);
+			KUNIT_ASSERT_EQ(test, refs_wtx_obj_root(&e.tx, V1_DOCS,
+								&nref), 0);
+		} else {
+			refs_wnode_release(&n);
+		}
+		KUNIT_ASSERT_EQ(test, refs_wtx_commit(&e.tx, true),
+				mode ? -EINVAL : 0);
+		if (mode) {
+			KUNIT_EXPECT_EQ(test, refs_wdev_nevents(e.wd), 0);
+			KUNIT_EXPECT_EQ(test, e.al.aborts, 1);
+			v1_close(&e);
+			continue;
+		}
+		KUNIT_ASSERT_EQ(test, refs_wtx_next(&e.tx), 0);
+		refs_volume_close(e.vol);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(&e.wd->dev, NULL, &e.vol), 0);
+		refs_wtx_release(&e.tx);
+		{
+			struct refs_wtx_opts o = {
+				.payload = REFS_WCKPT_PL_NONE,
+				.flags = REFS_WTX_SESSION,
+				.session_clock = e.vol->ck.clock,
+			};
+
+			KUNIT_ASSERT_EQ(test, refs_wtx_begin(&e.tx, &e.vol->pc,
+							     &e.vol->cmap,
+							     &e.vol->sb, &v1_ops,
+							     &e.al, &o), 0);
+		}
+		v1_root(&e, V1_DOCS, &tbl, &ref, &n);
+		KUNIT_EXPECT_EQ(test, n.own->n, 1);
+		KUNIT_EXPECT_EQ(test, n.own->rows[0].set, 2);
+		r = v1_file_row(&n, 0);
+		KUNIT_ASSERT_EQ(test,
+				refs_w1x_own_decode(&own, r->val + V1_REC_OWN,
+						    r->val_len - V1_REC_OWN,
+						    RB_V1X_BLOCKS, true), 0);
+		KUNIT_ASSERT_EQ(test, own.n, 1);
+		KUNIT_EXPECT_EQ(test, own.rows[0].start, 0x800);
+		KUNIT_EXPECT_EQ(test, own.rows[0].set, 1);
+		refs_w1x_own_release(&own);
+		refs_wnode_release(&n);
+		v1_close(&e);
+	}
+}
+
+/* Which roots may change (FR-025) and what a caller may ask (FR-027) */
+static void wcommit_v1x_roots(struct kunit *test)
+{
+	struct v1env e;
+	u8 minor;
+	u32 i;
+
+	for (minor = 1; minor <= 2; minor++) {
+		struct refs_wtx_opts bad[6] = {
+			{ .payload = REFS_WCKPT_PL_CLEAN },
+			{ .payload = REFS_WCKPT_PL_NONE,
+			  .flags = REFS_WTX_FORMAT },
+			{ .payload = REFS_WCKPT_PL_NONE,
+			  .flags = REFS_WTX_REPLAY, .log_pos = 0x1000 },
+			{ .payload = REFS_WCKPT_PL_NONE, .log_floor = 1 },
+			{ .payload = REFS_WCKPT_PL_NONE, .log_pos = 1 },
+			{ .payload = REFS_WCKPT_PL_NONE, .roots_extra = 1 << 4 },
+		};
+		struct refs_wtx_tbl tbl;
+
+		v1_open(test, &e, minor);
+		for (i = 0; i < 8; i++) {
+			const struct refs_pageref r = e.tx.base.roots[i % 6];
+			bool ok = i < 4 || (i == 5 && minor == 2);
+
+			KUNIT_EXPECT_EQ(test, refs_wtx_set_root(&e.tx, i, &r),
+					ok ? 0 : -EINVAL);
+			KUNIT_EXPECT_EQ(test, refs_wtx_tbl(&e.tx, i, &tbl),
+					i < 6 ? 0 : -EINVAL);
+			if (i < 6)
+				KUNIT_EXPECT_EQ(test, tbl.table_id,
+						refs_global_roots_v1x[i].table_id);
+		}
+		/* a role that 1.x has elsewhere, or not at all */
+		KUNIT_EXPECT_EQ(test, refs_wtx_role(&e.tx, REFS_ROOT_OBJECT), 0);
+		KUNIT_EXPECT_EQ(test, refs_wtx_role(&e.tx, REFS_ROOT_PARENT_CHILD),
+				5);
+		KUNIT_EXPECT_EQ(test, refs_wtx_role(&e.tx, REFS_ROOT_OBJECT2),
+				-ENOENT);
+		KUNIT_EXPECT_EQ(test, refs_wtx_role(&e.tx, REFS_ROOT_CONTAINER),
+				-ENOENT);
+		refs_wtx_release(&e.tx);
+		for (i = 0; i < ARRAY_SIZE(bad); i++) {
+			KUNIT_EXPECT_EQ(test,
+					refs_wtx_begin(&e.tx, &e.vol->pc,
+						       &e.vol->cmap, &e.vol->sb,
+						       &v1_ops, &e.al, &bad[i]),
+					-EINVAL);
+			refs_wtx_release(&e.tx);
+		}
+		KUNIT_EXPECT_EQ(test, refs_wdev_nevents(e.wd), 0);
+		v1_close(&e);
+	}
+}
+
+static int v1_count(void *ctx, const struct refs_row *row)
+{
+	(*(u32 *)ctx)++;
+	return 0;
+}
+
+/* Every event fails once: the old state or the new one, never a mix */
+static void wcommit_v1x_errors(struct kunit *test)
+{
+	struct v1env e;
+	u32 k;
+
+	for (k = 0; k < 5; k++) {
+		struct refs_volume *vol;
+		struct refs_object o;
+		struct refs_tree t = { .root = &o.root, .table_id = V1_DOCS };
+		u32 rows = 0;
+
+		v1_open(test, &e, 2);
+		KUNIT_ASSERT_EQ(test, v1_move(&e, V1_DOCS), 0);
+		refs_wdev_fail_at(e.wd, k);
+		KUNIT_EXPECT_EQ(test, refs_wtx_commit(&e.tx, true), -EIO);
+		KUNIT_EXPECT_EQ(test, e.tx.state, REFS_WTX_FAILED);
+		KUNIT_EXPECT_EQ(test, e.tx.nown, 0);
+		KUNIT_EXPECT_EQ(test, e.al.aborts, k < 3 ? 1 : 0);
+		KUNIT_EXPECT_EQ(test, e.al.poisons, k < 3 ? 0 : 1);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(e.mem, NULL, &vol), 0);
+		KUNIT_EXPECT_EQ(test, vol->ck.clock, e.vol->ck.clock + (k == 4));
+		KUNIT_ASSERT_EQ(test, refs_obj_lookup(vol, V1_DOCS, &o), 0);
+		t.pc = &vol->pc;
+		KUNIT_EXPECT_EQ(test, refs_tree_iter(&t, v1_count, &rows, NULL), 0);
+		KUNIT_EXPECT_GT(test, rows, 3);
+		refs_volume_close(vol);
+		v1_close(&e);
+	}
+}
+
 static struct kunit_case refs_wcommit_test_cases[] = {
 	KUNIT_CASE(wcommit_events),
 	KUNIT_CASE(wcommit_flush_rules),
@@ -1157,6 +1814,11 @@ static struct kunit_case refs_wcommit_test_cases[] = {
 	KUNIT_CASE(wcommit_dismount),
 	KUNIT_CASE(wcommit_dismount_cuts),
 	KUNIT_CASE(wcommit_poison),
+	KUNIT_CASE(wcommit_v1x_page),
+	KUNIT_CASE(wcommit_v1x_owner),
+	KUNIT_CASE(wcommit_v1x_stored),
+	KUNIT_CASE(wcommit_v1x_roots),
+	KUNIT_CASE(wcommit_v1x_errors),
 	{}
 };
 

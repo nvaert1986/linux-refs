@@ -1136,6 +1136,7 @@ static void wtx_pair_content(struct kunit *test)
 			u8 *now = refs_zalloc(w->isz);
 
 			if (k && w->bp.minor != 4) {
+				refs_free(now);
 				wfx_free(w);
 				continue;
 			}

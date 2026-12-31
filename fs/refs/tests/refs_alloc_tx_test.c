@@ -92,7 +92,7 @@ static void random_op(struct refs_alloc *al, u64 *seed, u64 *runs, u32 *nruns)
 		r.free = 0x4000;
 		r.flags = REFS_AF_BITMAP;
 		r.bmoff = REFS_AROW_BMOFF_BITMAP;
-		r.fmt = refs_arow_fmt(al->minor, REFS_AT_MEDIUM);
+		r.fmt = refs_arow_fmt(al->vkey, REFS_AT_MEDIUM);
 		r.table = REFS_AT_MEDIUM;
 		if (refs_atable_replace(al, REFS_AT_MEDIUM, &r))
 			refs_arow_release(&r);
@@ -456,7 +456,7 @@ static void chk_init(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_alloc_init(alp, 1, 0x1000, 0x400), 0);
 	KUNIT_EXPECT_EQ(test, refs_alloc_init(alp, 3, 0x1000, 0x400), 0);
 	KUNIT_EXPECT_EQ(test, refs_alloc_init(alp, 14, 0x1000, 0x400), 0);
-	KUNIT_EXPECT_EQ(test, alp->minor, 14);
+	KUNIT_EXPECT_EQ(test, alp->vkey, 14);
 	KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
 	refs_alloc_release(alp);
 }

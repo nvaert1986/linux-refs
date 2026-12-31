@@ -35,6 +35,7 @@
 #include "refs_le.h"
 #include "refs_shim.h"
 #include "refs_util.h"
+#include "refs_wver.h"
 
 #define AS_1G		0x40000000ULL
 #define AS_4G		0x100000000ULL
@@ -51,7 +52,7 @@
 
 /**
  * refs_alloc_state_word() - the state word of a container at format
- * @minor: minor version: 4, 7 or 14
+ * @vkey: version key (refs_wver_key())
  * @cls: the container's class
  * @ordinal: for a reserved container: its index among the reserved
  *	containers, in key order; ignored for the other classes
@@ -64,11 +65,11 @@
  * Return: the state word; U32_MAX for a class that has none (UNKNOWN) or a
  * version other than 3.4, 3.7 and 3.14.
  */
-u32 refs_alloc_state_word(unsigned int minor, enum refs_acls cls, u32 ordinal)
+u32 refs_alloc_state_word(unsigned int vkey, enum refs_acls cls, u32 ordinal)
 {
-	bool old = minor == 4;
+	bool old = vkey == 4;
 
-	if (minor != 4 && minor != 7 && minor != 14)
+	if (vkey != 4 && vkey != 7 && vkey != 14)
 		return U32_MAX;
 	switch (cls) {
 	case REFS_ACLS_META:
@@ -84,7 +85,7 @@ u32 refs_alloc_state_word(unsigned int minor, enum refs_acls cls, u32 ordinal)
 	case REFS_ACLS_RESERVED:
 		if (old)
 			return REFS_CF_RESERVE40;
-		if (minor == 7 || !ordinal)
+		if (vkey == 7 || !ordinal)
 			return REFS_CF_EMPTY | REFS_CF_RESERVE40;
 		return REFS_CF_EMPTY | REFS_CF_RESERVE40 | REFS_CF_RESERVE400;
 	default:
@@ -116,18 +117,19 @@ u64 refs_alloc_r5(u32 cluster_size, u64 part_clusters)
 
 /**
  * refs_alloc_r6() - the small fixed reserve of table 0x21's summary (+0x30)
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @cluster_size: bytes per cluster
  *
  * F-WR-096: 5 MiB on 3.4 and 3.7, 16 MiB on 3.14, in clusters.
  *
- * Return: R6 in clusters; 0 for a zero cluster size.
+ * Return: R6 in clusters; 0 for a zero cluster size and on 1.x, which has
+ * no table 0x21.
  */
-u64 refs_alloc_r6(unsigned int minor, u32 cluster_size)
+u64 refs_alloc_r6(unsigned int vkey, u32 cluster_size)
 {
-	if (!cluster_size)
+	if (!cluster_size || refs_wver_rf1x(vkey))
 		return 0;
-	return (minor == 14 ? 0x1000000ULL : 0x500000ULL) / cluster_size;
+	return (vkey == 14 ? 0x1000000ULL : 0x500000ULL) / cluster_size;
 }
 
 static u64 round_up(u64 x, u64 to)
@@ -251,7 +253,7 @@ int refs_alloc_area_fmt(const struct refs_alloc *al, u32 cluster_size,
 		refs_put_le64(out + REFS_AAREA_R5,
 			      refs_alloc_r5(cluster_size, part_clusters));
 		refs_put_le64(out + REFS_AAREA_R6,
-			      refs_alloc_r6(al->minor, cluster_size));
+			      refs_alloc_r6(al->vkey, cluster_size));
 		for (i = 0; i < nz; i++) {
 			u8 *e = out + REFS_AAREA_ZONES + i * REFS_AZONE_SIZE;
 
@@ -289,7 +291,7 @@ int refs_alloc_area_fmt(const struct refs_alloc *al, u32 cluster_size,
 int refs_alloc_cont_fill(const struct refs_alloc *al, u32 idx, u8 *val,
 			 u32 len)
 {
-	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
 	const struct refs_acont *c;
 
 	if (!vr || idx >= al->ncont || len < 0x50)

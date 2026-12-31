@@ -166,16 +166,16 @@ static void hold_durable(struct kunit *test)
 
 			KUNIT_ASSERT_EQ(test, cv_volume(alp, minors[m]), 0);
 			refs_alloc_walloc_ops(&ops);
-			KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, &a), 0);
+			KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, NULL, &a), 0);
 			lcn = a.lcn;
 			ops.durable(alp, clock);		/* checkpoint 1 */
 			clock += jump ? 5 : 1;
 			/* freed by checkpoint 2 */
-			KUNIT_ASSERT_EQ(test, ops.free_at(alp, REFS_WA_PAGE, lcn, 4), 0);
+			KUNIT_ASSERT_EQ(test, ops.free_at(alp, REFS_WA_PAGE, lcn, 4, NULL), 0);
 			KUNIT_EXPECT_FALSE(test, ops.can_reuse(alp, lcn));
 			/* taken in checkpoint 2's transaction: never returned */
 			for (n = 0; n < 50; n++) {
-				KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, &b), 0);
+				KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, NULL, &b), 0);
 				KUNIT_EXPECT_TRUE(test, b.lcn + 4 <= lcn || b.lcn >= lcn + 4);
 			}
 			ops.durable(alp, clock);		/* checkpoint 2 */
@@ -183,7 +183,7 @@ static void hold_durable(struct kunit *test)
 			/* checkpoint 3's transaction: still held (N + 1 not durable) */
 			KUNIT_EXPECT_FALSE(test, ops.can_reuse(alp, lcn));
 			for (n = 0; n < 50; n++) {
-				KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, &b), 0);
+				KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, NULL, &b), 0);
 				KUNIT_EXPECT_TRUE(test, b.lcn + 4 <= lcn || b.lcn >= lcn + 4);
 			}
 			ops.durable(alp, clock);		/* checkpoint 3 */
@@ -218,23 +218,23 @@ static void hold_async(struct kunit *test)
 		refs_alloc_walloc_ops(&ops);
 		KUNIT_ASSERT_NOT_NULL(test, ops.checkpointed);
 		/* commit 1 takes X; its checkpoint is written, not flushed */
-		KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, &x), 0);
+		KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, NULL, &x), 0);
 		ops.checkpointed(alp);
 		KUNIT_EXPECT_FALSE(test, alp->txn.active);
 		KUNIT_EXPECT_EQ(test, alp->seq, 1);
 		KUNIT_EXPECT_EQ(test, alp->dseq, 0);
 		/* commit 2: an abort before anything leaves commit 1 alone */
-		KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, &y), 0);
+		KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, NULL, &y), 0);
 		ops.abort(alp);
 		KUNIT_EXPECT_FALSE(test, refs_alloc_is_free(alp, x.lcn));
 		KUNIT_EXPECT_TRUE(test, refs_alloc_is_free(alp, y.lcn));
 		/* commit 2 frees X: checkpoint 1 names it, so it is held */
-		KUNIT_ASSERT_EQ(test, ops.free_at(alp, REFS_WA_PAGE, x.lcn, 4), 0);
+		KUNIT_ASSERT_EQ(test, ops.free_at(alp, REFS_WA_PAGE, x.lcn, 4, NULL), 0);
 		KUNIT_EXPECT_TRUE(test, refs_alloc_is_free(alp, x.lcn));
 		KUNIT_EXPECT_FALSE(test, ops.can_reuse(alp, x.lcn));
 		KUNIT_ASSERT_EQ(test, alp->hold.n, 1);
 		KUNIT_EXPECT_EQ(test, alp->hold.runs[0].seq, 2);
-		KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, &y), 0);
+		KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, NULL, &y), 0);
 		KUNIT_EXPECT_TRUE(test, y.lcn + 4 <= x.lcn || y.lcn >= x.lcn + 4);
 		/* commit 2's first flush makes checkpoint 1 durable */
 		ops.durable(alp, 0);
@@ -248,11 +248,11 @@ static void hold_async(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, alp->hold.n, 0);
 		KUNIT_EXPECT_TRUE(test, ops.can_reuse(alp, x.lcn));
 		/* commit 2 again: free X, checkpoint 2 written */
-		KUNIT_ASSERT_EQ(test, ops.free_at(alp, REFS_WA_PAGE, x.lcn, 4), 0);
+		KUNIT_ASSERT_EQ(test, ops.free_at(alp, REFS_WA_PAGE, x.lcn, 4, NULL), 0);
 		ops.checkpointed(alp);
 		KUNIT_EXPECT_EQ(test, alp->seq, 2);
 		/* commit 3 makes checkpoint 2 durable: X stays held */
-		KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, &z), 0);
+		KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, NULL, &z), 0);
 		KUNIT_EXPECT_TRUE(test, z.lcn + 4 <= x.lcn || z.lcn >= x.lcn + 4);
 		ops.durable(alp, 0);
 		KUNIT_EXPECT_FALSE(test, ops.can_reuse(alp, x.lcn));
@@ -335,19 +335,19 @@ static void hold_poison(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, cv_volume(alp, 14), 0);
 	refs_alloc_walloc_ops(&ops);
-	KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, &a), 0);
+	KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, NULL, &a), 0);
 	ops.checkpointed(alp);
-	KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, &a), 0);
+	KUNIT_ASSERT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, NULL, &a), 0);
 	KUNIT_EXPECT_EQ(test, ops.status(alp), 0);
 	ops.poison(alp);
 	KUNIT_EXPECT_FALSE(test, alp->txn.active);
 	/* not rolled back: the checkpoint may be on disk */
 	KUNIT_EXPECT_FALSE(test, refs_alloc_is_free(alp, a.lcn));
 	KUNIT_EXPECT_EQ(test, ops.status(alp), -EIO);
-	KUNIT_EXPECT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, &a), -EIO);
+	KUNIT_EXPECT_EQ(test, ops.take(alp, REFS_WA_PAGE, 4, NULL, &a), -EIO);
 	KUNIT_EXPECT_EQ(test, refs_alloc_take_at(alp, REFS_WA_PAGE, 0x50, 4, &a),
 			-EIO);
-	KUNIT_EXPECT_EQ(test, ops.free_at(alp, REFS_WA_PAGE, a.lcn, 4), -EIO);
+	KUNIT_EXPECT_EQ(test, ops.free_at(alp, REFS_WA_PAGE, a.lcn, 4, NULL), -EIO);
 	KUNIT_EXPECT_EQ(test, ops.settle(alp, NULL), -EIO);
 	KUNIT_EXPECT_EQ(test, refs_alloc_begin(alp), -EIO);
 	seq = alp->seq;

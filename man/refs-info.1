@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-INFO 1 2026-12-09 "linux-refs 2.0.0-beta6" "User Commands"
+.TH REFS-INFO 1 2026-12-09 "linux-refs 2.0.0-beta7" "User Commands"
 .nh
 .SH NAME
 refs-info \- show what a ReFS volume holds and check its metadata
@@ -57,7 +57,7 @@ not.
 .B \-\-strict
 Run
 .B \-\-check
-and then the checks Windows itself does not make (ReFS 3.1, 3.2, 3.3,
+and then the checks Windows itself does not make (ReFS 1.1, 1.2, 3.1, 3.2, 3.3,
 3.4, 3.7 and 3.14; other versions are refused with exit status 2): file sizes and
 allocated sizes in each file's record against its data, link counts
 against the names, both object table copies equal, the free counts of
@@ -83,11 +83,37 @@ the container counters (check S9) and the words of the container table
 root data block; what the format facts do not state yet is listed once as
 "not checked" with its gap ID (C-3: the log form the old drivers write;
 C-6: container row +0x28 on 3.2 and 3.3).
+On an upgraded 3.7 or 3.14 volume it says how many files and folders still
+have a record in the form of the version before the upgrade (S18). That is
+no fault: Windows leaves them too, and converts a record when it opens the
+file.
+On 1.1 and 1.2 (new in 2.0.0-beta7) the checks S1 to S8, S10, S12 and S13
+apply as far as these versions have the structures, and X1 to X12 cover what
+only they have: page headers (X1), index roots and headers (X2, X3), row
+flags and order (X4, X5), the object, schema and parent-child tables (X6,
+X7), records and directory rows (X8, X9), stream tables (X10) and security
+descriptors (X11), and the clusters each table keeps for its pages (X12).
+There every cluster has exactly one owner: two owners are an error (S7), one
+that is marked in use and that nothing reaches is a warning (S8), as Windows
+leaves some after a power cut.
+A row count of table 0x2 that is too low is a warning as well (X2): Windows
+leaves it when a folder is made and removed shortly after. It does no harm, and
+the writer stores the right number with its first change.
+A folder without a name is right only when it is marked as removed and a file
+that was moved out of it still exists (S5).
+On 1.1 a note counts the names that Windows Server 2012 lists but does not
+find (X5).
+The rows that lead to the pages of an allocator table must name the last
+block of the page on their left (X5), and a folder's next file number must be
+above every number the folder has given (S13).
+Two names of one folder that differ only in upper and lower case are a
+warning on every version (S5 on 3.x, X5 on 1.x); a folder of 3.x that is
+marked as case-sensitive may have them.
 Windows mounts a volume with most of these wrong and reports nothing, so
 this is the check to run on a volume another program wrote.
 Each finding names its check and the format fact it rests on; errors
 make the exit status 1, warnings and notes do not.
-The allocation of every cluster is not checked yet.
+On 3.x the allocation of every cluster is not checked yet.
 .B \-\-strict
 never repairs anything.
 .TP

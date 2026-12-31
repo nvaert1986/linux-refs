@@ -166,7 +166,7 @@ int refs_wusn_place(struct refs_wusn *j, u32 len, u64 *usn, u64 *off,
 /**
  * refs_wusn_init() - the journal state at mount (FR-001, FR-002)
  * @j: the journal
- * @minor: the volume's minor version
+ * @vkey: version key (refs_wver_key())
  * @journal_id: the journal ID (F-USN-001)
  * @max_size: the maximum size (0xF0, F-USN-002)
  * @size: the stream length
@@ -175,14 +175,17 @@ int refs_wusn_place(struct refs_wusn *j, u32 len, u64 *usn, u64 *off,
  * Return: 0, -EOPNOTSUPP for a journal 036 does not write (FR-002: a
  * grown journal, values that break F-USN-004/005).
  */
-int refs_wusn_init(struct refs_wusn *j, u8 minor, u64 journal_id,
+int refs_wusn_init(struct refs_wusn *j, u8 vkey, u64 journal_id,
 		   u64 max_size, u64 size, const u64 payload[4])
 {
 	u64 first = payload[0], next = payload[1], w = payload[2];
 	u64 e = payload[3];
 
 	memset(j, 0, sizeof(*j));
-	if (!refs_wver_rf_built(minor))
+	if (!refs_wver_rf_built(vkey) && !refs_wver_rf1x(vkey))
+		return -EOPNOTSUPP;
+	/* 1.x: no other maximum was seen (057 FR-046) */
+	if (refs_wver_rf1x(vkey) && max_size != REFS_WUSN_MAX_V1X)
 		return -EOPNOTSUPP;
 	if (!size || size % REFS_WUSN_PAGE || size != max_size)
 		return -EOPNOTSUPP;
@@ -201,7 +204,7 @@ int refs_wusn_init(struct refs_wusn *j, u8 minor, u64 journal_id,
 	 */
 	if (next - first > size || (w && first < w && w - first > e))
 		return -EOPNOTSUPP;
-	j->minor = minor;
+	j->vkey = vkey;
 	j->journal_id = journal_id;
 	j->max_size = max_size;
 	j->size = size;
@@ -490,7 +493,7 @@ int refs_wusn_link(struct refs_wusn *j, const struct refs_wusn_ent *ent)
 {
 	if (!j)
 		return 0;
-	if (refs_wver_rf34(j->minor))
+	if (refs_wver_rf34(j->vkey))
 		return -EOPNOTSUPP;
 	return refs_wusn_queue(j, ent, REFS_USN_HARD_LINK | REFS_USN_CLOSE);
 }
@@ -543,13 +546,13 @@ int refs_wusn_unlink(struct refs_wusn *j, enum refs_wusn_unlink kind,
 	case REFS_WUSN_UL_LAST:
 		return refs_wusn_queue(j, removed, del);
 	case REFS_WUSN_UL_LAST_LINKED:
-		if (refs_wver_rf34(j->minor))
+		if (refs_wver_rf34(j->vkey))
 			return -EINVAL;	/* no 0x40 file rows on 3.4 */
 		return refs_wusn_queue(j, removed, del);
 	case REFS_WUSN_UL_ONE_OF:
-		if (refs_wver_rf34(j->minor))
+		if (refs_wver_rf34(j->vkey))
 			return -EINVAL;	/* no hard links on 3.4 */
-		if (j->minor == 14)
+		if (j->vkey == 14)
 			return refs_wusn_queue(j, removed, hl);
 		if (!remaining)
 			return -EINVAL;
@@ -557,14 +560,14 @@ int refs_wusn_unlink(struct refs_wusn *j, enum refs_wusn_unlink kind,
 		return ret ? ret : refs_wusn_queue(j, remaining, hl);
 	case REFS_WUSN_UL_OPEN_HIDE:
 		/* 3.4 and 3.7 keep the name until the last close: no record */
-		if (j->minor != 14)
+		if (j->vkey != 14)
 			return 0;
 		return refs_wusn_queue(j, removed, hl);
 	case REFS_WUSN_UL_OPEN: {
 		struct refs_wusn_ent e = *removed;
 
 		/* 3.4, 3.7: as a plain delete, at the last close (F-USN-009) */
-		if (j->minor != 14)
+		if (j->vkey != 14)
 			return refs_wusn_queue(j, removed, del);
 		/* 3.14: no name, no parent, the attributes at that time */
 		e.parent[0] = 0;
@@ -573,20 +576,20 @@ int refs_wusn_unlink(struct refs_wusn *j, enum refs_wusn_unlink kind,
 		return refs_wusn_queue(j, &e, del);
 	}
 	case REFS_WUSN_UL_HOLD_GO:
-		if (j->minor != 7)
+		if (j->vkey != 7)
 			return -EINVAL;
 		return refs_wusn_queue(j, removed, REFS_USN_HARD_LINK);
 	case REFS_WUSN_UL_HOLD_CLOSE:
-		if (j->minor != 7 || !remaining)
+		if (j->vkey != 7 || !remaining)
 			return -EINVAL;
 		return refs_wusn_queue(j, remaining, hl);
 	case REFS_WUSN_UL_OPEN_GONE:
-		if (j->minor != 7)
+		if (j->vkey != 7)
 			return -EINVAL;
 		return refs_wusn_queue(j, removed, del | REFS_USN_HARD_LINK);
 	case REFS_WUSN_UL_REPLACED:
 		/* no record without Close, also on 3.7 (F-WR-124) */
-		if (refs_wver_rf34(j->minor))
+		if (refs_wver_rf34(j->vkey))
 			return -EINVAL;	/* no hard links on 3.4 */
 		return refs_wusn_queue(j, removed, hl);
 	}
@@ -889,6 +892,31 @@ static int rows_fn(void *ctx, u32 layer, u64 vcn, u32 count, u64 vlcn,
 	return 0;
 }
 
+/*
+ * The whole stream of @si bytes on 1.x: plain data in whole clusters, sizes
+ * and valid data length its maximum from the start (F-V1X-054 (a))
+ */
+static int rows_v1x(struct refs_stream *s, const struct refs_stream_info *si,
+		    u32 cs, struct wusn_rows *r)
+{
+	struct refs_extent x;
+	u64 off;
+	int ret;
+
+	if (si->resident || si->sparse || si->checksummed ||
+	    si->vdl != si->size || si->alloc_size != si->size)
+		r->bad = true;
+	for (off = 0; !r->bad && off < si->size; off += x.len) {
+		ret = refs_stream_extent(s, off, &x);
+		if (ret)
+			return ret;
+		if (!x.mapped || x.csum || !x.len || x.len % cs || x.phys % cs)
+			r->bad = true;
+	}
+	r->clusters = off / cs;
+	return 0;
+}
+
 static int wusn_open(struct refs_ns *ns, bool recreated,
 		     struct refs_wusn **out);
 
@@ -993,9 +1021,11 @@ static int wusn_open(struct refs_ns *ns, bool recreated,
 	if (ret)
 		goto out;
 	refs_stream_stat(s, &si);
-	rows.old = refs_wver_rf31(vol->vbr.minor);
-	ret = refs_stream_extents(s, rows_fn, &rows);
+	rows.old = refs_wver_rf31(refs_wver_key(&vol->vbr));
 	cs = vol->vbr.cluster_size;
+	ret = refs_wver_rf1x(refs_wver_key(&vol->vbr)) ?
+	      rows_v1x(s, &si, cs, &rows) :
+	      refs_stream_extents(s, rows_fn, &rows);
 	/* 3.1/3.2: the file's size stays 0 (F-WR-132 W-13) */
 	if (!ret && rows.old && !si.size)
 		si.size = rows.clusters * cs;
@@ -1014,7 +1044,7 @@ static int wusn_open(struct refs_ns *ns, bool recreated,
 		ret = -ENOMEM;
 		goto out;
 	}
-	ret = refs_wusn_init(j, vol->vbr.minor, jid, in.max_size,
+	ret = refs_wusn_init(j, refs_wver_key(&vol->vbr), jid, in.max_size,
 			     si.size, recreated ? empty : vol->ck.usn);
 	if (!ret && rows.old) {
 		j->unw = true;
@@ -1077,6 +1107,18 @@ static int io_place(struct refs_wusn_io *io, u64 off, u64 *coff, u64 *lcn)
 			return -EOPNOTSUPP;
 		return refs_vlcn_to_lcn(io->cmap, io->j->vlcn0 + *coff / cs,
 					lcn);
+	}
+	/* 1.x counts in blocks; whole clusters: rows_v1x() */
+	if (refs_wver_rf1x(refs_wver_key(io->v))) {
+		struct refs_extent x;
+
+		ret = refs_stream_extent(io->s, *coff, &x);
+		if (ret)
+			return ret;
+		if (!x.mapped || x.csum || x.phys % cs || x.len < cs)
+			return -EOPNOTSUPP;
+		*lcn = x.phys / cs;
+		return 0;
 	}
 	ret = refs_stream_map_lcn(io->s, *coff, &len, &mapped, lcn, &csum);
 	if (ret)

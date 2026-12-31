@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS 5 2026-12-10 "linux-refs 2.0.0-beta6" "File Formats"
+.TH REFS 5 2026-12-10 "linux-refs 2.0.0-beta7" "File Formats"
 .nh
 .SH NAME
 refs \- the ReFS kernel driver: mount options, writing, fstab
@@ -19,7 +19,9 @@ mounts ReFS volumes: ReFS 1.1 and 1.2 and 3.1 to 3.14, made by Windows
 Server 2012 to 2025, Windows 10 and Windows 11. It reads every version.
 With
 .B CONFIG_REFS_FS_WRITE
-(the default) it also writes ReFS 3.1 to 3.4, 3.7 and 3.14 (beta; on 3.1
+(the default) it also writes ReFS 1.1 and 1.2 (from 2.0.0-beta7, see
+.BR "REFS 1.1 AND 1.2" ),
+3.1 to 3.4, 3.7 and 3.14 (beta; on 3.1
 and 3.2 the shapes the format facts do not cover yet, such as creating
 folders, fail with EOPNOTSUPP), but only
 when a mount asks for writing; every other mount is read-only and writes
@@ -77,7 +79,7 @@ Refused, with
 refs: DEV: read-write refused: not supported yet: ITEM; mount with \-o ro to read
 .RE
 .PP
-are: versions other than 3.4, 3.7 and 3.14; upgrade paths other than the
+are: versions other than 1.1, 1.2, 3.1 to 3.4, 3.7 and 3.14; upgrade paths other than the
 Windows Server 2022 and 2025 upgrades of 3.4 and the Windows Server 2025
 upgrade of 3.7 (also as
 .B refs\-upgrade
@@ -109,7 +111,11 @@ fails with
 refs: DEV: read-write refused: volume not shut down cleanly; log replay refused: REASON; mount with \-o ro to read
 .RE
 .PP
-A read-write mount logs "mounted read-write (ReFS 3.N, commit=N s)".
+ReFS 1.1 and 1.2 have no redo log: writing goes on from the last checkpoint
+of such a volume, see
+.BR "REFS 1.1 AND 1.2" .
+.PP
+A read-write mount logs "mounted read-write (ReFS N.N, commit=N s)".
 .I /proc/mounts
 shows
 .B rw
@@ -215,7 +221,7 @@ or
 .B remount,cache_mb=128
 change only those options.
 From read-only to read-write, the same checks as at a mount run; a
-volume that was not shut down cleanly, or a mount with
+ReFS 3.x volume that was not shut down cleanly, or a mount with
 .BR replay ,
 is refused with "the volume needs its redo log replayed: unmount it and
 mount it with \-o rw (log replay needs a fresh read-write mount)" or "log
@@ -226,6 +232,69 @@ and the volume is marked clean.
 does the same and
 .B fsfreeze \-u
 goes on writing.
+.SH REFS 1.1 AND 1.2
+Volumes of Windows Server 2012 (1.1) and 2012 R2 (1.2) are written from
+2.0.0-beta7 (beta). Before the first writable mount, run
+.PP
+.RS
+refs-info \-\-check \-\-strict DEVICE
+.RE
+.PP
+and mount the volume read-write only when it reports no errors: the mount of
+a cleanly shut down volume does not read all of it and does not find clusters
+that are in use and yet marked free in a folder or file the writer never
+opens.
+.PP
+These versions have no redo log. A volume that was not shut down cleanly is
+written on from its last checkpoint when no change journal is active and that
+checkpoint is intact; to prove that, the mount first reads all structures of
+the file system, which takes time on a large volume.
+.PP
+Not mounted read-write
+.RB ( EROFS ):
+.IP \(bu 2
+a volume that was not shut down cleanly and has an active change journal
+(mount it once in Windows and shut it down there);
+.IP \(bu 2
+a volume that was not shut down cleanly and whose last checkpoint is damaged
+(copy off what you need from a read-only mount; Windows does not repair this
+damage);
+.IP \(bu 2
+a 1.1 volume a newer Windows has written to.
+.PP
+Refused, with nothing changed:
+.IP \(bu 2
+hard links
+.RB ( EPERM );
+symbolic links, FIFOs, sockets, device nodes, and setting or removing reparse
+points and extended attributes of Windows
+.RB ( EOPNOTSUPP );
+.IP \(bu 2
+named streams on 1.1, and on folders and files with integrity streams
+.RB ( EOPNOTSUPP );
+on 1.2 a named stream over 128 KiB
+.RB ( EFBIG );
+.IP \(bu 2
+a file with integrity streams over about 12 MiB, a file in more than about
+300 pieces
+.RB ( EFBIG );
+holes and zeroed ranges in a file with integrity streams, turning integrity streams on or off
+.RB ( EOPNOTSUPP );
+.IP \(bu 2
+on 1.2 new file and folder names with one of 113 mostly rare lower-case
+letters (such as U+00FF and U+1F00), which Server 2012 R2 lists but may not
+open
+.RB ( EINVAL );
+.IP \(bu 2
+a rename over an existing file or an empty folder whose name is given in
+another case
+.RB ( EOPNOTSUPP );
+.PP
+As in Windows, about 134 MiB of the volume stays free (about 415 MiB on 1.2
+volumes over 704 MiB);
+.BR df (1)
+does not count it and writes stop there with
+.BR ENOSPC .
 .SH FSTAB AND SYSTEMD
 A kernel mount that writes must say
 .BR rw ;

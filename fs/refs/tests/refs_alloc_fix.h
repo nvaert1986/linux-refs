@@ -29,14 +29,14 @@ static inline int fx_bitmap(struct refs_alloc *al, enum refs_atab tbl,
 
 	r.start = start;
 	r.len = len;
-	r.minor = al->minor;
+	r.vkey = al->vkey;
 	ret = refs_arow_make_bitmap(&r);
 	if (ret)
 		return ret;
 	r.free = len;
 	r.flags = REFS_AF_BITMAP;
 	r.bmoff = REFS_AROW_BMOFF_BITMAP;
-	r.fmt = refs_arow_fmt(al->minor, tbl);
+	r.fmt = refs_arow_fmt(al->vkey, tbl);
 	r.table = tbl;
 	ret = refs_atable_insert(al, tbl, &r);
 	if (ret)
@@ -54,7 +54,7 @@ static inline int fx_whole(struct refs_alloc *al, enum refs_atab tbl,
 	r.len = len;
 	r.free = refs_arow_free_of(len, 0, false, used);
 	r.flags = REFS_AF_WHOLE;
-	r.fmt = refs_arow_fmt(al->minor, tbl);
+	r.fmt = refs_arow_fmt(al->vkey, tbl);
 	r.nc = used ? REFS_AROW_NC_USED : 0;
 	r.table = tbl;
 	return refs_atable_insert(al, tbl, &r);

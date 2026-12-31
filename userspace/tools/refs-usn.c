@@ -219,14 +219,24 @@ struct ctx {
 	const struct dirs *ds;
 	struct dirs gone;
 	bool json;
+	bool v1x;
 	u64 n;
 };
 
 #define ATTR_DIRECTORY	0x10	/* FILE_ATTRIBUTE_DIRECTORY */
 
 /*
- * First pass: the directories the journal names, by the high half of
- * their reference (their object ID, F-USN-006), with their name and parent
+ * The folder's object ID in a version 3 reference: the second half
+ * (F-USN-006), on 1.x the first (F-V1X-019)
+ */
+static u64 ref_dir(const u8 *ref, bool v1x)
+{
+	return refs_le64(ref + (v1x ? 0 : 8));
+}
+
+/*
+ * First pass: the directories the journal names, by the object ID in
+ * their reference, with their name and parent
  */
 static int collect_dir(void *vctx, const struct refs_usn_rec *r)
 {
@@ -243,8 +253,8 @@ static int collect_dir(void *vctx, const struct refs_usn_rec *r)
 	c->gone.d = d;
 	refs_utf16_to_display(r->name, r->name_units, name, sizeof(name));
 	d += c->gone.n;
-	d->id = refs_le64(r->file + 8);
-	d->parent = refs_le64(r->parent + 8);
+	d->id = ref_dir(r->file, c->v1x);
+	d->parent = ref_dir(r->parent, c->v1x);
 	d->name = strdup(name);
 	d->seq = r->usn;
 	c->gone.n++;
@@ -269,7 +279,7 @@ static int each(void *vctx, const struct refs_usn_rec *r)
 {
 	struct ctx *c = vctx;
 	char name[3 * 255 + 8] = "", dir[2048], reasons[512], t[32] = "-";
-	u64 pdir = refs_le64(r->parent + 8);
+	u64 pdir = ref_dir(r->parent, c->v1x);
 	bool from_journal;
 	time_t tt;
 	struct tm tm;
@@ -453,10 +463,10 @@ int main(int argc, char **argv)
 		return REFS_EXIT_START;
 	ret = refs_volume_open(dev, &(struct refs_open_opts){
 			       .older_ckpt = tool.older_ckpt }, &vol);
-	if (!ret)
+	if (!ret) {
+		c.v1x = vol->vbr.v1x;
 		ret = refs_ns_open(vol, &ns);
-	if (!ret && vol->vbr.v1x)
-		ret = -EOPNOTSUPP;
+	}
 	if (!ret) {
 		ret = refs_ns_lookup(ns, USN_DIR, uname, sizeof(cj) - 1, &e, nb);
 		if (ret == -ENOENT) {

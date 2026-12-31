@@ -865,7 +865,7 @@ static void wpage_real_addressed(struct kunit *test)
 		tvol_open(test, bp, &t);
 		for (k = 0; k < ARRAY_SIZE(real_tables) + 1; k++) {
 			struct refs_wpage_args a;
-			struct refs_wpage pg;
+			struct refs_wpage pg, bad;
 			struct refs_page *rd = NULL;
 			u64 tid = k < ARRAY_SIZE(real_tables) ? real_tables[k] : TID;
 			bool real = k < ARRAY_SIZE(real_tables);
@@ -896,13 +896,199 @@ static void wpage_real_addressed(struct kunit *test)
 				refs_page_put(rd);
 				/* a real LCN outside the volume is refused */
 				lcns[0] = bp->clusters;
-				KUNIT_EXPECT_EQ(test, refs_wpage_init(&pg, &a),
+				KUNIT_EXPECT_EQ(test, refs_wpage_init(&bad, &a),
 						-EINVAL);
 			}
 			refs_wpage_free(&pg);
 		}
 		tvol_close(&t);
 	}
+}
+
+/* A row of @t whose key is @k and whose value is @vlen bytes from @v */
+static int v1x_row(struct refs_wpage *pg, const u8 *k, u16 klen, const u8 *v,
+		   u32 vlen, u16 flags)
+{
+	struct refs_row row = { .key = k, .key_len = klen, .val = v,
+				.val_len = vlen, .flags = flags };
+
+	return refs_wpage_add_row(pg, &row);
+}
+
+/*
+ * ReFS 1.x (spec 057 T022 (b), (c)): the root of every table kind with the
+ * words of F-V1X-049 and the key index end of F-V1X-051, the page header of
+ * F-V1X-005, u32 key index entries, and what is refused
+ */
+static void wpage_v1x_roots(struct kunit *test)
+{
+	static const struct {
+		u32 schema, root, word4, end, size;
+		int own;	/* 0 none, 1 always, 2 either */
+	} k[] = {
+		{ 0x110, 0xA8, 0x10028, 0x320, 0x410, 2 },
+		{ 0x120, 0x88, 0x10028, 0x160, 0x160, 0 },
+		{ 0x130, 0xE8, 0x10028, 0x3698, 0x4000, 1 },
+		{ 0x140, 0xE8, 0x10028, 0x3698, 0x4000, 1 },
+		{ 0x150, 0xE8, 0x10028, 0x3698, 0x4000, 1 },
+		{ 0xE010, 0x38, 0xE0100028, 0x4000, 0x4000, 0 },
+		{ 0xE030, 0xF0, 0x28, 0x3690, 0x4000, 1 },
+		{ 0xE040, 0xF0, 0x28, 0x3690, 0x4000, 1 },
+		{ 0xE060, 0xF0, 0x28, 0x3690, 0x4000, 1 },
+	};
+	u64 lcn[REFS_REF_LCNS] = { 0x123 };
+	struct refs_w1x_own own = {};
+	struct refs_vbr v;
+	u8 key[16] = { 1 }, val[64] = { 1 };
+	u32 i, w;
+
+	for (i = 0; i < 2 * ARRAY_SIZE(k); i++) {
+		const u32 n = i / 2;
+		bool with = i % 2;
+		struct refs_wpage_args a = { .v = &v, .table_id = 0x701,
+					     .schema = k[n].schema, .root = true,
+					     .lcns = lcn, .clock = 7,
+					     .tree_rows = 1, .vol_value = 2,
+					     .tsa_len = k[n].root - 0x28 };
+		u32 head = k[n].size == 0x4000 ? 0 : 0x30;
+		u32 end = head + k[n].end, rest = k[n].size - k[n].end;
+		struct refs_wpage pg;
+		const u8 *d, *h;
+
+		rb_v1x_geom(&v, 1 + with, 4096);
+		a.root_flags = !with;
+		if (with) {
+			KUNIT_ASSERT_EQ(test, refs_w1x_own_init(&own, rest ? rest :
+								0xF0), 0);
+			a.own = &own;
+		}
+		if ((with && !k[n].own) || (!with && k[n].own == 1)) {
+			KUNIT_EXPECT_EQ(test, refs_wpage_init(&pg, &a), -EINVAL);
+			refs_w1x_own_release(&own);
+			continue;
+		}
+		KUNIT_ASSERT_EQ(test, refs_wpage_init(&pg, &a), 0);
+		KUNIT_ASSERT_EQ(test, v1x_row(&pg, key, 16, val, 64, 0), 0);
+		KUNIT_ASSERT_EQ(test, refs_wpage_seal(&pg), 0);
+		KUNIT_ASSERT_EQ(test, pg.size, head + k[n].size);
+		d = pg.data;
+		KUNIT_EXPECT_EQ(test, refs_le64(d), 0x123);
+		KUNIT_EXPECT_EQ(test, refs_le64(d + 8), 7);
+		KUNIT_EXPECT_EQ(test, refs_le64(d + 0x10), 0);
+		KUNIT_EXPECT_EQ(test, refs_le64(d + 0x18), 0x701);
+		KUNIT_EXPECT_EQ(test, refs_le64(d + 0x20), 1);
+		KUNIT_EXPECT_EQ(test, refs_le64(d + 0x28), 0);
+		KUNIT_EXPECT_EQ(test, refs_le32(d + 0x30), k[n].root);
+		KUNIT_EXPECT_EQ(test, refs_le32(d + 0x34), k[n].word4);
+		KUNIT_EXPECT_EQ(test, refs_le32(d + 0x38), !with);
+		KUNIT_EXPECT_EQ(test, refs_le32(d + 0x3C), k[n].schema);
+		KUNIT_EXPECT_EQ(test, refs_le32(d + 0x40), k[n].schema);
+		KUNIT_EXPECT_EQ(test, refs_le32(d + 0x44), 2);
+		KUNIT_EXPECT_EQ(test, refs_le64(d + 0x48), 0);
+		/* a root in a row value leaves its count at 0 (F-V1X-045) */
+		KUNIT_EXPECT_EQ(test, refs_le64(d + 0x50), head ? 0 : 1);
+		h = d + 0x30 + k[n].root;
+		w = (u32)(end - (h - d));
+		KUNIT_EXPECT_EQ(test, refs_le32(h), 0x20);
+		KUNIT_EXPECT_EQ(test, h[0x0D], 2);
+		KUNIT_EXPECT_EQ(test, refs_le32(h + 0x10), w - 4);
+		KUNIT_EXPECT_EQ(test, refs_le32(h + 0x18), w);
+		KUNIT_EXPECT_EQ(test, refs_le32(h + 0x1C), 0);
+		KUNIT_EXPECT_EQ(test, refs_le32(h + w - 4), 0x20);
+		if (rest)
+			KUNIT_EXPECT_EQ(test, refs_le32(d + end),
+					with ? 0x38 : 0);
+		refs_wpage_free(&pg);
+		/* another area length, delta keys, an unknown kind */
+		a.tsa_len += 8;
+		KUNIT_EXPECT_EQ(test, refs_wpage_init(&pg, &a), -EINVAL);
+		a.tsa_len -= 8;
+		a.delta_keys = true;
+		KUNIT_EXPECT_EQ(test, refs_wpage_init(&pg, &a), -EINVAL);
+		a.delta_keys = false;
+		a.schema = 0x170;
+		KUNIT_EXPECT_EQ(test, refs_wpage_init(&pg, &a), -EOPNOTSUPP);
+		refs_w1x_own_release(&own);
+	}
+}
+
+/* Pages below a 1.x root, their rows and the 0x18-byte reference */
+static void wpage_v1x_rows(struct kunit *test)
+{
+	u64 lcn[REFS_REF_LCNS] = { 0x123 };
+	struct refs_pageref ref;
+	struct refs_vbr v;
+	u8 key[16] = { 1 }, val[64] = { 1 }, raw[REFS_V1X_REF_SIZE];
+
+	rb_v1x_geom(&v, 1, 4096);
+	/* an inner page below a root: 0x18-byte references, flags 0x1, 0x2 */
+	{
+		struct refs_wpage_args a = { .v = &v, .table_id = 0x701,
+					     .level = 1, .schema = 0x130,
+					     .lcns = lcn };
+		struct refs_wpage pg;
+
+		KUNIT_ASSERT_EQ(test, refs_pageref_build(&ref, REFS_CSUM_CRC64,
+							 lcn, 1, val, 64), 0);
+		KUNIT_ASSERT_EQ(test, refs_pageref_put_v1x(raw, &ref), 0);
+		KUNIT_ASSERT_EQ(test, refs_wpage_init(&pg, &a), 0);
+		KUNIT_EXPECT_EQ(test, v1x_row(&pg, key, 16, val, 0x30, 0), -EINVAL);
+		KUNIT_EXPECT_EQ(test, v1x_row(&pg, key, 16, raw, 0x18, 8), -EINVAL);
+		KUNIT_EXPECT_EQ(test, v1x_row(&pg, key, 16, raw, 0x18, 0), 0);
+		KUNIT_EXPECT_EQ(test, v1x_row(&pg, NULL, 0, raw, 0x18, 2), 0);
+		KUNIT_ASSERT_EQ(test, refs_wpage_seal(&pg), 0);
+		KUNIT_EXPECT_EQ(test, refs_le64(pg.data + 0x30), 8);
+		KUNIT_EXPECT_EQ(test, pg.data[0x38 + 0x0D], 1);
+		KUNIT_EXPECT_EQ(test, refs_le32(pg.data + 0x38 + 0x18), 0x3FC8);
+		KUNIT_EXPECT_EQ(test, refs_le32(pg.data + 0x3FFC), 0x58);
+		refs_wpage_free(&pg);
+
+		/* a leaf: 0x8 is kept, 3.x's 0x1 and compact rows are not */
+		a.level = 0;
+		KUNIT_ASSERT_EQ(test, refs_wpage_init(&pg, &a), 0);
+		KUNIT_EXPECT_EQ(test, v1x_row(&pg, key, 16, val, 64, 8), 0);
+		key[0]++;
+		KUNIT_EXPECT_EQ(test, v1x_row(&pg, key, 16, val, 64, 1), -EINVAL);
+		KUNIT_EXPECT_EQ(test, v1x_row(&pg, key, 16, val, 64, 0x40),
+				-EOPNOTSUPP);
+		KUNIT_ASSERT_EQ(test, refs_wpage_seal(&pg), 0);
+		KUNIT_EXPECT_EQ(test, refs_le16(pg.data + 0x38 + 0x20 + 8), 8);
+		refs_wpage_free(&pg);
+		/* a block past the end */
+		lcn[0] = 4096;
+		KUNIT_EXPECT_EQ(test, refs_wpage_init(&pg, &a), -EINVAL);
+	}
+
+	/* the reference: one block, CRC-64 */
+	KUNIT_EXPECT_EQ(test, refs_le64(raw), 0x123);
+	KUNIT_EXPECT_EQ(test, refs_le64(raw + 8), 0x808020000ULL);
+	ref.lcn[1] = 1;
+	KUNIT_EXPECT_EQ(test, refs_pageref_put_v1x(raw, &ref), -EINVAL);
+	ref.lcn[1] = 0;
+	ref.csum_type = REFS_CSUM_CRC32C;
+	KUNIT_EXPECT_EQ(test, refs_pageref_put_v1x(raw, &ref), -EINVAL);
+}
+
+/* 3.x takes neither of the two arguments of 1.x roots */
+static void wpage_v1x_args(struct kunit *test)
+{
+	const u64 lcn[REFS_REF_LCNS] = { 0 };
+	struct refs_wpage_args a = { .table_id = 0x701, .schema = 0x130,
+				     .root = true, .lcns = lcn, .tsa_len = 0x40 };
+	struct refs_w1x_own own;
+	struct refs_wpage pg;
+	struct tvol t;
+
+	tvol_open(test, &rb_layouts[0], &t);
+	KUNIT_ASSERT_EQ(test, refs_w1x_own_init(&own, 0x968), 0);
+	a.v = &t.v;
+	a.root_flags = 1;
+	KUNIT_EXPECT_EQ(test, refs_wpage_init(&pg, &a), -EINVAL);
+	a.root_flags = 0;
+	a.own = &own;
+	KUNIT_EXPECT_EQ(test, refs_wpage_init(&pg, &a), -EINVAL);
+	refs_w1x_own_release(&own);
+	tvol_close(&t);
 }
 
 static struct kunit_case refs_wpage_test_cases[] = {
@@ -916,6 +1102,9 @@ static struct kunit_case refs_wpage_test_cases[] = {
 	KUNIT_CASE(wpage_row_rules),
 	KUNIT_CASE(wpage_read_virtual),
 	KUNIT_CASE(wpage_real_addressed),
+	KUNIT_CASE(wpage_v1x_roots),
+	KUNIT_CASE(wpage_v1x_rows),
+	KUNIT_CASE(wpage_v1x_args),
 	{}
 };
 

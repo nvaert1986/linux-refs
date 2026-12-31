@@ -13,7 +13,8 @@
 #        [builtin|module|kasan|fuzz|perf|lockdep|nowrite]
 # nowrite (spec 038 T028, FR-021): the module variant without the writer
 # (CONFIG_REFS_FS_WRITE not set), the read-only driver of 1.x.
-# Prints the path of the bzImage on success.
+# Prints the path of the bzImage on success; refs-source beside the kernel's
+# .config names the driver it was built from (refs_source_id() in workvol.sh).
 #
 # With SSPACES_DIR set (a linux-storage-spaces checkout, spec 020 T001) the
 # kernel gets device-mapper as well (config/dm.config), goes to
@@ -83,6 +84,9 @@ fi
 "$repo/scripts/kernel-integrate.sh" "$tree" >&2
 
 mkdir -p "$out"
+# which driver this kernel holds; none while it is being built
+rm -f "$out/refs-source"
+source_id=$(refs_source_id "$repo")
 make -s -C "$tree" O="$out" tinyconfig >&2
 "$tree/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" \
 	"$repo/tests/kernel/config/base.config" "${frags[@]}" >/dev/null
@@ -128,4 +132,5 @@ if [[ -n $sspaces ]]; then
 	[[ -f $out/sspaces/dm-sspaces.ko ]] ||
 		{ log "no dm-sspaces.ko"; exit 1; }
 fi
+echo "$source_id" >"$out/refs-source"
 echo "$out/arch/x86/boot/bzImage"

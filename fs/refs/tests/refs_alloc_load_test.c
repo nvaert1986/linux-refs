@@ -115,7 +115,7 @@ static u32 av_row(const struct av *a, enum refs_atab tbl, u64 start, u64 len,
 
 	r.start = start;
 	r.len = len;
-	r.minor = a->bp.minor;
+	r.vkey = a->bp.minor;
 	r.table = tbl;
 	r.fmt = refs_arow_fmt(a->bp.minor, tbl);
 	if (refs_arow_make_bitmap(&r))
@@ -379,7 +379,7 @@ static void load_open(struct kunit *test)
 		cpp = rb_cpp(bp);
 		KUNIT_ASSERT_EQ(test, av_build(&a, bp, AV_OK), 0);
 		KUNIT_ASSERT_EQ(test, av_open(&a, &no_log, alp, &vol, &dev), 0);
-		KUNIT_EXPECT_EQ(test, alp->minor, bp->minor);
+		KUNIT_EXPECT_EQ(test, alp->vkey, bp->minor);
 		KUNIT_EXPECT_EQ(test, alp->clusters, a.bp.clusters);
 		KUNIT_EXPECT_EQ(test, alp->t[REFS_AT_MEDIUM].n, a.bp.clusters / RB_CONT_CLUSTERS);
 		KUNIT_EXPECT_EQ(test, alp->t[REFS_AT_CONTAINER].n, 1);

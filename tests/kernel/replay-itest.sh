@@ -150,7 +150,7 @@ tcheck() {
 
 letters=abcdefghijklmnopqrstuvwxyz
 # the start of the kernel's line for a documented cont0 refusal (rw)
-cont0_want="read-write refused: volume not shut down cleanly; log replay refused: 3.1 to 3.3: the replay needs metadata pages outside the format-time metadata container"
+cont0_want="read-write refused: volume not shut down cleanly; log replay refused: 3.1 to 3.3: the replay needs metadata pages outside the format-time container (Server 2016 fails there"
 
 # documented i: the case of index i is a documented read-write refusal
 # (replay-cases.sh refuse_rw) in this mode

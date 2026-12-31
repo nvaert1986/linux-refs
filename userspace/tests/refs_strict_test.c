@@ -268,7 +268,7 @@ static void strict_supported(struct kunit *test)
 }
 
 /*
- * A version the checker does not know (3.5, 3.0, 1.2): refused, nothing
+ * A version the checker does not know (3.5, 3.0, 1.3): refused, nothing
  * reported (spec 049 FR-001: outside 1 to 4, 7, 14 as before)
  */
 static void strict_unsupported_run(struct kunit *test)
@@ -288,10 +288,14 @@ static void strict_unsupported_run(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, refs_strict_run(v, &r), -EOPNOTSUPP);
 		KUNIT_EXPECT_EQ(test, r.n, 0);
 	}
-	v->vbr.major = 3;
-	v->vbr.minor = 2;
-	v->vbr.v1x = true;	/* 1.2 */
-	KUNIT_EXPECT_FALSE(test, refs_strict_supported(v));
+	/* 1.1 and 1.2 are (spec 057 FR-005) */
+	v->vbr.major = 1;
+	v->vbr.v1x = true;
+	for (i = 0; i <= 3; i++) {
+		v->vbr.minor = i;
+		KUNIT_EXPECT_EQ(test, refs_strict_supported(v),
+				i == 1 || i == 2);
+	}
 	free(v);
 }
 
@@ -528,6 +532,32 @@ static void strict_s5_identity(struct kunit *test)
 	}
 }
 
+/*
+ * Two names of one folder that differ only in case (F-V1X-057 (d), F-NS-024):
+ * a warning, as no lookup without case can tell them apart; the names a
+ * folder with the case-sensitive flag holds are none
+ */
+static void strict_s5_case(struct kunit *test)
+{
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(sup_layouts); i++) {
+		struct result base, cur;
+		struct sv s;
+
+		build(test, &s, sup_layouts[i], 0);
+		run(test, &s, &base);
+		sv_free(&s);
+		KUNIT_EXPECT_FALSE(test, has_pair(&base, "S5", "F-NS-028"));
+		build_f(test, &s, sup_layouts[i], 0, RB_NS_CASE_ROOT);
+		run(test, &s, &cur);
+		sv_free(&s);
+		KUNIT_EXPECT_TRUE(test, has_pair(&cur, "S5", "F-NS-028"));
+		/* the new file has faults of its own, like all of the builder */
+		KUNIT_EXPECT_EQ_MSG(test, cur.s5, base.s5 + 1, "layout %u", i);
+	}
+}
+
 static void strict_free(struct kunit *test)
 {
 	struct refs_strict_report r = {};
@@ -563,6 +593,7 @@ static struct kunit_case refs_strict_test_cases[] = {
 	KUNIT_CASE(strict_s12_upgrade_flag),
 	KUNIT_CASE(strict_s13_last_ids_differ),
 	KUNIT_CASE(strict_s5_identity),
+	KUNIT_CASE(strict_s5_case),
 	KUNIT_CASE(strict_free),
 	{}
 };

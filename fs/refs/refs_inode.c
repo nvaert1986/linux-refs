@@ -63,7 +63,12 @@ struct inode *refs_alloc_inode(struct super_block *sb)
 	ri->sgen = 0;
 	ri->mgen = 0;
 	atomic_set(&ri->nopen, 0);
+	ri->waits = 0;
+	ri->over = 0;
+	ri->last = U64_MAX;
+	atomic_set(&ri->adding, 0);
 	ri->pending = false;
+	ri->wgone = false;
 	ri->intg = false;
 	ri->cz_known = false;	/* spec 090 */
 	ri->cz = false;
@@ -83,6 +88,13 @@ void refs_evict_inode(struct inode *inode)
 {
 	truncate_inode_pages_final(&inode->i_data);
 #ifdef REFS_FS_WRITE
+	if (REFS_I(inode)->waits || REFS_I(inode)->over) {
+		struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+
+		mutex_lock(&sbi->lock);
+		refs_kns_waits(inode, 0);
+		mutex_unlock(&sbi->lock);
+	}
 	/* the last close of a file unlinked while open (spec 038 T010) */
 	if (REFS_I(inode)->pending)
 		refs_kns_evict(inode);
@@ -777,6 +789,39 @@ static int refs_d_compare(const struct dentry *dentry, unsigned int len,
 
 #ifdef REFS_FS_WRITE
 /*
+ * A name about to be made or renamed over, cached in another case: rename
+ * and create get the dentry, not the name the caller gave, and would use the
+ * cached spelling. Looked up again, the dentry has the caller's, so a new
+ * name is stored as given and a rename over a stored name that differs in
+ * case gets the core's answer whatever is cached. Kept: a mount point (it
+ * would be detached), a folder with cached entries (one can be a mount
+ * point; a rename over it is refused in any case) and an open file (its
+ * dentry follows a later rename; a rename over it is -EBUSY in any case).
+ */
+static int refs_d_same_case(const struct qstr *name, struct dentry *dentry,
+			    unsigned int flags)
+{
+	struct inode *inode;
+	bool same;
+
+	if (!(flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET)))
+		return 1;
+	if (flags & LOOKUP_RCU)
+		return -ECHILD;
+	inode = d_inode(dentry);
+	if (inode &&
+	    (!(flags & LOOKUP_RENAME_TARGET) ||
+	     (S_ISDIR(inode->i_mode) && !simple_empty(dentry)) ||
+	     d_mountpoint(dentry) || atomic_read(&REFS_I(inode)->nopen)))
+		return 1;
+	spin_lock(&dentry->d_lock);	/* d_name can change without it */
+	same = dentry->d_name.len == name->len &&
+	       !memcmp(dentry->d_name.name, name->name, name->len);
+	spin_unlock(&dentry->d_lock);
+	return same;
+}
+
+/*
  * Spec 042 FR-020: a name of the stream folder is looked up again after a
  * commit (refs_sdir_revalidate()); the writer keeps the other names right
  * itself (rename, unlink and create change them in the dcache)
@@ -785,7 +830,7 @@ static int refs_d_revalidate(struct inode *dir, const struct qstr *name,
 			     struct dentry *dentry, unsigned int flags)
 {
 	if (REFS_I(dir)->kind == REFS_K_REAL)
-		return 1;
+		return refs_d_same_case(name, dentry, flags);
 	return refs_sdir_revalidate(dir, dentry, flags);
 }
 #endif

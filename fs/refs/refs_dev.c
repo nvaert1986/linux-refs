@@ -6,6 +6,7 @@
  * Shared core: compiled unchanged into the kernel module and the userspace
  * library. Uses only refs_env.h and refs_shim.h.
  */
+#include "refs_format.h"
 #include "refs_shim.h"
 #include "refs_vbr.h"
 
@@ -123,6 +124,34 @@ int refs_dev_write_clusters(struct refs_dev *dev, const struct refs_vbr *v,
 	if (unlikely(bytes > SIZE_MAX))
 		return -ERANGE;
 	return refs_dev_write(dev, off, buf, (size_t)bytes);
+}
+
+/**
+ * refs_dev_write_block() - write one 16 KiB metadata block of a 1.x volume
+ * @dev: the device
+ * @v: geometry of a ReFS 1.1 or 1.2 volume
+ * @block: block number (byte offset = block x 16 KiB, F-V1X-004)
+ * @buf: source, REFS_V1X_BLOCK_SIZE bytes
+ *
+ * On ReFS 1.x a page is a quarter of a cluster, so its write is not cluster
+ * aligned: the other three blocks may hold live pages and are not touched.
+ * The counterpart of refs_read_v1x_block(), but bounded by the rounded block
+ * count, which the allocators cover.
+ *
+ * Return: 0 on success, -EINVAL for a missing buffer or a volume that is not
+ * 1.x, -ERANGE for a block outside the volume, or the error of
+ * refs_dev_write().
+ */
+int refs_dev_write_block(struct refs_dev *dev, const struct refs_vbr *v,
+			 u64 block, const void *buf)
+{
+	if (unlikely(!v || !v->v1x || !buf))
+		return -EINVAL;
+	if (unlikely(block >= v->v1x_blocks ||
+		     block > U64_MAX / REFS_V1X_BLOCK_SIZE))
+		return -ERANGE;
+	return refs_dev_write(dev, block * REFS_V1X_BLOCK_SIZE, buf,
+			      REFS_V1X_BLOCK_SIZE);
 }
 
 /**

@@ -32,6 +32,9 @@
  *   --ea-pad 1|8     EA lists with their data padded to that multiple in
  *                    the value (default 8, Windows' form; 1 is the
  *                    unpadded form Windows also accepts, F-FEAT-054)
+ *   --low-rows S     1.x: after some operations (S and the operation say
+ *                    which) the file's row counts are what Windows leaves
+ *                    there, too low or below 0 (F-V1X-045 (b))
  *
  * REFS_TEST_WRITE_OLD in the environment writes the versions whose
  * readiness switch is off (spec 046 FR-042: 3.3; test tooling only).
@@ -134,6 +137,7 @@ static const struct {
 	{ "slink", WS_SLINK, 3, false },
 	{ "mkdev", WS_MKDEV, 7, false },	/* core only, not the kernel */
 	{ "integ", WS_INTEG, 3, false },	/* integ P 0|1 */
+	{ "spflag", WS_SPFLAG, 3, false },	/* spflag P 0|1 */
 };
 
 /*
@@ -210,6 +214,7 @@ static int parse(char *line, struct ws_op *op)
 		op->zeros = f[i + 2];
 		break;
 	case WS_INTEG:
+	case WS_SPFLAG:
 		op->a = num(f[i]);
 		break;
 	case WS_SETTIME:
@@ -259,13 +264,37 @@ static int file_sink(void *ctx, const void *buf, size_t len)
 	return fwrite(buf, 1, len, ctx) == len ? 0 : -EIO;
 }
 
+/*
+ * --low-rows: one operation of four, by its own line @h, so that a shorter step
+ * keeps those of the others
+ */
+static void low_rows(struct ws *s, const struct ws_op *op, u32 h)
+{
+	static const u64 count[] = { 0, 1, 2, 4, ~0ULL, ~1ULL, ~2ULL, 1ULL << 63 };
+
+	if (!op->path || h % 4)
+		return;
+	ws_low_rows(s, op->path, count[h / 4 % ARRAY_SIZE(count)],
+		    count[h / 64 % ARRAY_SIZE(count)]);
+}
+
+/* FNV-1a */
+static u32 line_hash(const char *line, u32 seed)
+{
+	u32 h = 0x811C9DC5U ^ seed;
+
+	while (*line)
+		h = (h ^ (u8)*line++) * 0x01000193U;
+	return h ^ h >> 15;
+}
+
 static int bad_args(void)
 {
 	fputs("Usage: refs-wstep --image SEED --ops FLAT --out DIR [--every-commit]\n"
 	      "       [--cuts K|all] [--cut-seed S] [--loss none|drop|tear]\n"
 	      "       [--fail-at N] [--bound BYTES] [--max-mem MIB] [--log FILE]\n"
 	      "       [--save-image FILE] [--save-cut N:FILE] [--no-listing]\n"
-	      "       [--ea-pad 1|8]\n",
+	      "       [--ea-pad 1|8] [--low-rows S]\n",
 	      stderr);
 	return 2;
 }
@@ -288,6 +317,7 @@ int main(int argc, char **argv)
 		{ "save-cut", required_argument, NULL, 'C' },
 		{ "no-listing", no_argument, NULL, 'n' },
 		{ "ea-pad", required_argument, NULL, 'P' },
+		{ "low-rows", required_argument, NULL, 'R' },
 		{ NULL, 0, NULL, 0 },
 	};
 	const char *image = NULL, *flat = NULL, *out = NULL, *logp = NULL;
@@ -295,7 +325,8 @@ int main(int argc, char **argv)
 	u64 cut_seed = 1, bound = 0, maxmem = 512ULL << 20;
 	u32 ncuts = 0, fail_at = REFS_WDEV_NEVER, savecut_n = ~0U, i, n;
 	int loss = WS_LOSS_TEAR, ret, opt, status = 0;
-	bool all_cuts = false, too_large = false;
+	bool all_cuts = false, too_large = false, low = false;
+	u32 low_seed = 0;
 	struct run r = { .listing = true };
 	char path[4096], msg[REFS_WGATE_MSG_LEN] = "", *line = NULL;
 	size_t cap = 0;
@@ -371,6 +402,10 @@ int main(int argc, char **argv)
 			if (refs_wea_pad != 1 && refs_wea_pad != 8)
 				return bad_args();
 			break;
+		case 'R':
+			low = true;
+			low_seed = strtoul(optarg, NULL, 10);
+			break;
 		default: return bad_args();
 		}
 	}
@@ -409,6 +444,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "refs-wstep: the writer did not start (%d): %s\n",
 			ret, msg);
 		ws_free(&r.s);
+		refs_dev_put(r.base);
 		return 4;
 	}
 	if (fail_at != REFS_WDEV_NEVER)
@@ -416,10 +452,11 @@ int main(int argc, char **argv)
 	fputs("[", ops);
 	while (getline(&line, &cap, in) > 0) {
 		struct ws_op op;
-		u32 e0 = refs_wdev_nevents(r.s.rec), c0;
+		u32 e0 = refs_wdev_nevents(r.s.rec), c0, h;
 		u64 fp0, fp1;
 
 		line[strcspn(line, "\n")] = 0;
+		h = line_hash(line, low_seed);
 		if (parse(line, &op)) {
 			fprintf(stderr, "refs-wstep: line %ld: not understood\n",
 				index + 1);
@@ -445,6 +482,8 @@ int main(int argc, char **argv)
 			refs_wdev_nevents(r.s.rec),
 			ret && !r.s.w.poisoned && fp0 != fp1 ? "true" : "false");
 		index++;
+		if (low && !ret && !r.s.w.poisoned)
+			low_rows(&r.s, &op, h);
 		if (ws_ov_bytes(r.s.ov) + r.s.rec->bloblen > maxmem) {
 			too_large = true;
 			break;

@@ -33,10 +33,14 @@
  * @flags: REFS_AOPEN_*
  * @max_rows: rows one table may hold before -EFBIG; 0 for the volume's
  *	container count plus REFS_AOPEN_MAX_ROWS (a lower value is for tests)
+ * @nc: the wrong +0x16 rows an earlier open of this mount found and no
+ *	commit has written yet; the allocator takes the list over
+ *	(refs_alloc_release() frees it), or NULL
  */
 struct refs_aopen_opts {
 	unsigned int flags;
 	u32 max_rows;
+	struct refs_ancfix *nc;
 };
 
 int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,

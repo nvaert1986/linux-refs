@@ -181,3 +181,46 @@ bool refs_wname_equal(const u16 *upcase, const u8 *a, u16 alen, const u8 *b,
 		return refs_name_eq_exact(a, alen, b, blen);
 	return refs_name_eq_nocase(upcase, a, alen, b, blen);
 }
+
+/*
+ * The lower-case members of the 113 case pairs that the upcase table of a 1.x
+ * volume maps to the upper-case member and that of 3.x to this one (F-V1X-042),
+ * as read from the volumes of both
+ */
+static const u16 lower_pair[][2] = {
+	{ 0x00FF, 0x00FF }, { 0x0180, 0x0180 }, { 0x0195, 0x0195 },
+	{ 0x019A, 0x019A }, { 0x019E, 0x019E }, { 0x01BF, 0x01BF },
+	{ 0x0250, 0x0251 }, { 0x026B, 0x026B }, { 0x0271, 0x0271 },
+	{ 0x027D, 0x027D }, { 0x037B, 0x037D }, { 0x03F2, 0x03F2 },
+	{ 0x1D79, 0x1D79 }, { 0x1D7D, 0x1D7D }, { 0x1F00, 0x1F07 },
+	{ 0x1F10, 0x1F15 }, { 0x1F20, 0x1F27 }, { 0x1F30, 0x1F37 },
+	{ 0x1F40, 0x1F45 }, { 0x1F51, 0x1F51 }, { 0x1F53, 0x1F53 },
+	{ 0x1F55, 0x1F55 }, { 0x1F57, 0x1F57 }, { 0x1F60, 0x1F67 },
+	{ 0x1F70, 0x1F7D }, { 0x1F80, 0x1F87 }, { 0x1F90, 0x1F97 },
+	{ 0x1FA0, 0x1FA7 }, { 0x1FB0, 0x1FB1 }, { 0x1FB3, 0x1FB3 },
+	{ 0x1FC3, 0x1FC3 }, { 0x1FD0, 0x1FD1 }, { 0x1FE0, 0x1FE1 },
+	{ 0x1FE5, 0x1FE5 }, { 0x1FF3, 0x1FF3 },
+};
+
+/**
+ * refs_wname_lower_pair() - has a name a lower-case member of such a pair
+ * @name: UTF-16LE units
+ * @units: their number
+ *
+ * Server 2012 R2 lists but does not open many of these names (F-V1X-057 (d)).
+ *
+ * Return: true when it has one.
+ */
+bool refs_wname_lower_pair(const u8 *name, u16 units)
+{
+	u32 i, k;
+
+	for (i = 0; i < units; i++) {
+		u16 c = refs_le16(name + 2 * i);
+
+		for (k = 0; k < ARRAY_SIZE(lower_pair) && c >= lower_pair[k][0]; k++)
+			if (c <= lower_pair[k][1])
+				return true;
+	}
+	return false;
+}

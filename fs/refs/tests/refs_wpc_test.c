@@ -79,6 +79,7 @@ static void wpc_add_remove(struct kunit *test)
 		u64 *chi = kunit_kzalloc(test, n * sizeof(*chi), GFP_KERNEL);
 		u64 x = 12345 + lay;
 		struct order o;
+		bool has = true;
 
 		KUNIT_ASSERT_NOT_NULL(test, par);
 		KUNIT_ASSERT_NOT_NULL(test, chi);
@@ -92,6 +93,31 @@ static void wpc_add_remove(struct kunit *test)
 		/* the same row twice, a missing row */
 		KUNIT_EXPECT_EQ(test, refs_pc_add(&w->tx, par[7], chi[7]), -EEXIST);
 		KUNIT_EXPECT_EQ(test, refs_pc_remove(&w->tx, 0x1, 0x2), -ENOENT);
+		/* what is there before the commit, asked without a change */
+		KUNIT_EXPECT_EQ(test, refs_pc_has(&w->tx, 0x1, 0x2, &has), 0);
+		KUNIT_EXPECT_FALSE(test, has);
+		for (i = 0; i < n; i += 37) {
+			KUNIT_EXPECT_EQ(test, refs_pc_has(&w->tx, par[i], chi[i],
+							  &has), 0);
+			KUNIT_EXPECT_TRUE(test, has);
+		}
+		/* parents have rows on many pages, their neighbours none */
+		for (i = 0; i < 42; i++) {
+			u64 c = 0;
+			u32 k;
+
+			for (k = 0; k < n; k++) {
+				if (par[k] != 0x5FF + i)
+					continue;
+				KUNIT_ASSERT_EQ(test, refs_pc_next(&w->tx, par[k],
+								   c, &c), 0);
+				KUNIT_ASSERT_EQ(test, c, chi[k]);
+			}
+			KUNIT_EXPECT_EQ(test, refs_pc_next(&w->tx, 0x5FF + i, c,
+							   &c), 0);
+			KUNIT_EXPECT_EQ(test, c, 0ULL);
+			refs_cond_resched();
+		}
 		finish(w);
 		o = walk(test, w);
 		KUNIT_EXPECT_EQ(test, o.rows, n);
@@ -116,8 +142,17 @@ static void wpc_add_remove(struct kunit *test)
 		/* remove them all, in another order */
 		KUNIT_ASSERT_EQ(test, wfx_begin(w), 0);
 		for (i = n; i-- > 0;) {
+			u64 c;
+			u32 k;
+
 			KUNIT_ASSERT_EQ(test, refs_pc_remove(&w->tx, par[i], chi[i]), 0);
 			refs_cond_resched();
+			if (i % 16)
+				continue;
+			for (k = 0; k < i && par[k] != par[i]; k++)
+				;
+			KUNIT_ASSERT_EQ(test, refs_pc_next(&w->tx, par[i], 0, &c), 0);
+			KUNIT_ASSERT_EQ(test, c, k < i ? chi[k] : 0);
 		}
 		finish(w);
 		o = walk(test, w);

@@ -100,6 +100,8 @@ struct refs_mount_opts {
  * @kreload: a writer committed and ended (its clean dismount is newer
  *	than @vol): the volume opens again before the next writer
  *	(refs_kwr_reload())
+ * @waits: clusters the files with dirty data may need (refs_kns_waits(),
+ *	refs_kns_waits_at()); under @lock
  * @vgen: counts the volume reopens of the writer's commits: streams and
  *	listings opened before one are opened again (spec 038)
  * @label: the volume label in display form, "" if none (spec 095; read
@@ -120,6 +122,7 @@ struct refs_sb_info {
 	bool ino_over;
 	struct refs_kwr *kwr;
 	struct refs_wpend kept;
+	u64 waits;
 	bool kreload;
 	u64 replay_clock;
 	u64 vgen;
@@ -179,8 +182,15 @@ static inline struct refs_sb_info *REFS_SB(struct super_block *sb)
  * @sgen: refs_sb_info.vgen when @stream was opened
  * @mgen: refs_sb_info.vgen when @mirror was built
  * @nopen: open files of a REFS_K_REAL file (spec 038 T010)
+ * @waits: its part of refs_sb_info.waits for its growth
+ * @has: with @waits: the clusters it has
+ * @over: its part for data within those (refs_kns_waits_at())
+ * @last: the cluster its writeback wrote last, U64_MAX: none
+ * @adding: writes that counted clusters, their folios not yet dirty
  * @pending: its last name was unlinked while open: the name is hidden and
  *	deleted when the inode is evicted (FR-017, 034 FR-027)
+ * @wgone: it is no longer on the volume, and no name leads to it: held by
+ *	an open or current folder or an O_PATH descriptor only
  * @intg: its data stream carried data checksums at the last open (spec
  *	038 T017: writes check the units they carry over first)
  * @cz_known: @cz is known (a marker walk ran, spec 090 FR-005)
@@ -208,7 +218,13 @@ struct refs_inode_info {
 	u64 sgen;
 	u64 mgen;
 	atomic_t nopen;
+	u64 waits;
+	u64 has;
+	u64 over;
+	u64 last;
+	atomic_t adding;
 	bool pending;
+	bool wgone;
 	bool intg;
 	bool cz_known;
 	bool cz;
@@ -315,6 +331,12 @@ int refs_kns_rename(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 		    struct dentry *ndentry, unsigned int flags);
 int refs_kns_link(struct dentry *old, struct inode *dir, struct dentry *dentry);
 int refs_kns_space(struct super_block *sb, u64 bytes);
+int refs_kns_space_file(struct inode *inode, u64 end, u64 bytes);
+void refs_kns_waits(struct inode *inode, u64 end);
+void refs_kns_waits_at(struct inode *inode, u64 pos, u32 len);
+void refs_kns_waits_done(struct inode *inode);
+u64 refs_kns_waiting(struct refs_sb_info *sbi);
+bool refs_kns_room_wait(struct super_block *sb);
 int refs_kns_write(struct inode *inode, loff_t pos, const void *data, u32 len);
 int refs_kns_setattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 		     struct dentry *dentry,

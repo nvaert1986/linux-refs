@@ -27,7 +27,7 @@ enum refs_wns_rmdir {
 /**
  * struct refs_wns_policy - what the namespace writer knows of one version;
  *	constants only, every one with its fact in refs_wpolicy_ns.c
- * @minor: minor version (4, 7, 14)
+ * @minor: version key (refs_wver_key())
  * @file_schema: schema of a file record (F-REC-003)
  * @dir_schema: schema of a directory record (F-REC-004)
  * @stream_schema: schema of a data stream table (F-REC-005)
@@ -53,6 +53,9 @@ enum refs_wns_rmdir {
  * @rp_dir_two_level: a folder's own record whose reparse row does not fit
  *	its root becomes a root over one leaf in the folder's own table
  *	(F-WR-134 R-12); without it such a folder is refused (-ENOSPC)
+ * @dir_two_level: the same for a folder whose name row does not fit
+ *	(F-REC-008, F-WR-095); without it such a name is refused
+ *	(-ENAMETOOLONG)
  */
 struct refs_wns_policy {
 	u8 minor;
@@ -74,11 +77,14 @@ struct refs_wns_policy {
 	bool reparse_create;
 	bool rp_two_level;
 	bool rp_dir_two_level;
+	bool dir_two_level;
 };
 
-int refs_wns_policy_get(u8 minor, const struct refs_wns_policy **out);
+int refs_wns_policy_get(u8 vkey, const struct refs_wns_policy **out);
 struct refs_vbr;
 bool refs_wns_rules34(const struct refs_vbr *v);
+bool refs_wns_new_name_1x(u8 vkey);
+bool refs_wns_pc_1x(u8 vkey);
 bool refs_wns_up37(const struct refs_vbr *v);
 bool refs_wns_old_forms(const struct refs_vbr *v);
 int refs_wns_policy_vbr(const struct refs_vbr *v,
@@ -325,6 +331,8 @@ int refs_wns_write(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		   const u8 *data, u32 len, u64 time);
 int refs_wns_setsize(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		     u64 dir_id, const u8 *name, u16 units, u64 size, u64 time);
+int refs_wns_sparse(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+		    u64 dir_id, const u8 *name, u16 units, bool on, u64 time);
 int refs_wns_integrity(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		       u64 dir_id, const u8 *name, u16 units, bool on, u64 time);
 int refs_wns_punch(struct refs_wtx *tx, const struct refs_wns_ctx *ns,

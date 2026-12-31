@@ -175,7 +175,7 @@ static int make_layout(const struct image *im, struct refs_volume *vol,
 	memset(ly, 0, sizeof(*ly));
 	if (win->ncont > 1024 || stat(im->path, &st))
 		return -EINVAL;
-	l->minor = win->minor;
+	l->minor = win->vkey;
 	l->cluster_size = vol->vbr.cluster_size;
 	l->clusters = win->clusters;
 	l->part_clusters = (st.st_size - im->offset) / l->cluster_size;
@@ -322,7 +322,7 @@ static void cmp_table(struct kunit *test, const char *name,
 		nc_differs = refs_le16(ov + 0x16) != refs_le16(wb + 0x16);
 		if (nc_differs) {
 			bool v = wb[0x15] == 2 ||
-				 (win->minor == 4 &&
+				 (win->vkey == 4 &&
 				  (!w->bm || !refs_arow_set_bits(w)));
 
 			if (v) {
@@ -380,7 +380,7 @@ static void cmp_conts(struct kunit *test, const char *name,
 		sb += al->cont[i].alloc;
 		ma += win->cont[i].meta;
 		mb += al->cont[i].meta;
-		if (exact && win->minor == 4 &&
+		if (exact && win->vkey == 4 &&
 		    (al->cont[i].alloc != win->cont[i].alloc ||
 		     al->cont[i].meta != win->cont[i].meta)) {
 			printf("        # %s cont %u: 0x%llx 0x%llx, capture 0x%llx 0x%llx\n",

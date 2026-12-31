@@ -33,6 +33,7 @@
 #include "refs_util.h"
 #include "refs_wtree.h"
 #include "refs_wtx.h"
+#include "refs_wver.h"
 
 /* A page image of a dirty node, as the page builder lays it out */
 static int dirty_page(const struct refs_wtx *tx, const struct refs_wnode *n,
@@ -98,7 +99,7 @@ static int tx_put(void *ctx, const struct refs_wnode *n,
 	ret = refs_wnode_clone(&copy, n);
 	if (ret)
 		return ret;
-	ret = refs_wtx_put(c->tx, &copy, old, out);
+	ret = refs_wtx_put_own(c->tx, &copy, old, c->own, out);
 	if (ret)
 		refs_wnode_release(&copy);
 	return ret;
@@ -108,7 +109,7 @@ static int tx_free(void *ctx, const struct refs_pageref *old)
 {
 	struct refs_wtree_tx *c = ctx;
 
-	return refs_wtx_drop(c->tx, c->table_id, old);
+	return refs_wtx_drop_own(c->tx, c->table_id, old, c->own);
 }
 
 /** @refs_wtree_tx_ops: the transaction as the edits' page back end */
@@ -134,11 +135,15 @@ static int dry_load(void *ctx, const struct refs_tree *t,
 		    struct refs_page **pg)
 {
 	struct refs_wtree_dry *d = ctx;
+	struct refs_pageref at = *ref;
 	u32 i;
 
+	/* a 1.x page names a place of the volume: one of the boot cluster's */
+	if (refs_wver_rf1x(refs_wver_key(t->pc->v)))
+		at.lcn[0] = 1;
 	for (i = 0; i < d->n; i++)
 		if (d->ref[i].lcn[0] == ref->lcn[0])
-			return dirty_page(d->base.tx, &d->node[i], ref,
+			return dirty_page(d->base.tx, &d->node[i], &at,
 					  t->table_id, flags, pg);
 	return tx_load(&d->base, t, ref, flags, pg);
 }
@@ -179,6 +184,7 @@ static int dry_grow(struct refs_wtree_dry *d)
 static int dry_put(void *ctx, const struct refs_wnode *n,
 		   const struct refs_pageref *old, struct refs_pageref *out)
 {
+	const u32 units = refs_wver_page_units(n->v);
 	struct refs_wtree_dry *d = ctx;
 	u32 i, k = d->n;
 	int ret;
@@ -202,9 +208,8 @@ static int dry_put(void *ctx, const struct refs_wnode *n,
 	}
 	if (k == d->n) {
 		memset(&d->ref[k], 0, sizeof(d->ref[k]));
-		for (i = 0; i < n->v->clusters_per_page && i < REFS_REF_LCNS; i++)
-			d->ref[k].lcn[i] = DRY_LCN0 +
-					   (u64)k * n->v->clusters_per_page + i;
+		for (i = 0; i < units && i < REFS_REF_LCNS; i++)
+			d->ref[k].lcn[i] = DRY_LCN0 + (u64)k * units + i;
 		d->ref[k].csum_type = refs_wr_page_csum_type();
 		d->ref[k].digest_len = 8;
 		d->n++;
@@ -233,15 +238,53 @@ const struct refs_wtree_ops refs_wtree_dry_ops = {
  *
  * A tree whose root is embedded in a row value (2.1) attaches the same way:
  * its pages below go through the transaction with the tree's table ID
- * (F-REC-008), and the caller puts @wt->emb into its row.
+ * (F-REC-008), and the caller puts @wt->emb into its row. On 1.x such a tree
+ * needs refs_wtree_attach_own(); for one of pages the table's owner is opened
+ * here (refs_wtx_own_table()).
  *
- * Return: 0, or -EINVAL for a missing argument.
+ * Return: 0, -EINVAL for a missing argument or an embedded root on 1.x, or
+ * the error of refs_wtx_own_table().
  */
 int refs_wtree_attach(struct refs_wtree *wt, struct refs_wtree_tx *ctx,
 		      struct refs_wtx *tx)
 {
+	struct refs_wtx_own *own = NULL;
+	struct refs_wtx_tbl tbl;
+	int ret;
+
 	if (!wt || !wt->t || !ctx || !tx)
 		return -EINVAL;
+	if (refs_wver_rf1x(refs_wver_key(tx->pc->v))) {
+		if (wt->t->emb)
+			return -EINVAL;
+		tbl.table_id = wt->t->table_id;
+		tbl.schema = wt->schema;
+		tbl.cmp = wt->t->cmp;
+		tbl.cmp_ctx = wt->t->cmp_ctx;
+		ret = refs_wtx_own_table(tx, &tbl, &wt->root, &own);
+		if (ret)
+			return ret;
+	}
+	return refs_wtree_attach_own(wt, ctx, tx, own);
+}
+
+/**
+ * refs_wtree_attach_own() - refs_wtree_attach() with the owner named
+ * @wt: as for refs_wtree_attach()
+ * @ctx: as for refs_wtree_attach()
+ * @tx: as for refs_wtree_attach()
+ * @own: 1.x: in whose clusters the pages lie: a file's for its record and its
+ *	stream tables (refs_wtx_own_file()), the folder's for a folder's
+ *	record (refs_wtx_own_table()); NULL on 3.x
+ *
+ * Return: 0, or -EINVAL for a missing argument.
+ */
+int refs_wtree_attach_own(struct refs_wtree *wt, struct refs_wtree_tx *ctx,
+			  struct refs_wtx *tx, struct refs_wtx_own *own)
+{
+	if (!wt || !wt->t || !ctx || !tx)
+		return -EINVAL;
+	ctx->own = own;
 	ctx->tx = tx;
 	ctx->table_id = wt->t->table_id;
 	wt->tx = tx;
@@ -308,7 +351,7 @@ int refs_wtree_store_root(struct refs_wtree *wt, unsigned int idx)
 int refs_wtree_attach_dry(struct refs_wtree *wt, struct refs_wtree_dry *ctx,
 			  struct refs_wtx *tx)
 {
-	int ret = refs_wtree_attach(wt, &ctx->base, tx);
+	int ret = refs_wtree_attach_own(wt, &ctx->base, tx, NULL);
 
 	if (!ret) {
 		wt->tx = NULL;

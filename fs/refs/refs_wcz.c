@@ -64,6 +64,7 @@
 #include "refs_wrc.h"
 #include "refs_wtree.h"
 #include "refs_wtx.h"
+#include "refs_wver.h"
 
 #define WCZ_TOMB_314	0x48	/* F-FEAT-061 */
 #define WCZ_ROW_CURRENT	5	/* root 10 row type: current bitmap */
@@ -392,7 +393,7 @@ int refs_wcz_prepare(struct refs_wcz *z, struct refs_wtx *tx,
 		    !refs_wcz_run(tx->cmap, e))
 			continue;
 		c = cont_of(tx->cmap, e->vlcn);
-		if (refs_wpolicy_feat_get(tx->pc->v->minor, &fp) ||
+		if (refs_wpolicy_feat_get(refs_wver_key(tx->pc->v), &fp) ||
 		    !fp->cz_free_known ||
 		    (integrity && !m->g.csum_flag) ||
 		    !wcz_flags_ok(m, e, integrity) ||
@@ -604,7 +605,7 @@ int refs_wcz_store(struct refs_wcz *z, struct refs_wtx *tx)
 		total += z->c[i].freed;
 	if (!total)
 		return 0;
-	ret = refs_wpolicy_get(tx->pc->v->minor, &pol);
+	ret = refs_wpolicy_get(refs_wver_key(tx->pc->v), &pol);
 	if (!ret)
 		ret = refs_wtx_global_tbl(REFS_ROOT_COMPRESSION, &tbl);
 	if (ret)

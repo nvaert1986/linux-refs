@@ -232,6 +232,50 @@ static void v1x_pages(struct kunit *test)
 			-REFS_EFSCORRUPTED);
 }
 
+/*
+ * Pages below a record keep the ID of the folder the file was in when they
+ * were written (F-V1X-045 (a)): with REFS_PAGE_ANY_DIR any folder's ID is
+ * accepted, nothing else, and the rest of the page is checked as before
+ */
+static void v1x_old_folder_ids(struct kunit *test)
+{
+	static const struct { u64 hi, lo; int any, strict; } c[] = {
+		{ 0, 0x704, 0, 0 },		/* the folder it is in */
+		{ 0, 0x600, 0, -REFS_EFSCORRUPTED },
+		{ 0, 0x701, 0, -REFS_EFSCORRUPTED },
+		{ 0, 0x12345, 0, -REFS_EFSCORRUPTED },
+		{ 0, 0x700, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
+		{ 0, 0x601, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
+		{ 0, 0x520, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
+		{ 0, 0, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
+		{ 1, 0x701, -REFS_EFSCORRUPTED, -REFS_EFSCORRUPTED },
+	};
+	u8 *d = kunit_kzalloc(test, BS, GFP_KERNEL);
+	const unsigned int fl = REFS_PAGE_V1X | REFS_PAGE_ANY_DIR;
+	struct refs_page pg = { .data = d, .size = BS };
+	u64 lcns[4] = { BLK };
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, d);
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		make_page(d, BLK, c[i].lo, false, 0, 0, 2, 0);
+		rb_put64(d + REFS_V1X_HDR_TABLE_HI_OFF, c[i].hi);
+		KUNIT_EXPECT_EQ_MSG(test, refs_page_parse(&pg, lcns, 0, 0x704, fl),
+				    c[i].any, "case %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, refs_page_parse(&pg, lcns, 0, 0x704,
+							  REFS_PAGE_V1X),
+				    c[i].strict, "case %u", i);
+	}
+	make_page(d, BLK, 0x701, false, 0, 0, 2, 0);
+	lcns[0] = BLK + 1;
+	KUNIT_EXPECT_EQ(test, refs_page_parse(&pg, lcns, 0, 0x704, fl),
+			-REFS_EFSCORRUPTED);
+	lcns[0] = BLK;
+	rb_put32(d + REFS_V1X_HDR_SIZE, 0x10);
+	KUNIT_EXPECT_EQ(test, refs_page_parse(&pg, lcns, 0, 0x704, fl),
+			-REFS_EFSCORRUPTED);
+}
+
 /* Page references (T002; F-V1X-006, F-V1X-030) */
 static void v1x_refs(struct kunit *test)
 {
@@ -340,6 +384,9 @@ static void v1x_supb(struct kunit *test)
 			-REFS_EFSCORRUPTED);
 }
 
+/* The change journal state after two wraps (F-V1X-048 (c)) */
+static const u64 ck_usn[4] = { 0x4029000, 0x6028600, 0x6000000, 0x2000000 };
+
 /*
  * A checkpoint at @block (F-V1X-009): version 1.@minor, @nroots roots from
  * +0x98, 0x18 apart (block numbers 0x100 + i), the payload unless
@@ -360,6 +407,8 @@ static void make_ckpt(u8 *b, u64 block, u16 minor, u32 nroots, bool unclean)
 	if (!unclean) {
 		rb_put32(b + REFS_V1X_CKPT_PAYLOAD_OFF, 0x200);
 		rb_put32(b + REFS_V1X_CKPT_PAYLOAD_LEN, 0x20);
+		for (i = 0; i < ARRAY_SIZE(ck_usn); i++)
+			rb_put64(b + 0x200 + 8 * i, ck_usn[i]);
 	}
 	rb_put32(b + REFS_V1X_CKPT_ROOT_COUNT_OFF, nroots);
 	for (i = 0; i < nroots; i++) {
@@ -389,12 +438,15 @@ static void v1x_ckpt(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ck->roots[REFS_V1X_ROOT_OBJ].lcn[0], 0x100ULL);
 	KUNIT_EXPECT_EQ(test, ck->roots[REFS_V1X_ROOT_PARENT].lcn[0], 0x105ULL);
 	KUNIT_EXPECT_FALSE(test, ck->unclean);
+	KUNIT_EXPECT_TRUE(test, ck->have_usn);
+	KUNIT_EXPECT_TRUE(test, !memcmp(ck->usn, ck_usn, sizeof(ck_usn)));
 	KUNIT_EXPECT_EQ(test, refs_global_roots_v1x[0].table_id, 2ULL);
 	KUNIT_EXPECT_EQ(test, refs_global_roots_v1x[4].schema, 0xE060);
 	/* no payload: not shut down cleanly, still read (F-V1X-028) */
 	make_ckpt(b, 0x515, 2, 6, true);
 	KUNIT_ASSERT_EQ(test, refs_ckpt_parse(b, &v, 0x515, ck), 0);
 	KUNIT_EXPECT_TRUE(test, ck->unclean);
+	KUNIT_EXPECT_FALSE(test, ck->have_usn);
 	/* a 1.1 checkpoint on 1.2 and a 1.2 one on 1.1 (F-V1X-040) */
 	make_ckpt(b, 0x515, 1, 6, false);
 	KUNIT_EXPECT_EQ(test, refs_ckpt_parse(b, &v, 0x515, ck), 0);
@@ -478,7 +530,7 @@ struct bvol {
 	struct refs_ns *ns;
 };
 
-static int bvol_open(u8 minor, int fault, struct bvol *b)
+static int bvol_open_ss(u8 minor, int fault, bool ss4k, struct bvol *b)
 {
 	u64 bytes;
 	u8 *img = rb_v1x_volume(minor, fault, &bytes);
@@ -487,6 +539,8 @@ static int bvol_open(u8 minor, int fault, struct bvol *b)
 	memset(b, 0, sizeof(*b));
 	if (!img)
 		return -ENOMEM;
+	if (ss4k)
+		rb_v1x_to_4kn(img, bytes);
 	ret = refs_memdev_create(img, bytes, &b->dev);
 	refs_free(img);
 	if (!ret)
@@ -494,6 +548,11 @@ static int bvol_open(u8 minor, int fault, struct bvol *b)
 	if (!ret)
 		ret = refs_ns_open(b->vol, &b->ns);
 	return ret;
+}
+
+static int bvol_open(u8 minor, int fault, struct bvol *b)
+{
+	return bvol_open_ss(minor, fault, false, b);
 }
 
 static void bvol_close(struct bvol *b)
@@ -562,7 +621,7 @@ static int read_check(struct kunit *test, struct bvol *b, const char *path,
 }
 
 /* Builder volumes of 1.1 and 1.2 through the core (T007) */
-static void v1x_volumes(struct kunit *test)
+static void check_volumes(struct kunit *test, bool ss4k)
 {
 	static const u64 alpha[4] = { 0x200, 0x201, 0x202, 0x203 };
 	static const u64 beta[12] = { 0x210, 0x211, 0x212, 0x213, 0, 0, 0, 0,
@@ -576,8 +635,11 @@ static void v1x_volumes(struct kunit *test)
 	for (minor = 1; minor <= 2; minor++) {
 		u32 n = 0;
 
-		KUNIT_ASSERT_EQ(test, bvol_open(minor, RB_V1X_OK, b), 0);
+		KUNIT_ASSERT_EQ(test, bvol_open_ss(minor, RB_V1X_OK, ss4k, b),
+				0);
 		KUNIT_EXPECT_TRUE(test, b->vol->vbr.v1x);
+		KUNIT_EXPECT_EQ(test, b->vol->vbr.sector_size,
+				ss4k ? 4096 : 512);
 		KUNIT_EXPECT_EQ(test, b->vol->vbr.minor, minor);
 		KUNIT_EXPECT_EQ(test, b->vol->ck.clock, 3ULL);
 		KUNIT_EXPECT_FALSE(test, b->vol->ck.unclean);
@@ -597,6 +659,69 @@ static void v1x_volumes(struct kunit *test)
 						 NULL, 0), 0);
 		bvol_close(b);
 	}
+}
+
+static void v1x_volumes(struct kunit *test)
+{
+	check_volumes(test, false);
+}
+
+/* The same volumes on 4096-byte sectors (spec 057 FR-003, F-WR-092) */
+static void v1x_volumes_4kn(struct kunit *test)
+{
+	check_volumes(test, true);
+}
+
+/*
+ * A named stream made longer and not written has a valid data length below its
+ * size: the bytes after it read as zeros, whatever the value holds
+ * (F-REC-086); one above the size stays refused
+ */
+static void v1x_stream_tail(struct kunit *test)
+{
+	static const u64 vdl[] = { 40, 39, 25, 0, 41 };
+	static const u8 info[] = { 'i', 0, 'n', 0, 'f', 0, 'o', 0 };
+	struct bvol *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	u8 *pth = kunit_kzalloc(test, 512, GFP_KERNEL);
+	u8 *nb = kunit_kzalloc(test, 2 * REFS_NS_NAME_MAX, GFP_KERNEL);
+	struct refs_recval rv;
+	struct refs_entry e;
+	u32 i, k, at = 0;
+
+	KUNIT_ASSERT_TRUE(test, b && pth && nb);
+	KUNIT_ASSERT_EQ(test, bvol_open(2, RB_V1X_OK, b), 0);
+	KUNIT_ASSERT_EQ(test, refs_ns_resolve(b->ns, pth, u16path(pth, "streams.txt"),
+					      &e, nb), 0);
+	KUNIT_ASSERT_EQ(test, refs_ns_record(b->ns, &e, &rv), 0);
+	/* the 40 bytes 0x49; the valid data length is 0x14 before them */
+	for (i = 0; i < rv.len && at < 40; i++)
+		at = rv.val[i] == 0x49 ? at + 1 : 0;
+	KUNIT_ASSERT_EQ(test, at, 40);
+	at = i - 40 - 0x14;
+	KUNIT_ASSERT_EQ(test, refs_le64(rv.val + at), 40ULL);
+	for (i = 0; i < ARRAY_SIZE(vdl); i++) {
+		struct refs_stream *s;
+		u8 buf[48];
+		u32 done, bad = 0;
+		int ret;
+
+		refs_put_le64(rv.val + at, vdl[i]);
+		ret = refs_stream_open_rec(b->vol, &rv, REFS_S_NAMED, info, 4, &s);
+		KUNIT_ASSERT_EQ(test, ret, vdl[i] > 40 ? -EOPNOTSUPP : 0);
+		if (ret)
+			continue;
+		KUNIT_ASSERT_EQ(test, refs_stream_read(s, 0, buf, sizeof(buf), &done), 0);
+		KUNIT_EXPECT_EQ(test, done, 40);
+		for (k = 0; k < done; k++)
+			bad += buf[k] != (k < vdl[i] ? 0x49 : 0);
+		KUNIT_EXPECT_EQ(test, bad, 0);
+		/* a read that starts in the tail */
+		KUNIT_ASSERT_EQ(test, refs_stream_read(s, 39, buf, 1, &done), 0);
+		KUNIT_EXPECT_EQ(test, buf[0], vdl[i] == 40 ? 0x49 : 0);
+		refs_stream_close(s);
+	}
+	refs_recval_free(&rv);
+	bvol_close(b);
 }
 
 /* Damage and the unclean mark on builder volumes (T007, T008) */
@@ -633,14 +758,177 @@ static void v1x_volume_faults(struct kunit *test)
 	bvol_close(b);
 }
 
+/*
+ * A file whose extents are in a page written while it was in another
+ * folder (F-V1X-045 (a)): read like any other
+ */
+static void v1x_old_folder_page(struct kunit *test)
+{
+	struct bvol *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	u64 map[20];
+	u8 minor;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	for (i = 0; i < ARRAY_SIZE(map); i++)
+		map[i] = 0x250 + i / 4 * 8 + i % 4;
+	for (minor = 1; minor <= 2; minor++) {
+		KUNIT_ASSERT_EQ(test, bvol_open(minor, RB_V1X_OK, b), 0);
+		KUNIT_EXPECT_EQ(test, read_check(test, b, "docs/deep/many.bin",
+						 20 * BS, map, 20), 0);
+		bvol_close(b);
+		KUNIT_ASSERT_EQ(test, bvol_open(minor, RB_V1X_OLD_FOLDER, b),
+				0);
+		KUNIT_EXPECT_EQ(test, read_check(test, b, "docs/deep/many.bin",
+						 20 * BS, map, 20), 0);
+		bvol_close(b);
+	}
+}
+
+struct idlist {
+	struct refs_file_id id[8];
+	u64 dir[8];		/* where the record is */
+	u32 n;
+};
+
+static int add_id(void *ctx, const struct refs_entry *e)
+{
+	struct idlist *l = ctx;
+
+	if (e->is_dir)
+		return 0;
+	if (e->rec_err || l->n == ARRAY_SIZE(l->id))
+		return -EINVAL;
+	l->dir[l->n] = e->dir_id;
+	refs_entry_id(e, &l->id[l->n++]);
+	return 0;
+}
+
+/*
+ * F-V1X-046, F-V1X-053: a file moved between folders keeps the ID of its
+ * first folder and its number there, and a file of the folder it is in now
+ * can have the same number. Docs (0x701) of the builder's volume holds
+ * note.txt, its own file 1, left.txt, file 1 of 0x704, and moved.txt, file
+ * 5 of the root: three identities, one location, and each file is found by
+ * its own identity even when the name to try first is the other file's.
+ */
+static void v1x_moved_ids(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		u64 dir;
+		u64 number;
+	} want[] = {
+		{ "note.txt", 0x701, 1 }, { "left.txt", 0x704, 1 },
+		{ "moved.txt", 0x600, 5 },
+	};
+	struct bvol *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	struct idlist *l = kunit_kzalloc(test, sizeof(*l), GFP_KERNEL);
+	u8 *nb = kunit_kzalloc(test, 2 * REFS_NS_NAME_MAX, GFP_KERNEL);
+	u8 minor, nm[64], other[64];
+	struct refs_file_id id;
+	struct refs_entry e;
+	u32 i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	KUNIT_ASSERT_NOT_NULL(test, l);
+	KUNIT_ASSERT_NOT_NULL(test, nb);
+	for (minor = 1; minor <= 2; minor++) {
+		KUNIT_ASSERT_EQ(test, bvol_open(minor, RB_V1X_RARE, b), 0);
+		l->n = 0;
+		KUNIT_ASSERT_EQ(test, refs_ns_list(b->ns, 0x701, REFS_NS_INFO,
+						   add_id, l), 0);
+		KUNIT_EXPECT_EQ(test, l->n, (u32)ARRAY_SIZE(want));
+		for (i = 0; i < l->n; i++) {
+			KUNIT_EXPECT_EQ(test, l->dir[i], 0x701ULL);
+			for (j = 0; j < i; j++)
+				KUNIT_EXPECT_FALSE(test,
+						   l->id[i].dir == l->id[j].dir &&
+						   l->id[i].number == l->id[j].number &&
+						   l->id[i].moved == l->id[j].moved);
+		}
+		for (i = 0; i < ARRAY_SIZE(want); i++) {
+			u16 len = u16path(nm, want[i].name);
+			u16 olen = u16path(other, want[!i].name);
+
+			KUNIT_ASSERT_EQ(test, refs_ns_lookup(b->ns, 0x701, nm,
+							     len, &e, nb), 0);
+			/* the location stays the location */
+			KUNIT_EXPECT_EQ(test, e.dir_id, 0x701ULL);
+			refs_entry_id(&e, &id);
+			KUNIT_EXPECT_EQ(test, id.dir, want[i].dir);
+			KUNIT_EXPECT_EQ(test, id.number, want[i].number);
+			KUNIT_EXPECT_FALSE(test, id.moved);
+			id.dir = want[i].dir;
+			id.number = want[i].number;
+			id.moved = false;
+			KUNIT_EXPECT_EQ(test, refs_ns_find_id(b->ns, 0x701, &id,
+							      other, olen, &e,
+							      nb), 0);
+			KUNIT_EXPECT_EQ(test, e.name_len, len);
+			KUNIT_EXPECT_TRUE(test, e.name && e.name_len == len &&
+					  !memcmp(e.name, nm, 2 * len));
+		}
+		bvol_close(b);
+	}
+}
+
+/*
+ * The identity of one 1.x row by what its record names as first folder:
+ * the system folder, the root and every other folder's ID are taken; 0 and
+ * an object that is no folder (F-OBJ-019 to F-OBJ-023) are not, and the
+ * location stands in, marked as no ID of Windows so that it never equals
+ * another file's.
+ */
+static void v1x_first_folder(struct kunit *test)
+{
+	static const struct {
+		u64 first;
+		bool taken;
+	} t[] = {
+		{ 0x704, true }, { 0x701, true }, { 0x600, true },
+		{ 0x520, true }, { ~0ULL, true }, { 0, false }, { 1, false },
+		{ 0x500, false }, { 0x530, false }, { 0x541, false },
+		{ 0x700, false },
+	};
+	u8 *val = kunit_kzalloc(test, RB_V1X_REC_LEN, GFP_KERNEL);
+	u8 key[6] = { 0x30, 0, 1, 0, 'f', 0 };
+	struct refs_row row = { .key = key, .key_len = 6, .val = val };
+	struct refs_file_id id;
+	struct refs_entry e;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, val);
+	row.val_len = rb_v1x_record(val, 7);
+	for (i = 0; i < ARRAY_SIZE(t); i++) {
+		rb_put64(val + REFS_REC_STDINFO_OFF + 0x28, t[i].first);
+		KUNIT_ASSERT_EQ(test, refs_ns_row_entry_ex(&row, 0x702, true,
+							   &e), 0);
+		KUNIT_ASSERT_EQ(test, e.rec_err, 0);
+		KUNIT_EXPECT_EQ(test, e.dir_id, 0x702ULL);
+		KUNIT_EXPECT_EQ(test, e.file_number, 7ULL);
+		refs_entry_id(&e, &id);
+		KUNIT_EXPECT_EQ(test, id.dir,
+				t[i].taken ? t[i].first : 0x702ULL);
+		KUNIT_EXPECT_EQ(test, id.number, 7ULL);
+		KUNIT_EXPECT_EQ(test, id.moved, !t[i].taken);
+	}
+}
+
 static struct kunit_case refs_v1x_test_cases[] = {
 	KUNIT_CASE(v1x_pages),
+	KUNIT_CASE(v1x_old_folder_ids),
 	KUNIT_CASE(v1x_refs),
 	KUNIT_CASE(v1x_supb),
 	KUNIT_CASE(v1x_ckpt),
 	KUNIT_CASE(v1x_objects),
 	KUNIT_CASE(v1x_volumes),
+	KUNIT_CASE(v1x_volumes_4kn),
+	KUNIT_CASE(v1x_stream_tail),
 	KUNIT_CASE(v1x_volume_faults),
+	KUNIT_CASE(v1x_old_folder_page),
+	KUNIT_CASE(v1x_moved_ids),
+	KUNIT_CASE(v1x_first_folder),
 	{}
 };
 

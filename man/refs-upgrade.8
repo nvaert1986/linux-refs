@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-UPGRADE 8 2026-12-13 "linux-refs 2.0.0-beta6" "System Administration"
+.TH REFS-UPGRADE 8 2026-12-13 "linux-refs 2.0.0-beta7" "System Administration"
 .nh
 .SH NAME
 refs-upgrade \- upgrade an unmounted ReFS volume to a newer version
@@ -169,6 +169,21 @@ Windows converts each record to the new schema when it first opens it, and
 leaves the others in the old schema. The tool does the same: every record
 stays as it was. Object 0x30 (the volume's heat table) is not created: Windows
 creates it itself at its first mount of a 3.14 volume.
+.PP
+.B Read-only disks in Windows.
+Until Windows has opened a file since an upgrade to 3.7 or 3.14, it may not be
+able to read that file while the disk is read-only. Windows Server 2022 (3.7)
+then reports error 793, \(lqThe volume repair was not successful\(rq; Windows
+Server 2025 (3.14) reports error 2, \(lqThe system cannot find the file
+specified\(rq. The file and its data are not damaged. The same happens after an
+upgrade Windows made itself. To prevent it, attach the disk writable in Windows
+once and open every file there; after that Windows also reads them from the
+read-only disk. Mounting the volume is not enough by itself: Windows changes
+only the records of the files it opens. This was tested on volumes upgraded from
+3.4. The other steps to 3.7 and 3.14 leave the records in the same way, but were
+not tested. The tool prints a warning about this at the end of these steps.
+.B linux-refs
+reads such files on read-only disks too.
 .SH REFUSALS
 Every refusal happens before anything is written; the message ends with
 \(lqnothing was written\(rq and names what can be done.

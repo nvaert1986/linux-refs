@@ -46,6 +46,7 @@ static inline void wbump_init(struct refs_wbump *b, u64 start, u64 end,
 }
 
 static inline int wbump_take(void *ctx, enum refs_walloc_kind k, u32 n,
+			     struct refs_w1x_own *own,
 			     struct refs_walloc_place *out)
 {
 	struct refs_wbump *b = ctx;
@@ -62,7 +63,7 @@ static inline int wbump_take(void *ctx, enum refs_walloc_kind k, u32 n,
 }
 
 static inline int wbump_free_at(void *ctx, enum refs_walloc_kind k, u64 lcn,
-				u32 n)
+				u32 n, struct refs_w1x_own *own)
 {
 	struct refs_wbump *b = ctx;
 

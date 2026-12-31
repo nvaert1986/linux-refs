@@ -21,7 +21,7 @@ enum refs_wfeat_tomb_lcn {
 
 /**
  * struct refs_wpolicy_feat - the 2.4 feature rules of one version
- * @minor: minor version (4, 7, 14)
+ * @minor: version key (refs_wver_key())
  * @ea_write: extended attributes can be set, changed and removed, and
  *	entries with EAs are changed like others (050 FR-001, FR-002;
  *	F-WR-080, V: 3.4 and 3.7 refuse every EA call)
@@ -69,6 +69,6 @@ struct refs_wpolicy_feat {
 	bool rp_delete;
 };
 
-int refs_wpolicy_feat_get(u8 minor, const struct refs_wpolicy_feat **out);
+int refs_wpolicy_feat_get(u8 vkey, const struct refs_wpolicy_feat **out);
 
 #endif /* REFS_WPOLICY_FEAT_H */

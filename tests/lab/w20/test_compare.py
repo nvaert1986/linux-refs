@@ -41,6 +41,25 @@ def good_result():
     }
 
 
+class V1xTest(unittest.TestCase):
+    """ReFS 1.x (spec 057): no refsutil, no read-only mount"""
+
+    def test_refsutil_is_skipped_only_there(self):
+        r = good_result()
+        del r["stages"]["refsutil"]
+        for version, want in (("1.1", "skip"), ("1.2", "skip"), ("3.4", "fail"),
+                              ("3.14", "fail"), (None, "fail")):
+            self.assertEqual(compare.check_refsutil(r, version)["status"], want)
+        self.assertEqual(compare.check_refsutil(None, "1.2")["status"], "fail")
+        # a stage that is there is judged, whatever the version
+        r["stages"]["refsutil"] = {"ok": True, "data": {}}
+        self.assertEqual(compare.check_refsutil(r, "1.2")["status"], "fail")
+
+    def test_first_scan(self):
+        self.assertEqual(compare.first_scan("1.1"), "manifest-rw.json")
+        self.assertEqual(compare.first_scan("3.7"), "manifest-ro.json")
+
+
 @unittest.skipUnless(os.path.exists(IMAGE) and os.path.exists(os.path.join(BUILD, "refs-info")),
                      "lab image or userspace tools missing")
 class CompareTest(unittest.TestCase):
@@ -267,16 +286,12 @@ class LeakParseBasic(unittest.TestCase):
         self.assertEqual(compare.parse_leaks("Command: refsutil leak /d /v E:\n"), [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DirTimeSlack(unittest.TestCase):
     """manifest-check --dir-time-slack (F-WR-113): directories only, the same
     bound later and earlier on disk, never the creation time, and off by
     default."""
 
-    def run_check(self, entries, listing, *opts):
+    def run_check(self, entries, listing, *opts, version=None, ops=None):
         import json
         import subprocess
         import tempfile
@@ -284,9 +299,13 @@ class DirTimeSlack(unittest.TestCase):
             man = os.path.join(d, "m.json")
             lst = os.path.join(d, "l.json")
             with open(man, "w", encoding="utf-8") as f:
-                json.dump({"entries": entries}, f)
+                json.dump({"entries": entries, "volume": {"refs_version": version}}, f)
             with open(lst, "w", encoding="utf-8") as f:
                 json.dump(listing, f)
+            if ops is not None:
+                with open(os.path.join(d, "ops.json"), "w", encoding="utf-8-sig") as f:
+                    json.dump(ops, f)
+                opts += ("--windows-ops", f.name)
             tool = os.path.join(os.path.dirname(os.path.dirname(
                 os.path.abspath(__file__))), "manifest-check.py")
             return subprocess.run([sys.executable, "-I", tool, *opts, man, lst],
@@ -333,3 +352,39 @@ class DirTimeSlack(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.run_check(*self.pair(*args),
                                                 "--dir-time-slack", "5"), 1)
+
+    @staticmethod
+    def rename(src, dst, answer="ok", op="rename"):
+        return {"op": op, "args": {"path": src, "dst": dst}, "return": answer}
+
+    def test_change_time_of_a_renamed_folder(self):
+        """3.14: the rename's time is in the parent's row only (F-WR-113)"""
+        old = self.pair("dir", -900_000_000, "change")
+        for ops in ([self.rename("/a", "/x")], [self.rename("/b/a", "/x", op="move")],
+                    [self.rename("/a", "/b/c"), self.rename("/b/c", "/x")]):
+            self.assertEqual(self.run_check(*old, version="3.14", ops=ops), 0)
+        # through a parent that got another name afterwards
+        w, h = self.pair("dir", -900_000_000, "change")
+        w[0]["path"] = h[0]["path"] = "q/x"
+        top = self.pair("dir", 0)
+        top[0][0]["path"] = top[1][0]["path"] = "q"
+        ops = [self.rename("/a", "/p/x"), self.rename("/p", "/q")]
+        self.assertEqual(self.run_check(w + top[0], h + top[1], version="3.14", ops=ops), 0)
+
+    def test_change_time_nowhere_else(self):
+        old = self.pair("dir", -900_000_000, "change")
+        done = [self.rename("/a", "/x")]
+        for pair, version, ops in (
+                (old, "3.14", None), (old, "3.14", []), (old, "3.7", done), (old, "3.4", done),
+                (old, "3.14", [self.rename("/x", "/a")]),
+                (old, "3.14", [self.rename("/a", "/x", "error 5")]),
+                (old, "3.14", [self.rename("/a", "/xx")]),
+                (self.pair("dir", 900_000_000, "change"), "3.14", done),
+                (self.pair("dir", -900_000_000, "last_write"), "3.14", done),
+                (self.pair("file", -900_000_000, "change"), "3.14", done)):
+            with self.subTest(version=version, ops=ops):
+                self.assertEqual(self.run_check(*pair, version=version, ops=ops), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

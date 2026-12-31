@@ -17,7 +17,8 @@ RENAME_EXCHANGE) | falloc P SIZE MODE (0, or 3 punch hole with keep size)
 | attrib P BITS (system.dos_attrib) | hold H P | close H | commit |
 symlink P | mknod P | write_h H P OFF LEN SEED | append_h H P LEN SEED |
 trunc_h H P SIZE | falloc_h H P SIZE (through held handle H; P is the name
-the content key comes from); extend is trunc.  The expected errno of a
+the content key comes from); extend is trunc | easet P NAME SIZE SEED 0 |
+rpset P SIZE SEED (refused on 1.x, spec 057 FR-044).  The expected errno of a
 v2 line is not flattened: the caller compares.
 
 ZEROS is "off,len;off,len" or "-"; ATIME and MTIME are nanoseconds since
@@ -36,7 +37,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 import step as steplib  # noqa: E402
 
 
-def flat(op):
+def flat(op, core=False):
+    """The fields of one line; @core: for refs-wstep, which also writes a
+    named stream over 64 KiB (1.2 takes 128 KiB, spec 057 FR-042)."""
     name = op["op"]
     p = op.get("path")
     if "stream" in op or name == "stream":
@@ -44,7 +47,7 @@ def flat(op):
         # 64 KiB, the delete of a stream; the rest unsupported
         if name == "delete" and "stream" in op:
             return ["xdel", p, op["stream"]]
-        if name == "stream" and op["size"] <= 65536:
+        if name == "stream" and (core or op["size"] <= 65536):
             return ["xset", p, op["stream"], op["size"], op["seed"]]
         return ["unsupported"]
     if "via" in op:
@@ -67,6 +70,10 @@ def flat(op):
         return [name, p, op["size"], 3 if op.get("punch") else 0]
     if name == "attrib":
         return [name, p, op["bits"]]
+    if name == "easet":
+        return [name, p, op["name"], op["size"], op["seed"], 0]
+    if name == "rpset":
+        return [name, p, op["size"], op["seed"]]
     if name == "hold":
         return [name, op["h"], p]
     if name == "close":

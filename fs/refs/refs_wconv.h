@@ -25,13 +25,18 @@ enum refs_wconv_from {
 /* Room a caller gives refs_wconv_record() */
 #define REFS_WCONV_MAX		0x2000
 
-enum refs_wconv_from refs_wconv_kind(u8 minor, u32 schema, bool dir);
-bool refs_wconv_old_row(u8 minor, const u8 *key, u16 klen, const u8 *val,
+enum refs_wconv_from refs_wconv_kind(u8 vkey, u32 schema, bool dir);
+bool refs_wconv_old_row(u8 vkey, const u8 *key, u16 klen, const u8 *val,
 			u32 vlen);
 int refs_wconv_record(const struct refs_vbr *v, const struct refs_pctx *pc,
 		      const struct refs_cmap *cmap, const u8 *rec, u32 len,
 		      bool dir, u64 table_id, u8 *out, u32 max, u32 *out_len,
 		      u16 *row_flags, const char **why);
+int refs_wconv_dir_split(const struct refs_vbr *v, const struct refs_pctx *pc,
+			 const struct refs_cmap *cmap, const u8 *rec, u32 len,
+			 u64 table_id, u8 *out, u32 max, u32 *out_len,
+			 struct refs_row *name, u8 *nbuf, u32 nmax,
+			 const char **why);
 int refs_wconv_unspill(const struct refs_vbr *v, const struct refs_pctx *pc,
 		       const struct refs_cmap *cmap, const u8 *rec, u32 len,
 		       u64 table_id, u8 *out, u32 max, u32 *out_len);

@@ -1349,6 +1349,7 @@ static void step_check(struct kunit *test, const struct refs_upg_step *s,
 	}
 	refs_volume_close(vol);
 	refs_dev_put(dev);
+	free(al);
 	free(c7);
 	free(c8);
 }

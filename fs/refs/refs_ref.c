@@ -251,7 +251,7 @@ int refs_wr_vbr_csum_check(const struct refs_vbr *v)
 
 /**
  * refs_wr_ckpt_ref_size() - size of the root references of a checkpoint
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  * @digest_len: digest length of the volume's metadata checksum
  *
  * 0x68 on 3.1 to 3.4 and 3.7, 0x30 on 3.14 (F-CSUM-008), the metadata
@@ -260,17 +260,17 @@ int refs_wr_vbr_csum_check(const struct refs_vbr *v)
  * does not depend on the type of the self checksum. A reader takes the size
  * from the structure; this is the size a writer produces.
  *
- * Return: 0x68 or 0x30, or -EOPNOTSUPP for any other minor version or
+ * Return: 0x68 or 0x30, or -EOPNOTSUPP for any other version or
  * digest length.
  */
-int refs_wr_ckpt_ref_size(u8 minor, u32 digest_len)
+int refs_wr_ckpt_ref_size(u8 vkey, u32 digest_len)
 {
 	if (digest_len != 8)
 		return -EOPNOTSUPP;
 	/* 3.1 to 3.3: F-V31-002, F-V32-004 */
-	if ((minor >= 1 && minor <= 4) || minor == 7)
+	if ((vkey >= 1 && vkey <= 4) || vkey == 7)
 		return REFS_REF_SIZE_LARGE;
-	if (minor == 14)
+	if (vkey == 14)
 		return REFS_REF_SIZE_SMALL;
 	return -EOPNOTSUPP;
 }
@@ -359,6 +359,31 @@ int refs_pageref_put(u8 *p, u32 ref_size, const struct refs_pageref *ref)
 		refs_put_le32(p + REFS_REF_DIGEST_OFF, (u32)ref->digest);
 	else
 		refs_put_le64(p + REFS_REF_DIGEST_OFF, ref->digest);
+	return 0;
+}
+
+/**
+ * refs_pageref_put_v1x() - write a reference in the form of ReFS 1.x
+ * @p: where the reference goes, REFS_V1X_REF_SIZE writable bytes
+ * @ref: the reference: one block number and a CRC-64
+ *
+ * Block number, u16 0, type 2, digest offset 8, u32 length 8, checksum
+ * (F-V1X-006). The inverse of refs_pageref_parse() with no cluster count.
+ *
+ * Return: 0, or -EINVAL for a missing argument, a reference to more than one
+ * block or another checksum.
+ */
+int refs_pageref_put_v1x(u8 *p, const struct refs_pageref *ref)
+{
+	if (!p || !ref || ref->lcn[1] || ref->lcn[2] || ref->lcn[3] ||
+	    ref->csum_type != REFS_CSUM_CRC64 || ref->digest_len != 8)
+		return -EINVAL;
+	memset(p, 0, REFS_V1X_REF_SIZE);
+	refs_put_le64(p + REFS_V1X_REF_BLOCK_OFF, ref->lcn[0]);
+	p[REFS_V1X_REF_CSUM_TYPE_OFF] = ref->csum_type;
+	p[REFS_V1X_REF_DIGEST_POS_OFF] = REFS_REF_DIGEST_POS;
+	refs_put_le32(p + REFS_V1X_REF_DIGEST_LEN_OFF, ref->digest_len);
+	refs_put_le64(p + REFS_V1X_REF_DIGEST_OFF, ref->digest);
 	return 0;
 }
 

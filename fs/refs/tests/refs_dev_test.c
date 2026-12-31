@@ -284,6 +284,62 @@ static void write_clusters(struct kunit *test)
 	}
 }
 
+/*
+ * Spec 057 T020: one 16 KiB metadata block of ReFS 1.1 and 1.2 at its block
+ * number (F-V1X-004), inside the block count of the volume
+ */
+static void write_v1x_block(struct kunit *test)
+{
+	enum { BLK = 16384, NB = 4 };
+	struct refs_vbr v = { .cluster_size = 65536, .page_size = BLK,
+			      .clusters = 2, .v1x = true, .v1x_blocks = NB };
+	struct refs_vbr v3 = v;
+	struct refs_dev *dev = NULL, *ro = NULL;
+	u8 *img = kunit_kzalloc(test, 2 * NB * BLK, GFP_KERNEL);
+	u8 *back = kunit_kzalloc(test, 2 * NB * BLK, GFP_KERNEL);
+	u8 *buf = kunit_kzalloc(test, BLK, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	KUNIT_ASSERT_NOT_NULL(test, back);
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+	for (i = 0; i < BLK; i++)
+		buf[i] = (u8)(i * 5 + 3);
+	KUNIT_ASSERT_EQ(test, refs_memdev_create_rw(img, 2 * NB * BLK, &dev), 0);
+
+	/* the third block of cluster 0: its three neighbours stay */
+	KUNIT_EXPECT_EQ(test, refs_dev_write_block(dev, &v, 2, buf), 0);
+	KUNIT_ASSERT_EQ(test, refs_dev_read(dev, 0, back, 2 * NB * BLK), 0);
+	KUNIT_EXPECT_TRUE(test, all_zero(back, 2 * BLK));
+	KUNIT_EXPECT_MEMEQ(test, back + 2 * BLK, buf, BLK);
+	KUNIT_EXPECT_TRUE(test, all_zero(back + 3 * BLK, 5 * BLK));
+
+	/* the last block, then one past it: the device holds more */
+	KUNIT_EXPECT_EQ(test, refs_dev_write_block(dev, &v, NB - 1, buf), 0);
+	KUNIT_EXPECT_EQ(test, refs_dev_write_block(dev, &v, NB, buf), -ERANGE);
+	KUNIT_EXPECT_EQ(test, refs_dev_write_block(dev, &v, U64_MAX, buf), -ERANGE);
+	KUNIT_EXPECT_EQ(test, refs_dev_write_block(dev, &v, U64_MAX / BLK + 1, buf),
+			-ERANGE);
+	KUNIT_ASSERT_EQ(test, refs_dev_read(dev, 0, back, 2 * NB * BLK), 0);
+	KUNIT_EXPECT_TRUE(test, all_zero(back + NB * BLK, NB * BLK));
+
+	/* never on a volume that is not 1.x, nor without a geometry */
+	v3.v1x = false;
+	KUNIT_EXPECT_EQ(test, refs_dev_write_block(dev, &v3, 0, buf), -EINVAL);
+	KUNIT_EXPECT_EQ(test, refs_dev_write_block(dev, NULL, 0, buf), -EINVAL);
+	KUNIT_EXPECT_EQ(test, refs_dev_write_block(dev, &v, 0, NULL), -EINVAL);
+	refs_dev_put(dev);
+
+	/* the volume claims more blocks than the device holds */
+	v.v1x_blocks = 4 * NB;
+	KUNIT_ASSERT_EQ(test, refs_memdev_create_rw(img, 2 * NB * BLK, &dev), 0);
+	KUNIT_EXPECT_EQ(test, refs_dev_write_block(dev, &v, 2 * NB, buf), -ERANGE);
+	refs_dev_put(dev);
+	KUNIT_ASSERT_EQ(test, refs_memdev_create(img, 2 * NB * BLK, &ro), 0);
+	KUNIT_EXPECT_EQ(test, refs_dev_write_block(ro, &v, 0, buf), -EROFS);
+	refs_dev_put(ro);
+}
+
 /* Spec 030 T003: the flush counter of the writable memory device */
 static void memdev_flush_counts(struct kunit *test)
 {
@@ -320,6 +376,7 @@ static struct kunit_case refs_dev_test_cases[] = {
 	KUNIT_CASE(memdev_write_bad_arguments),
 	KUNIT_CASE(write_error_propagates),
 	KUNIT_CASE(write_clusters),
+	KUNIT_CASE(write_v1x_block),
 	KUNIT_CASE(memdev_flush_counts),
 	{}
 };

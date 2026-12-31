@@ -67,6 +67,18 @@ static const u16 schemas_314[] = {
 	0xE0D0, 0xE100, 0xE110, 0xE120, 0xE130, 0xE140,
 };
 
+/*
+ * 1.1 and 1.2: the 13 the driver registers itself (F-V1X-013, F-V1X-035,
+ * V). 0x6 is the schema of second index roots only (F-V1X-051), never a
+ * table's: refs_wallow_root2().
+ */
+#define WAL_SCHEMA_ROOT2	0x6
+#define WAL_SEL_ROOT2		0xE020
+static const u16 schemas_1x[] = {
+	0x0004, WAL_SCHEMA_ROOT2, 0x0110, 0x0120, 0x0130, 0x0140, 0x0150,
+	0xE010, 0xE030, 0xE040, 0xE050, 0xE060, 0xE070,
+};
+
 /* The system objects of format (F-WR-068, V) */
 static const u16 objects_all[] = {
 	0x7, 0x8, 0x9, 0xA, 0xD, 0x500, 0x501, 0x520, 0x530, 0x540, 0x541,
@@ -75,6 +87,23 @@ static const u16 objects_all[] = {
 
 /* 3.14 only (F-WR-068, V) */
 static const u16 objects_314[] = { 0x30, 0x40 };
+
+/* 1.1 and 1.2 (F-V1X-013, V) */
+static const u16 objects_1x[] = { 0x500, 0x520, 0x530, 0x600 };
+
+/* 1.x: the rows of the volume table, object 0x500 (F-V1X-042, V) */
+#define WAL_OBJ_VOLTAB		0x500
+static const u16 voltab_1x[] = { 0x510, 0x520, 0x530, 0x540 };
+
+/*
+ * 1.x: the attributes of a record (F-V1X-017, V). Named streams exist on
+ * 1.2 only (F-V1X-025 (e)), 0xF0 in the change journal's file only
+ * (F-V1X-054 (b)).
+ */
+static const u16 attrs_1x[] = { 0x38, 0x80, 0x90, 0xC0 };
+
+#define WAL_ATTR_NAMED		0xB0
+#define WAL_ATTR_JOURNAL	0xF0
 
 /* User directories from 0x701 up (F-WR-025, F-WR-039, V) */
 #define WAL_FIRST_DIR		0x701
@@ -143,7 +172,7 @@ static const char sysfile_journal[] = "Change Journal";
 /* The checkpoint flags of Server 2025's upgrade to 3.14 (F-CKPT-054, V) */
 #define WAL_CKPT_UP314		0x2602
 
-static bool in_list(const u16 *l, u32 n, u32 v)
+static bool in_list(const u16 *l, u32 n, u64 v)
 {
 	u32 i;
 
@@ -155,7 +184,7 @@ static bool in_list(const u16 *l, u32 n, u32 v)
 
 /**
  * refs_wallow_vbr_flags() - VBR flags the writer keeps
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @flags: VBR flags (F-VBR-011)
  *
  * 0x6 on 3.4, 0x26 on 3.7, 0x66 on 3.14, as a clean volume has them
@@ -164,13 +193,18 @@ static bool in_list(const u16 *l, u32 n, u32 v)
  * Server 2025 upgraded to 3.14 keeps 3.4's flags word, flag 0x20 clear
  * (F-WR-125 Q-107 (2), F-VBR-022). 0x26 on 3.14: a 3.7 volume upgraded
  * to 3.14 keeps 3.7's (F-WR-126; refs_wns_up37()). 0x0A on 3.1 and 3.2,
- * 0x06 on 3.3 (spec 046 FR-002).
+ * 0x06 on 3.3 (spec 046 FR-002). 0x00 on 1.1 and 0x0A on 1.2 (spec 057
+ * FR-005).
  *
  * Return: true when on the list.
  */
-bool refs_wallow_vbr_flags(u8 minor, u32 flags)
+bool refs_wallow_vbr_flags(u8 vkey, u32 flags)
 {
-	switch (minor) {
+	switch (vkey) {
+	case REFS_WVER_11:
+		return flags == 0x00;	/* F-V1X-025 (a), V */
+	case REFS_WVER_12:
+		return flags == 0x0A;	/* F-V1X-002, V */
 	case 1:
 	case 2:
 		return flags == 0x0A;	/* F-V31-003, F-V32-003, V */
@@ -188,7 +222,7 @@ bool refs_wallow_vbr_flags(u8 minor, u32 flags)
 
 /**
  * refs_wallow_ckpt_flags() - checkpoint flags the writer keeps
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @flags: checkpoint flags (+0x78, F-CKPT-011)
  *
  * 0x2 on 3.4 and 3.7, 0x2682 on 3.14 (F-WR-022, V), on 3.14 also with the
@@ -200,19 +234,22 @@ bool refs_wallow_vbr_flags(u8 minor, u32 flags)
  * Spaces (mirror, parity) the integrity state stays on and bit 0x2 is
  * clear (F-CKPT-056, V): 0x2680 on 3.14 (Server 2025), 0x0 on 3.4 and
  * 3.7; the writer keeps the word as found and never sets or clears 0x2.
- * Which flags go with which boot sector flags: refs_wgate_path().
+ * Which flags go with which boot sector flags: refs_wgate_path(). 1.x has
+ * no such word (F-V1X-009), the reader gives 0.
  *
  * Return: true when on the list.
  */
-bool refs_wallow_ckpt_flags(u8 minor, u32 flags)
+bool refs_wallow_ckpt_flags(u8 vkey, u32 flags)
 {
-	if (minor == 1)
+	if (refs_wver_rf1x(vkey))
+		return !flags;
+	if (vkey == 1)
 		return flags == 0x0;	/* F-V31-009, V */
-	if (minor == 2 || minor == 3)
+	if (vkey == 2 || vkey == 3)
 		return flags == 0x2;
-	if (minor == 4 || minor == 7)	/* 0x0: F-CKPT-056 */
+	if (vkey == 4 || vkey == 7)	/* 0x0: F-CKPT-056 */
 		return flags == 0x2 || flags == 0x0;
-	if (minor == 14)
+	if (vkey == 14)
 		return flags == 0x2682 || flags == (0x2682 | 0x40) ||
 		       flags == 0x2680 ||	/* F-CKPT-056 */
 		       flags == 0x2602 || flags == REFS_WCKPT_DEDUP_314 ||
@@ -222,7 +259,7 @@ bool refs_wallow_ckpt_flags(u8 minor, u32 flags)
 
 /**
  * refs_wallow_cont_flags() - container states the writer meets
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @flags: the u32 at container row +0x14 (F-CONT-005)
  *
  * The values of F-WR-042 (and the tiered reserves of Q-093); on 3.14 also
@@ -235,26 +272,26 @@ bool refs_wallow_ckpt_flags(u8 minor, u32 flags)
  *
  * Return: true when on the list.
  */
-bool refs_wallow_cont_flags(u8 minor, u32 flags)
+bool refs_wallow_cont_flags(u8 vkey, u32 flags)
 {
 	if (flags > 0xFFFF)
 		return false;
-	if (minor == 1 || minor == 2)
+	if (vkey == 1 || vkey == 2)
 		return in_list(cont_31, ARRAY_SIZE(cont_31), flags);
-	if (minor == 3)
+	if (vkey == 3)
 		return in_list(cont_33, ARRAY_SIZE(cont_33), flags);
-	if (minor == 4)
+	if (vkey == 4)
 		return in_list(cont_34, ARRAY_SIZE(cont_34), flags);
-	if (minor == 14 && in_list(cont_314_cz, ARRAY_SIZE(cont_314_cz), flags))
+	if (vkey == 14 && in_list(cont_314_cz, ARRAY_SIZE(cont_314_cz), flags))
 		return true;
-	if (minor == 7 || minor == 14)
+	if (vkey == 7 || vkey == 14)
 		return in_list(cont_37, ARRAY_SIZE(cont_37), flags);
 	return false;
 }
 
 /**
  * refs_wallow_cont_root() - the container table's flags word
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @flags: the u32 at +0x28 of the container table root's area (F-FEAT-051)
  *
  * 0 on 3.1 and 3.2, 0x7 on 3.3 (F-WR-130, spec 046 FR-007);
@@ -265,30 +302,34 @@ bool refs_wallow_cont_flags(u8 minor, u32 flags)
  *
  * Return: true when on the list.
  */
-bool refs_wallow_cont_root(u8 minor, u32 flags)
+bool refs_wallow_cont_root(u8 vkey, u32 flags)
 {
-	if (minor == 1 || minor == 2)
+	if (vkey == 1 || vkey == 2)
 		return flags == 0x0;	/* F-WR-130 (C-2), V */
-	if (minor == 3 || minor == 4)
+	if (vkey == 3 || vkey == 4)
 		return flags == 0x7;
-	if (minor == 7 || minor == 14)
+	if (vkey == 7 || vkey == 14)
 		return flags == 0xF;
 	return false;
 }
 
 /**
  * refs_wallow_schema() - a schema ID the writer knows
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @schema: schema ID (F-BTREE-020)
  *
  * The rows of the schema table at format (F-WR-109, V); 3.3 has 3.4's,
- * 3.1 and 3.2 those without 0x180, 0x190 and 0x1A0 (spec 046 FR-003).
+ * 3.1 and 3.2 those without 0x180, 0x190 and 0x1A0 (spec 046 FR-003);
+ * 1.1 and 1.2 have 13 (spec 057 FR-008).
  *
  * Return: true when on the list.
  */
-bool refs_wallow_schema(u8 minor, u32 schema)
+bool refs_wallow_schema(u8 vkey, u32 schema)
 {
-	switch (minor) {
+	switch (vkey) {
+	case REFS_WVER_11:
+	case REFS_WVER_12:
+		return in_list(schemas_1x, ARRAY_SIZE(schemas_1x), schema);
 	case 1:
 	case 2:
 		return in_list(schemas_31, ARRAY_SIZE(schemas_31), schema);
@@ -306,7 +347,7 @@ bool refs_wallow_schema(u8 minor, u32 schema)
 /**
  * refs_wallow_schema_row() - a row of the schema table (roots 3 and 9) the
  *	writer keeps as found
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @vbr: VBR flags (F-VBR-011)
  * @ck: checkpoint flags (F-CKPT-011)
  * @schema: the row's schema ID
@@ -323,11 +364,11 @@ bool refs_wallow_schema(u8 minor, u32 schema)
  *
  * Return: true when on the list.
  */
-bool refs_wallow_schema_row(u8 minor, u32 vbr, u32 ck, u32 schema)
+bool refs_wallow_schema_row(u8 vkey, u32 vbr, u32 ck, u32 schema)
 {
-	if (refs_wallow_schema(minor, schema))
+	if (refs_wallow_schema(vkey, schema))
 		return true;
-	if (minor != 14 || ck != WAL_CKPT_UP314)
+	if (vkey != 14 || ck != WAL_CKPT_UP314)
 		return false;
 	if (vbr == WAL_VBR_UP34)
 		return refs_wallow_schema(4, schema);
@@ -336,29 +377,33 @@ bool refs_wallow_schema_row(u8 minor, u32 vbr, u32 ck, u32 schema)
 
 /**
  * refs_wallow_object() - an object ID the writer knows
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @id: object ID (F-OBJ-002)
  *
  * The system objects of format (F-WR-068; 0x30 and 0x40 on 3.14 only; the
- * same twelve on 3.1 to 3.3, F-WR-089) and the user directories from 0x701
- * (F-WR-025).
+ * same twelve on 3.1 to 3.3, F-WR-089; four on 1.x, F-V1X-013) and the
+ * user directories from 0x701 (F-WR-025, F-V1X-013).
  *
  * Return: true when on the list.
  */
-bool refs_wallow_object(u8 minor, u64 id)
+bool refs_wallow_object(u8 vkey, u64 id)
 {
-	if (!refs_wver_known(minor))
+	bool v1 = refs_wver_rf1x(vkey);
+
+	if (!v1 && !refs_wver_known(vkey))
 		return false;
 	if (id >= WAL_FIRST_DIR)
 		return true;
+	if (v1)
+		return in_list(objects_1x, ARRAY_SIZE(objects_1x), id);
 	if (in_list(objects_all, ARRAY_SIZE(objects_all), id))
 		return true;
-	return minor == 14 && in_list(objects_314, ARRAY_SIZE(objects_314), id);
+	return vkey == 14 && in_list(objects_314, ARRAY_SIZE(objects_314), id);
 }
 
 /**
  * refs_wallow_root6_row() - a block reference count row in its known form
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @val: the row value
  * @len: its length
  *
@@ -373,7 +418,7 @@ bool refs_wallow_object(u8 minor, u64 id)
  *
  * Return: true when on the list.
  */
-bool refs_wallow_root6_row(u8 minor, const u8 *val, u32 len)
+bool refs_wallow_root6_row(u8 vkey, const u8 *val, u32 len)
 {
 	const struct refs_wpolicy_feat *fp;
 	u32 i;
@@ -383,8 +428,8 @@ bool refs_wallow_root6_row(u8 minor, const u8 *val, u32 len)
 	    refs_le32(val + WAL_R6_ONE2_OFF) != 1)
 		return false;
 	/* 3.1 to 3.3: release 2.3's rule, the form only (refs_wrc_load()) */
-	if (refs_wpolicy_feat_get(minor, &fp))
-		return refs_wver_known(minor);
+	if (refs_wpolicy_feat_get(vkey, &fp))
+		return refs_wver_known(vkey);
 	for (i = 0; i < REFS_WRC_RANGE; i++) {
 		u16 e = refs_le16(val + REFS_WRC_ENT_OFF + 2 * i);
 
@@ -409,33 +454,116 @@ static bool name_is(const u8 *name, u16 units, const char *s)
 
 /**
  * refs_wallow_sysfile() - a file the system directory may hold
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  * @name: its name, UTF-16LE
  * @units: its length in code units
  *
  * On 3.1 to 3.4 and 3.7 the three files of format (F-WR-037, F-WR-127);
- * on every version the change journal's file (F-USN-001).
+ * on every version the change journal's file (F-USN-001). 1.x has the
+ * first two of the three (F-WR-092 "initial trees").
  *
  * Return: true when on the list.
  */
-bool refs_wallow_sysfile(u8 minor, const u8 *name, u16 units)
+bool refs_wallow_sysfile(u8 vkey, const u8 *name, u16 units)
 {
-	u32 i;
+	bool v1 = refs_wver_rf1x(vkey);
+	u32 i, n = ARRAY_SIZE(sysfiles_old);
 
 	if (name_is(name, units, sysfile_journal))
-		return refs_wver_known(minor);
-	if (minor == 14 || !refs_wver_known(minor))
+		return v1 || refs_wver_known(vkey);
+	if (vkey == 14 || (!v1 && !refs_wver_known(vkey)))
 		return false;
-	for (i = 0; i < ARRAY_SIZE(sysfiles_old); i++)
+	if (v1)
+		n--;	/* no "Reparse Index", the last one */
+	for (i = 0; i < n; i++)
 		if (name_is(name, units, sysfiles_old[i]))
 			return true;
 	return false;
 }
 
+/**
+ * refs_wallow_attr() - an attribute the records of a 1.x volume may hold
+ * @vkey: version key (refs_wver_key())
+ * @type: the attribute type
+ * @journal: the record is that of the change journal's file
+ *
+ * Return: true when on the list (spec 057 FR-008); false on 3.x, whose
+ * records refs_wgate_volume() judges by their schema.
+ */
+bool refs_wallow_attr(u8 vkey, u16 type, bool journal)
+{
+	if (!refs_wver_rf1x(vkey))
+		return false;
+	if (type == WAL_ATTR_NAMED)
+		return vkey == REFS_WVER_12;
+	if (type == WAL_ATTR_JOURNAL)
+		return journal;
+	return in_list(attrs_1x, ARRAY_SIZE(attrs_1x), type);
+}
+
+/**
+ * refs_wallow_extent_csum() - the checksum type of a 1.x extent row
+ * @vkey: version key (refs_wver_key())
+ * @type: the byte at +0x1A of the row (F-V1X-016)
+ *
+ * Return: true for none and CRC-64 (F-V1X-020, F-V1X-038, V).
+ */
+bool refs_wallow_extent_csum(u8 vkey, u8 type)
+{
+	return refs_wver_rf1x(vkey) && (!type || type == REFS_CSUM_CRC64);
+}
+
+/**
+ * refs_wallow_voltab_row() - a row of the volume table of a 1.x volume
+ * @vkey: version key (refs_wver_key())
+ * @id: the row's key
+ *
+ * Return: true when on the list (F-V1X-042, V).
+ */
+bool refs_wallow_voltab_row(u8 vkey, u64 id)
+{
+	return refs_wver_rf1x(vkey) &&
+	       in_list(voltab_1x, ARRAY_SIZE(voltab_1x), id);
+}
+
+/**
+ * refs_wallow_root2() - is what follows a 1.x index root one the writer
+ *	knows
+ * @vkey: version key (refs_wver_key())
+ * @ir: the index root, at the start of a row value or in a root page
+ * @avail: bytes from there to the end of the value or page
+ *
+ * A root with bit 0 of +0x08 set is the last one. Without it a second root
+ * follows at the end of its key index: schema 0x6, selector 0xE020, and the
+ * last (F-V1X-051, V). The fields inside are the page allocator's to check.
+ *
+ * Return: true when so.
+ */
+bool refs_wallow_root2(u8 vkey, const u8 *ir, u32 avail)
+{
+	u32 at, end;
+
+	if (!refs_wver_rf1x(vkey) || avail < REFS_IROOT_MIN_FIXED)
+		return false;
+	if (refs_le32(ir + REFS_V1X_IROOT_CHAIN_OFF) & REFS_V1X_IROOT_LAST)
+		return true;
+	at = refs_le32(ir + REFS_IROOT_IHDR_OFF);
+	if (!refs_in_bounds(avail, at, REFS_V1X_IHDR_SIZE))
+		return false;
+	end = refs_le32(ir + at + REFS_V1X_IHDR_KIDX_END_OFF);
+	if (!refs_in_bounds(avail - at, end, REFS_IROOT_MIN_FIXED))
+		return false;
+	ir += at + end;
+	return refs_le32(ir + REFS_IROOT_SCHEMA_OFF) == WAL_SCHEMA_ROOT2 &&
+	       refs_le32(ir + REFS_V1X_IROOT_SCHEMA2_OFF) == WAL_SCHEMA_ROOT2 &&
+	       refs_le16(ir + REFS_V1X_IROOT_SEL_OFF) == WAL_SEL_ROOT2 &&
+	       (refs_le32(ir + REFS_V1X_IROOT_CHAIN_OFF) & REFS_V1X_IROOT_LAST);
+}
+
 /* The walk's state: the volume and the first refusal */
 struct wal_ctx {
 	struct refs_volume *vol;
-	u8 minor;
+	u8 vkey;
 	char *msg;
 	size_t len;
 	u64 id;
@@ -457,9 +585,9 @@ static void groot_tree(struct refs_volume *vol, unsigned int i,
 {
 	memset(t, 0, sizeof(*t));
 	t->pc = &vol->pc;
-	t->cmap = refs_global_roots[i].real ? NULL : &vol->cmap;
+	t->cmap = vol->ck.groots[i].real ? NULL : &vol->cmap;
 	t->root = &vol->ck.roots[i];
-	t->table_id = refs_global_roots[i].table_id;
+	t->table_id = vol->ck.groots[i].table_id;
 }
 
 /* The flags of the VBR, the checkpoint, the containers and their table */
@@ -536,20 +664,21 @@ static int walk_flags(struct wal_ctx *c)
 	u32 i, flags = 0;
 	int ret;
 
-	if (!refs_wallow_vbr_flags(c->minor, vol->vbr.flags))
+	if (!refs_wallow_vbr_flags(c->vkey, vol->vbr.flags))
 		return refuse(c, "VBR flags", vol->vbr.flags);
-	if (!refs_wallow_ckpt_flags(c->minor, vol->ck.flags))
+	if (!refs_wallow_ckpt_flags(c->vkey, vol->ck.flags))
 		return refuse(c, "checkpoint flags", vol->ck.flags);
 	for (i = 0; i < vol->cmap.count; i++) {
 		u32 f = vol->cmap.e[i].flags;
 
-		if (!refs_wallow_cont_flags(c->minor, f)) {
+		if (!refs_wallow_cont_flags(c->vkey, f)) {
 			/*
 			 * spec 048 FR-015: a 3.4 or later volume with the
 			 * states of the 3.3 layout (F-WR-130), as an upgrade
 			 * from 3.3 leaves it
 			 */
-			if (c->minor >= 4 && refs_wallow_cont_flags(3, f)) {
+			if (refs_wver_3x_from(c->vkey, 4) &&
+			    refs_wallow_cont_flags(3, f)) {
 				if (c->msg && c->len)
 					snprintf(c->msg, c->len,
 						 "not supported yet: writing a volume upgraded from 3.3 (container state 0x%x)",
@@ -581,7 +710,7 @@ static int walk_flags(struct wal_ctx *c)
 		return refuse(c, "container table area", 0);
 	if (ret)
 		return ret;
-	if (!refs_wallow_cont_root(c->minor, flags))
+	if (!refs_wallow_cont_root(c->vkey, flags))
 		return refuse(c, "container table flags", flags);
 	return 0;
 }
@@ -607,7 +736,7 @@ static int walk_roots(struct wal_ctx *c)
 		schema = pg->schema;
 		refs_page_put(pg);
 		if (schema != refs_global_roots[i].schema ||
-		    !refs_wallow_schema(c->minor, schema))
+		    !refs_wallow_schema(c->vkey, schema))
 			return refuse(c, "root schema", schema);
 	}
 	return 0;
@@ -621,7 +750,7 @@ static int schema_row(void *ctx, const struct refs_row *row)
 	if (row->key_len != 4)
 		return refuse(c, "schema key length", row->key_len);
 	schema = refs_le32(row->key);
-	if (!refs_wallow_schema_row(c->minor, c->vol->vbr.flags,
+	if (!refs_wallow_schema_row(c->vkey, c->vol->vbr.flags,
 				    c->vol->ck.flags, schema))
 		return refuse(c, "schema", schema);
 	return 0;
@@ -631,7 +760,7 @@ static int root6_row(void *ctx, const struct refs_row *row)
 {
 	struct wal_ctx *c = ctx;
 
-	if (!refs_wallow_root6_row(c->minor, row->val, row->val_len))
+	if (!refs_wallow_root6_row(c->vkey, row->val, row->val_len))
 		return refuse(c, "root 6 row at",
 			      row->key_len >= 8 ? refs_le64(row->key) : 0);
 	return 0;
@@ -644,21 +773,21 @@ static int object_one(void *ctx, const struct refs_object *o)
 	int ret;
 
 	/* spec 046 FR-006: what a newer driver adds to 3.3 (F-WR-087) */
-	if (c->minor == 3 && (o->id == 0x30 || o->id == 0x40)) {
+	if (c->vkey == 3 && (o->id == 0x30 || o->id == 0x40)) {
 		if (c->msg && c->len)
 			snprintf(c->msg, c->len,
 				 "not supported yet: a 3.3 volume a newer Windows wrote under an upgrade cap");
 		c->ret = -EROFS;
 		return -EROFS;
 	}
-	if (!refs_wallow_object(c->minor, o->id))
+	if (!refs_wallow_object(c->vkey, o->id))
 		return refuse(c, "object", o->id);
 	ret = refs_obj_schema(c->vol, o, &schema);
 	if (ret) {
 		c->ret = ret;
 		return ret;
 	}
-	if (!refs_wallow_schema(c->minor, schema) ||
+	if (!refs_wallow_schema(c->vkey, schema) ||
 	    (o->id >= WAL_FIRST_DIR && schema != 0x130))
 		return refuse(c, "table schema", schema);
 	return 0;
@@ -677,18 +806,18 @@ static int sysdir_row(void *ctx, const struct refs_row *row)
 	if (type != WAL_KEY_NAME ||
 	    refs_le16(row->key + 2) != WAL_SUB_RECORD || row->key_len % 2)
 		return refuse(c, "system directory row", type);
-	if (refs_wallow_sysfile(c->minor, row->key + 4, (row->key_len - 4) / 2))
+	if (refs_wallow_sysfile(c->vkey, row->key + 4, (row->key_len - 4) / 2))
 		return 0;
 	/*
 	 * a 3.4 volume Server 2025 upgraded to 3.14 (flags word 0x06) keeps
 	 * the three files of 3.4's format, records of 3.4's schema that a
 	 * writer copies unchanged (F-WR-125 Q-107 (3))
 	 */
-	if (c->minor == 14 && c->vol->vbr.flags == WAL_VBR_UP34 &&
+	if (c->vkey == 14 && c->vol->vbr.flags == WAL_VBR_UP34 &&
 	    refs_wallow_sysfile(4, row->key + 4, (row->key_len - 4) / 2))
 		return 0;
 	/* the same for a 3.7 volume upgraded to 3.14 (F-WR-126) */
-	if (c->minor == 14 && c->vol->vbr.flags == WAL_VBR_UP37 &&
+	if (c->vkey == 14 && c->vol->vbr.flags == WAL_VBR_UP37 &&
 	    refs_wallow_sysfile(7, row->key + 4, (row->key_len - 4) / 2))
 		return 0;
 	return refuse(c, "system file of length", (row->key_len - 4) / 2);
@@ -707,7 +836,7 @@ static int root10_row(void *ctx, const struct refs_row *row)
 	u32 type, idx, i;
 	u64 id;
 
-	if (c->minor != 14 || row->key_len != WAL_R10_KEY_LEN)
+	if (c->vkey != 14 || row->key_len != WAL_R10_KEY_LEN)
 		return refuse(c, "root 10 row of key length", row->key_len);
 	id = refs_le64(row->key);
 	idx = refs_le32(row->key + WAL_R10_INDEX_OFF);
@@ -731,6 +860,118 @@ static int walk_tree(struct wal_ctx *c, const struct refs_tree *t,
 	return c->ret ? c->ret : ret;
 }
 
+/*
+ * The root page of a 1.x table: its schema, and its second index root. The
+ * reader opens no table of a schema it has no selector for (-EOPNOTSUPP);
+ * that is an unknown item here.
+ */
+static int root_1x(struct wal_ctx *c, const struct refs_tree *t,
+		   const char *kind, u32 *schema)
+{
+	struct refs_page *pg = NULL;
+	bool ok;
+	int ret;
+
+	ret = refs_tree_root(t, &pg);
+	if (ret == -EOPNOTSUPP) {
+		*schema = 0;
+		return 0;
+	}
+	if (ret)
+		return ret;
+	*schema = pg->schema;
+	ok = refs_wallow_root2(c->vkey, pg->data + REFS_V1X_HDR_SIZE,
+			       pg->size - REFS_V1X_HDR_SIZE);
+	refs_page_put(pg);
+	return ok ? 0 : refuse(c, kind, t->table_id);
+}
+
+static int object_1x(void *ctx, const struct refs_object *o)
+{
+	struct wal_ctx *c = ctx;
+	struct refs_tree t = { .pc = &c->vol->pc, .cmap = &c->vol->cmap,
+			       .root = &o->root, .table_id = o->id };
+	u32 schema;
+	int ret;
+
+	if (!refs_wallow_object(c->vkey, o->id))
+		return refuse(c, "object", o->id);
+	ret = root_1x(c, &t, "second index root of object", &schema);
+	if (ret) {
+		c->ret = ret;
+		return ret;
+	}
+	if (!refs_wallow_schema(c->vkey, schema) ||
+	    (o->id >= WAL_FIRST_DIR && schema != 0x130))
+		return refuse(c, "table schema", schema);
+	return 0;
+}
+
+static int voltab_row(void *ctx, const struct refs_row *row)
+{
+	struct wal_ctx *c = ctx;
+
+	if (row->key_len != 8)
+		return refuse(c, "volume table key length", row->key_len);
+	if (!refs_wallow_voltab_row(c->vkey, refs_le64(row->key)))
+		return refuse(c, "volume table row", refs_le64(row->key));
+	return 0;
+}
+
+/* The rows of object @id */
+static int walk_object(struct wal_ctx *c, u64 id, refs_row_fn fn)
+{
+	struct refs_tree t = { .pc = &c->vol->pc, .cmap = &c->vol->cmap,
+			       .table_id = id };
+	struct refs_object o;
+	int ret;
+
+	ret = refs_obj_lookup(c->vol, id, &o);
+	if (ret)
+		return ret;
+	t.root = &o.root;
+	return walk_tree(c, &t, fn);
+}
+
+/*
+ * ReFS 1.x (spec 057 FR-007, FR-008): six roots, no containers, no reference
+ * counts. What a record holds is asked when it is changed
+ * (refs_wgate_entry()): no walk over the directories at mount (FR-004).
+ */
+static int walk_1x(struct wal_ctx *c)
+{
+	struct refs_volume *vol = c->vol;
+	struct refs_tree t;
+	u32 i, schema;
+	int ret;
+
+	if (!refs_wallow_vbr_flags(c->vkey, vol->vbr.flags))
+		return refuse(c, "VBR flags", vol->vbr.flags);
+	if (vol->ck.nroots != REFS_V1X_ROOT_COUNT)
+		return refuse(c, "root count", vol->ck.nroots);
+	for (i = 0; i < REFS_V1X_ROOT_COUNT; i++) {
+		groot_tree(vol, i, &t);
+		ret = root_1x(c, &t, "second index root of table", &schema);
+		if (ret)
+			return ret;
+		if (schema != vol->ck.groots[i].schema)
+			return refuse(c, "root schema", schema);
+	}
+	groot_tree(vol, REFS_V1X_ROOT_SCHEMA, &t);
+	ret = walk_tree(c, &t, schema_row);
+	if (ret)
+		return ret;
+	ret = refs_obj_iter(vol, object_1x, c);
+	if (c->ret)
+		return c->ret;
+	if (ret)
+		return ret;
+	ret = walk_object(c, WAL_OBJ_VOLTAB, voltab_row);
+	if (ret)
+		return ret;
+	return walk_object(c, 0x520, sysdir_row);
+}
+
 /**
  * refs_wallow_volume() - walk a volume against the allow-list
  * @vol: the open volume
@@ -740,7 +981,7 @@ static int walk_tree(struct wal_ctx *c, const struct refs_tree *t,
  * The flags (VBR, checkpoint, containers, container table), every global
  * root with its table and schema, the schema table and its copy, every
  * object and its table schema, the rows of root 6 and root 10 and the
- * files of the system directory (034 FR-035, 053 FR-002).
+ * files of the system directory (034 FR-035, 053 FR-002). 1.x: walk_1x().
  *
  * Return: 0 when everything is on the list; -EROFS with @msg set for the
  * first item that is not; -EOPNOTSUPP for a version without a list; or
@@ -753,10 +994,12 @@ int refs_wallow_volume(struct refs_volume *vol, char *msg, size_t len)
 	struct refs_tree t;
 	int ret;
 
-	if (!vol || vol->vbr.v1x || vol->vbr.major != 3)
+	if (!vol)
 		return -EOPNOTSUPP;
-	c.minor = vol->vbr.minor;
-	if (!refs_wver_known(c.minor))
+	c.vkey = refs_wver_key(&vol->vbr);
+	if (refs_wver_rf1x(c.vkey))
+		return walk_1x(&c);
+	if (!refs_wver_known(c.vkey))
 		return -EOPNOTSUPP;
 	ret = walk_flags(&c);
 	if (!ret)

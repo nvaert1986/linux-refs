@@ -20,7 +20,8 @@
 #define REFS_WSD_DROP_DUP	0x2	/* 3.14 (F-WR-116) */
 
 u32 refs_wsd_hash(const u8 *sd, u32 len);
-u32 refs_wsd_hash_ver(const u8 *sd, u32 len, unsigned int minor);
+u32 refs_wsd_default_1x(unsigned int vkey, bool dir);
+u32 refs_wsd_hash_ver(const u8 *sd, u32 len, unsigned int vkey);
 int refs_wsd_sid_len(const u8 *sid, u32 room, u32 *len);
 int refs_wsd_inherit(const u8 *parent, u32 plen, bool dir, const u8 *owner,
 		     const u8 *group, u8 *out, u32 max, u32 *olen);

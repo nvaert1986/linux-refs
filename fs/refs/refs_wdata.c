@@ -70,7 +70,7 @@ static int empty_table(const struct refs_vbr *v, u16 table_schema,
 	struct refs_wbulk a = {};
 	u8 sum[WD_SUM_LEN] = {};
 
-	if (refs_wver_rf34(v->minor)) {
+	if (refs_wver_rf34(refs_wver_key(v))) {
 		refs_put_le32(sum, 1);
 	} else {
 		refs_put_le32(sum + 0x04, 0x28);
@@ -101,8 +101,7 @@ static int empty_table(const struct refs_vbr *v, u16 table_schema,
 int refs_wdata_empty_table(const struct refs_vbr *v, u16 schema,
 			   bool integrity, u8 *out, u32 max, u32 *len)
 {
-	if (!v || v->v1x || v->major != 3 ||
-	    !refs_wver_rf_built(v->minor))
+	if (!v || !refs_wver_rf_built(refs_wver_key(v)))
 		return -EOPNOTSUPP;
 	return empty_table(v, schema, integrity, out, max, len);
 }
@@ -134,10 +133,9 @@ int refs_wdata_empty_rows(const struct refs_vbr *v, bool integrity,
 
 	if (!v || !rows || !n || !buf)
 		return -EINVAL;
-	if (v->v1x || v->major != 3 ||
-	    v->csum_type != REFS_CSUM_TYPE_DEFAULT)
+	if (v->csum_type != REFS_CSUM_TYPE_DEFAULT)
 		return -EOPNOTSUPP;
-	ret = refs_wdata_policy_get(v->minor, &p);
+	ret = refs_wdata_policy_3x(refs_wver_key(v), &p);
 	if (ret)
 		return ret;
 	if (buflen < 512 || max < 2)
@@ -335,7 +333,8 @@ static int write_new_rows(struct refs_wdata_ctx *c, u64 vcn, u64 n,
 		int ret;
 
 		for (;;) {
-			ret = c->al->take(c->al_ctx, REFS_WA_DATA, want, &pl);
+			ret = c->al->take(c->al_ctx, REFS_WA_DATA, want,
+					 NULL, &pl);
 			if (ret != -ENOSPC || want == 1)
 				break;
 			want /= 2;
@@ -407,7 +406,8 @@ static int free_runs(struct refs_wdata_ctx *c, struct refs_wext *d, u32 nd)
 			}
 			ret = real_of(c, &d[i], k, &lcn);
 			if (!ret)
-				ret = c->al->free_at(c->al_ctx, REFS_WA_DATA, lcn, 1);
+				ret = c->al->free_at(c->al_ctx, REFS_WA_DATA,
+						     lcn, 1, NULL);
 		}
 	}
 	refs_wext_free_runs(d, nd);
@@ -566,7 +566,7 @@ static int store_checked(struct refs_wdata_ctx *c, u64 vcn, const u8 *cl)
 	} else {
 		struct refs_walloc_place pl;
 
-		ret = c->al->take(c->al_ctx, REFS_WA_DATA, 1, &pl);
+		ret = c->al->take(c->al_ctx, REFS_WA_DATA, 1, NULL, &pl);
 		if (!ret)
 			ret = refs_dev_write_clusters(c->dev, c->v, pl.lcn, cl, 1);
 		if (ret)

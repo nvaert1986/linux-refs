@@ -112,6 +112,12 @@ static int ckpt_parse_v1x(const u8 *buf, const struct refs_vbr *v, u64 block,
 	if (pl_len && (pl_off < base || !refs_in_bounds(size, pl_off, pl_len)))
 		return -REFS_EFSCORRUPTED;
 	ck->unclean = !pl_off || !pl_len;
+	/* the change journal state as on 3.x (F-V1X-048 (c)) */
+	if (!ck->unclean && pl_len >= sizeof(ck->usn)) {
+		for (i = 0; i < ARRAY_SIZE(ck->usn); i++)
+			ck->usn[i] = refs_le64(buf + pl_off + 8 * i);
+		ck->have_usn = true;
+	}
 	ck->nroots = REFS_V1X_ROOT_COUNT;
 	ck->groots = refs_global_roots_v1x;
 	return 0;

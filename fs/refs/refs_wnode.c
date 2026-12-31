@@ -22,8 +22,10 @@
  *    refused with -E2BIG when it is added;
  *  - a node may hold more rows than a page takes (used above the capacity)
  *    while a split is worked out; only refs_wnode_emit() fails then;
- *  - pages of ReFS 1.x and a root whose fixed area is not 0x28 bytes are
- *    refused at load, as the page builder writes none of them; compact
+ *  - a root whose fixed area is not 0x28 bytes is refused at load, as the
+ *    page builder writes none; so is a ReFS 1.x root whose key index does
+ *    not end where F-V1X-051 says, or whose second index root is not of
+ *    its form (refs_w1x_own.c); compact
  *    rows (F-BTREE-049) are held in leaves of stream tables only, the
  *    whole row as the value (2.1, spec 035);
  *  - no more than REFS_WNODE_MAX_ROWS rows, and no row whose key and value
@@ -45,6 +47,7 @@
 #define REFS_WNODE_VOLVAL_OFF	0x14
 #define REFS_WNODE_VOLVAL_DEF	2
 #define REFS_WNODE_ROOT16_OFF	0x16	/* F-BTREE-065 */
+#define REFS_WNODE_ROOTFL_OFF	0x08	/* F-BTREE-019, F-V1X-049 */
 
 /**
  * refs_wnode_geometry() - page size and usable space of a node
@@ -60,7 +63,11 @@
  * The rows and the key index share the @space less the 0x28 bytes of the
  * index header (see refs_wnode_cap()).
  *
- * Return: 0, -EOPNOTSUPP for a 1.x volume, -EINVAL for any other geometry
+ * On 1.x (16 KiB blocks, an index header of 0x20 bytes) only for a page
+ * below a root: where the key index of a root ends depends on the schema
+ * (refs_wpage_form_v1x(), used by refs_wnode_init()).
+ *
+ * Return: 0, -EOPNOTSUPP for a 1.x root, -EINVAL for any other geometry
  * or an area the page builder refuses.
  */
 int refs_wnode_geometry(const struct refs_vbr *v, bool root, u32 tsa_len,
@@ -70,8 +77,18 @@ int refs_wnode_geometry(const struct refs_vbr *v, bool root, u32 tsa_len,
 
 	if (!v)
 		return -EINVAL;
-	if (v->v1x)
-		return -EOPNOTSUPP;
+	if (v->v1x) {
+		if (root)
+			return -EOPNOTSUPP;
+		if (tsa_len || v->page_size != REFS_V1X_BLOCK_SIZE)
+			return -EINVAL;
+		if (page_size)
+			*page_size = REFS_V1X_BLOCK_SIZE;
+		if (space)
+			*space = REFS_V1X_BLOCK_SIZE - REFS_V1X_HDR_SIZE -
+				 REFS_PAGE_NONROOT_IHDR_PTR;
+		return 0;
+	}
 	if (!((v->cluster_size == 4096 && v->clusters_per_page == 4 &&
 	       v->page_size == REFS_PAGE_SIZE_4K) ||
 	      (v->cluster_size == 65536 && v->clusters_per_page == 1 &&
@@ -88,6 +105,52 @@ int refs_wnode_geometry(const struct refs_vbr *v, bool root, u32 tsa_len,
 	if (space)
 		*space = v->page_size - ihdr;
 	return 0;
+}
+
+/*
+ * A 1.x root: its space, flags and second index root by the kind of table
+ * (F-V1X-049, F-V1X-051). A record starts as a file's.
+ */
+static int init_root_v1x(struct refs_wnode *n, u32 schema, u32 tsa_len,
+			 u32 *page_size, u32 *space)
+{
+	const struct refs_wpage_form_v1x *f = refs_wpage_form_v1x(schema);
+	u32 total;
+	int ret;
+
+	if (!f)
+		return -EOPNOTSUPP;
+	if (tsa_len != f->root_size - (u32)REFS_IROOT_MIN_FIXED)
+		return -EINVAL;
+	*page_size = REFS_V1X_BLOCK_SIZE;
+	*space = f->kidx_end;
+	n->root_flags = f->own == REFS_WPAGE_OWN_NONE;
+	if (f->own == REFS_WPAGE_OWN_NONE)
+		return 0;
+	total = f->emb_len ? f->emb_len :
+			     REFS_V1X_BLOCK_SIZE - REFS_V1X_HDR_SIZE;
+	n->own = refs_zalloc(sizeof(*n->own));
+	if (!n->own)
+		return -ENOMEM;
+	ret = refs_w1x_own_init(n->own, total - f->root_size - f->kidx_end);
+	if (ret)
+		refs_wnode_no_own(n);
+	return ret;
+}
+
+/**
+ * refs_wnode_no_own() - make a 1.x record root one without own clusters
+ * @n: the root node
+ *
+ * A directory's record has no second index root (F-V1X-051): index root
+ * +0x08 becomes 1. A new record root starts as a file's.
+ */
+void refs_wnode_no_own(struct refs_wnode *n)
+{
+	refs_w1x_own_release(n->own);
+	refs_free(n->own);
+	n->own = NULL;
+	n->root_flags |= 1;
 }
 
 /**
@@ -122,13 +185,18 @@ int refs_wnode_init(struct refs_wnode *n, const struct refs_vbr *v,
 	memset(n, 0, sizeof(*n));
 	if (level > REFS_WPAGE_MAX_LEVEL)
 		return -EINVAL;
-	ret = refs_wnode_geometry(v, root, tsa_len, &page_size, &space);
+	if (v && root && v->v1x)
+		ret = init_root_v1x(n, schema, tsa_len, &page_size, &space);
+	else
+		ret = refs_wnode_geometry(v, root, tsa_len, &page_size, &space);
 	if (ret)
 		return ret;
 	if (tsa_len) {
 		n->tsa = refs_zalloc(tsa_len);
-		if (!n->tsa)
+		if (!n->tsa) {
+			refs_wnode_release(n);
 			return -ENOMEM;
+		}
 		if (tsa)
 			memcpy(n->tsa, tsa, tsa_len);
 	}
@@ -139,8 +207,8 @@ int refs_wnode_init(struct refs_wnode *n, const struct refs_vbr *v,
 	n->level = level;
 	n->root = root;
 	n->schema = schema;
-	n->keyed = !level && refs_wpage_schema_keyed(schema);
-	n->inkey_rule = !level && refs_wnode_inkey_schema(v->minor, schema);
+	n->keyed = !level && refs_wpage_leaf_keyed(refs_wver_key(v), schema);
+	n->inkey_rule = !level && refs_wnode_inkey_schema(refs_wver_key(v), schema);
 	n->table_id = table_id;
 	n->cmp = cmp;
 	n->cmp_ctx = cmp_ctx;
@@ -162,7 +230,31 @@ void refs_wnode_release(struct refs_wnode *n)
 		refs_free(n->rows[i].key);
 	refs_free(n->rows);
 	refs_free(n->tsa);
+	refs_w1x_own_release(n->own);
+	refs_free(n->own);
 	memset(n, 0, sizeof(*n));
+}
+
+/**
+ * refs_wnode_keep_root() - a new root node takes over what the old one keeps
+ * @n: a root node of the same table, from refs_wnode_init()
+ * @old: the root it replaces, not written any more
+ *
+ * The words of the index root a change of level does not touch (+0x08,
+ * +0x14, +0x16), the room of a root in a row value, and on 1.x the table's
+ * clusters, which move from @old to @n.
+ */
+void refs_wnode_keep_root(struct refs_wnode *n, struct refs_wnode *old)
+{
+	if (old->space < n->space)
+		n->space = old->space;
+	n->vol_value = old->vol_value;
+	n->root16 = old->root16;
+	n->root_flags = old->root_flags;
+	refs_w1x_own_release(n->own);
+	refs_free(n->own);
+	n->own = old->own;
+	old->own = NULL;
 }
 
 /**
@@ -190,6 +282,19 @@ int refs_wnode_clone(struct refs_wnode *dst, const struct refs_wnode *src)
 		return ret;
 	dst->vol_value = src->vol_value;
 	dst->root16 = src->root16;
+	dst->root_flags = src->root_flags;
+	if (!src->own && dst->own) {
+		refs_w1x_own_release(dst->own);
+		refs_free(dst->own);
+		dst->own = NULL;
+	} else if (src->own) {
+		refs_w1x_own_release(dst->own);
+		ret = refs_w1x_own_copy(dst->own, src->own);
+		if (ret) {
+			refs_wnode_release(dst);
+			return ret;
+		}
+	}
 	dst->pages_below = src->pages_below;
 	dst->tree_rows = src->tree_rows;
 	dst->ref = src->ref;
@@ -250,7 +355,8 @@ u32 refs_wnode_row_size(const struct refs_wnode *n, u16 key_len, u32 val_len)
  * refs_wnode_cap() - bytes the rows and their key index slots may take
  * @n: the node
  *
- * The space behind the index header, less the header (0x28 bytes): the sum
+ * The space behind the index header, less the header (0x28 bytes, 0x20 on
+ * 1.x): the sum
  * of (row size + 4) over the rows must not exceed it. The same arithmetic
  * as refs_wpage_add_row() applies.
  *
@@ -258,7 +364,8 @@ u32 refs_wnode_row_size(const struct refs_wnode *n, u16 key_len, u32 val_len)
  */
 u32 refs_wnode_cap(const struct refs_wnode *n)
 {
-	return n->space - REFS_WNODE_IHDR;
+	/* a bare node without a volume (the split tests) is one of 3.x */
+	return n->space - refs_wpage_ihdr_size(n->v ? refs_wver_key(n->v) : 0);
 }
 
 /**
@@ -319,7 +426,7 @@ bool refs_wnode_fits(const struct refs_wnode *n, u16 key_len, u32 val_len)
 
 /**
  * refs_wnode_inkey_schema() - may a leaf of this schema hold in-key name rows
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  * @schema: schema ID of the table
  *
  * Name rows laid out as F-BTREE-067 says (the value inside the key) exist on
@@ -329,10 +436,11 @@ bool refs_wnode_fits(const struct refs_wnode *n, u16 key_len, u32 val_len)
  *
  * Return: true when the schema has them.
  */
-bool refs_wnode_inkey_schema(u8 minor, u32 schema)
+bool refs_wnode_inkey_schema(u8 vkey, u32 schema)
 {
-	return minor >= 7 && (schema == 0x1C0 || schema == 0x1D0 ||
-			      schema == 0x1E0 || schema == 0x1F0);
+	return refs_wver_3x_from(vkey, 7) &&
+	       (schema == 0x1C0 || schema == 0x1D0 || schema == 0x1E0 ||
+		schema == 0x1F0);
 }
 
 /**
@@ -412,6 +520,52 @@ static u32 bound_rows(const struct refs_wnode *n)
 }
 
 /**
+ * refs_wnode_search_by() - find a key in a node by an order of the caller's
+ * @n: the node
+ * @cmp: the order, with the node's comparator context; it must agree with
+ *	the node's own but may call different keys equal
+ * @key: the key
+ * @klen: its length
+ * @pos: as refs_wnode_search(): the first of the equal rows
+ * @found: as refs_wnode_search()
+ *
+ * Return: 0, -EINVAL without an order, or its error.
+ */
+int refs_wnode_search_by(const struct refs_wnode *n, refs_key_cmp cmp,
+			 const u8 *key, u16 klen, u32 *pos, bool *found)
+{
+	u32 lo = 0, hi = bound_rows(n);
+	int c = 1, ret;
+
+	if (!cmp)
+		return -EINVAL;
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		ret = cmp(n->cmp_ctx, n->rows[mid].key, n->rows[mid].key_len,
+			  key, klen, &c);
+		if (ret)
+			return ret;
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	*pos = lo;
+	if (found) {
+		*found = false;
+		if (lo < bound_rows(n)) {
+			ret = cmp(n->cmp_ctx, n->rows[lo].key,
+				  n->rows[lo].key_len, key, klen, &c);
+			if (ret)
+				return ret;
+			*found = !c;
+		}
+	}
+	return 0;
+}
+
+/**
  * refs_wnode_search() - find a key in a node
  * @n: the node, with a comparator
  * @key: the key
@@ -425,35 +579,7 @@ static u32 bound_rows(const struct refs_wnode *n)
 int refs_wnode_search(const struct refs_wnode *n, const u8 *key, u16 klen,
 		      u32 *pos, bool *found)
 {
-	u32 lo = 0, hi = bound_rows(n);
-	int c = 1, ret;
-
-	if (!n->cmp)
-		return -EINVAL;
-	while (lo < hi) {
-		u32 mid = lo + (hi - lo) / 2;
-
-		ret = n->cmp(n->cmp_ctx, n->rows[mid].key, n->rows[mid].key_len,
-			     key, klen, &c);
-		if (ret)
-			return ret;
-		if (c < 0)
-			lo = mid + 1;
-		else
-			hi = mid;
-	}
-	*pos = lo;
-	if (found) {
-		*found = false;
-		if (lo < bound_rows(n)) {
-			ret = n->cmp(n->cmp_ctx, n->rows[lo].key,
-				     n->rows[lo].key_len, key, klen, &c);
-			if (ret)
-				return ret;
-			*found = !c;
-		}
-	}
-	return 0;
+	return refs_wnode_search_by(n, n->cmp, key, klen, pos, found);
 }
 
 /* Checks a row against the node and gives its size */
@@ -483,21 +609,25 @@ static int row_check(const struct refs_wnode *n, const u8 *key, u16 klen,
 		       -E2BIG : 0;
 	}
 	if (n->level) {
+		u32 rlen = refs_wpage_ref_size(refs_wver_key(n->v));
 		struct refs_pageref ref;
 
-		if ((flags & ~REFS_ROW_FLAG_LAST) || vlen != REFS_REF_ROW_SIZE)
+		if ((flags & ~REFS_ROW_FLAG_LAST) || vlen != rlen)
 			return -EINVAL;
 		/* what the page builder demands of a child reference */
-		if (refs_pageref_parse(val, vlen, REFS_REF_ROW_SIZE,
+		if (refs_pageref_parse(val, vlen, rlen,
 				       n->v->clusters_per_page, &ref) ||
 		    ref.csum_type != refs_wr_page_csum_type())
+			return -EINVAL;
+	} else if (refs_wver_rf1x(refs_wver_key(n->v))) {
+		if (flags & ~REFS_V1X_ROW_FLAG_EMBEDDED)
 			return -EINVAL;
 	} else {
 		if (flags & ~REFS_ROW_FLAG_EMBEDDED)
 			return -EINVAL;
 		/* an embedded root: not on 3.4, a multiple of 8, >= 0x28 */
 		if ((flags & REFS_ROW_FLAG_EMBEDDED) &&
-		    (refs_wver_rf34(n->v->minor) || vlen % 8 ||
+		    (refs_wver_rf34(refs_wver_key(n->v)) || vlen % 8 ||
 		     vlen < REFS_IROOT_MIN_FIXED))
 			return -EINVAL;
 	}
@@ -568,7 +698,7 @@ static int reserve(struct refs_wnode *n, u32 extra)
  * @klen: its length
  * @val: the value; copied (of a keyed leaf row it starts with the key)
  * @vlen: its length
- * @flags: row flags: 0x1 (embedded) in a leaf; in an inner node 0 or 0x2,
+ * @flags: row flags: 0x1 (embedded; 0x8 on 1.x) in a leaf; in an inner node 0 or 0x2,
  *	which marks the last row, takes no part in the order and is appended
  *	behind the others
  *
@@ -577,7 +707,7 @@ static int reserve(struct refs_wnode *n, u32 extra)
  * place. A row bigger than a page alone is refused.
  *
  * Return: 0, -EEXIST for a key already in the node, -EINVAL for a bad row
- * (an inner row that is not a 0x30-byte reference, a second last row, a
+ * (an inner row that is not a page reference, a second last row, a
  * keyed row whose value does not start with its key), -E2BIG for a row no
  * page holds, -EOPNOTSUPP for a compact row, -ENOSPC beyond
  * REFS_WNODE_MAX_ROWS rows, -ENOMEM, or the comparator's error.
@@ -725,7 +855,7 @@ int refs_wnode_remove(struct refs_wnode *n, const u8 *key, u16 klen)
  * @last: the row is the node's last one: flag 0x2 (F-BTREE-046), no key
  *	order, nothing may follow
  *
- * The value is the 0x30-byte page reference.
+ * The value is the 0x30-byte page reference, on 1.x the 0x18-byte one.
  *
  * Return: 0, or an error as for refs_wnode_add() (-EINVAL for a leaf).
  */
@@ -737,10 +867,14 @@ int refs_wnode_add_child(struct refs_wnode *n, const u8 *key, u16 klen,
 
 	if (!n->level || !ref)
 		return -EINVAL;
-	ret = refs_pageref_put(val, sizeof(val), ref);
+	if (refs_wver_rf1x(refs_wver_key(n->v)))
+		ret = refs_pageref_put_v1x(val, ref);
+	else
+		ret = refs_pageref_put(val, sizeof(val), ref);
 	if (ret)
 		return ret;
-	return refs_wnode_add(n, key, klen, val, sizeof(val),
+	return refs_wnode_add(n, key, klen, val,
+			      refs_wpage_ref_size(refs_wver_key(n->v)),
 			      last ? REFS_ROW_FLAG_LAST : 0);
 }
 
@@ -864,6 +998,8 @@ void refs_wnode_args(const struct refs_wnode *n, struct refs_wpage_args *a)
 		a->tree_rows = n->tree_rows;
 		a->tsa = n->tsa;
 		a->tsa_len = n->tsa_len;
+		a->root_flags = n->root_flags;
+		a->own = n->own;
 	}
 }
 
@@ -944,6 +1080,44 @@ static int load_check(const struct refs_wnode *n, u32 i, u32 total)
 	return c < 0 ? 0 : -REFS_EFSCORRUPTED;
 }
 
+/*
+ * What refs_wnode_load() takes from a 1.x root besides the rows: index root
+ * +0x08, the end of the key index, which must be the fixed one of the kind,
+ * and the second index root behind it (F-V1X-049, F-V1X-051)
+ */
+static int load_root_v1x(struct refs_wnode *n, const struct refs_page *pg,
+			 const u8 *ir)
+{
+	const struct refs_wpage_form_v1x *f = refs_wpage_form_v1x(n->schema);
+	const u8 *h = pg->data + pg->ihdr;
+	u32 end = pg->ihdr + f->kidx_end, i;
+	u32 flags = refs_le32(ir + REFS_WNODE_ROOTFL_OFF);
+
+	/* a root in a page of a record's table, or a page's in a record */
+	if (!pg->borrowed != !f->emb_len ||
+	    (f->emb_len && pg->size != f->emb_len) ||
+	    refs_le32(h + REFS_V1X_IHDR_KIDX_END_OFF) != f->kidx_end)
+		return -EOPNOTSUPP;
+	if (flags & 1) {
+		if (f->own == REFS_WPAGE_OWN_ALWAYS)
+			return -EOPNOTSUPP;
+		/* a directory's record: nothing behind the key index */
+		for (i = end; i < pg->size; i++)
+			if (pg->data[i])
+				return -EOPNOTSUPP;
+		if (n->own)
+			refs_wnode_no_own(n);
+		n->root_flags = flags;
+		return 0;
+	}
+	if (f->own == REFS_WPAGE_OWN_NONE)
+		return -EOPNOTSUPP;
+	n->root_flags = flags;
+	refs_w1x_own_release(n->own);
+	return refs_w1x_own_decode(n->own, pg->data + end, pg->size - end,
+				   n->v->v1x_blocks, f->emb_len && !pg->level);
+}
+
 /**
  * refs_wnode_load() - read a page into a node
  * @n: the node; its contents are overwritten
@@ -967,8 +1141,12 @@ static int load_check(const struct refs_wnode *n, u32 i, u32 total)
  * row value, F-REC-002) loads the same way; its node's space is the
  * value's own room behind the index header, not a page's (F-WR-095).
  *
- * Return: 0, -EOPNOTSUPP for a 1.x page, a compact row outside a stream
- * table's leaf or a root whose fixed area is not 0x28 bytes,
+ * A 1.x root keeps index root +0x08 and the table's clusters as well
+ * (@n->own, F-V1X-051), and its space ends where the key index does.
+ *
+ * Return: 0, -EOPNOTSUPP for a compact row outside a stream
+ * table's leaf, a root whose fixed area is not 0x28 bytes, a 1.x root whose
+ * key index does not end where that of its kind does,
  * -REFS_EFSCORRUPTED for a keyed row whose value does not start with its
  * key or rows out of order, -ENOMEM, or an error of
  * refs_wnode_init() or refs_wnode_add().
@@ -979,16 +1157,22 @@ int refs_wnode_load(struct refs_wnode *n, const struct refs_vbr *v,
 {
 	const u8 *ir = NULL;
 	u32 tsa_len = 0, i;
-	u32 sch = schema;
+	u32 sch = schema, ihsize;
 	int ret;
 
 	if (!n || !pg || !pg->data)
 		return -EINVAL;
-	if (pg->v1x || (pg->borrowed && !pg->root))
+	if (pg->borrowed && !pg->root)
+		return -EOPNOTSUPP;
+	/* a page of the other major version */
+	if (!v)
+		return -EINVAL;
+	if (pg->v1x != v->v1x)
 		return -EOPNOTSUPP;
 	if (pg->root) {
 		/* an embedded root is the index root at the value's start */
-		u32 head = pg->borrowed ? 0 : REFS_HDR_SIZE;
+		u32 head = pg->borrowed ? 0 :
+			   pg->v1x ? REFS_V1X_HDR_SIZE : REFS_HDR_SIZE;
 
 		ir = pg->data + head;
 		if (refs_le16(ir + REFS_IROOT_FIXED_SIZE_OFF) !=
@@ -1003,9 +1187,14 @@ int refs_wnode_load(struct refs_wnode *n, const struct refs_vbr *v,
 			      cmp, cmp_ctx);
 	if (ret)
 		return ret;
-	if (pg->borrowed) {
+	ihsize = refs_wpage_ihdr_size(refs_wver_key(v));
+	if (pg->v1x && pg->root) {
+		ret = load_root_v1x(n, pg, ir);
+		if (ret)
+			goto fail;
+	} else if (pg->borrowed) {
 		/* the room of the value as it is; the tree writer may widen it */
-		if (pg->size < pg->ihdr + REFS_WNODE_IHDR) {
+		if (pg->size < pg->ihdr + ihsize) {
 			ret = -REFS_EFSCORRUPTED;
 			goto fail;
 		}

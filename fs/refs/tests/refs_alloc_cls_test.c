@@ -732,7 +732,13 @@ static void alloc_cls_margin(struct kunit *test)
 		refs_alloc_set_margin(alp, 256);
 		KUNIT_EXPECT_EQ(test, refs_alloc_budget(alp), 20);
 		avail = refs_alloc_free_avail(alp);
-		KUNIT_EXPECT_EQ(test, avail, fd > 256 ? fd - 256 : 0);
+		/*
+		 * the free space of the data containers is more than data may
+		 * take: Windows shows the free count less Total Reserved
+		 * (F-WR-042), so that the figure is 0 when a write is refused
+		 */
+		KUNIT_ASSERT_TRUE(test, fd > 256 + 20);
+		KUNIT_EXPECT_EQ(test, avail, 20);
 		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_PAGE, 4, &pl), 0);
 		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_DATA, 16, &pl), 0);
 		/* a create or a data write may not cut into the margin */
@@ -741,9 +747,11 @@ static void alloc_cls_margin(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, refs_alloc_take(alp, REFS_WA_DATA, 1, &pl),
 				-ENOSPC);
 		KUNIT_EXPECT_EQ(test, refs_alloc_budget(alp), 0);
+		KUNIT_EXPECT_EQ(test, refs_alloc_free_avail(alp), 0);
 		/* a delete, rename or truncate may */
 		refs_alloc_margin_use(alp, true);
 		KUNIT_EXPECT_EQ(test, refs_alloc_budget(alp), 256);
+		KUNIT_EXPECT_EQ(test, refs_alloc_free_avail(alp), 0);
 		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_PAGE, 4, &pl), 0);
 		KUNIT_ASSERT_EQ(test, refs_alloc_take(alp, REFS_WA_PAGE, 252, &pl),
 				0);
@@ -1063,7 +1071,7 @@ static void alloc_cls_free_w10(struct kunit *test)
 		int i;
 
 		KUNIT_ASSERT_EQ(test, cv_volume(alp, 4), 0);
-		alp->minor = old[m];
+		alp->vkey = old[m];
 		i = refs_atable_lookup(t, s0);
 		KUNIT_ASSERT_TRUE(test, i >= 0);
 		refs_free(t->rows[i].bm);

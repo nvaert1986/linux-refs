@@ -23,6 +23,7 @@
  *    0x600 (F-OBJ-011, F-OBJ-012, Q-094 (4)); every other row is plain.
  */
 #include "refs_wobj.h"
+#include "refs_wver.h"
 
 /* Objects after format (V, F-WR-068); 0x30 and 0x40 only on 3.14 */
 static const u64 fmt_ids_34[] = {
@@ -163,20 +164,41 @@ static const struct refs_wobj_policy refs_wobj_pol[] = {
 
 /**
  * refs_wobj_policy_get() - the object rules of a version
- * @minor: minor version of the volume (1, 2, 3, 4, 7 or 14)
+ * @vkey: version key (refs_wver_key())
  * @out: set to the entry
  *
  * Return: 0, or -EOPNOTSUPP for any other version.
  */
-int refs_wobj_policy_get(u8 minor, const struct refs_wobj_policy **out)
+int refs_wobj_policy_get(u8 vkey, const struct refs_wobj_policy **out)
 {
 	u32 i;
 
 	for (i = 0; i < ARRAY_SIZE(refs_wobj_pol); i++) {
-		if (refs_wobj_pol[i].minor == minor) {
+		if (refs_wobj_pol[i].minor == vkey) {
 			*out = &refs_wobj_pol[i];
 			return 0;
 		}
 	}
 	return -EOPNOTSUPP;
+}
+
+/**
+ * refs_wobj_len_1x() - the length of an object table value of ReFS 1.x
+ * @vkey: version key (refs_wver_key())
+ *
+ * One length per version, with a payload or without (F-V1X-013, F-V1X-025
+ * (c)): another one means that both versions wrote the volume (spec 057
+ * FR-004 item 4).
+ *
+ * Return: the bytes, 0 for a 3.x version.
+ */
+u32 refs_wobj_len_1x(u8 vkey)
+{
+	switch (vkey) {
+	case REFS_WVER_11:
+		return 24;
+	case REFS_WVER_12:
+		return 48;
+	}
+	return 0;
 }

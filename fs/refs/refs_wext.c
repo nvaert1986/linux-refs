@@ -66,9 +66,11 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_vbr.h"
+#include "refs_w1x_ext.h"
 #include "refs_wdata.h"
 #include "refs_wext.h"
 #include "refs_wtree.h"
+#include "refs_wver.h"
 
 /* Extent row fields (F-REC-063 to F-REC-067) */
 #define WX_LCN_OFF		0x00
@@ -98,9 +100,9 @@ int refs_wext_geom_get(const struct refs_vbr *v, struct refs_wext_geom *g)
 	const struct refs_wdata_policy *p;
 	int ret;
 
-	if (!v || !g || v->v1x || v->major != 3)
+	if (!v || !g)
 		return -EOPNOTSUPP;
-	ret = refs_wdata_policy_get(v->minor, &p);
+	ret = refs_wdata_policy_get(refs_wver_key(v), &p);
 	if (ret)
 		return ret;
 	if (v->csum_type != REFS_CSUM_TYPE_DEFAULT)
@@ -121,6 +123,7 @@ int refs_wext_geom_get(const struct refs_vbr *v, struct refs_wext_geom *g)
 		return -EOPNOTSUPP;
 	}
 	g->units_per_cluster = g->cluster_size / g->unit;
+	g->rows1x = refs_wver_rf1x(refs_wver_key(v));
 	g->cpc = v->clusters_per_container <= U32_MAX ?
 		 (u32)v->clusters_per_container : 0;
 	return 0;
@@ -156,7 +159,7 @@ int refs_wext_geom_ck(const struct refs_vbr *v, u32 ck_flags,
 
 	if (ret)
 		return ret;
-	if (v->minor == 14 && !(ck_flags & WX_CK_RUN80) &&
+	if (refs_wver_key(v) == 14 && !(ck_flags & WX_CK_RUN80) &&
 	    g->csum_type != REFS_CSUM_CRC32C)
 		g->csum_flag = (g->csum_flag & ~WX_RUN_CSUM_MASK) |
 			       WX_RUN_CSUM_100;
@@ -166,6 +169,9 @@ int refs_wext_geom_ck(const struct refs_vbr *v, u32 ck_flags,
 /* Is @flags a row flag word the writer handles (F-REC-081, F-FEAT-003) */
 static bool flags_ok(const struct refs_wext_geom *g, u16 flags)
 {
+	/* 1.x: no unwritten, zeroed or layered rows (FR-038 of spec 057) */
+	if (g->rows1x)
+		return flags == REFS_WEXT_WRITTEN || flags == g->csum_flag;
 	if (g->layered && (flags == REFS_WEXT_TOMB314 ||
 			   flags == REFS_WEXT_TOMB37 || flags == REFS_WEXT_WEAK))
 		return true;
@@ -203,12 +209,15 @@ static u64 dig_len(const struct refs_wext_geom *g, u64 n)
 	return n * g->units_per_cluster * g->dsize;
 }
 
-/* The most clusters one run of @flags holds (the cap on checksummed runs) */
+/*
+ * The most clusters one run of @flags holds (the cap on checksummed runs). On
+ * 1.x a run is never longer than the row it was read from, or one cluster
+ */
 static u64 run_max(const struct refs_wext_geom *g, u16 flags)
 {
 	u64 per = dig_len(g, 1);
 
-	if (!has_dig(g, flags) || !per)
+	if (!has_dig(g, flags) || !per || g->rows1x)
 		return WX_MAX_RUN;
 	if (per >= REFS_WEXT_CSUM_ROW_DIG_MAX)
 		return 1;
@@ -238,6 +247,8 @@ int refs_wext_row_parse(const struct refs_wext_geom *g, const u8 *row,
 	u16 flags;
 	u64 want;
 
+	if (g && g->rows1x)
+		return refs_w1x_ext_parse(g, row, len, e);
 	if (!g || !row || !e || len < REFS_WEXT_ROW_LEN)
 		return -REFS_EFSCORRUPTED;
 	memset(e, 0, sizeof(*e));
@@ -273,6 +284,8 @@ int refs_wext_row_parse(const struct refs_wext_geom *g, const u8 *row,
  */
 u32 refs_wext_row_len(const struct refs_wext_geom *g, const struct refs_wext *e)
 {
+	if (g->rows1x)
+		return refs_w1x_ext_len(g, e);
 	return REFS_WEXT_ROW_LEN +
 	       (has_dig(g, e->flags) ? (u32)dig_len(g, e->n) + e->xlen : 0);
 }
@@ -293,6 +306,8 @@ int refs_wext_row_build(const struct refs_wext_geom *g,
 {
 	u32 l;
 
+	if (g && g->rows1x)
+		return refs_w1x_ext_build(g, e, out, max, len);
 	if (!g || !e || !out || !len || !e->n || !flags_ok(g, e->flags) ||
 	    (has_dig(g, e->flags) && !e->dig))
 		return -EINVAL;
@@ -487,6 +502,9 @@ static bool mergeable(const struct refs_wext_geom *g, const struct refs_wext *a,
 {
 	u64 win = 2 * (u64)g->cpc;
 
+	/* 1.x: a row per cluster with checksums (FR-041 of spec 057) */
+	if (g->rows1x && a->dig)
+		return false;
 	/* never across the virtual window of a container (one container) */
 	if (win && a->vlcn / win != (b->vlcn + b->n - 1) / win)
 		return false;
@@ -847,29 +865,58 @@ int refs_wext_clone(struct refs_wext_map *dst, const struct refs_wext_map *src)
 	return 0;
 }
 
+/*
+ * The key of the row @row: a part of the row (F-BTREE-049), on 1.x its first
+ * 16 bytes (F-V1X-016)
+ */
+static const u8 *row_key(const struct refs_wext_geom *g, const u8 *row,
+			 u16 *klen)
+{
+	*klen = g->rows1x ? REFS_V1X_EXT_KEY_LEN : REFS_WEXT_KEY_LEN;
+	return g->rows1x ? row : row + WX_VCN_OFF;
+}
+
 /* Delete the row of @e from the stream table (key: VCN and count) */
 static int store_del(struct refs_wtree *wt, const struct refs_wext_geom *g,
 		     const struct refs_wext *e, u8 *row)
 {
+	const u8 *key;
+	u16 klen;
 	u32 len;
 	int ret = refs_wext_row_build(g, e, row, 0xFFFF, &len);
 
 	if (ret)
 		return ret;
-	return refs_wtree_delete(wt, row + WX_VCN_OFF, REFS_WEXT_KEY_LEN);
+	key = row_key(g, row, &klen);
+	return refs_wtree_delete(wt, key, klen);
 }
 
 static int store_ins(struct refs_wtree *wt, const struct refs_wext_geom *g,
-		     const struct refs_wext *e, u8 *row)
+		     const struct refs_wext *e, u8 *row, bool set)
 {
+	const u8 *key;
+	u16 klen;
 	u32 len;
 	int ret = refs_wext_row_build(g, e, row, 0xFFFF, &len);
 
 	if (ret)
 		return ret;
-	/* a compact row: the whole row is the value (F-BTREE-049) */
-	return refs_wtree_insert(wt, row + WX_VCN_OFF, REFS_WEXT_KEY_LEN, row,
-				 len, e->flags);
+	key = row_key(g, row, &klen);
+	if (set)
+		return refs_wtree_update(wt, key, klen, row, len, 0);
+	/*
+	 * a compact row: the whole row is the value (F-BTREE-049), as on 1.x,
+	 * where its row flags are 0 (F-V1X-016)
+	 */
+	return refs_wtree_insert(wt, key, klen, row, len,
+				 g->rows1x ? 0 : e->flags);
+}
+
+/* 1.x: the row of @b takes the place of @a's, which has the same key */
+static bool same_key(const struct refs_wext_geom *g, const struct refs_wext *a,
+		     const struct refs_wext *b)
+{
+	return g->rows1x && a->vcn == b->vcn && a->n == b->n;
 }
 
 static bool same_run(const struct refs_wext_geom *g, const struct refs_wext *a,
@@ -892,7 +939,8 @@ static bool same_run(const struct refs_wext_geom *g, const struct refs_wext *a,
  * tree writer, which splits leaves and grows the root (F-WR-054,
  * F-WR-050). Rows are compact extent rows (F-BTREE-049, F-REC-063 to
  * F-REC-067). A run is not updated in place: its key holds the count,
- * which may change, so it goes as a delete and an insert.
+ * which may change, so it goes as a delete and an insert; on 1.x one whose key
+ * stays is updated, so that a page of them is never empty in between.
  *
  * Return: 0, -EINVAL for maps of another geometry, -ENOMEM, or the tree
  * writer's error (the handle is then failed, and so is the transaction).
@@ -915,7 +963,8 @@ int refs_wext_store(struct refs_wtree *wt, const struct refs_wext_map *old,
 
 		while (j < m->n && m->r[j].vcn < o->vcn)
 			j++;
-		if (!(j < m->n && same_run(&m->g, o, &m->r[j])))
+		if (!(j < m->n && (same_run(&m->g, o, &m->r[j]) ||
+				   same_key(&m->g, o, &m->r[j]))))
 			ret = store_del(wt, &m->g, o, row);
 		i++;
 	}
@@ -925,7 +974,8 @@ int refs_wext_store(struct refs_wtree *wt, const struct refs_wext_map *old,
 		while (i < old->n && old->r[i].vcn < e->vcn)
 			i++;
 		if (!(i < old->n && same_run(&m->g, &old->r[i], e)))
-			ret = store_ins(wt, &m->g, e, row);
+			ret = store_ins(wt, &m->g, e, row, i < old->n &&
+					same_key(&m->g, &old->r[i], e));
 	}
 	refs_free(row);
 	return ret;

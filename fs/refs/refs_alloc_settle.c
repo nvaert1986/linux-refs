@@ -64,6 +64,7 @@
 #include "refs_util.h"
 #include "refs_wtree.h"
 #include "refs_wtx.h"
+#include "refs_wver.h"
 
 /* A table the settle edits: the transaction's view of one global tree */
 struct stab {
@@ -239,11 +240,14 @@ static void cslot_mark(struct refs_alloc *al, int k, bool meta)
 		ct->cslot = true;
 }
 
+/* Wrong +0x16 rows a commit writes though it changes nothing else in them */
+#define NC_ALL	64
+
 /* The rows and containers the log entries from @from to @to touched */
 static int collect(struct sctx *c, u32 from, u32 to)
 {
 	struct refs_alloc *al = c->al;
-	bool live = refs_ver_rules(al->minor)->cmode == REFS_CM_LIVE;
+	bool live = refs_ver_rules(al->vkey)->cmode == REFS_CM_LIVE;
 	u32 st;
 	u32 e;
 	int ret = 0;
@@ -287,6 +291,9 @@ static int collect(struct sctx *c, u32 from, u32 to)
 			break;
 		}
 	}
+	/* wrong counts nothing touches, where they are few: gone at once */
+	for (e = 0; !ret && al->nc.n <= NC_ALL && e < al->nc.n; e++)
+		ret = dk_add(c, REFS_AT_MEDIUM, al->nc.r[e].start);
 	/* the slots of every container the session keeps, at every commit */
 	for (e = 0; !ret && al->cslot && e < al->ncont; e++)
 		if (al->cont[e].cslot)
@@ -336,6 +343,29 @@ static int tree_row(struct sctx *c, struct stab *s, u64 start, u8 *okey,
 /* a container row is 0xA0 or 0xE0 bytes (F-CONT-010) */
 #define CONT_VMAX	0x100
 
+/*
+ * The row goes to disk with its right +0x16 (nc_find() of refs_alloc_load.c),
+ * which is never above the row's set bits (V, F-WR-016)
+ */
+static void nc_written(struct refs_alloc *al, struct refs_arow *r)
+{
+	u64 set, start = r->start;
+	u32 i;
+
+	if (r->bm && r->fmt == 2) {
+		set = refs_arow_set_bits(r);
+		if (r->nc > set)
+			r->nc = (u16)set;
+	}
+	for (i = 0; i < al->nc.n && al->nc.r[i].start < start; i++)
+		;
+	if (i == al->nc.n || al->nc.r[i].start != start)
+		return;
+	al->nc.n--;
+	memmove(&al->nc.r[i], &al->nc.r[i + 1],
+		(size_t)(al->nc.n - i) * sizeof(*al->nc.r));
+}
+
 /* Write one row of the allocator's memory into its tree */
 static int write_row(struct sctx *c, enum refs_atab tbl, u64 start)
 {
@@ -356,6 +386,8 @@ static int write_row(struct sctx *c, enum refs_atab tbl, u64 start)
 	if (!val)
 		return -ENOMEM;
 	oval = val + VMAX;
+	if (al->nc.bound && tbl == REFS_AT_MEDIUM)
+		nc_written(al, &al->t[tbl].rows[i]);
 	ret = refs_arow_encode(&al->t[tbl].rows[i], val, VMAX, &vlen);
 	if (ret)
 		goto out;
@@ -411,7 +443,7 @@ static int write_cont(struct sctx *c, u32 k)
 {
 	static const unsigned int roots[2] = { REFS_ROOT_CONTAINER,
 					       REFS_ROOT_CONTAINER2 };
-	bool live = refs_ver_rules(c->al->minor)->cmode == REFS_CM_LIVE;
+	bool live = refs_ver_rules(c->al->vkey)->cmode == REFS_CM_LIVE;
 	u8 key[REFS_CONT_KEY_LEN] = {}, okey[REFS_CONT_KEY_LEN];
 	u8 *val, *nv;
 	u32 i, olen, st = 0;
@@ -768,7 +800,7 @@ static int settle_rounds(struct sctx *c, u32 max)
  */
 int refs_alloc_settle(struct refs_alloc *al, struct refs_wtx *tx)
 {
-	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
 	struct sctx *c;
 	u32 i, max = al->settle_rounds ? al->settle_rounds : REFS_ASETTLE_ROUNDS;
 	int ret;
@@ -777,7 +809,7 @@ int refs_alloc_settle(struct refs_alloc *al, struct refs_wtx *tx)
 		return -EINVAL;
 	if (!al->txn.active || (al->txn.n == al->txn.settled && !tx->ndirty))
 		return 0;
-	if (al->minor != tx->pc->v->minor)
+	if (al->vkey != refs_wver_key(tx->pc->v))
 		return -EINVAL;
 	refs_alloc_stamp(al, tx->new_clock);
 	c = refs_zalloc(sizeof(*c));
@@ -786,7 +818,7 @@ int refs_alloc_settle(struct refs_alloc *al, struct refs_wtx *tx)
 	c->al = al;
 	c->tx = tx;
 	c->steps = refs_zalloc(REFS_MAX_DEPTH * sizeof(*c->steps));
-	ret = c->steps ? refs_wpolicy_get(al->minor, &c->pol) : -ENOMEM;
+	ret = c->steps ? refs_wpolicy_get(al->vkey, &c->pol) : -ENOMEM;
 	/* every root the version changes in every commit */
 	for (i = 0; !ret && i < REFS_CKPT_ROOT_COUNT; i++) {
 		struct stab *s;

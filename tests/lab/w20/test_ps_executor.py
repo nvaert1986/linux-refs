@@ -168,24 +168,26 @@ class PsExecutorTests(unittest.TestCase):
         self.assertEqual(seq(pops), seq(lops))
 
     def test_parse_errors_exit_2(self):
-        for text in ("step v1 seed=1\nfrobnicate /a\n",
-                     "mkdir /a\n",
-                     "step v1 seed=1\ncreate /a\n",
-                     "step v1 seed=1\nsettime /a\n",
-                     "step v1 seed=1\nstream /a size=1\n",
-                     "step v1 seed=1\nsparse /a size=1 zero=1\n",
-                     "step v1 seed=1\nmkdir a\n"):
+        for i, text in enumerate((
+                "step v1 seed=1\nfrobnicate /a\n",
+                "mkdir /a\n",
+                "step v1 seed=1\ncreate /a\n",
+                "step v1 seed=1\nsettime /a\n",
+                "step v1 seed=1\nstream /a size=1\n",
+                "step v1 seed=1\nsparse /a size=1 zero=1\n",
+                "step v1 seed=1\nmkdir a\n")):
             with self.subTest(text=text):
                 stepfile = self.write_step(text)
-                res = ps_run(stepfile, self.vol("pv"))
-                lin = tool("run-step.py", stepfile, self.vol("lv"))
+                # folders of its own: one failure is not all of the later ones
+                res = ps_run(stepfile, self.vol("pv%d" % i))
+                lin = tool("run-step.py", stepfile, self.vol("lv%d" % i))
                 self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
                 self.assertEqual(lin.returncode, 2)
                 want = lin.stderr.split("run-step.py: ", 1)[1].strip()
+                # step format v2 is run-step.py's only
+                want = want.replace(" or 'step v2 seed=<n> gen=<n>'", "")
                 got = res.stderr.split("Invoke-RefsStep.ps1: ", 1)[1].strip()
                 self.assertEqual(got, want)
-                shutil.rmtree(self.path("pv"))
-                shutil.rmtree(self.path("lv"))
 
 
 if __name__ == "__main__":

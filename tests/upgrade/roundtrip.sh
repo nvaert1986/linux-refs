@@ -7,9 +7,14 @@
 # target version: srv2022 for 3.7, srv2025 for 3.14). It never touches the
 # original image: wincheck.sh attaches a copy.
 #
-#   1. wincheck.sh U(S) --step STEPFILE: the target Windows mounts the volume
-#      read-only (scan), read-write, checks events and refsutil, applies the
-#      step file, scans again, dismounts cleanly (exit 0 = no failed stage);
+#   1. wincheck.sh U(S) --unread --step STEPFILE: the target Windows scans the
+#      volume read-only (only recorded: from a read-only disk it does not read
+#      a file whose record still has the old form, after its own upgrade
+#      neither, seen on 2026-12-27; Server 2022 gives error 793, Server 2025
+#      "file not found"), reads every file on it mounted for writing,
+#      scans it read-only again (has to pass), checks events and refsutil,
+#      applies the step file, scans again, dismounts cleanly (exit 0 = no
+#      failed stage);
 #   2. the events of the first mount: none of 133, 135, 138, 182 (SC-001);
 #      refsutil salvage -D exits 0; refsutil leak exits 0 on U1 (3.7 results;
 #      on 3.14 results it stops at the object table on Windows' own results
@@ -85,7 +90,7 @@ WIN="$OUT/win"
 
 if ((DRY)); then
 	echo "roundtrip (dry run): ReFS $ver, the VM would be $vm, results in $OUT"
-	echo "  $WINCHECK $IMG --step $STEP --out $WIN"
+	echo "  $WINCHECK $IMG --unread --step $STEP --out $WIN"
 	echo "  check events 133 135 138 182 absent; salvage exit 0; leak exit 0 on 3.7: $leak"
 	echo "  $B/refs-ls -R --json $IMG | $MCHECK $WIN/manifest-ro.json"
 	echo "  $B/refs-info --check --strict $WIN/after.raw; refs-ls -R --json after.raw | $MCHECK $WIN/manifest-after.json"
@@ -104,7 +109,7 @@ ok() { pass=$((pass + 1)); printf 'ok: %s\n' "$*"; }
 bad() { failed=$((failed + 1)); printf 'FAIL: %s\n' "$*"; }
 
 # 1. the Windows run
-if "$WINCHECK" "$IMG" --step "$STEP" --out "$WIN"; then
+if "$WINCHECK" "$IMG" --unread --step "$STEP" --out "$WIN"; then
 	ok "the Windows check on $vm (mount, events, refsutil, step, clean dismount)"
 else
 	bad "the Windows check on $vm failed (see $WIN/result.json and $WIN/guest.log)"
@@ -114,6 +119,8 @@ if [[ ! -s "$WIN/result.json" ]]; then
 	printf 'roundtrip: %d ok, %d failed\n' "$pass" "$failed"
 	exit 1
 fi
+printf 'note: read-only, before anything opened a file: %s\n' \
+	"$(jq -r '.stages["unread-ro"].data | if .readable then "every file read" else .error end' "$WIN/result.json" | head -c 200)"
 
 # 2. events and refsutil
 n=$(jq '[.stages.systemlog.data.events[]? | select(.id == 133 or .id == 135 or .id == 138 or .id == 182)] | length' "$WIN/result.json")

@@ -8,7 +8,7 @@
 # status here only says whether the Windows check itself passed.
 #
 # Usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [--keep]
-#                    [--accept-test]
+#                    [--accept-test] [--expected MANIFEST] [--usn] [--unread] [--show-vm]
 #
 #   IMAGE   a raw partition image (the ReFS volume alone), a raw GPT disk or a
 #           fixed VHD (a whole disk). The original is never attached: a copy is.
@@ -31,6 +31,43 @@
 #           records test_build=true, accept_test=true and a note: such a run is
 #           evidence for a gap, never a release gate result. Without this option
 #           a marked volume is refused.
+#   --usn   list the volume's change journal with Windows' own fsutil, before
+#           the first scan (and before anything writes) and once more at the end,
+#           after the step file (spec 057 T081). The lists come back as
+#           before.usn.csv and after.usn.csv, with before.usn-query.txt and
+#           after.usn-query.txt (fsutil usn queryjournal). A volume without a
+#           journal fails the run; comparing the records with ours is
+#           usn-check.py's. Not with --mount-only.
+#   --unread
+#           for a volume upgraded from an older version whose files nobody has
+#           opened since (ReFS 3.7 and 3.14): Windows converts a file's record
+#           when it opens the file, and does not read such files from a
+#           read-only disk, after its own upgrade neither (2026-12-27). What the first read-only scan says is
+#           only recorded (stage unread-ro); then every file is read on the
+#           volume mounted for writing (manifest-rw.json), and after that the
+#           read-only scan has to pass. Not with --mount-only.
+#   --show-vm
+#           print the VM the image would run on and stop (no VM, no lock)
+#
+# ReFS 1.x (spec 057 T013, RT-1 to RT-3): Windows Server 2012 and 2012 R2 have
+# no refsutil, and the guest script does not try a read-only mount there. It
+# scans the volume mounted for writing before anything writes to it
+# (manifest-rw.json, what --expected compares with), asks for the volume's
+# health and dirty bit, writes, changes and deletes files of its own in the
+# folder "wincheck" (not with --step), mounts the volume again and scans it once
+# more (manifest-after.json). Here the boot sector, its backup and the versions
+# in both checkpoints must be those of IMAGE (native1x.py, native.txt), and what
+# differs from MANIFEST besides type, size and hash (times but the last access,
+# attributes, file IDs, links) goes into expected-extra.txt, without a verdict:
+# compare it with the same file of an image that Linux never wrote.
+# --vm: 1.1 runs on srv2012 only, a newer Windows makes a mixed volume of it
+# (F-V1X-040); 1.2 also on srv2025, which leaves it plain 1.2 (F-V1X-023, RT-4).
+# after.raw of such a run is evidence, never the input of another 1.x run.
+#
+# A volume with 4096-byte sectors (057 T091; raw partition image only) reaches
+# the guest as the data of a 512-byte sector disk (wrapdisk.py carrier); the guest
+# script makes a VHDX with 4096-byte sectors of it (generator/Disk4k.cs) and
+# brings back what Windows changed.
 #
 # Storage Spaces pools (spec 056 T014, TR-001):
 #
@@ -57,7 +94,7 @@
 #   The members are searched for the marker MKFSTEST as a whole; a marked
 #   member is refused (--accept-test is for single images only).
 #
-# Version to VM (F-WR-001): 3.4 srv2019, 3.7 srv2022, 3.14 srv2025; the
+# Version to VM (F-WR-001): 1.1 srv2012, 1.2 srv2012r2; 3.4 srv2019, 3.7 srv2022, 3.14 srv2025; the
 # older versions (sources of refs-upgrade, spec 048) on their own Windows:
 # 3.1 srv2016, 3.2 w1703 (Windows 10 1703), 3.3 w1709 (Windows 10 1709);
 # anything else is refused. Takes the VM lock (VirtualBox and KVM never run together)
@@ -76,6 +113,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GEN_DIR="$LAB_ROOT/generator"
 REFS_INFO="${REFS_INFO:-$HERE/../../../userspace/build/refs-info}"
 WRAPDISK="$HERE/wrapdisk.py"
+NATIVE1X="$HERE/native1x.py"
 LOCK_FILE=/run/user/1000/linux-refs-vm.lock
 RUN_ROOT=/mnt/vm/linux-refs/w20run
 GUEST_GEN='C:\lab\gen'
@@ -92,6 +130,7 @@ RUN_TIMEOUT=3600
 usage() {
 	cat >&2 <<'USAGE'
 usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [--keep] [--accept-test]
+                   [--expected MANIFEST] [--usn] [--unread] [--show-vm]
        wincheck.sh --members DISK... (--pool-version N | --vm NAME) [--space NAME]
                    [--step FILE | --mount-only] [--out DIR] [--keep]
   IMAGE: raw partition image, raw GPT disk or fixed VHD (never attached itself)
@@ -105,6 +144,13 @@ usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [-
                this manifest (step.py model shape, as itest-spaces-rw.sh's
                kernel-after.json): every path, its type, size and SHA-256;
                written to expected.txt, a difference fails the run
+               (ReFS 1.x: manifest-rw.json; other differences: expected-extra.txt)
+  --usn        Windows' own list of the change journal before the first scan and
+               at the end: before.usn.csv, after.usn.csv, *.usn-query.txt
+  --unread     an upgraded volume whose files nobody opened since: the read-only
+               scan may fail before the files were read on the volume mounted
+               for writing, and has to pass afterwards
+  --show-vm    print the VM the image would run on and stop
   --step FILE  step file (format v1) executed in the guest
   --mount-only online read-write, idle 60 s, offline, capture; no scan, no step
   --vm NAME    use this lab VM (a key of lab.conf LAB_VMS) instead of the version's
@@ -112,7 +158,7 @@ usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [-
   --keep       keep the attached VHD copy
   --accept-test  let a test-build mkfs volume (marker MKFSTEST) through; result.json
                records test_build=true (evidence for a gap, no release gate result)
-Version to VM: 3.1 srv2016, 3.2 w1703, 3.3 w1709, 3.4 srv2019, 3.7 srv2022,
+Version to VM: 1.1 srv2012, 1.2 srv2012r2, 3.1 srv2016, 3.2 w1703, 3.3 w1709, 3.4 srv2019, 3.7 srv2022,
 3.14 srv2025 (others refused).
 Exit 0 when result.json says complete with no failed stage and no error, else 1.
 USAGE
@@ -130,6 +176,11 @@ test_build=0	# set for single images below; read after the run in both modes
 pool_version=""
 space_name=""
 expected=""
+show_vm=0
+usn=0
+unread=0
+v1x=0	# a ReFS 1.x volume (spec 057)
+disk4k=0	# a volume with 4096-byte sectors, in a carrier
 positional=()
 while (($#)); do
 	case "$1" in
@@ -178,6 +229,18 @@ while (($#)); do
 		shift 2 || lab_die "--expected needs a manifest"
 		[[ -f "$expected" ]] || lab_die "no such manifest: $expected"
 		;;
+	--usn)
+		usn=1
+		shift
+		;;
+	--unread)
+		unread=1
+		shift
+		;;
+	--show-vm)
+		show_vm=1
+		shift
+		;;
 	-*)
 		usage
 		lab_die "unknown option $1"
@@ -204,6 +267,16 @@ fi
 if ((mount_only)) && [[ -n "$step" ]]; then
 	usage
 	echo "wincheck.sh: --mount-only cannot be combined with --step (it runs no scan and no step)" >&2
+	exit 2
+fi
+if ((mount_only && usn)); then
+	usage
+	echo "wincheck.sh: --mount-only cannot be combined with --usn (it lets nothing read the volume)" >&2
+	exit 2
+fi
+if ((mount_only && unread)); then
+	usage
+	echo "wincheck.sh: --mount-only cannot be combined with --unread (it lets nothing read the volume)" >&2
 	exit 2
 fi
 if [[ -n "$vm_override" ]] && [[ -z "${LAB_VM_NAME[$vm_override]:-}" ]]; then
@@ -278,13 +351,23 @@ if head -c $((128 << 20)) "$image" | grep -a MKFSTEST >/dev/null; then
 	lab_log "test-build volume accepted (--accept-test): the result is evidence for a gap only"
 fi
 [[ -z "$step" || -f "$step" ]] || lab_die "no such step file: $step"
+# VBoxManage does not find a relative path
+[[ -z "$step" ]] || step=$(realpath -- "$step")
 [[ -x "$REFS_INFO" ]] || lab_die "refs-info not built: $REFS_INFO"
+# a copy of the scripts that lacks a file fails in the guest, after the VM started
+for f in Test-RefsWrittenVolume.ps1 \
+	$(sed -n "s/.*PSScriptRoot '\([^']*\.ps[m1]*\)'.*/\1/p" "$GEN_DIR"/*.ps1) \
+	$(grep -o "'[A-Za-z0-9]*\.cs'" "$GEN_DIR/RefsLab.psm1" | tr -d "'"); do
+	[[ -f "$GEN_DIR/$f" ]] || lab_die "incomplete copy of the lab scripts: $GEN_DIR/$f is missing"
+done
 command -v jq >/dev/null || lab_die "jq is needed"
 command -v VBoxManage >/dev/null || lab_die "VBoxManage is needed"
 
 # --- the volume version picks the VM (F-WR-001) ---------------------------
 ver=$("$REFS_INFO" --json "$image" 2>/dev/null | jq -r '.version // empty') || ver=""
 case "$ver" in
+1.1) vm=srv2012 v1x=1 ;;
+1.2) vm=srv2012r2 v1x=1 ;;
 3.1) vm=srv2016 ;;
 3.2) vm=w1703 ;;
 3.3) vm=w1709 ;;
@@ -292,14 +375,22 @@ case "$ver" in
 3.7) vm=srv2022 ;;
 3.14) vm=srv2025 ;;
 "") lab_die "cannot read the ReFS version of $image (refs-info failed)" ;;
-*) lab_die "ReFS version $ver has no Windows oracle (only 3.1 to 3.4, 3.7, 3.14; F-WR-001)" ;;
+*) lab_die "ReFS version $ver has no Windows oracle (only 1.1, 1.2, 3.1 to 3.4, 3.7, 3.14; F-WR-001)" ;;
 esac
 # a version's VM missing from the lab config: name the VM to add
 [[ -n "${LAB_VM_NAME[$vm]:-}" ]] ||
 	lab_die "ReFS $ver needs the lab VM $vm: add it to LAB_VM_NAME in lab.conf (or lab.conf.local)"
 
 if [[ -n "$vm_override" ]]; then
+	case "$ver:$vm_override" in
+	1.1:srv2012 | 1.2:srv2012r2 | 1.2:srv2025) ;;
+	1.*) lab_die "ReFS $ver on $vm_override refused: 1.1 runs on srv2012 only, 1.2 on srv2012r2 and srv2025 (057 RT-4)" ;;
+	esac
 	vm="$vm_override"
+fi
+if ((show_vm)); then
+	echo "$vm"
+	exit 0
 fi
 
 # --- image kind ------------------------------------------------------------
@@ -309,8 +400,11 @@ elif [[ "$(dd if="$image" bs=1 skip=512 count=8 2>/dev/null | tr -d '\0')" == "E
 	kind=gptraw
 elif [[ "$(tail -c 512 "$image" | head -c 8 | tr -d '\0')" == "conectix" ]]; then
 	lab_die "only fixed VHDs are accepted (convert $image to a fixed VHD or raw first)"
+elif [[ "$(dd if="$image" bs=1 skip=4096 count=8 2>/dev/null | tr -d '\0')" == "EFI PART" ]]; then
+	lab_die "$image: a whole disk with 4096-byte sectors: give the volume alone (wrapdisk.py unwrap)"
 else
 	kind=partraw
+	[[ "$(python3 -I "$WRAPDISK" sector "$image")" != 4096 ]] || disk4k=1
 fi
 fi # single image
 
@@ -328,11 +422,12 @@ if ((members_mode)); then
 	done
 else
 	base=$(basename -- "$image")
-	total=$(stat -c %s "$image")
+	# allocated bytes: the copies are sparse
+	total=$(du -B1 -- "$image" | cut -f1)
 fi
 [[ -n "$out" ]] || out="$RUN_ROOT/$stamp-${base%.*}"
 mkdir -p -- "$out"
-need=$((total * 2 + 1073741824))
+need=$((total * 3 + 1073741824))
 avail=$(df -B1 --output=avail "$out" | tail -1 | tr -d ' ')
 ((avail >= need)) || lab_die "not enough room in $out (need $need bytes, have $avail)"
 
@@ -345,6 +440,10 @@ if ! flock -n 9; then
 	lab_log "waiting for the VM lock ($LOCK_FILE)"
 	flock 9
 fi
+# VBoxSVC may start from here and outlive this script: it must not take the
+# lock with it
+# shellcheck disable=SC2329 # called by vbox.sh too
+VBoxManage() { command VBoxManage "$@" 9>&-; }
 [[ "$(vbox_state "$vm")" == "poweroff" ]] || lab_die "VM $name must be powered off"
 
 disk="$out/disk.vhd"
@@ -417,7 +516,13 @@ gptraw | partraw)
 	else
 		cp --sparse=always -- "$image" "$out/disk.raw"
 	fi
-	VBoxManage convertfromraw "$out/disk.raw" "$disk" --format VHD --variant Fixed >/dev/null
+	if ((disk4k)); then
+		python3 -I "$WRAPDISK" carrier "$out/disk.raw" "$out/carrier.raw" >/dev/null
+		mv -- "$out/carrier.raw" "$out/disk.raw"
+	fi
+	# sparse: convertfromraw writes every byte, 100 GiB for the large volumes
+	python3 -I "$WRAPDISK" fixed-vhd "$out/disk.raw" "$disk" >/dev/null
+	VBoxManage internalcommands sethduuid "$disk" >/dev/null
 	rm -f -- "$out/disk.raw"
 	;;
 esac
@@ -439,6 +544,18 @@ args=(-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$GUEST_GEN\\Test
 if ((mount_only)); then
 	args+=(-MountOnly)
 fi
+if ((v1x)); then
+	args+=(-V1x)
+fi
+if ((usn)); then
+	args+=(-Usn)
+fi
+if ((unread)); then
+	args+=(-Unread)
+fi
+if ((disk4k)); then
+	args+=(-Disk4k)
+fi
 if ((members_mode)); then
 	args+=(-Pool)
 	[[ -z "$space_name" ]] || args+=(-SpaceName "$space_name")
@@ -454,7 +571,11 @@ set +e
 vbox_guest_run "$vm" "$RUN_TIMEOUT" "$GUEST_PS" "${args[@]}" 2>&1 | tr -d '\r' >"$out/guest.log"
 set -e
 
-for f in result.json manifest-ro.json manifest-after.json ops.json guest-script.log; do
+back=(result.json manifest-ro.json manifest-rw.json manifest-after.json ops.json guest-script.log)
+if ((usn)); then
+	back+=(before.usn-query.txt before.usn.csv after.usn-query.txt after.usn.csv)
+fi
+for f in "${back[@]}"; do
 	vbox_guest_copyfrom "$vm" "$out" "$GUEST_OUT\\$f" >/dev/null 2>&1 || true
 done
 
@@ -485,8 +606,14 @@ if ((members_mode)); then
 		((keep)) || rm -f -- "$d"
 	done
 else
-	python3 -I "$WRAPDISK" unwrap "$disk" "$out/after.raw" >/dev/null ||
+	whole="$disk"
+	if ((disk4k)); then
+		whole="$out/disk.raw"
+		python3 -I "$WRAPDISK" uncarrier "$disk" "$whole" >/dev/null || true
+	fi
+	python3 -I "$WRAPDISK" unwrap "$whole" "$out/after.raw" >/dev/null ||
 		lab_log "could not take the volume out of the disk (see above)"
+	((!disk4k)) || rm -f -- "$whole"
 	((keep)) || rm -f -- "$disk"
 fi
 
@@ -510,12 +637,35 @@ if ! jq -e "$PASS_FILTER" "$out/result.json" >/dev/null; then
 	lab_log "the Windows check FAILED (see result.json, $out/guest.log)"
 	exit 1
 fi
+if ((usn)); then
+	for f in before.usn.csv after.usn.csv; do
+		if [[ ! -s "$out/$f" ]]; then
+			lab_log "$f did not come back from the guest (see $out/guest.log)"
+			exit 1
+		fi
+	done
+fi
+# ReFS 1.x: no newer Windows may have raised a version in it
+if ((v1x)); then
+	if ! python3 -I "$NATIVE1X" "$image" "$out/after.raw" >"$out/native.txt" 2>&1; then
+		lab_log "the volume is no longer native ReFS $ver (see $out/native.txt)"
+		head -5 "$out/native.txt" >&2
+		exit 1
+	fi
+	cat "$out/native.txt"
+fi
 # --expected: Windows' own scan against the Linux side's manifest
 if [[ -n "$expected" ]]; then
-	if ! python3 -I - "$out/manifest-ro.json" "$expected" >"$out/expected.txt" <<'PY'
+	scanned="$out/manifest-ro.json"
+	extra=()
+	if ((v1x)); then
+		scanned="$out/manifest-rw.json"
+		extra=("$out/expected-extra.txt")
+	fi
+	if ! python3 -I - "$scanned" "$expected" "${extra[@]}" >"$out/expected.txt" <<'PY'
 import json, sys
 def load(p):
-    m = json.load(open(p))
+    m = json.load(open(p, encoding="utf-8-sig"))
     if isinstance(m, dict):
         m = m.get("entries", m)
     return {e["path"]: e for e in m}
@@ -528,6 +678,19 @@ for p in sorted(set(w) | set(l)):
     for k in ("type", "size", "sha256"):
         if w[p].get(k) != l[p].get(k):
             bad.append("%s: %s %r (Windows) %r (Linux)" % (p, k, w[p].get(k), l[p].get(k)))
+if len(sys.argv) > 3:
+    # recorded only; the last access time is Windows' to change
+    keys = ("attributes_raw", "file_id", "link_count", "hardlink_group", "streams",
+            "reparse_tag", "link_target")
+    with open(sys.argv[3], "w") as f:
+        for p in sorted(set(w) & set(l)):
+            for k in keys:
+                if w[p].get(k) != l[p].get(k):
+                    f.write("%s: %s %r (Windows) %r (expected)\n" % (p, k, w[p].get(k), l[p].get(k)))
+            for k in ("creation", "last_write", "change"):
+                a, b = (e[p].get("times", {}).get(k) for e in (w, l))
+                if a != b:
+                    f.write("%s: %s %r (Windows) %r (expected)\n" % (p, k, a, b))
 files = sum(1 for e in l.values() if e.get("type") == "file")
 print("expected: %d paths, %d files, %d differences" % (len(l), files, len(bad)))
 for b in bad[:50]:

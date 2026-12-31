@@ -50,6 +50,7 @@
 #include "refs_vbr.h"
 #include "refs_wformat.h"
 #include "refs_wupg.h"
+#include "refs_wver.h"
 
 /* What the commit's hooks need */
 struct upg_ctx {
@@ -428,7 +429,7 @@ static int run_full(struct refs_upg_run *r, const struct refs_upg_step *s,
 	ret = other_tables(vol, tx, s, r->opts, ns, err, errlen);
 	if (ret)
 		goto release;
-	vr = refs_ver_rules(vol->vbr.minor);
+	vr = refs_ver_rules(refs_wver_key(&vol->vbr));
 	ret = refs_wtx_touch_required(tx, vr ? vr->roots : 0);
 	if (!ret)
 		ret = refs_wtx_commit(tx, true);

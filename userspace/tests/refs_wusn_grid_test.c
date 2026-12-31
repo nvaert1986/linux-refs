@@ -11,6 +11,7 @@
  * for byte from the previous Next USN up to the step's Next USN (record
  * encoding, page skips with zero tails, F-USN-003, F-WR-060 part 3), and
  * the journal's Next USN must equal the checkpoint payload's (F-USN-004).
+ * REFS_W1X_DIR gives the same for the journals of ReFS 1.1 and 1.2.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,12 +48,15 @@ static const u16 exps[] = {
 	726,
 };
 
+/* On 1.2, then the same steps on 1.1 (REFS_W1X_DIR) */
+static const u16 exps_v1x[] = { 565, 581, 910, 911, 912, 913 };
+
 struct jimg {
 	u8 *stream;
 	u64 size;
 	u64 payload[4];
 	u64 jid;
-	u8 minor;
+	u8 vkey;
 	int open_ret;		/* refs_wusn_open() */
 	bool open_on;		/* it gave a journal */
 	bool open_same;		/* with the payload and the maximum read here */
@@ -115,7 +119,7 @@ static int jimg_load(const char *path, struct jimg *ji)
 		goto out;
 	}
 	memcpy(ji->payload, vol->ck.usn, sizeof(ji->payload));
-	ji->minor = vol->vbr.minor;
+	ji->vkey = refs_wver_key(&vol->vbr);
 	ji->size = si.size;
 	ji->stream = calloc(1, si.size);
 	if (!ji->stream) {
@@ -182,39 +186,49 @@ struct gstats {
 	u32 opened, off_images;
 };
 
-/* Replay the records of @cur after @from on a copy of @base */
+/*
+ * Replay the records of @cur after @from on a copy of @base; after a wrap all
+ * it still has, from its First USN on
+ */
 static int replay(struct kunit *test, const struct jimg *base,
 		  const struct jimg *cur, struct gstats *st)
 {
 	struct rsink rs = { .size = cur->size };
 	struct refs_wusn_sink snk = { &rs, r_read, r_write, r_patch };
-	u64 from = base ? base->payload[1] : 0, p0[4] = { 0, 0, 0, 0 };
-	u64 off = from, end = cur->payload[1], i;
+	bool wrapped = cur->payload[2];
+	u64 from = wrapped ? cur->payload[0] : base ? base->payload[1] : 0;
+	u64 off = from, end = cur->payload[1], i, p0[4] = { 0, from, 0, 0 };
+	/* the end of the older part, and where a USN after a wrap is */
+	u64 w = cur->payload[2], sz = cur->size;
 	struct refs_usn_rec r;
 	struct refs_wusn j;
 	int ret, n = 0;
 
-	p0[1] = from;
+	if (wrapped && from >= sz) {
+		p0[0] = from;
+		p0[2] = from - from % sz;
+		p0[3] = sz;
+	}
 	rs.stream = calloc(1, cur->size);
 	if (!rs.stream)
 		return -ENOMEM;
-	if (base)
+	if (base && !wrapped)
 		memcpy(rs.stream, base->stream, base->size);
-	ret = refs_wusn_init(&j, cur->minor, cur->jid, cur->size, cur->size,
+	ret = refs_wusn_init(&j, cur->vkey, cur->jid, cur->size, cur->size,
 			     p0);
 	if (ret)
 		printf("refs_wusn_grid: journal state refused (%d): size %llu, Next %llu\n",
 		       ret, (unsigned long long)cur->size,
 		       (unsigned long long)from);
 	while (!ret && off < end) {
+		const u8 *at = cur->stream + off % sz;
 		struct refs_wusn_ent ent;
 
-		if (off % 4096 + REFS_WUSN_HDR > 4096 ||
-		    !refs_le32(cur->stream + off)) {
+		if (off % 4096 + REFS_WUSN_HDR > 4096 || !refs_le32(at)) {
 			off = (off + 4096) & ~4095ull;	/* page tail */
 			continue;
 		}
-		ret = refs_usn_parse(cur->stream + off, 4096 - off % 4096, &r);
+		ret = refs_usn_parse(at, 4096 - off % 4096, &r);
 		if (ret <= 0 || r.major != 3) {
 			printf("refs_wusn_grid: no V3 record at USN %llu (%d)\n",
 			       (unsigned long long)off, ret);
@@ -236,23 +250,33 @@ static int replay(struct kunit *test, const struct jimg *base,
 			       (unsigned long long)off, ret);
 		off += r.len;
 		n++;
+		if (!ret && refs_wusn_want_commit(&j))
+			ret = refs_wusn_commit(&j, &snk);
 	}
 	if (!ret)
 		ret = refs_wusn_commit(&j, &snk);
 	if (!ret) {
 		st->records += n;
 		KUNIT_EXPECT_EQ(test, j.next, end);
-		if (j.next == end &&
-		    !memcmp(rs.stream + (from & ~4095ull),
-			    cur->stream + (from & ~4095ull),
-			    end - (from & ~4095ull)))
+		if (wrapped)
+			KUNIT_EXPECT_TRUE(test, !memcmp(j.disk, cur->payload,
+							sizeof(j.disk)));
+		if (wrapped && j.next == end &&
+		    !memcmp(rs.stream + from % sz, cur->stream + from % sz,
+			    sz - from % sz) &&
+		    !memcmp(rs.stream, cur->stream, end - w))
+			st->same_steps++;
+		else if (!wrapped && j.next == end &&
+			 !memcmp(rs.stream + (from & ~4095ull),
+				 cur->stream + (from & ~4095ull),
+				 end - (from & ~4095ull)))
 			st->same_steps++;
 		else
 			printf("refs_wusn_grid: records differ: USN %llu to %llu\n",
 			       (unsigned long long)from,
 			       (unsigned long long)end);
 		/* Windows' bytes after Next in its page (informational) */
-		for (i = end; i % 4096 && i < cur->size; i++)
+		for (i = end % sz; i % 4096; i++)
 			if (cur->stream[i]) {
 				st->tail_nonzero++;
 				break;
@@ -263,9 +287,8 @@ static int replay(struct kunit *test, const struct jimg *base,
 	return ret;
 }
 
-static void wusn_grid(struct kunit *test)
+static void grid(struct kunit *test, const char *dir, const u16 *exp, u32 nexp)
 {
-	const char *dir = getenv("REFS_W20_DIR");
 	struct gstats st = { 0 };
 	char path[1024];
 	struct jimg prev, cur;
@@ -273,13 +296,11 @@ static void wusn_grid(struct kunit *test)
 	u32 k, step;
 	int ret;
 
-	if (!dir)
-		kunit_skip(test, "REFS_W20_DIR not set");
-	for (k = 0; k < ARRAY_SIZE(exps); k++) {
+	for (k = 0; k < nexp; k++) {
 		have_prev = false;
 		for (step = 0; step <= 9; step++) {
 			snprintf(path, sizeof(path), "%s/exp%u_step%02u.raw", dir,
-				 exps[k], step);
+				 exp[k], step);
 			ret = jimg_load(path, &cur);
 			KUNIT_ASSERT_TRUE(test, ret >= 0);
 			/* T004: the null journal without the row, else its state */
@@ -299,8 +320,9 @@ static void wusn_grid(struct kunit *test)
 			fresh = have_prev && (prev.jid != cur.jid ||
 					      prev.size != cur.size ||
 					      prev.payload[1] > cur.payload[1]);
-			if (cur.payload[2] || fresh) {
-				st.skipped++;	/* wrapped or a new journal */
+			/* wrapped or a new journal; 1.x: a wrapped one too */
+			if (fresh || (cur.payload[2] && !refs_wver_rf1x(cur.vkey))) {
+				st.skipped++;
 			} else {
 				st.steps++;
 				KUNIT_EXPECT_EQ(test, replay(test, have_prev ?
@@ -323,6 +345,25 @@ static void wusn_grid(struct kunit *test)
 	       st.tail_nonzero);
 	KUNIT_EXPECT_EQ(test, st.opened, st.images);
 	KUNIT_EXPECT_EQ(test, st.same_steps, st.steps);
+}
+
+static void wusn_grid(struct kunit *test)
+{
+	const char *dir = getenv("REFS_W20_DIR");
+
+	if (!dir)
+		kunit_skip(test, "REFS_W20_DIR not set");
+	grid(test, dir, exps, ARRAY_SIZE(exps));
+}
+
+/* The journals of 1.x: one page rule, one state, two of them wrapped twice */
+static void wusn_grid_v1x(struct kunit *test)
+{
+	const char *dir = getenv("REFS_W1X_DIR");
+
+	if (!dir)
+		kunit_skip(test, "REFS_W1X_DIR not set");
+	grid(test, dir, exps_v1x, ARRAY_SIZE(exps_v1x));
 }
 
 /*
@@ -478,8 +519,8 @@ static bool check_disk(struct kunit *test, struct refs_dev *dev, u64 last,
 	    refs_ns_lookup(ns, e.dir_id, t1, nt1, &f, nb) ||
 	    refs_ns_record(ns, &f, &rv))
 		goto out;
-	refs_wrec_get_si(rv.val, rv.len, REFS_WREC_F_USN, &usn);
-	refs_wrec_get_si(rv.val, rv.len, REFS_WREC_F_JOURNAL, &jv);
+	refs_wrec_get_si(4, rv.val, rv.len, REFS_WREC_F_USN, &usn);
+	refs_wrec_get_si(4, rv.val, rv.len, REFS_WREC_F_JOURNAL, &jv);
 	refs_recval_free(&rv);
 	KUNIT_EXPECT_EQ(test, usn, last);
 	KUNIT_EXPECT_EQ(test, jv, jid);
@@ -926,8 +967,8 @@ static bool rp_check_disk(struct rp *r, const u64 p[4], u64 jid)
 		if (id.number != x->file[0] || id.dir != x->file[1] ||
 		    refs_ns_record(ns, &e, &rv))
 			continue;
-		refs_wrec_get_si(rv.val, rv.len, REFS_WREC_F_USN, &usn);
-		refs_wrec_get_si(rv.val, rv.len, REFS_WREC_F_JOURNAL, &jv);
+		refs_wrec_get_si(4, rv.val, rv.len, REFS_WREC_F_USN, &usn);
+		refs_wrec_get_si(4, rv.val, rv.len, REFS_WREC_F_JOURNAL, &jv);
 		refs_recval_free(&rv);
 		if (usn != x->usn || jv != jid) {
 			printf("refs_wusn_grid: +0x40 %#llx (want %#llx), +0x48 %s\n",
@@ -2319,6 +2360,7 @@ static void wusn_q111(struct kunit *test)
 
 static struct kunit_case refs_wusn_grid_cases[] = {
 	KUNIT_CASE(wusn_grid),
+	KUNIT_CASE(wusn_grid_v1x),
 	KUNIT_CASE(wusn_settimes),
 	KUNIT_CASE(wusn_hooks),
 	KUNIT_CASE(wusn_q104),

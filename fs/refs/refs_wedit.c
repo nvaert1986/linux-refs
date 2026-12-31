@@ -43,6 +43,9 @@
  *    new row alone, the rows after it; every page of the old tree held
  *    the other rows together, and a row fits a page alone (-E2BIG at the
  *    start otherwise);
+ *  - on 1.x the separator between two leaves is the left one's whole last
+ *    key, and a new name that equals a separator but for case takes its place
+ *    (name_sep(); F-V1X-057, H: computed, not tried on Windows);
  *  - merges look at the neighbours under the same parent only, the right
  *    one first, then the left one (the facts do not say); the free share
  *    is measured against the capacity of an empty page;
@@ -77,6 +80,11 @@
  *  - leaves with compact rows (F-BTREE-049) are refused: the writer only
  *    writes plain rows and does not convert compact ones.
  *
+ * ReFS 1.x (spec 057 FR-018, FR-052): a record and a stream table keep the
+ * length of their value and grow into pages the same way (F-V1X-045); a
+ * stream table of a second leaf, a record of level 2 and any tree of that
+ * kind found on the volume are refused with -EFBIG before a page is put.
+ *
  * Stream tables (schemas 0x1A0 and 0x200) take the shapes of F-WR-118
  * (V for the counts of appends in VCN order on 3.4, 3.7 and 3.14):
  *  - a leaf splits at 50 % (REFS_WSPLIT_STREAM_PCT: 248 of 580 extent rows
@@ -102,14 +110,18 @@
  */
 #include "refs_format.h"
 #include "refs_le.h"
+#include "refs_upcase.h"
 #include "refs_util.h"
 #include "refs_wbulk.h"
 #include "refs_wconv.h"
 #include "refs_wsplit.h"
 #include "refs_wtree.h"
+#include "refs_wver.h"
 
 /* Most pages a node is cut into: the new row may need a page of its own */
 #define WT_MAX_PARTS	3
+/* Type of the name rows of a directory table (F-NS-005) */
+#define WT_KEY_NAME	0x30
 
 /* One level of the path from the root to a leaf */
 struct wt_level {
@@ -195,12 +207,19 @@ static void edit_clear(struct wt_edit *e)
 	memset(e, 0, sizeof(*e));
 }
 
-static int op_end(struct wt_op *op, int ret)
+/* Leaves the path empty, for another one */
+static void path_release(struct wt_path *p)
 {
 	u32 i;
 
-	for (i = 0; i < op->p->depth; i++)
-		refs_wnode_release(&op->p->lv[i].n);
+	for (i = 0; i < p->depth; i++)
+		refs_wnode_release(&p->lv[i].n);
+	p->depth = 0;
+}
+
+static int op_end(struct wt_op *op, int ret)
+{
+	path_release(op->p);
 	edit_clear(&op->e);
 	refs_free(op->p);
 	if (ret && op->touched)
@@ -241,6 +260,36 @@ static int load_node(struct refs_wtree *wt, const struct refs_pageref *ref,
 	return ret;
 }
 
+static bool is_v1x(const struct refs_wtree *wt)
+{
+	return refs_wver_rf1x(refs_wver_key(wt->t->pc->v));
+}
+
+/* The forms of an embedded 1.x table no fact shows (FR-018, FR-052) */
+static int v1x_refused(const char *what)
+{
+	refs_log_ratelimited(REFS_LOG_WARN,
+			     "not supported yet: a 1.x table over one page (%s)",
+			     what);
+	return -EFBIG;
+}
+
+/*
+ * A root as found: one leaf below a stream table; below a record leaves, or one
+ * inner page with the leaves (F-V1X-045 (c))
+ */
+static int v1x_root_ok(const struct refs_wtree *wt, const struct refs_wnode *n)
+{
+	bool stream = wt->schema == REFS_SCHEMA_STREAM_120;
+
+	if (n->level > (stream ? 1 : 2))
+		return v1x_refused("too many levels, OQ-32");
+	if (n->nrows != 1 && n->level == (stream ? 1 : 2))
+		return v1x_refused(stream ? "stream table of several leaves" :
+				   "record of several inner pages, OQ-32");
+	return 0;
+}
+
 /*
  * Reads the embedded root (the value the last edit made, or the tree's own)
  * into a root node whose room is the value's limit (@wt->emb_cap)
@@ -272,8 +321,15 @@ static int load_emb(struct refs_wtree *wt, struct refs_wnode *n)
 		refs_wnode_release(n);
 		return -EOPNOTSUPP;
 	}
-	n->space = wt->emb_cap - head;
-	return 0;
+	/* on 1.x the room ends where the key index does (F-V1X-051) */
+	if (!is_v1x(wt)) {
+		n->space = wt->emb_cap - head;
+		return 0;
+	}
+	ret = v1x_root_ok(wt, n);
+	if (ret)
+		refs_wnode_release(n);
+	return ret;
 }
 
 /* The new embedded root: the value for the caller's row (refs_wnode_emit_emb()) */
@@ -374,7 +430,7 @@ static int row_ref(const struct refs_wtree *wt, const struct refs_wnode *n,
 		   u32 i, struct refs_pageref *ref)
 {
 	return refs_pageref_parse(n->rows[i].val, n->rows[i].val_len,
-				  REFS_REF_ROW_SIZE,
+				  refs_wpage_ref_size(refs_wver_key(n->v)),
 				  wt->t->pc->v->clusters_per_page, ref);
 }
 
@@ -417,14 +473,15 @@ static void set_form(struct refs_wnode *n, const u8 *lo, u16 lolen,
 {
 	n->delta = false;
 	n->base = 0;
-	if (!stream_table(n->schema))
+	/* 1.x has no delta keys: the entries are u32 offsets (F-V1X-034) */
+	if (!stream_table(n->schema) || refs_wver_rf1x(refs_wver_key(n->v)))
 		return;
 	if (!n->level) {
-		if (n->v->minor == 14 || !alone)
+		if (refs_wver_key(n->v) == 14 || !alone)
 			form_try(n, lo && lolen >= 8 ? refs_le64(lo) : 0);
 		return;
 	}
-	if (n->v->minor != 14 || n->nrows < 2 || n->rows[0].key_len < 8)
+	if (refs_wver_key(n->v) != 14 || n->nrows < 2 || n->rows[0].key_len < 8)
 		return;
 	/*
 	 * 3.14 inner nodes: the root and the first inner page of a level
@@ -549,7 +606,8 @@ static void release_parts(struct refs_wnode *store, u32 n)
 
 /*
  * The separators between the parts of a cut node, into @e: between two
- * leaves by the table's rule (names cut, stream VCN, else the left key);
+ * leaves by the table's rule (names cut, on 1.x whole; stream VCN, else the
+ * left key);
  * between two inner halves the key of the left half's last row, which
  * then becomes its row 0x2
  */
@@ -557,10 +615,14 @@ static int make_seps(struct wt_op *op, struct refs_wnode **part, u32 np,
 		     struct wt_edit *e)
 {
 	const struct refs_wtree *wt = op->wt;
-	enum refs_wsep_table kind = refs_wsep_table_of(wt->schema);
+	enum refs_wsep_table kind = wt->pol && wt->pol->range_sep ?
+		REFS_WSEP_RANGE : refs_wsep_table_of(wt->schema);
 	u32 i;
 	int ret;
 
+	/* a cut name can hide a name from Server 2012 (F-V1X-057 (c)) */
+	if (kind == REFS_WSEP_DIR && wt->pol && wt->pol->whole_names)
+		kind = REFS_WSEP_LAST;
 	for (i = 0; i + 1 < np; i++) {
 		struct refs_wnode *l = part[i];
 		const struct refs_wrow *lr = &l->rows[l->nrows - 1];
@@ -595,55 +657,81 @@ static int make_seps(struct wt_op *op, struct refs_wnode **part, u32 np,
 static int rekey_last(struct refs_wnode *n, const u8 *key, u16 klen,
 		      const struct refs_pageref *ref)
 {
+	u32 rlen = refs_wpage_ref_size(refs_wver_key(n->v));
 	u8 val[REFS_REF_ROW_SIZE];
 	const struct refs_wrow *r;
 
 	if (!n->nrows)
 		return -REFS_EFSCORRUPTED;
 	r = &n->rows[n->nrows - 1];
-	if (r->val_len != REFS_REF_ROW_SIZE)
+	if (r->val_len != rlen)
 		return -REFS_EFSCORRUPTED;
-	memcpy(val, r->val, sizeof(val));
+	memcpy(val, r->val, rlen);
 	refs_wnode_remove_at(n, n->nrows - 1);
 	if (ref)
 		return refs_wnode_add_child(n, key, klen, ref, true);
-	return refs_wnode_add(n, key, klen, val, sizeof(val),
+	return refs_wnode_add(n, key, klen, val, rlen,
 			      REFS_ROW_FLAG_LAST);
 }
 
 /* Gives row @i of an inner node, which is not its last row, another key */
 static int rekey_row(struct refs_wnode *n, u32 i, const u8 *key, u16 klen)
 {
+	u32 rlen = refs_wpage_ref_size(refs_wver_key(n->v));
 	u8 val[REFS_REF_ROW_SIZE];
 	const struct refs_wrow *r;
 
 	if (i + 1 >= n->nrows)
 		return -REFS_EFSCORRUPTED;
 	r = &n->rows[i];
-	if (r->val_len != REFS_REF_ROW_SIZE || (r->flags & REFS_ROW_FLAG_LAST))
+	if (r->val_len != rlen || (r->flags & REFS_ROW_FLAG_LAST))
 		return -REFS_EFSCORRUPTED;
-	memcpy(val, r->val, sizeof(val));
+	memcpy(val, r->val, rlen);
 	refs_wnode_remove_at(n, i);
-	return refs_wnode_add(n, key, klen, val, sizeof(val), 0);
+	return refs_wnode_add(n, key, klen, val, rlen, 0);
+}
+
+/*
+ * Gives the separator above the leaf of the path another key: in the inner
+ * row that holds it, and in the last rows of the nodes below that carry it
+ * (F-BTREE-061); those nodes are on the path and are written by the edit. The
+ * separators around the levels below are read again, as their keys moved.
+ */
+static int set_hi(struct wt_op *op, const u8 *sep, u16 len)
+{
+	struct wt_path *p = op->p;
+	u32 a, d;
+	int ret;
+
+	/* the lowest level whose path row is not its last row holds it */
+	for (a = op->leaf; a-- > 0;)
+		if (p->lv[a].pos + 1 < p->lv[a].n.nrows)
+			break;
+	if (a >= op->leaf)
+		return -REFS_EFSCORRUPTED;
+	ret = rekey_row(&p->lv[a].n, p->lv[a].pos, sep, len);
+	for (d = a + 1; d < op->leaf && !ret; d++) {
+		struct refs_wnode *n = &p->lv[d].n;
+
+		if (n->rows[n->nrows - 1].key_len)
+			ret = rekey_last(n, sep, len, NULL);
+	}
+	for (d = a + 1; d <= op->leaf && !ret; d++)
+		child_range(&p->lv[d - 1], p->lv[d - 1].pos, &p->lv[d]);
+	return ret;
 }
 
 /*
  * Stream tables: the separator above a leaf is the last VCN the leaf covers
  * (F-BTREE-063). A run that ends behind the separator above the leaf it
  * goes to (it grew at the end of a page that is not the last) raises the
- * separator to its last VCN: in the inner row that holds it, and in the
- * last rows of the nodes below that carry it (F-BTREE-061); those nodes are
- * on the path and are written by the edit. The separators around the
- * levels below are read again, as their keys moved.
+ * separator to its last VCN.
  */
 static int raise_sep(struct wt_op *op, const u8 *key, u16 klen)
 {
-	struct wt_path *p = op->p;
-	struct wt_level *lv = &p->lv[op->leaf];
+	struct wt_level *lv = &op->p->lv[op->leaf];
 	u8 sep[REFS_WSEP_VCN_KEY_LEN];
 	u64 end;
-	u32 a, d;
-	int ret;
 
 	if (!stream_table(op->wt->schema) || !op->leaf || !lv->has_hi ||
 	    klen < 8 || lv->hilen < 8)
@@ -651,24 +739,61 @@ static int raise_sep(struct wt_op *op, const u8 *key, u16 klen)
 	end = refs_wsep_vcn_last(key, klen);
 	if (end <= refs_le64(lv->hi))
 		return 0;
-	/* the lowest level whose path row is not its last row holds it */
-	for (a = op->leaf; a-- > 0;)
-		if (p->lv[a].pos + 1 < p->lv[a].n.nrows)
-			break;
-	if (a >= op->leaf)
-		return -REFS_EFSCORRUPTED;
 	refs_put_le64(sep, end);
 	refs_put_le64(sep + 8, 1);
-	ret = rekey_row(&p->lv[a].n, p->lv[a].pos, sep, sizeof(sep));
-	for (d = a + 1; d < op->leaf && !ret; d++) {
-		struct refs_wnode *n = &p->lv[d].n;
+	return set_hi(op, sep, sizeof(sep));
+}
 
-		if (n->rows[n->nrows - 1].key_len)
-			ret = rekey_last(n, sep, sizeof(sep), NULL);
+/* Is directory key @a, a name, equal to @b without case, but not the same */
+static bool other_case(const struct refs_wtree *wt, const u8 *a, u16 alen,
+		       const u8 *b, u16 blen)
+{
+	return alen == blen && alen > 4 && refs_le16(a) == WT_KEY_NAME &&
+	       refs_le16(b) == WT_KEY_NAME && memcmp(a + 4, b + 4, alen - 4) &&
+	       refs_name_eq_nocase(wt->upcase, a + 4, (alen - 4) / 2, b + 4,
+				   (blen - 4) / 2);
+}
+
+/*
+ * 1.x: a new name that equals a separator but for case goes left of it, as
+ * the last row there, and the separator takes its spelling. Server 2012
+ * looks left of an equal separator only, 2012 R2 by the full order; so both
+ * find it (F-V1X-057, FR-016). Called with the path to the place of @key by
+ * the full order; it is that of the left page on return. A name between the
+ * two that equals both (a folder with two equal names, which no create here
+ * makes) keeps the order of the rows, and @key its place.
+ */
+static int name_sep(struct wt_op *op, const u8 *key, u16 klen)
+{
+	struct refs_wtree *wt = op->wt;
+	struct wt_level *lv = &op->p->lv[op->leaf];
+	bool found = false;
+	u8 *sep;
+	int ret;
+
+	if (!wt->pol || !wt->pol->whole_names || !wt->upcase || !op->leaf ||
+	    refs_wsep_table_of(wt->schema) != REFS_WSEP_DIR)
+		return 0;
+	if (lv->has_lo && !lv->pos &&
+	    other_case(wt, key, klen, lv->lo, lv->lolen)) {
+		/* the separator belongs to the path that goes */
+		sep = refs_alloc(klen);
+		if (!sep)
+			return -ENOMEM;
+		memcpy(sep, lv->lo, klen);
+		path_release(op->p);
+		ret = descend(op, sep, klen, &found);
+		refs_free(sep);
+		if (ret)
+			return ret;
+		lv = &op->p->lv[op->leaf];
+		if (found)	/* before the last row; the name exists */
+			return -EEXIST;
 	}
-	for (d = a + 1; d <= op->leaf && !ret; d++)
-		child_range(&p->lv[d - 1], p->lv[d - 1].pos, &p->lv[d]);
-	return ret;
+	if (lv->has_hi && lv->pos == lv->n.nrows &&
+	    other_case(wt, key, klen, lv->hi, lv->hilen))
+		return set_hi(op, key, klen);
+	return 0;
 }
 
 /* Pages a rightmost chain is loaded into, see retarget() */
@@ -806,22 +931,17 @@ static int root_counters(struct wt_op *op, struct refs_wnode *n)
 
 /*
  * A node of level @level in place of the root node, with its table-specific
- * area and, for an embedded root, the room of its value
+ * area and what refs_wnode_keep_root() names
  */
 static int root_replace(struct refs_wnode *n, u8 level, struct refs_wnode *src)
 {
 	struct refs_wnode nr;
-	u32 space = n->space;
 	int ret;
 
 	ret = refs_wnode_init(&nr, n->v, n->table_id, n->schema, level, true,
 			      n->tsa, n->tsa_len, n->cmp, n->cmp_ctx);
 	if (ret)
 		return ret;
-	if (space < nr.space)
-		nr.space = space;
-	nr.vol_value = n->vol_value;
-	nr.root16 = n->root16;
 	if (src) {
 		ret = refs_wnode_move_rows(&nr, src, 0);
 		if (ret) {
@@ -829,6 +949,7 @@ static int root_replace(struct refs_wnode *n, u8 level, struct refs_wnode *src)
 			return ret;
 		}
 	}
+	refs_wnode_keep_root(&nr, n);
 	refs_wnode_release(n);
 	*n = nr;
 	return 0;
@@ -1020,16 +1141,18 @@ static int emb_cuts(struct wt_op *op, struct refs_wnode *n,
 	u32 space, saved;
 	int ret;
 
-	if (n->v->minor == 14 && (op->wt->flags & REFS_WTREE_EMB_TRY))
+	if (refs_wver_key(n->v) == 14 && (op->wt->flags & REFS_WTREE_EMB_TRY))
 		return -EFBIG;
 	ret = refs_wnode_geometry(n->v, false, 0, NULL, &space);
 	if (ret)
 		return ret;
-	if (n->used <= space - REFS_WNODE_IHDR) {
+	if (n->used <= space - refs_wpage_ihdr_size(refs_wver_key(n->v))) {
 		cuts->n = 0;
 		ret = rf31_index_ok(op, n);
 		return ret ? ret : rf31_leaf_ok(op, n, false);
 	}
+	if (is_v1x(op->wt) && op->wt->schema == REFS_SCHEMA_STREAM_120)
+		return v1x_refused("second leaf of a stream table");
 	/* a 3.1/3.2 record's rows that do not fit one leaf: not stated */
 	if (op->wt->flags & REFS_WTREE_EMB_LEAF)
 		return rf31_refused("a 3.1/3.2 record of two leaves at once (W-3a)");
@@ -1062,6 +1185,10 @@ static int split_root(struct wt_op *op, const struct wt_cuts *hint,
 
 	if (n->level + 1 >= REFS_MAX_DEPTH)
 		return -E2BIG;
+	/*
+	 * A 1.x record over its room at level 1: all its child rows go into one
+	 * inner page (F-V1X-045 (c)), as the rows of a leaf root do
+	 */
 	if (op->wt->t->emb) {
 		ret = emb_cuts(op, n, hint, &cuts);
 		if (ret)
@@ -1157,6 +1284,32 @@ static int finish_root(struct wt_op *op, const struct wt_cuts *hint)
 }
 
 /*
+ * Embedded 1.x tables: a leaf below level @d about to become @np pages with the
+ * separators of @e. A stream table keeps one leaf. A record's root gets a level
+ * 2 when it cannot hold the new rows; its one inner page must hold them, as a
+ * second one was never seen (OQ-32). Asked before the first page is put.
+ */
+static int v1x_split_ok(const struct wt_op *op, u32 d, u32 np,
+			const struct wt_edit *e)
+{
+	const struct refs_wtree *wt = op->wt;
+	const struct refs_wnode *par = &op->p->lv[d].n;
+	u32 used = par->used, i;
+
+	if (np < 2 || !wt->t->emb || !is_v1x(wt))
+		return 0;
+	if (wt->schema == REFS_SCHEMA_STREAM_120)
+		return v1x_refused("second leaf of a stream table");
+	if (!d)
+		return 0;
+	for (i = 0; i + 1 < np; i++)
+		used += refs_wpage_row_size(e->seplen[i], REFS_V1X_REF_SIZE) +
+			REFS_WNODE_SLOT;
+	return used <= refs_wnode_cap(par) ? 0 :
+	       v1x_refused("second inner page of a record, OQ-32");
+}
+
+/*
  * Writes a node below the root: freed when it is empty, as it is when it
  * fits, else cut into two or three pages. Sets the edit for the parent.
  */
@@ -1203,6 +1356,8 @@ static int finish_node(struct wt_op *op, u32 d, const struct wt_cuts *hint)
 	ret = cut_node(n, &cuts, false, store, part);
 	if (!ret && np > 1)
 		ret = make_seps(op, part, np, e);
+	if (!ret)
+		ret = v1x_split_ok(op, d - 1, np, e);
 	for (i = 0; i < np && !ret; i++) {
 		if (i)
 			set_form(part[i], e->sep[i - 1], e->seplen[i - 1],
@@ -1263,19 +1418,20 @@ static int run_up(struct wt_op *op, const struct wt_cuts *hint,
  */
 static int unlast_row(struct refs_wnode *n, const u8 *key, u16 klen)
 {
+	u32 rlen = refs_wpage_ref_size(refs_wver_key(n->v));
 	u8 val[REFS_REF_ROW_SIZE];
 	const struct refs_wrow *r;
 
 	if (!n->nrows || !klen)
 		return -REFS_EFSCORRUPTED;
 	r = &n->rows[n->nrows - 1];
-	if (r->val_len != REFS_REF_ROW_SIZE ||
+	if (r->val_len != rlen ||
 	    !(r->flags & REFS_ROW_FLAG_LAST) ||
 	    (r->key_len && (r->key_len != klen || memcmp(r->key, key, klen))))
 		return -REFS_EFSCORRUPTED;
-	memcpy(val, r->val, sizeof(val));
+	memcpy(val, r->val, rlen);
 	refs_wnode_remove_at(n, n->nrows - 1);
-	return refs_wnode_add(n, key, klen, val, sizeof(val), 0);
+	return refs_wnode_add(n, key, klen, val, rlen, 0);
 }
 
 /*
@@ -1395,7 +1551,7 @@ static bool old_record(const struct refs_wtree *wt, const u8 *key, u16 klen,
 		       const u8 *val, u32 vlen)
 {
 	return wt->pol && wt->schema == REFS_SCHEMA_DIRECTORY &&
-	       refs_wconv_old_row(wt->pol->minor, key, klen, val, vlen);
+	       refs_wconv_old_row(refs_wver_key(wt->t->pc->v), key, klen, val, vlen);
 }
 
 /**
@@ -1448,6 +1604,8 @@ int refs_wtree_insert(struct refs_wtree *wt, const u8 *key, u16 klen,
 		ret = -EEXIST;
 	if (!ret)
 		ret = raise_sep(&op, key, klen);
+	if (!ret)
+		ret = name_sep(&op, key, klen);
 	if (ret)
 		return op_end(&op, ret);
 	n = &op.p->lv[op.leaf].n;

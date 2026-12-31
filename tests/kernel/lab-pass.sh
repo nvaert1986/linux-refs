@@ -19,20 +19,40 @@
 #      0 to 2, f: 3 to 5, h: the 3.1 layouts 6 and 7, spec 011): mounted
 #      and walked, no report, oops, hang or write (spec 008 SC-004)
 #   k  ReFS 1.1 and 1.2 (spec 016 T012): cache/refs-1.1, cache/refs-1.2,
-#      cache/move1x (VBR 1.1 with 1.2 checkpoints among them)
+#      cache/move1x (VBR 1.1 with 1.2 checkpoints among them), and EXP-912
+#      and EXP-913 (files moved between folders: some share folder and file
+#      number with another file, F-V1X-053; each must read as itself), and
+#      EXP-929 and EXP-930 (a 1.2 stream made longer without a write reads
+#      as zeros after its valid data length, F-REC-086)
+#   n  names in another case (1.6.2): the folders of EXP-925 to
+#      EXP-928 (3.4, 3.14, 3.7, 3.1), whose page separators equal a name
+#      but for the case
 #   o  1.6 (spec 091): the six 3.x captures of cache/unclean mounted with
 #      checkpoint=older, compared with the tools' view of that checkpoint
 #
-# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g k o c d e f h j)
+# Usage: tests/kernel/lab-pass.sh BZIMAGE [BATCH...]   (default: a b g k n o c d e f h j)
+#        tests/kernel/lab-pass.sh --batches   prints every batch defined
+#        below, for the release gate, whose list must hold them all
 # A batch holds at most 25 images (with the output disk, vda to vdz).
-# Cache from REFS_CACHE (default ~/Projects/linux-refs-images/cache);
+# Cache from REFS_CACHE (default ~/Projects/linux-refs-images/cache),
+# experiments from REFS_EXP_DIR (default /mnt/vm/linux-refs/exp);
 # damaged copies in /mnt/vm/linux-refs-work, made on first use.
+# With REFS_NEED_LAB_IMAGES=1 (the release gate) a batch with fewer disks than
+# it had when this was written (DISKS below) fails: an image that is gone
+# would otherwise only make the batch shorter.
 # Exit status: 0 every batch passed, 1 not.
 set -uo pipefail
+if [[ ${1:-} == --batches ]]; then
+	# a batch is an array with a one-letter name
+	grep -v '^[[:space:]]*#' "$0" | grep -oE '(^|[[:space:]])[a-z]=\(' |
+		tr -d '[:space:]=(' | grep -o . | sort -u | paste -sd ' '
+	exit 0
+fi
 bz=${1:?usage: lab-pass.sh BZIMAGE [BATCH...]}
 shift
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 C=${REFS_CACHE:-$HOME/Projects/linux-refs-images/cache}
+X=${REFS_EXP_DIR:-/mnt/vm/linux-refs/exp}
 W=/mnt/vm/linux-refs-work
 L=${REFS_LOG_DIR:-/mnt/vm/linux-refs-logs}
 # shellcheck source=tests/kernel/workvol.sh
@@ -107,6 +127,24 @@ k=()
 for r in "$C"/refs-1.1/*.vhd "$C"/refs-1.2/*.vhd "$C"/move1x/*.raw; do
 	[[ -f $r ]] && k+=("$r$(meta_opts "$r")")
 done
+# moved files (s2 to s5; the experiments' meta.json is per experiment)
+for r in "$X"/EXP-91[23]/s[2-5].raw "$X"/EXP-9{29,30}/s[2-5].raw; do
+	if [[ -f $r ]]; then
+		k+=("$r::manifest=${r%.raw}.manifest.json")
+	else
+		echo "lab-pass: skip, no $r"
+	fi
+done
+
+# shellcheck disable=SC2034 # used through the nameref below
+n=()
+for r in "$X"/EXP-92[5-8]/s3.raw; do
+	if [[ -f $r ]]; then
+		n+=("$r::manifest=${r%.raw}.manifest.json")
+	else
+		echo "lab-pass: skip, no $r"
+	fi
+done
 
 # shellcheck disable=SC2034 # used through the nameref below
 o=()
@@ -121,8 +159,8 @@ d=()
 for r in "$C"/capped/*.raw; do
 	[[ -f $r ]] || continue
 	m=${r%.raw}.manifest.json
-	n=$(basename "$r" .raw)
-	[[ -f $m ]] || m=$(dirname "$r")/${n%_*}_before.manifest.json
+	nm=$(basename "$r" .raw)
+	[[ -f $m ]] || m=$(dirname "$r")/${nm%_*}_before.manifest.json
 	d+=("$r::manifest=$m$(meta_opts "$r")")
 done
 
@@ -163,14 +201,24 @@ slow=1
 grep -qs '^CONFIG_KASAN=y' "$(dirname "$(dirname "$(dirname "$(dirname "$bz")")")")/.config" &&
 	slow=2
 
+declare -A DISKS=([a]=36 [b]=60 [g]=43 [k]=36 [n]=4 [o]=6 [c]=4 [d]=24
+	[e]=24 [f]=24 [h]=16 [j]=8)
 fail=0
-for x in "${@:-a b g k o c d e f h j}"; do
+for x in "${@:-a b g k n o c d e f h j}"; do
 	for y in $x; do
 		declare -n arr=$y
 		t=900
 		[[ $y == c ]] && t=3000
 		t=$((t * slow))
 		echo "=== batch $y (${#arr[@]} disks) $(date +%T)"
+		# a batch without images would pass without a test
+		((${#arr[@]})) ||
+			{ echo "lab-pass: FAIL batch $y has no images"; fail=1; }
+		if [[ ${REFS_NEED_LAB_IMAGES:-0} == 1 ]] &&
+			((${#arr[@]} < ${DISKS[$y]:-1})); then
+			echo "lab-pass: FAIL batch $y has ${#arr[@]} disks, not ${DISKS[$y]}"
+			fail=1
+		fi
 		# at most 24 disks per VM (run.sh takes 25 with ZERO); a batch
 		# that grew past that runs in several VMs, one after the other,
 		# each with its own log folder (run.sh names its log after the

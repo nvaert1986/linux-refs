@@ -2,7 +2,7 @@
 #
 # Windows check of a written ReFS volume (spec 029, part C, T017).
 #
-#   Test-RefsWrittenVolume.ps1 -OutDir <guest folder> [-Step <file>] [-OpsJson <file>] [-MountOnly]
+#   Test-RefsWrittenVolume.ps1 -OutDir <guest folder> [-Step <file>] [-OpsJson <file>] [-MountOnly] [-V1x] [-Usn] [-Unread] [-Disk4k]
 #
 # The test disk (the one attached non-boot, non-system disk, already holding a
 # GPT with a ReFS partition) is taken through these stages, each timed:
@@ -27,6 +27,39 @@
 # "failed_stages" names the stages with ok=false. Progress is also written to
 # stdout and to OutDir\guest-script.log. Evaluation is not done here.
 #
+# With -V1x (ReFS 1.1 and 1.2 on Server 2012 and 2012 R2, spec 057 T013) there
+# is no mount-ro and no refsutil. Between mount-rw and event4 come:
+#   scan        every file read, into manifest-rw.json, before anything writes
+#   health      Get-Volume Healthy, "fsutil dirty query" NOT Dirty
+#   write       create, overwrite, rename and delete files in the folder
+#               "wincheck", each read back (not with -Step)
+#   remount     offline and online again, health once more, the files written
+#               are as they were left
+#   scan-after  every file again, into manifest-after.json (not with -Step)
+# and ReFS events 133, 135, 138, 140, 515 and 521 at any level fail the run.
+# Nothing here is newer than PowerShell 3.0.
+#
+# With -Unread (a volume upgraded from an older version, its files not opened
+# since) mount-ro comes later, and three stages are added:
+#   unread-ro       the read-only mount and scan; "readable" says whether Windows
+#                   could read every file, "error" why not. Never a failure
+#   unread-rw       after mount-rw: every file read, into manifest-rw.json. This
+#                   is what converts the records (F-REC-083)
+#   mount-ro        as above, now without an excuse
+#   mount-rw-again  as mount-rw
+#
+# With -Usn (spec 057 T081) guest-usn.ps1 lists the volume's change journal
+# twice: stage usn-before right after the mount, before anything reads or writes
+# the volume, and stage usn-after as the last one before the dismount. It
+# leaves before.usn.csv, before.usn-query.txt, after.usn.csv and
+# after.usn-query.txt in OutDir; a volume without a journal fails the run.
+#
+# With -Disk4k (spec 057 T091) the attached disk is a carrier: it holds the bytes
+# of a disk with 4096-byte sectors, which Disk4k.cs copies to a VHDX with such
+# sectors on C:. Stage disk-4kn attaches that as the test disk before anything
+# else, and stage disk-4kn-back, after the dismount, puts what Windows changed
+# back into the carrier. The volume is never mounted from the carrier.
+#
 # With -Pool (spec 056 T014, TR-001) the attached disks are the members of one
 # Storage Spaces pool and the test disk is the disk of its space (-SpaceName
 # when the pool has more than one). A stage "pool" runs first: the pool (not
@@ -46,13 +79,20 @@ param(
     [string] $OpsJson,
     [switch] $MountOnly,
     [switch] $Pool,
-    [string] $SpaceName
+    [string] $SpaceName,
+    [switch] $V1x,
+    [switch] $Usn,
+    [switch] $Unread,
+    [switch] $Disk4k
 )
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 
 if ($MountOnly -and $Step) { throw '-MountOnly cannot be combined with -Step' }
+if ($MountOnly -and $Usn) { throw '-MountOnly cannot be combined with -Usn' }
+if ($Unread -and ($MountOnly -or $V1x)) { throw '-Unread cannot be combined with -MountOnly or -V1x' }
+if ($Disk4k -and $Pool) { throw '-Disk4k cannot be combined with -Pool' }
 if ($SpaceName -and -not $Pool) { throw '-SpaceName needs -Pool' }
 
 Import-Module (Join-Path $PSScriptRoot 'RefsLab.psm1') -Force
@@ -116,6 +156,42 @@ function Get-TestDisk {
     $disks = @(Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem })
     if ($disks.Count -ne 1) { throw "expected exactly one data disk, found $($disks.Count)" }
     return $disks[0]
+}
+
+# -Disk4k: the disk in the carrier as a virtual disk with 4096-byte sectors,
+# offline, so that nothing mounts it before the stage mount-rw does
+function Open-Disk4k {
+    $carrier = Get-TestDisk
+    if ([string]$carrier.PartitionStyle -ne 'RAW') {
+        throw "the carrier has partitions ($($carrier.PartitionStyle)): it is not one"
+    }
+    $script:carrierNumber = [int]$carrier.Number
+    $size = [LinuxRefsLab.Disk4k]::CarrierSize($script:carrierNumber)
+    $n = [LinuxRefsLab.Disk4k]::Create((Join-Path $env:SystemDrive 'lab\disk4k.vhdx'), $size)
+    $deadline = (Get-Date).AddSeconds(60)
+    while (-not (Get-Disk -Number $n -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 1
+    }
+    $d = Get-Disk -Number $n
+    if ([int]$d.LogicalSectorSize -ne 4096) { throw "the virtual disk has sectors of $($d.LogicalSectorSize) bytes" }
+    # writable first: Windows may attach it read-only and offline
+    if ([bool]$d.IsReadOnly) { Set-Disk -Number $n -IsReadOnly $false }
+    if (-not [bool](Get-Disk -Number $n).IsOffline) { Set-Disk -Number $n -IsOffline $true }
+    $written = [LinuxRefsLab.Disk4k]::Load($script:carrierNumber, $n)
+    Update-Disk -Number $n
+    $script:diskNumber = $n
+    [ordered]@{ carrier = $script:carrierNumber; number = $n; size = $size; written = $written
+        partition_style = [string](Get-Disk -Number $n).PartitionStyle }
+}
+
+# -Disk4k: after the dismount, what Windows changed goes to the host
+function Save-Disk4k {
+    if (-not [bool](Get-Disk -Number $diskNumber).IsOffline) { throw 'the virtual disk is still online' }
+    $c = Get-Disk -Number $script:carrierNumber
+    if ([bool]$c.IsReadOnly) { Set-Disk -Number $script:carrierNumber -IsReadOnly $false }
+    $written = [LinuxRefsLab.Disk4k]::Store($diskNumber, $script:carrierNumber)
+    [LinuxRefsLab.Disk4k]::Detach()
+    [ordered]@{ written = $written }
 }
 
 # -Pool: the one pool that is not primordial
@@ -393,6 +469,62 @@ function Invoke-LeakWithRetry {
     return $r
 }
 
+# -V1x: the volume is healthy and not dirty; returns what Windows said
+function Get-V1xHealth {
+    param([string] $Letter)
+    $health = [string](Get-Volume -DriveLetter $Letter).HealthStatus
+    $dirty = (& fsutil.exe dirty query "$($Letter):" 2>&1 | Out-String).Trim()
+    if ($health -ne 'Healthy') { throw "volume ${Letter}: is $health, not Healthy" }
+    if ($dirty -notmatch '(?i)is NOT Dirty') { throw "fsutil dirty query: $dirty" }
+    return [ordered]@{ health = $health; dirty = $dirty }
+}
+
+# -V1x: the content of a file is what it should be
+function Assert-V1xHash {
+    param([string] $Path, [string] $Expected)
+    $got = [LinuxRefsLab.Fs]::HashPath($Path)
+    if ($got -ne $Expected) { throw "$Path reads back as $got, expected $Expected" }
+}
+
+# -V1x: Windows writes to the volume: files made, changed, renamed, deleted.
+# Returns path and hash of the files that stay.
+function Invoke-V1xWrites {
+    param([string] $Letter)
+    $seed = 'wincheck-1'
+    $dir = "$($Letter):\wincheck"
+    if (Test-Path -LiteralPath $dir) { throw "$dir exists already" }
+    [LinuxRefsLab.Fs]::Mkdir($dir)
+    [LinuxRefsLab.Fs]::Mkdir("$dir\sub")
+    foreach ($f in @(@('small.txt', 10), @('keep.bin', 300000), @('gone.bin', 1048576), @('empty.bin', 0))) {
+        [LinuxRefsLab.Fs]::CreateFile("$dir\$($f[0])", $seed, $f[0], [long]$f[1])
+        Assert-V1xHash "$dir\$($f[0])" ([LinuxRefsLab.Content]::Sha256Hex($seed, $f[0], [long]0, [long]$f[1]))
+    }
+    # overwrite a part and write past the end
+    [LinuxRefsLab.Fs]::WriteAt("$dir\keep.bin", $seed, 'over', [long]65536, [long]5000)
+    [LinuxRefsLab.Fs]::WriteAt("$dir\keep.bin", $seed, 'more', [long]300000, [long]100000)
+    if ((Get-Item -LiteralPath "$dir\keep.bin").Length -ne 400000) { throw "$dir\keep.bin is not 400000 bytes" }
+    [IO.File]::Move("$dir\small.txt", "$dir\sub\moved.txt")
+    foreach ($p in @("$dir\gone.bin", "$dir\empty.bin")) {
+        [IO.File]::Delete($p)
+        if (Test-Path -LiteralPath $p) { throw "$p is still there after the delete" }
+    }
+    $kept = New-Object System.Collections.ArrayList
+    foreach ($p in @("$dir\keep.bin", "$dir\sub\moved.txt")) {
+        $null = $kept.Add([ordered]@{ path = $p; sha256 = [LinuxRefsLab.Fs]::HashPath($p) })
+    }
+    return [ordered]@{ kept = $kept }
+}
+
+# -Usn: the journal as Windows lists it now
+function Invoke-UsnList {
+    param([string] $Letter, [string] $When)
+    if (-not $Letter) { throw 'the volume has no drive letter' }
+    $global:LASTEXITCODE = 0
+    $text = (& (Join-Path $PSScriptRoot 'guest-usn.ps1') -Drive $Letter -Out $OutDir -Stage $When | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "change journal: $text" }
+    return [ordered]@{ said = $text; csv_bytes = [long](Get-Item -LiteralPath (Join-Path $OutDir "$When.usn.csv")).Length }
+}
+
 $diskNumber = -1
 $script:spaceConnected = $false
 $result['pool_mode'] = [bool]$Pool
@@ -426,13 +558,17 @@ try {
         }
     } }
 
-    if ($Pool) { $disk = Get-PoolTestDisk } else { $disk = Get-TestDisk }
+    if ($Disk4k) {
+        Invoke-Stage 'disk-4kn' { Open-Disk4k }
+        if ($diskNumber -lt 0) { throw 'no disk with 4096-byte sectors to check' }
+        $disk = Get-Disk -Number $diskNumber
+    } elseif ($Pool) { $disk = Get-PoolTestDisk } else { $disk = Get-TestDisk }
     $diskNumber = [int]$disk.Number
     $result['disk'] = [ordered]@{ number = $diskNumber; size = [long]$disk.Size; partition_style = [string]$disk.PartitionStyle
         space_connected = [bool]$script:spaceConnected }
 
     # a. read-only mount (it scans, which opens every file: not with -MountOnly)
-    if (-not $MountOnly) { Invoke-Stage 'mount-ro' {
+    $readOnlyScan = {
         Set-TestDiskState $diskNumber $true $false
         Set-TestDiskState $diskNumber $false $true
         $d = Get-Disk -Number $diskNumber
@@ -443,17 +579,47 @@ try {
         [ordered]@{ letter = $l; disk_read_only = [bool]$d.IsReadOnly; entries = $n
             partition_read_only = [bool]$parts[0].IsReadOnly
             file_system = [string](Get-Volume -DriveLetter $l).FileSystem }
-    } }
+    }
+    if ($V1x) {
+        Write-Log 'ReFS 1.x: no read-only mount, no refsutil'
+    } elseif ($Unread) {
+        Invoke-Stage 'unread-ro' {
+            try {
+                $r = & $readOnlyScan
+                [ordered]@{ readable = $true; entries = $r['entries'] }
+            } catch {
+                [ordered]@{ readable = $false; error = [string]$_.Exception.Message }
+            }
+        }
+    } elseif (-not $MountOnly) { Invoke-Stage 'mount-ro' $readOnlyScan }
 
     # b. read-write mount
     $letter = $null
-    Invoke-Stage 'mount-rw' {
-        Set-TestDiskState $diskNumber $true $false
+    $writeMount = {
+        # -V1x: Server 2012 may have left the disk offline at boot; setting
+        # what it already has is not known to be harmless there
+        if (-not $V1x -or -not [bool](Get-Disk -Number $diskNumber).IsOffline) {
+            Set-TestDiskState $diskNumber $true $false
+        }
         Set-TestDiskState $diskNumber $false $false
         $script:letter = Get-TestLetter $diskNumber
         Assert-VolumeAnswers $script:letter $diskNumber
         $d = Get-Disk -Number $diskNumber
         [ordered]@{ letter = $script:letter; disk_read_only = [bool]$d.IsReadOnly }
+    }
+    Invoke-Stage 'mount-rw' $writeMount
+
+    # b1. -Usn: the journal as the volume came
+    if ($Usn) { Invoke-Stage 'usn-before' { Invoke-UsnList $script:letter 'before' } }
+
+    # b1a. -Unread: read every file here, then the read-only scan has to pass
+    if ($Unread) {
+        Invoke-Stage 'unread-rw' {
+            $n = Write-Manifest (Join-Path $OutDir 'manifest-rw.json') $script:letter $diskNumber
+            [ordered]@{ entries = $n }
+        }
+        Invoke-Stage 'mount-ro' $readOnlyScan
+        Invoke-Stage 'mount-rw-again' $writeMount
     }
 
     # b2. -MountOnly: leave the mounted volume alone for 60 s (a mount that
@@ -462,6 +628,43 @@ try {
         Invoke-Stage 'idle' {
             Start-Sleep -Seconds 60
             [ordered]@{ seconds = 60 }
+        }
+    }
+
+    # b3. -V1x: read, ask, write, mount again, read
+    if ($V1x -and -not $MountOnly) {
+        Invoke-Stage 'scan' {
+            $n = Write-Manifest (Join-Path $OutDir 'manifest-rw.json') $script:letter $diskNumber
+            [ordered]@{ entries = $n }
+        }
+        Invoke-Stage 'health' { Get-V1xHealth $script:letter }
+        $script:v1xKept = @()
+        if (-not $Step) {
+            Invoke-Stage 'write' {
+                $w = Invoke-V1xWrites $script:letter
+                $script:v1xKept = @($w['kept'])
+                $w
+            }
+        }
+        Invoke-Stage 'remount' {
+            Set-TestDiskState $diskNumber $true $false
+            Set-TestDiskState $diskNumber $false $false
+            $old = $script:letter
+            $script:letter = Get-TestLetter $diskNumber
+            Assert-VolumeAnswers $script:letter $diskNumber
+            foreach ($k in $script:v1xKept) {
+                Assert-V1xHash ($script:letter + $k['path'].Substring(1)) $k['sha256']
+            }
+            $h = Get-V1xHealth $script:letter
+            $h['letter'] = $script:letter
+            $h['letter_before'] = $old
+            $h
+        }
+        if (-not $Step) {
+            Invoke-Stage 'scan-after' {
+                $n = Write-Manifest (Join-Path $OutDir 'manifest-after.json') $script:letter $diskNumber
+                [ordered]@{ entries = $n }
+            }
         }
     }
 
@@ -502,6 +705,9 @@ try {
             # -Pool: 132 (a checksum error Windows corrected from the other
             # copy) fails too: the copies differed (spec 056 OQ-06)
             $key = ($e.Id -eq 133 -or $e.Id -eq 135 -or ($Pool -and $refs -and $e.Id -eq 132))
+            # -V1x: more events of ReFS itself (057 RT-2), and only of ReFS:
+            # other sources use these numbers too (no network: 134, 135)
+            if ($V1x) { $key = $refs -and ($e.Id -in 133, 135, 138, 140, 515, 521) }
             $isBad = ($e.Level -in 1, 2, 3) -and $refs
             if ($refs -or $key) {
                 $msg = [string]$e.Message
@@ -550,7 +756,7 @@ try {
     }
 
     # e. refsutil, diagnose only (it opens the volume: not with -MountOnly)
-    if (-not $MountOnly) { Invoke-Stage 'refsutil' {
+    if (-not $MountOnly -and -not $V1x) { Invoke-Stage 'refsutil' {
         $x = "$($script:letter):"
         $work = Join-Path $OutDir ('salvage-work-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         $null = New-Item -ItemType Directory -Force -Path $work
@@ -619,6 +825,9 @@ try {
             [ordered]@{ health = [string]$p.HealthStatus; jobs = $activity.jobs; events = $activity.events }
         }
     }
+
+    # f3. -Usn: the journal after all of it
+    if ($Usn) { Invoke-Stage 'usn-after' { Invoke-UsnList $script:letter 'after' } }
 } catch {
     Add-Error 'main' "$($_.Exception.Message)"
 } finally {
@@ -629,6 +838,7 @@ try {
             Set-Disk -Number $diskNumber -IsOffline $true
             [ordered]@{ offline = [bool](Get-Disk -Number $diskNumber).IsOffline }
         }
+        if ($Disk4k) { Invoke-Stage 'disk-4kn-back' { Save-Disk4k } }
     }
     $result['finished'] = (Get-Date).ToUniversalTime().ToString('o')
     $result['error_count'] = $result.errors.Count

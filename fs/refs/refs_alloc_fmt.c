@@ -71,9 +71,9 @@ static u32 cpp_of(u32 cluster_size)
 	return cluster_size == 4096 ? 4 : 1;
 }
 
-static u32 min_conts(u32 minor)
+static u32 min_conts(u32 vkey)
 {
-	return minor == 4 ? MIN_CONT_34 : minor == 7 ? MIN_CONT_37 :
+	return vkey == 4 ? MIN_CONT_34 : vkey == 7 ? MIN_CONT_37 :
 	       MIN_CONT_314;
 }
 
@@ -236,14 +236,14 @@ static int add_row(struct refs_alloc *al, enum refs_atab tbl, u64 start,
 		   u64 len, enum rk kind, u16 flags, bool pinned)
 {
 	struct refs_arow r = {};
-	bool old = al->minor == 4;
+	bool old = al->vkey == 4;
 	int ret;
 
 	r.start = start;
 	r.len = len;
-	r.minor = al->minor;
+	r.vkey = al->vkey;
 	r.table = tbl;
-	r.fmt = refs_arow_fmt(al->minor, tbl);
+	r.fmt = refs_arow_fmt(al->vkey, tbl);
 	switch (kind) {
 	case RK_BITMAP:
 		ret = refs_arow_make_bitmap(&r);
@@ -281,16 +281,16 @@ static int build_small(const struct refs_alloc_layout *l, struct refs_alloc *al)
 	/* the 12 cluster (3 at 64 KiB) row at 0x24, then the big row */
 	r.start = REFS_FIXED_LOW;
 	r.len = len;
-	r.minor = al->minor;
+	r.vkey = al->vkey;
 	r.table = REFS_AT_SMALL;
-	r.fmt = refs_arow_fmt(al->minor, REFS_AT_SMALL);
+	r.fmt = refs_arow_fmt(al->vkey, REFS_AT_SMALL);
 	ret = refs_arow_make_bitmap(&r);
 	if (ret)
 		return ret;
 	r.free = len;
 	r.flags = REFS_AF_BITMAP;
 	r.bmoff = REFS_AROW_BMOFF_BITMAP;
-	r.nc = al->minor == 4 ? 7 : 0;
+	r.nc = al->vkey == 4 ? 7 : 0;
 	if (l->area24_live)
 		ret = refs_arow_set(&r, REFS_FIXED_LOW, len, false, NULL);
 	if (!ret)
@@ -306,7 +306,7 @@ static int build_small(const struct refs_alloc_layout *l, struct refs_alloc *al)
 static int build_medium(const struct refs_alloc_layout *l,
 			struct refs_alloc *al)
 {
-	bool whole = refs_ver_rules(al->minor)->whole_rows;
+	bool whole = refs_ver_rules(al->vkey)->whole_rows;
 	u64 c = l->cont_clusters;
 	u32 i = 0, rsv = 0;
 	int ret = 0;
@@ -323,7 +323,7 @@ static int build_medium(const struct refs_alloc_layout *l,
 				      false);
 			break;
 		case REFS_ACLS_RESERVED: {
-			u32 w = refs_alloc_state_word(al->minor, cls, rsv++);
+			u32 w = refs_alloc_state_word(al->vkey, cls, rsv++);
 
 			ret = add_row(al, REFS_AT_MEDIUM, s, c, RK_BITMAP,
 				      REFS_AF_BITMAP |
@@ -406,7 +406,7 @@ static int mark_part(struct refs_alloc *al, u64 lcn, u32 n, bool meta)
 static int mark_fixed(const struct refs_alloc_layout *l, struct refs_alloc *al)
 {
 	const struct refs_fixed *f = &al->fixed;
-	bool all = al->minor != 4;
+	bool all = al->vkey != 4;
 	u64 ctl_run = f->part[REFS_FP_CTL0].len;
 	u32 p;
 	int ret;
@@ -675,7 +675,7 @@ int refs_alloc_emit(struct refs_alloc *al, enum refs_atab tbl,
 		struct refs_aemit_row *e = &out->row[i];
 		u32 len = 0;
 
-		if (al->minor == 4 && r.fmt == 1)
+		if (al->vkey == 4 && r.fmt == 1)
 			r.nc = nc_hint_34(al, tbl, &r);
 		ret = refs_arow_encode(&r, out->blob + off, vlen - off, &len);
 		if (ret) {

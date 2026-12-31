@@ -556,7 +556,7 @@ static void wsnap_release_rc(struct kunit *test)
 		refs_put_le16(row.val + REFS_WRC_ENT_OFF + 2 * (v0 - start + k),
 			      cnt[k]);
 	row.start = start;
-	rc.minor = sm->w->vol->vbr.minor;
+	rc.vkey = sm->w->vol->vbr.minor;
 	rc.n = 1;
 	rc.cap = 1;
 	rc.r = &row;

@@ -39,6 +39,9 @@
 #include "refs_wea.h"
 #include "refs_reparse.h"
 #include "refs_wrp.h"
+#include "refs_w1x_rec.h"
+#include "refs_wdirrow.h"
+#include "refs_wrec.h"
 
 extern char **environ;
 
@@ -408,7 +411,7 @@ int ws_commit(struct ws *s)
 /* -EAGAIN (034): commit and run the operation once more (wr_again) */
 static bool ws_again(struct ws *s, int ret)
 {
-	return ret == -EAGAIN && s->w.changed && !ws_commit(s);
+	return refs_wsess_again(&s->w, ret) && !ws_commit(s);
 }
 
 /* After a core call: account, poison, commit at a bound (wr_post) */
@@ -422,17 +425,36 @@ static int ws_post(struct ws *s, int ret, u64 data)
 	return ret;
 }
 
-/* FR-015 as refs-fuse's wr_space(): data plus 64 pages, or ENOSPC */
-static int ws_space(struct ws *s, u64 bytes)
+/* FR-015 as refs-fuse's wr_room(): ENOSPC, or EIO when the commit failed */
+static int ws_room(struct ws *s, const struct refs_wsess_ask *q)
 {
-	u64 cs = s->w.vol->vbr.cluster_size, need;
-
-	need = (bytes + cs - 1) / cs + 64ULL * s->w.vol->vbr.clusters_per_page;
-	if (refs_wsess_budget(&s->w) >= need)
+	if (refs_wsess_room(&s->w, q))
 		return 0;
 	if (!s->w.changed || s->w.poisoned || ws_commit(s))
-		return -ENOSPC;
-	return refs_wsess_budget(&s->w) < need ? -ENOSPC : 0;
+		return refs_wsess_no_room(&s->w);
+	return refs_wsess_room(&s->w, q) ? 0 : refs_wsess_no_room(&s->w);
+}
+
+static int ws_space(struct ws *s, u64 bytes)
+{
+	u64 cs = s->w.vol->vbr.cluster_size;
+	const struct refs_wsess_ask q = { .data = (bytes + cs - 1) / cs };
+
+	return ws_room(s, &q);
+}
+
+/* wr_space_file() */
+static int ws_space_file(struct ws *s, const struct refs_record *r, u64 end,
+			 u64 bytes)
+{
+	u64 cs = s->w.vol->vbr.cluster_size;
+	const struct refs_wsess_ask q = {
+		.data = (bytes + cs - 1) / cs, .file = true,
+		.has = r->size > r->alloc_size ? r->size : r->alloc_size,
+		.end = end,
+		.sparse = r->attributes & REFS_ATTR_SPARSE };
+
+	return ws_room(s, &q);
 }
 
 static int ws_name(const char *name, size_t len, u8 *out, u16 *units)
@@ -480,9 +502,16 @@ out:
 	return ret;
 }
 
-/* a path's parent folder and last name; "/" sets @root */
+/*
+ * a path's parent folder and last name; "/" sets @root. @above has the
+ * folders the path lies in, the parent last (the root is left out)
+ */
+#define WS_DEPTH	32
+
 struct ws_path {
 	u64 pdir;
+	u64 above[WS_DEPTH];
+	u32 nabove;
 	u8 n16[2 * REFS_NS_NAME_MAX];
 	u16 units;
 	bool root;
@@ -524,8 +553,36 @@ static int ws_parent(struct ws *s, const char *path, struct ws_path *p)
 		if (!e.is_dir)
 			return -ENOTDIR;
 		dir = e.dir_id;
+		if (p->nabove == WS_DEPTH)
+			return -ENAMETOOLONG;
+		p->above[p->nabove++] = dir;
 		c = slash + 1;
 	}
+}
+
+/* Is the folder of @e one of those the path @p lies in */
+static bool ws_above(const struct ws_path *p, const struct refs_entry *e)
+{
+	u32 i;
+
+	for (i = 0; e->is_dir && i < p->nabove; i++)
+		if (p->above[i] == e->dir_id)
+			return true;
+	return false;
+}
+
+/*
+ * The entry of a parsed path, and in @p its name as the folder has it: an
+ * open file is found again by that name, whatever the case of the path
+ */
+static int ws_find(struct ws *s, struct ws_path *p, struct refs_entry *e,
+		   u8 *stored)
+{
+	int ret = ws_lookup(s, p->pdir, p->n16, p->units, e, stored, false);
+
+	if (!ret && e->name && e->name_len == p->units)
+		memcpy(p->n16, e->name, 2U * p->units);
+	return ret;
 }
 
 /* The path and its entry (-ENOENT when it has none) */
@@ -542,7 +599,7 @@ static int ws_get(struct ws *s, const char *path, struct ws_path *p,
 		e->dir_id = REFS_NS_ROOT;
 		return 0;
 	}
-	return ws_lookup(s, p->pdir, p->n16, p->units, e, stored, false);
+	return ws_find(s, p, e, stored);
 }
 
 static bool same_name(u64 da, const u8 *a, u16 ua, u64 db, const u8 *b,
@@ -566,9 +623,12 @@ static struct ws_file *ws_file_of(struct ws *s, u64 fdir, u64 fnum)
 static struct ws_file *ws_file_open(struct ws *s, const struct ws_path *p,
 				    const struct refs_entry *e)
 {
-	struct ws_file *f = ws_file_of(s, e->dir_id, e->file_number);
+	struct ws_file *f;
+	u64 fdir, fnum;
 	u32 i;
 
+	refs_entry_key(e, &fdir, &fnum);
+	f = ws_file_of(s, fdir, fnum);
 	if (f)
 		return f;
 	for (i = 0; i < WS_MAXF && s->files[i].used; i++)
@@ -578,8 +638,8 @@ static struct ws_file *ws_file_open(struct ws *s, const struct ws_path *p,
 	f = &s->files[i];
 	memset(f, 0, sizeof(*f));
 	f->used = true;
-	f->fdir = e->dir_id;
-	f->fnum = e->file_number;
+	f->fdir = fdir;
+	f->fnum = fnum;
 	f->pdir = p->pdir;
 	memcpy(f->name, p->n16, 2U * p->units);
 	f->units = p->units;
@@ -672,10 +732,10 @@ static int ws_release(struct ws *s, struct ws_handle *h)
 		do {
 			ws_ctx(s, &c, NULL);
 			c.usn_open_delete = true;
-			refs_alloc_margin_use(s->w.al, true);
+			refs_wsess_margin_use(&s->w, true);
 			ret = refs_wns_unlink(s->w.tx, &c, dir, n16, units,
 					      s->now);
-			refs_alloc_margin_use(s->w.al, false);
+			refs_wsess_margin_use(&s->w, false);
 		} while (ws_again(s, ret));
 		n->open++;
 		ret = ws_post(s, ret, 0);
@@ -735,7 +795,7 @@ static int ws_put_data(struct ws *s, struct ws_handle *h, const char *key,
 		if (!ret)
 			ret = ws_ro(&e);
 		if (!ret)
-			ret = ws_space(s, n);
+			ret = ws_space_file(s, &e.rec, off + n, n);
 		if (ret)
 			return ret;
 		if (zero)
@@ -768,15 +828,15 @@ static int ws_setsize(struct ws *s, struct ws_file *f, struct ws_handle *h,
 	if (!ret)
 		ret = ws_ro(&e);
 	if (!ret && size > e.rec.size)
-		ret = ws_space(s, 0);
+		ret = ws_space_file(s, &e.rec, size, 0);
 	if (ret)
 		return ret;
 	do {
 		ws_ctx(s, &c, h ? &h->uh : NULL);
-		refs_alloc_margin_use(s->w.al, size < e.rec.size);
+		refs_wsess_margin_use(&s->w, size < e.rec.size);
 		ret = refs_wns_setsize(s->w.tx, &c, f->pdir, f->name, f->units,
 				       size, s->now);
-		refs_alloc_margin_use(s->w.al, false);
+		refs_wsess_margin_use(&s->w, false);
 	} while (ws_again(s, ret));
 	return ws_post(s, ret, 0);
 }
@@ -845,7 +905,7 @@ static int ws_create(struct ws *s, const char *path, struct ws_handle **out)
 		ret = -EEXIST;
 	if (ret)
 		return ret;
-	ret = ws_lookup(s, p.pdir, p.n16, p.units, &e, stored, false);
+	ret = ws_find(s, &p, &e, stored);
 	if (!ret)
 		return -EEXIST;
 	if (ret != -ENOENT)
@@ -889,7 +949,7 @@ static int op_mkdir(struct ws *s, const struct ws_op *op)
 		ret = -EEXIST;
 	if (ret)
 		return ret;
-	ret = ws_lookup(s, p.pdir, p.n16, p.units, &e, stored, false);
+	ret = ws_find(s, &p, &e, stored);
 	if (!ret)
 		return -EEXIST;
 	if (ret != -ENOENT)
@@ -959,6 +1019,11 @@ static int op_write(struct ws *s, const struct ws_op *op)
 	return ret;
 }
 
+/* fallocate(2): FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE */
+#define WS_PUNCH_MODE	3
+
+static int op_punch(struct ws *s, const struct ws_op *op);
+
 /* truncate(2), ftruncate(2) through a handle, fallocate(2) mode 0 */
 static int op_size(struct ws *s, const struct ws_op *op)
 {
@@ -991,12 +1056,18 @@ static int op_size(struct ws *s, const struct ws_op *op)
 		ret = ws_ro(&e);	/* the open for writing */
 		if (ret)
 			return ret;
+		if (op->kind == WS_FALLOC && op->c == WS_PUNCH_MODE &&
+		    s->w.vol->vbr.v1x) {
+			const struct ws_op hole = { .kind = WS_PUNCH,
+						    .path = op->path, .b = op->a };
+
+			return op_punch(s, &hole);
+		}
 		if (op->kind == WS_FALLOC && op->c)
 			return -EOPNOTSUPP;	/* punch hole and the rest (035) */
 		/* truncate(2) by path: no handle, the file not open */
 		memset(&tmp, 0, sizeof(tmp));
-		tmp.fdir = e.dir_id;
-		tmp.fnum = e.file_number;
+		refs_entry_key(&e, &tmp.fdir, &tmp.fnum);
 		tmp.pdir = p.pdir;
 		memcpy(tmp.name, p.n16, 2U * p.units);
 		tmp.units = p.units;
@@ -1035,7 +1106,7 @@ static int op_punch(struct ws *s, const struct ws_op *op)
 	return ws_post(s, ret, 0);
 }
 
-/* system.refs_integrity by path (2.4, F-WR-075) */
+/* system.refs_integrity by path (2.4, F-WR-075), and the sparse flag (1.x) */
 static int op_integ(struct ws *s, const struct ws_op *op)
 {
 	u8 stored[2 * REFS_NS_NAME_MAX];
@@ -1052,10 +1123,266 @@ static int op_integ(struct ws *s, const struct ws_op *op)
 		return ret;
 	do {
 		ws_ctx(s, &c, NULL);
-		ret = refs_wns_integrity(s->w.tx, &c, p.pdir, p.n16, p.units,
-					 op->a == 1, s->now);
+		ret = (op->kind == WS_SPFLAG ? refs_wns_sparse : refs_wns_integrity)
+			(s->w.tx, &c, p.pdir, p.n16, p.units, op->a == 1, s->now);
 	} while (ws_again(s, ret));
 	return ws_post(s, ret, 0);
+}
+
+/* Row @key of table @tbl as the open transaction has it: its @len bytes and flags */
+static int row_get(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
+		   const struct refs_pageref *root, const u8 *key, u16 klen, u8 *val,
+		   u32 max, u32 *len, u16 *flags)
+{
+	struct refs_tree_step *st = calloc(REFS_MAX_DEPTH, sizeof(*st));
+	struct refs_wnode leaf;
+	u32 depth, pos;
+	bool found;
+	int ret;
+
+	if (!st)
+		return -ENOMEM;
+	ret = refs_wtx_path(tx, tbl, root, key, klen, st, REFS_MAX_DEPTH, &depth, &found);
+	if (!ret)
+		ret = refs_wtx_load(tx, tbl, &st[depth - 1].ref, depth == 1, &leaf);
+	free(st);
+	if (ret)
+		return ret;
+	ret = refs_wnode_search(&leaf, key, klen, &pos, &found);
+	if (!ret && (!found || leaf.rows[pos].val_len > max))
+		ret = -ENOENT;
+	if (!ret) {
+		*len = leaf.rows[pos].val_len;
+		*flags = leaf.rows[pos].flags;
+		memcpy(val, leaf.rows[pos].val, *len);
+	}
+	refs_wnode_release(&leaf);
+	return ret;
+}
+
+/**
+ * ws_low_rows() - the row counts of a 1.x file's record as Windows leaves them
+ * @s: the session
+ * @path: the file
+ * @rec: the count at +0x20 of the record's first root
+ * @tab: that of the stream table of its data, when it is in the record
+ *
+ * Both are hints that no reader and no checker may trust: Windows does not count
+ * the rows it found at a mount, but takes them off, so they go below 0
+ * (F-V1X-045 (b)). Nothing else changes.
+ *
+ * Return: 0 or a negative errno; -EOPNOTSUPP on 3.x and for a folder.
+ */
+int ws_low_rows(struct ws *s, const char *path, u64 rec, u64 tab)
+{
+	u8 stored[2 * REFS_NS_NAME_MAX], key[4 + 2 * REFS_NS_NAME_MAX] = { 0x30, 0, 1 };
+	u8 okey[REFS_OBJ_KEY_LEN], oval[256], *val;
+	struct refs_row row = { .key = okey, .key_len = sizeof(okey), .val = oval };
+	struct refs_wtx_tbl tbl = { .schema = 0x130 };
+	const struct refs_wpolicy *pol;
+	struct refs_wtree_tx ctx;
+	struct refs_wns_ctx c;
+	struct refs_object obj;
+	struct refs_wtree wt;
+	struct refs_entry e;
+	struct refs_tree t;
+	struct ws_path p;
+	u16 klen, flags;
+	u32 i, len;
+	int ret;
+
+	if (!s->w.vol->vbr.v1x)
+		return -EOPNOTSUPP;
+	ret = ws_get(s, path, &p, &e, stored);
+	if (ret || e.is_dir)
+		return ret ? ret : -EOPNOTSUPP;
+	klen = 4 + 2 * p.units;
+	memcpy(key + 4, p.n16, 2U * p.units);
+	ws_ctx(s, &c, NULL);
+	tbl.table_id = p.pdir;
+	tbl.cmp = refs_ns_cmp_of(refs_wver_key(&s->w.vol->vbr), false);
+	tbl.cmp_ctx = c.upcase;
+	refs_wobj_key(okey, p.pdir);
+	val = malloc(REFS_W1X_REC_LEN);
+	ret = val ? refs_wobj_get(s->w.tx, p.pdir, oval, sizeof(oval), &row.val_len, NULL) :
+		    -ENOMEM;
+	if (!ret)
+		ret = refs_obj_parse(&row, 0, &obj);
+	if (!ret)
+		ret = row_get(s->w.tx, &tbl, &obj.root, key, klen, val, REFS_W1X_REC_LEN,
+			      &len, &flags);
+	if (!ret && len < 0x320)
+		ret = -EINVAL;
+	if (!ret)
+		ret = refs_wpolicy_get(refs_wver_key(&s->w.vol->vbr), &pol);
+	if (!ret)
+		ret = refs_wobj_tree_open(s->w.tx, &tbl, s->w.tx->cmap, &obj.root, pol, &t,
+					  &wt, &ctx, c.upcase);
+	if (ret)
+		goto out;
+	refs_put_le64(val + 0x20, rec);
+	/* a root of schema 0x120 in the first root's rows */
+	for (i = 0xA8; i < 0x320 - 0x88; i += 4)
+		if (refs_le32(val + i) == 0x88 && refs_le32(val + i + 0x0C) == 0x120)
+			refs_put_le64(val + i + 0x20, tab);
+	ret = refs_wtree_update(&wt, key, klen, val, len, flags);
+	if (!ret)
+		ret = refs_wtree_store_obj(&wt, p.pdir);
+	refs_wtree_close(&wt);
+	ret = refs_wsess_done(&s->w, ret, 0);
+out:
+	free(val);
+	return ret;
+}
+
+/* The first row of a record */
+struct leaf_row {
+	u8 buf[2048];
+	u16 klen;
+	u16 flags;
+	u32 vlen;
+};
+
+static int leaf_first(void *ctx, const struct refs_row *row)
+{
+	struct leaf_row *l = ctx;
+
+	if ((u32)row->key_len + row->val_len > sizeof(l->buf))
+		return -E2BIG;
+	memcpy(l->buf, row->key, row->key_len);
+	memcpy(l->buf + row->key_len, row->val, row->val_len);
+	l->klen = row->key_len;
+	l->vlen = row->val_len;
+	l->flags = row->flags;
+	return REFS_ITER_STOP;
+}
+
+/**
+ * ws_dir_leaf() - a folder's own record as a root over a leaf page
+ * @s: the session
+ * @path: the folder
+ *
+ * What a junction of 3.6 to 3.10 keeps on a volume upgraded to 3.14
+ * (F-WR-138): no writer makes it there, the rows fit a 3.14 record.
+ *
+ * Return: 0 or a negative errno; -EEXIST when it has a leaf already.
+ */
+int ws_dir_leaf(struct ws *s, const char *path)
+{
+	const u32 ih = REFS_REC_IHDR_OFF;
+	u8 stored[2 * REFS_NS_NAME_MAX], okey[REFS_WDIR_OWN_KEY_LEN], obj[256];
+	struct refs_row row = { .val = obj }, name;
+	struct refs_wtx_tbl tbl = { .schema = REFS_SCHEMA_DIRECTORY };
+	struct refs_tree_step *st = NULL;
+	const struct refs_wpolicy *pol;
+	struct refs_wtree_tx ctx;
+	struct refs_tree t = {}, dt;
+	struct refs_wns_ctx c;
+	struct refs_pageref root, ref;
+	struct refs_object o;
+	struct refs_wtree wt;
+	struct refs_entry e;
+	struct leaf_row l = {};
+	struct ws_path p;
+	u8 *val, idk[REFS_OBJ_KEY_LEN];
+	u32 len, depth, ro, vo;
+	bool found;
+	u16 flags;
+	int ret = ws_get(s, path, &p, &e, stored);
+
+	if (ret || !e.is_dir)
+		return ret ? ret : -ENOTDIR;
+	refs_wdir_own_key(okey);
+	refs_wobj_key(idk, e.dir_id);
+	row.key = idk;
+	row.key_len = sizeof(idk);
+	ws_ctx(s, &c, NULL);
+	tbl.table_id = e.dir_id;
+	tbl.cmp = refs_ns_cmp_of(refs_wver_key(&s->w.vol->vbr), false);
+	tbl.cmp_ctx = c.upcase;
+	val = malloc(REFS_WREC_MAX);
+	ret = val ? refs_wobj_get(s->w.tx, e.dir_id, obj, sizeof(obj), &row.val_len, NULL) :
+		    -ENOMEM;
+	if (!ret)
+		ret = refs_obj_parse(&row, s->w.vol->vbr.clusters_per_page, &o);
+	if (!ret)
+		ret = row_get(s->w.tx, &tbl, &o.root, okey, sizeof(okey), val,
+			      REFS_WREC_MAX, &len, &flags);
+	if (!ret && val[ih + REFS_IHDR_LEVEL_OFF])
+		ret = -EEXIST;
+	if (!ret)
+		ret = refs_wpolicy_get(refs_wver_key(&s->w.vol->vbr), &pol);
+	if (ret)
+		goto out;
+	t.pc = s->w.tx->pc;
+	t.cmap = s->w.tx->cmap;
+	t.table_id = e.dir_id;
+	t.emb = val;
+	t.emb_len = len;
+	t.cmp = refs_wns_rec_key_cmp;
+	ret = refs_tree_iter(&t, leaf_first, &l, NULL);
+	if (ret >= 0)
+		ret = refs_wtree_open(&wt, &t, pol);
+	if (ret)
+		goto out;
+	/* its first row again: with this flag no row stays in the root */
+	name = (struct refs_row){ .key = l.buf, .key_len = l.klen,
+				  .val = l.buf + l.klen, .val_len = l.vlen };
+	wt.flags |= REFS_WTREE_EMB_LEAF;
+	refs_wtree_emb_key(&wt, sizeof(okey));
+	ret = refs_wtree_attach(&wt, &ctx, s->w.tx);
+	if (!ret)
+		ret = refs_wtree_delete(&wt, name.key, name.key_len);
+	if (!ret)
+		ret = refs_wtree_insert(&wt, name.key, name.key_len, name.val,
+					name.val_len, l.flags);
+	if (!ret && (!wt.emb || wt.emb_len > REFS_WREC_MAX))
+		ret = -EIO;
+	if (!ret) {
+		len = wt.emb_len;
+		memcpy(val, wt.emb, len);
+	}
+	refs_wtree_close(&wt);
+	if (!ret && !val[ih + REFS_IHDR_LEVEL_OFF])
+		ret = -EIO;
+	if (!ret)
+		ret = refs_wobj_tree_open(s->w.tx, &tbl, s->w.tx->cmap, &o.root, pol,
+					  &dt, &wt, &ctx, c.upcase);
+	if (ret)
+		goto done;
+	ret = refs_wtree_update(&wt, okey, sizeof(okey), val, len, flags);
+	if (!ret)
+		ret = refs_wtree_store_obj(&wt, e.dir_id);
+	refs_wtree_close(&wt);
+	/* the leaf's digest is known at the commit (rec_slots()) */
+	st = calloc(REFS_MAX_DEPTH, sizeof(*st));
+	if (!ret && !st)
+		ret = -ENOMEM;
+	if (!ret)
+		ret = refs_wobj_get(s->w.tx, e.dir_id, obj, sizeof(obj), &row.val_len,
+				    NULL);
+	if (!ret)
+		ret = refs_obj_parse(&row, s->w.vol->vbr.clusters_per_page, &o);
+	root = o.root;
+	if (!ret)
+		ret = refs_wtx_path(s->w.tx, &tbl, &root, okey, sizeof(okey), st,
+				    REFS_MAX_DEPTH, &depth, &found);
+	if (!ret) {
+		ro = ih + refs_le16(val + ih + refs_le32(val + ih +
+							 REFS_IHDR_KIDX_START_OFF));
+		vo = ro + refs_le16(val + ro + REFS_ROW_VAL_OFF_OFF);
+		ret = refs_pageref_parse(val + vo, REFS_REF_ROW_SIZE, REFS_REF_ROW_SIZE,
+					 s->w.vol->vbr.clusters_per_page, &ref);
+	}
+	if (!ret)
+		ret = refs_wtx_slot(s->w.tx, e.dir_id, &st[depth - 1].ref, okey,
+				    sizeof(okey), vo, &ref, false);
+done:
+	ret = refs_wsess_done(&s->w, ret, 0);
+out:
+	free(st);
+	free(val);
+	return ret;
 }
 
 static int op_sparse(struct ws *s, const struct ws_op *op)
@@ -1096,6 +1423,12 @@ static int op_sparse(struct ws *s, const struct ws_op *op)
 		z = *end == ';' ? end + 1 : end;
 	}
 	ws_release(s, h);
+	/*
+	 * refused for space: a new file goes again, as op_create()'s; and
+	 * where the zeros are not supported (1.x: checksums and a journal)
+	 */
+	if ((ret == -ENOSPC || ret == -EOPNOTSUPP) && !exists)
+		op_remove(s, op->path, false);
 	return ret;
 }
 
@@ -1121,7 +1454,7 @@ static int op_rename(struct ws *s, const struct ws_op *op)
 		return ret;
 	if (p.root || np.root)
 		return -EBUSY;
-	ret = ws_lookup(s, p.pdir, p.n16, p.units, &e, so, false);
+	ret = ws_find(s, &p, &e, so);
 	if (ret)
 		return ret;
 	if (op->a & WS_EXCHANGE) {
@@ -1140,9 +1473,8 @@ static int op_rename(struct ws *s, const struct ws_op *op)
 	}
 	if (op->a & ~(u64)WS_NOREPLACE)
 		return -EINVAL;
-	/* a folder into itself (the VFS) */
-	if (e.is_dir && !strncmp(op->dst, op->path, strlen(op->path)) &&
-	    op->dst[strlen(op->path)] == '/')
+	/* a folder into itself (the VFS), whatever the case of the paths */
+	if (ws_above(&np, &e))
 		return -EINVAL;
 	ret = ws_lookup(s, np.pdir, np.n16, np.units, &t, st, false);
 	if (ret && ret != -ENOENT)
@@ -1161,8 +1493,7 @@ static int op_rename(struct ws *s, const struct ws_op *op)
 			return 0;
 	}
 	/* a target that is an ancestor of the source: lock_rename()'s trap */
-	if (target && !strncmp(op->path, op->dst, strlen(op->dst)) &&
-	    op->path[strlen(op->dst)] == '/')
+	if (target && ws_above(&p, &t))
 		return -ENOTEMPTY;
 	if (target && e.is_dir && !t.is_dir)
 		return -ENOTDIR;
@@ -1175,13 +1506,13 @@ static int op_rename(struct ws *s, const struct ws_op *op)
 		return ret;
 	do {
 		ws_ctx(s, &c, NULL);
-		refs_alloc_margin_use(s->w.al, true);
+		refs_wsess_margin_use(&s->w, true);
 		ret = p.pdir == np.pdir ?
 		      refs_wns_rename(s->w.tx, &c, p.pdir, p.n16, p.units,
 				      np.n16, np.units, s->now) :
 		      refs_wns_move(s->w.tx, &c, p.pdir, p.n16, p.units,
 				    np.pdir, np.n16, np.units, s->now);
-		refs_alloc_margin_use(s->w.al, false);
+		refs_wsess_margin_use(&s->w, false);
 	} while (ws_again(s, ret));
 	ret = ws_post(s, ret, 0);
 	if (ret)
@@ -1197,10 +1528,8 @@ static int op_rename(struct ws *s, const struct ws_op *op)
 		memcpy(f->name, np.n16, 2U * np.units);
 		f->units = np.units;
 		/* 3.4: a move gives the file its original file ID (F-REC-023) */
-		if (!ws_lookup(s, np.pdir, np.n16, np.units, &t, st, true)) {
-			f->fdir = t.dir_id;
-			f->fnum = t.file_number;
-		}
+		if (!ws_lookup(s, np.pdir, np.n16, np.units, &t, st, true))
+			refs_entry_key(&t, &f->fdir, &f->fnum);
 	}
 	return 0;
 }
@@ -1248,6 +1577,7 @@ static int op_remove(struct ws *s, const char *path, bool dir)
 	struct refs_entry e;
 	struct ws_file *n;
 	struct ws_path p;
+	u64 fdir, fnum;
 	bool held = false, pending = false;
 	int ret = ws_get(s, path, &p, &e, stored);
 
@@ -1263,7 +1593,8 @@ static int op_remove(struct ws *s, const char *path, bool dir)
 	ret = refs_wsess_check(&s->w);
 	if (ret)
 		return ret;
-	n = dir ? NULL : ws_file_of(s, e.dir_id, e.file_number);
+	refs_entry_key(&e, &fdir, &fnum);
+	n = dir ? NULL : ws_file_of(s, fdir, fnum);
 	if (n && !n->open)
 		n = NULL;
 	ws_ctx(s, &c, NULL);
@@ -1300,12 +1631,12 @@ static int op_remove(struct ws *s, const char *path, bool dir)
 	} else {
 		do {
 			ws_ctx(s, &c, NULL);
-			refs_alloc_margin_use(s->w.al, true);
+			refs_wsess_margin_use(&s->w, true);
 			ret = dir ? refs_wns_rmdir(s->w.tx, &c, p.pdir, p.n16,
 						   p.units, s->now) :
 				    refs_wns_unlink(s->w.tx, &c, p.pdir, p.n16,
 						    p.units, s->now);
-			refs_alloc_margin_use(s->w.al, false);
+			refs_wsess_margin_use(&s->w, false);
 		} while (ws_again(s, ret));
 	}
 	ret = ws_post(s, ret, 0);
@@ -1314,6 +1645,9 @@ static int op_remove(struct ws *s, const char *path, bool dir)
 		n->units = 0;
 	return ret;
 }
+
+/* the attributes "pinned" and "unpinned" */
+#define WS_ATTR_PIN	0x180000U
 
 static int op_attr(struct ws *s, const struct ws_op *op)
 {
@@ -1340,8 +1674,10 @@ static int op_attr(struct ws *s, const struct ws_op *op)
 		if (ret || nattr == e.rec.attributes)
 			return ret;
 	} else {
-		/* system.dos_attrib: the low byte (FR-012 of 037) */
-		nattr = (e.rec.attributes & ~0xFFU) | (u8)op->a;
+		/* system.dos_attrib: the low byte (FR-012 of 037); */
+		/* system.ntfs_attrib: the pinned bits (057 FR-043) */
+		nattr = (e.rec.attributes & ~0xFFU) | (u8)op->a |
+			((u32)op->a & WS_ATTR_PIN);
 	}
 	do {
 		ws_ctx(s, &c, NULL);
@@ -1378,6 +1714,9 @@ static int op_settime(struct ws *s, const struct ws_op *op)
 	return ws_post(s, ret, 0);
 }
 
+/* what a step may ask for on 1.x, over the 128 KiB a stream can have */
+#define WS_STREAM_1X_MAX	0x100000U
+
 static int op_xattr(struct ws *s, const struct ws_op *op)
 {
 	u8 stored[2 * REFS_NS_NAME_MAX], sn[2 * REFS_NS_NAME_MAX];
@@ -1395,11 +1734,14 @@ static int op_xattr(struct ws *s, const struct ws_op *op)
 		ret = ws_name(op->stream, strlen(op->stream), sn, &su);
 	if (!ret)
 		ret = ws_ro(&e);
-	if (!ret && op->kind == WS_XSET && op->a > REFS_MAP_XATTR_MAX)
+	/* 1.x: the writer has a limit of its own (057 FR-042) */
+	if (!ret && op->kind == WS_XSET && op->a > REFS_MAP_XATTR_MAX &&
+	    (!s->w.vol->vbr.v1x || op->a > WS_STREAM_1X_MAX))
 		ret = -E2BIG;
 	if (!ret && op->kind == WS_XSET)
 		ret = key_of(op->path, op->stream, key, sizeof(key));
-	if (!ret && op->kind == WS_XSET)
+	/* a folder is the writer's refusal, also on a full volume */
+	if (!ret && op->kind == WS_XSET && !e.is_dir)
 		ret = ws_space(s, op->a);
 	if (ret)
 		return ret;
@@ -1524,6 +1866,10 @@ static int op_rp(struct ws *s, const struct ws_op *op)
 		return ret;
 	if (op->kind == WS_RPSET) {
 		ret = refs_reparse_read(s->w.ns, &e, &rp);
+		/* made in the open transaction: not on the volume yet */
+		if (ret == -ENOENT)
+			ret = ws_commit(s) ? -EIO :
+			      refs_reparse_read(s->w.ns, &e, &rp);
 		if (ret == -ENODATA) {
 			rp.tag = WS_RP_NEW_TAG;	/* a new reparse point: R-1 */
 			ret = 0;
@@ -1591,7 +1937,7 @@ static int op_slink(struct ws *s, const struct ws_op *op)
 	if (!ret && p.root)
 		ret = -EEXIST;
 	if (!ret)
-		ret = ws_lookup(s, p.pdir, p.n16, p.units, &e, stored, false);
+		ret = ws_find(s, &p, &e, stored);
 	if (!ret)
 		return -EEXIST;
 	if (ret != -ENOENT)
@@ -1685,7 +2031,7 @@ static int op_mkdev(struct ws *s, const struct ws_op *op)
 	if (!ret && p.root)
 		ret = -EEXIST;
 	if (!ret)
-		ret = ws_lookup(s, p.pdir, p.n16, p.units, &e, stored, false);
+		ret = ws_find(s, &p, &e, stored);
 	if (!ret)
 		return -EEXIST;
 	if (ret != -ENOENT)
@@ -1714,7 +2060,7 @@ static int op_special(struct ws *s, const struct ws_op *op)
 	if (!ret && p.root)
 		ret = -EEXIST;
 	if (!ret)
-		ret = ws_lookup(s, p.pdir, p.n16, p.units, &e, stored, false);
+		ret = ws_find(s, &p, &e, stored);
 	if (!ret)
 		return -EEXIST;
 	return ret == -ENOENT ? -EOPNOTSUPP : ret;
@@ -1771,6 +2117,7 @@ int ws_do(struct ws *s, const struct ws_op *op)
 		ret = op_punch(s, op);
 		break;
 	case WS_INTEG:
+	case WS_SPFLAG:
 		ret = op_integ(s, op);
 		break;
 	case WS_RENAME:
@@ -2082,14 +2429,38 @@ static void ls_err(struct ls *l, const char *path, const char *what, int err)
 			 err);
 }
 
-/* Read a stream whole; its SHA-256 */
+/* SHA-256 of @len zero bytes into @c, which nothing went into yet */
+static void ls_zeros(struct refs_sha256 *c, u64 len)
+{
+	static const u8 zero[1U << 16];
+
+	while (len) {
+		u32 n = len < sizeof(zero) ? (u32)len : sizeof(zero);
+
+		refs_sha256_update(c, zero, n);
+		len -= n;
+	}
+}
+
+/*
+ * The digest of a stream. All of it is read each time; that of one with
+ * nothing but zeros is worked out once for each size (the filler files of a
+ * nearly full seed are listed after every commit)
+ */
 static int ls_read(struct ls *l, struct refs_stream *st, u64 *size, char *hex)
 {
+	static struct {
+		u64 size;
+		char hex[65];
+	} known[16];
+	static u32 next;
 	struct refs_stream_info si;
 	struct refs_sha256 c;
 	u8 dig[32];
 	u64 off = 0;
+	bool zeros = true;
 	int ret = 0;
+	u32 i;
 
 	refs_stream_stat(st, &si);
 	refs_sha256_init(&c);
@@ -2102,13 +2473,31 @@ static int ls_read(struct ls *l, struct refs_stream *st, u64 *size, char *hex)
 			ret = -EIO;
 		if (ret)
 			break;
-		refs_sha256_update(&c, l->buf, n);
+		if (zeros && (l->buf[0] || memcmp(l->buf, l->buf + 1, n - 1))) {
+			ls_zeros(&c, off);
+			zeros = false;
+		}
+		if (!zeros)
+			refs_sha256_update(&c, l->buf, n);
 		off += n;
 	}
-	refs_sha256_final(&c, dig);
-	refs_sha256_hex(dig, hex);
 	*size = si.size;
 	l->c->bytes += off;
+	for (i = 0; zeros && !ret && i < ARRAY_SIZE(known); i++) {
+		if (known[i].hex[0] && known[i].size == off) {
+			memcpy(hex, known[i].hex, sizeof(known[i].hex));
+			return 0;
+		}
+	}
+	if (zeros)
+		ls_zeros(&c, off);
+	refs_sha256_final(&c, dig);
+	refs_sha256_hex(dig, hex);
+	if (zeros && !ret) {
+		known[next].size = off;
+		memcpy(known[next].hex, hex, sizeof(known[next].hex));
+		next = (next + 1) % ARRAY_SIZE(known);
+	}
 	return ret;
 }
 

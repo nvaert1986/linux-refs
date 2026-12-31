@@ -21,8 +21,9 @@ import re
 
 # a printk prefix with its time (the test kernels log with printk.time)
 STAMP = re.compile(r"\[\s*\d+\.\d+\] ")
-# init.c: printf("REFS-OP: %s %d %s%d\n", serial, index, "u"/"ok"/"e", ...)
-OP = re.compile(r"REFS-OP: (\S+) (\d+) (ok0|u0|e\d+)\s*$")
+# init.c: printf("REFS-OP: %s %d %s%d\n", serial, index, "u"/"ok"/"e", ...),
+# with "+RANGES,BYTES,NEW" behind the errno of a sparse that did a part
+OP = re.compile(r"REFS-OP: (\S+) (\d+) (ok0|u0|e\d+(?:\+\d+,\d+,[01])?)\s*$")
 
 
 class Joiner:
@@ -66,7 +67,7 @@ def stamped_results(lines):
         f = line.split()
         if len(f) != 4 or f[1] != "rwstep0":
             continue
-        r = f[3]
+        r = f[3].split("+")[0]
         if r == "ok0":
             r = "ok"
         elif r == "u0":
@@ -81,3 +82,26 @@ def stamped_results(lines):
         raise ValueError("no result of op %s, a later op has one"
                          % ", ".join(map(str, holes)))
     return ends
+
+
+def stamped_partial(lines, step):
+    """index -> the operation that took effect of each sparse of @step that
+    was refused after its size or data were there (run-step.py's "partial",
+    do_sparse())."""
+    out = {}
+    for line in lines:
+        f = line.split()
+        if len(f) != 4 or f[1] != "rwstep0" or "+" not in f[3]:
+            continue
+        ranges, count, new = (int(x) for x in f[3].split("+")[1].split(","))
+        op = step["ops"][int(f[2])]
+        zero = [list(z) for z in op["zero"][:ranges]]
+        if count and ranges < len(op["zero"]):
+            zero.append([op["zero"][ranges][0], count])
+        done = {"op": "trunc", "path": op["path"], "size": op["size"]}
+        if new:
+            done.update(op="create", pattern="lab", seed=op["seed"])
+        if zero:
+            done["zero"] = zero
+        out[int(f[2])] = done
+    return out

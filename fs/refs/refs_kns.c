@@ -45,9 +45,11 @@
 #include "refs_kwr.h"
 #include "refs_name.h"
 #include "refs_reparse.h"
+#include "refs_upcase.h"
 #include "refs_wea.h"
 #include "refs_wrp.h"
 #include "refs_wpolicy_feat.h"
+#include "refs_wver.h"
 
 /* 7.3.5 names the walk of an inode's aliases; 6.18 and 7.0 have d_u */
 #ifndef for_each_alias
@@ -185,7 +187,7 @@ static bool refs_kns_again(struct super_block *sb, int ret,
 {
 	struct refs_kwr *k = REFS_SB(sb)->kwr;
 
-	if (ret != -EAGAIN || !k->w.changed || refs_kwr_commit(sb) ||
+	if (!refs_wsess_again(&k->w, ret) || refs_kwr_commit(sb) ||
 	    k->w.poisoned)
 		return false;
 	refs_kwr_ctx(sb, c);
@@ -542,6 +544,71 @@ static void refs_kns_readdress(struct inode *inode, struct dentry *gone)
 	dput(alias);
 }
 
+/*
+ * Another name addresses @inode, whose name (@gdir, @n16) went: a cached alias
+ * other than @gone, else one its 0x40 record lists (refs_wns_other_name(); a
+ * record changed in this transaction: commit, then again). An alias alone
+ * misses a name not cached (dropped, or never looked up); refs-fuse, which knew
+ * two names per file, lost the third this way (fuse-fuzz seed 4373).
+ *
+ * Context: holds the core lock; @inode has no address (wpdir 0).
+ * Return: true when it has one again.
+ */
+static bool refs_kns_find_addr(struct inode *inode, struct dentry *gone,
+			       u64 gdir, const u8 *n16, u16 nu)
+{
+	struct super_block *sb = inode->i_sb;
+	struct refs_inode_info *ri = REFS_I(inode);
+	struct refs_wns_ctx c;
+	u64 odir = 0;
+	u16 ou = 0;
+	u8 *buf;
+	int ret;
+
+	refs_kns_readdress(inode, gone);
+	if (ri->wpdir)
+		return true;
+	buf = kmalloc(2 * REFS_NS_NAME_MAX, GFP_NOFS);
+	if (!buf)
+		return false;
+	/*
+	 * A context of the volume as it is now: the caller's change (its
+	 * refs_kns_done()) and the lookups of refs_kns_readdress() can commit,
+	 * and a commit closes the namespace and the volume a context of before
+	 * points into (refs_wsess.c reopen())
+	 */
+	refs_kwr_ctx(sb, &c);
+	do {
+		ret = refs_wns_other_name(REFS_SB(sb)->kwr->w.tx, &c,
+					  ri->e.file_number, ri->e.dir_id,
+					  gdir, n16, nu, &odir, buf, &ou);
+	} while (refs_kns_again(sb, ret, &c));
+	if (!ret) {
+		memcpy(ri->name16, buf, 2 * ou);
+		ri->e.name = ri->name16;
+		ri->e.name_len = ou;
+		ri->wpdir = odir;
+	}
+	kfree(buf);
+	return !ret;
+}
+
+/*
+ * @inode is no longer on the volume, but a program may hold it: an open or
+ * current folder, an O_PATH descriptor. Kept at its name, a chmod, utimes or
+ * setxattr through it changes, and a refresh shows, whatever gets that name
+ * next (dead-names.h). @gone: false when it has other names, but none was
+ * found: its data are then an error to write, not to be dropped.
+ *
+ * Context: holds the core lock.
+ */
+static void refs_kns_no_addr(struct inode *inode, bool gone)
+{
+	REFS_I(inode)->wpdir = 0;
+	REFS_I(inode)->e.name_len = 0;
+	REFS_I(inode)->wgone = gone;
+}
+
 /**
  * refs_kns_hidden() - is a name of @dir_id unlinked while its file is open
  * @sbi: the mount
@@ -575,6 +642,7 @@ static int refs_kns_hide(struct inode *dir, struct inode *inode,
 	struct refs_sb_info *sbi = REFS_SB(sb);
 	struct refs_inode_info *ri = REFS_I(inode);
 	struct refs_wns_ctx c;
+	u64 fdir, fnum;
 	int ret = 0;
 
 	for (;;) {
@@ -593,10 +661,10 @@ static int refs_kns_hide(struct inode *dir, struct inode *inode,
 		ret = refs_wns_usn_hide(sbi->kwr->w.tx, &c,
 					REFS_I(dir)->e.dir_id, n16, units,
 					now);
+	refs_entry_key(&ri->e, &fdir, &fnum);
 	if (!ret)
 		ret = refs_wpend_add(&sbi->kwr->w.pend, REFS_I(dir)->e.dir_id,
-				     n16, units, ri->e.dir_id,
-				     ri->e.file_number);
+				     n16, units, fdir, fnum);
 	if (!ret) {
 		ri->pending = true;
 		refs_kns_mark(dir);
@@ -713,7 +781,9 @@ int refs_kns_open(struct inode *inode, struct file *file)
 		mutex_lock(&sbi->lock);
 		refs_kwr_ctx(inode->i_sb, &c);
 		journal = !!c.usn;
-		ret = refs_wns_hopen(&c, ri->e.dir_id, ri->e.file_number,
+		/* through /proc/self/fd of an O_PATH descriptor */
+		ret = ri->wgone ? -ENOENT :
+		      refs_wns_hopen(&c, ri->e.dir_id, ri->e.file_number,
 				     REFS_I(d_inode(parent))->e.dir_id, n16,
 				     units, &kf->wh);
 		mutex_unlock(&sbi->lock);
@@ -775,11 +845,15 @@ static void refs_kns_hend(struct inode *inode, struct file *file,
 		dput(parent);
 		sbi->kwr->alldirs = sbi->vgen + 1;
 		refs_kns_mark(inode);
-		if (ri->wpdir == g->dir_id && ri->e.name_len == g->units &&
-		    !memcmp(ri->e.name, g->name, 2 * g->units)) {
+		if (ri->wpdir == g->dir_id &&
+		    refs_name_eq_nocase(sbi->upcase, ri->e.name,
+					ri->e.name_len, g->name, g->units)) {
 			ri->wpdir = 0;
-			if (inode->i_nlink)
-				refs_kns_readdress(inode, file->f_path.dentry);
+			/* the name went from the count at its unlink */
+			if (inode->i_nlink &&
+			    !refs_kns_find_addr(inode, file->f_path.dentry,
+						g->dir_id, g->name, g->units))
+				refs_kns_no_addr(inode, false);
 		}
 	}
 	if (!ret && g->final)
@@ -987,7 +1061,7 @@ void refs_kns_evict(struct inode *inode)
 	struct refs_inode_info *ri = REFS_I(inode);
 	struct refs_wns_ctx c;
 	unsigned int nofs;
-	u64 now = refs_kwr_now(), dir = 0;
+	u64 now = refs_kwr_now(), dir = 0, fdir, fnum;
 	u16 units = 0;
 	u8 *n16;
 	int ret;
@@ -997,17 +1071,18 @@ void refs_kns_evict(struct inode *inode)
 	n16 = kmalloc(2 * REFS_NS_NAME_MAX, GFP_KERNEL);
 	mutex_lock(&sbi->lock);
 	ret = n16 ? refs_kwr_check(sb) : -ENOMEM;
+	refs_entry_key(&ri->e, &fdir, &fnum);
 	if (!ret)
-		ret = refs_wpend_drop(&sbi->kwr->w.pend, ri->e.dir_id,
-				      ri->e.file_number, &dir, n16, &units);
+		ret = refs_wpend_drop(&sbi->kwr->w.pend, fdir, fnum, &dir, n16,
+				      &units);
 	if (!ret) {
 		refs_kwr_ctx(sb, &c);
 		c.usn_open_delete = true;
 		do {
-			refs_alloc_margin_use(sbi->kwr->w.al, true);
+			refs_wsess_margin_use(&sbi->kwr->w, true);
 			ret = refs_wns_unlink(sbi->kwr->w.tx, &c, dir, n16,
 					      units, now);
-			refs_alloc_margin_use(sbi->kwr->w.al, false);
+			refs_wsess_margin_use(&sbi->kwr->w, false);
 		} while (refs_kns_again(sb, ret, &c));
 		ret = refs_kns_done(sb, ret);
 		/* the listing of its folder must not show the name any more */
@@ -1015,8 +1090,8 @@ void refs_kns_evict(struct inode *inode)
 			sbi->kwr->alldirs = sbi->vgen + 1;
 		/* refused before a change: hidden and held until the unmount */
 		if (ret == -EOPNOTSUPP &&
-		    !refs_wpend_add(&sbi->kwr->w.pend, dir, n16, units,
-				    ri->e.dir_id, ri->e.file_number))
+		    !refs_wpend_add(&sbi->kwr->w.pend, dir, n16, units, fdir,
+				    fnum))
 			ret = 1;
 	}
 	mutex_unlock(&sbi->lock);
@@ -1031,13 +1106,9 @@ void refs_kns_evict(struct inode *inode)
 }
 
 /*
- * The name (@gdir, @n16) that addressed linked file @inode is gone (an
- * unlink, or a rename or move over it): another of its names addresses it,
- * a cached alias other than @gone, else one its 0x40 record lists
- * (refs_wns_other_name(); a record changed in this transaction: commit,
- * then again). An alias alone misses a name not cached (dropped, or never
- * looked up); refs-fuse, which knew two names per file, lost the third
- * this way (fuse-fuzz seed 4373).
+ * @inode loses the name (@gdir, @n16) it is addressed by (@gone: of an
+ * unlink, or a rename or move over it): another of its names, when it has one
+ * (refs_kns_find_addr()).
  *
  * Context: holds the core lock.
  * Return: true when @inode has an address again.
@@ -1045,43 +1116,9 @@ void refs_kns_evict(struct inode *inode)
 static bool refs_kns_other_addr(struct inode *inode, struct dentry *gone,
 				u64 gdir, const u8 *n16, u16 nu)
 {
-	struct super_block *sb = inode->i_sb;
-	struct refs_inode_info *ri = REFS_I(inode);
-	struct refs_wns_ctx c;
-	u64 odir = 0;
-	u16 ou = 0;
-	u8 *buf;
-	int ret;
-
-	ri->wpdir = 0;
-	if (inode->i_nlink <= 1)
-		return false;
-	refs_kns_readdress(inode, gone);
-	if (ri->wpdir)
-		return true;
-	buf = kmalloc(2 * REFS_NS_NAME_MAX, GFP_NOFS);
-	if (!buf)
-		return false;
-	/*
-	 * A context of the volume as it is now: the caller's change (its
-	 * refs_kns_done()) and the lookups of refs_kns_readdress() can commit,
-	 * and a commit closes the namespace and the volume a context of before
-	 * points into (refs_wsess.c reopen())
-	 */
-	refs_kwr_ctx(sb, &c);
-	do {
-		ret = refs_wns_other_name(REFS_SB(sb)->kwr->w.tx, &c,
-					  ri->e.file_number, ri->e.dir_id,
-					  gdir, n16, nu, &odir, buf, &ou);
-	} while (refs_kns_again(sb, ret, &c));
-	if (!ret) {
-		memcpy(ri->name16, buf, 2 * ou);
-		ri->e.name = ri->name16;
-		ri->e.name_len = ou;
-		ri->wpdir = odir;
-	}
-	kfree(buf);
-	return !ret;
+	REFS_I(inode)->wpdir = 0;
+	return inode->i_nlink > 1 &&
+	       refs_kns_find_addr(inode, gone, gdir, n16, nu);
 }
 
 /* unlink and rmdir: in the open transaction, the margin may be used */
@@ -1137,7 +1174,7 @@ static int refs_kns_remove(struct inode *dir, struct dentry *dentry,
 	if (!ret) {
 		refs_kwr_ctx(sb, &c);
 		do {
-			refs_alloc_margin_use(sbi->kwr->w.al, true);
+			refs_wsess_margin_use(&sbi->kwr->w, true);
 			ret = is_dir ?
 			      refs_wns_rmdir(sbi->kwr->w.tx, &c,
 					     REFS_I(dir)->e.dir_id, n16, units,
@@ -1145,7 +1182,7 @@ static int refs_kns_remove(struct inode *dir, struct dentry *dentry,
 			      refs_wns_unlink(sbi->kwr->w.tx, &c,
 					      REFS_I(dir)->e.dir_id, n16, units,
 					      now);
-			refs_alloc_margin_use(sbi->kwr->w.al, false);
+			refs_wsess_margin_use(&sbi->kwr->w, false);
 		} while (refs_kns_again(sb, ret, &c));
 		ret = refs_kns_done(sb, ret);
 	}
@@ -1153,12 +1190,19 @@ static int refs_kns_remove(struct inode *dir, struct dentry *dentry,
 		refs_kns_mark(dir);
 		refs_kns_mark(inode);
 	}
-	/* the name the writer addressed it by is gone: the next one found */
-	if (!ret && !is_dir && REFS_I(inode)->wpdir == REFS_I(dir)->e.dir_id &&
-	    REFS_I(inode)->e.name_len == units &&
-	    !memcmp(REFS_I(inode)->e.name, n16, 2 * units))
-		refs_kns_other_addr(inode, dentry, REFS_I(dir)->e.dir_id, n16,
-				    units);
+	/*
+	 * the name the writer addressed it by is gone: the next one found
+	 * (@n16 is as the dcache has it, maybe in another case), else none
+	 */
+	if (!ret && is_dir) {
+		refs_kns_no_addr(inode, true);
+	} else if (!ret && REFS_I(inode)->wpdir == REFS_I(dir)->e.dir_id &&
+		   refs_name_eq_nocase(sbi->upcase, REFS_I(inode)->e.name,
+				       REFS_I(inode)->e.name_len, n16, units)) {
+		if (!refs_kns_other_addr(inode, dentry, REFS_I(dir)->e.dir_id,
+					 n16, units))
+			refs_kns_no_addr(inode, inode->i_nlink <= 1);
+	}
 	mutex_unlock(&sbi->lock);
 removed:
 	if (!ret) {
@@ -1188,8 +1232,9 @@ int refs_kns_rmdir(struct inode *dir, struct dentry *dentry)
  * The name @n16 of @ndir that a rename or move replaced names the moved
  * file now (F-WR-124): a target addressed by it is addressed by another
  * of its names (refs_kns_other_addr()); without one it has no address (it
- * goes with the rename). Kept at the replaced name, its writes would go
- * into the moved file (refs-fuse: fuse-fuzz seed 3758).
+ * goes with the rename), as a folder, which has one name. Kept at the
+ * replaced name, its writes would go into the moved file (refs-fuse:
+ * fuse-fuzz seed 3758).
  *
  * Context: holds the core lock.
  */
@@ -1199,12 +1244,16 @@ static void refs_kns_replaced(struct inode *target, struct inode *ndir,
 	struct refs_inode_info *ti = REFS_I(target);
 	u64 adir = ti->wpdir ? ti->wpdir : ti->e.dir_id;
 
+	if (S_ISDIR(target->i_mode)) {
+		refs_kns_no_addr(target, true);
+		return;
+	}
 	if (adir != REFS_I(ndir)->e.dir_id || ti->e.name_len != nu ||
 	    memcmp(ti->e.name, n16, 2 * nu))
 		return;
 	if (!refs_kns_other_addr(target, ndentry, REFS_I(ndir)->e.dir_id, n16,
 				 nu))
-		ti->e.name_len = 0;
+		refs_kns_no_addr(target, target->i_nlink <= 1);
 }
 
 /*
@@ -1263,7 +1312,7 @@ int refs_kns_rename(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 	if (!ret) {
 		refs_kwr_ctx(sb, &c);
 		do {
-			refs_alloc_margin_use(sbi->kwr->w.al, true);
+			refs_wsess_margin_use(&sbi->kwr->w, true);
 			ret = odir == ndir ?
 			      refs_wns_rename(sbi->kwr->w.tx, &c,
 					      REFS_I(odir)->e.dir_id, o16, ou,
@@ -1271,7 +1320,7 @@ int refs_kns_rename(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 			      refs_wns_move(sbi->kwr->w.tx, &c,
 					    REFS_I(odir)->e.dir_id, o16, ou,
 					    REFS_I(ndir)->e.dir_id, n16, nu, now);
-			refs_alloc_margin_use(sbi->kwr->w.al, false);
+			refs_wsess_margin_use(&sbi->kwr->w, false);
 		} while (refs_kns_again(sb, ret, &c));
 		ret = refs_kns_done(sb, ret);
 	}
@@ -1306,10 +1355,10 @@ int refs_kns_rename(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 		refs_kns_mark(inode);
 		refs_kns_mark(odir);
 		refs_kns_mark(ndir);
-		if (target)
+		if (target) {
 			refs_kns_mark(target);
-		if (target && !S_ISDIR(target->i_mode))
 			refs_kns_replaced(target, ndir, ndentry, n16, nu);
+		}
 	}
 	mutex_unlock(&sbi->lock);
 	if (!ret) {
@@ -1329,33 +1378,210 @@ out:
 	return ret;
 }
 
+/*
+ * Does @inode get a cluster for each byte up to its end? On 1.x always, on
+ * 3.x when it is not sparse (F-REC-085)
+ */
+static bool kns_fills(struct inode *inode)
+{
+	return refs_wsess_fills(&REFS_SB(inode->i_sb)->kwr->w) ||
+	       !(REFS_I(inode)->e.rec.attributes & REFS_ATTR_SPARSE);
+}
+
 /**
- * refs_kns_space() - may @bytes of new data be accepted (FR-013)
- * @sb: the super block
- * @bytes: the data
+ * refs_kns_waits() - the clusters the growth of @inode waits for
+ * @inode: the file
+ * @end: its end with the data being accepted; 0: nothing waits any more (it
+ *	has all its clusters, or goes)
  *
- * As refs-fuse (037 FR-015): the allocator's budget must hold the data
- * plus 64 pages for its metadata, and the dirty data not yet written back
- * (the reservations, T018, refs_kresv_need()). When it does not and the
- * open transaction holds changes, it commits first (what it freed comes
- * back) and asks again.
+ * The bytes of the dirty folios do not tell it where a file gets a cluster
+ * for each byte up to its end: 100 files of 1000 bytes take 100 clusters of
+ * 64 KiB, and one byte far past the end takes all before it. Counted too
+ * low, writes are accepted that find no cluster at the writeback, and that
+ * ends the writing of the mount.
  *
  * Context: holds the core lock.
- * Return: 0, -ENOSPC, or refs_kwr_check()'s error.
  */
-int refs_kns_space(struct super_block *sb, u64 bytes)
+void refs_kns_waits(struct inode *inode, u64 end)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	u64 n = 0;
+
+	if (end && kns_fills(inode)) {
+		u32 cs = sbi->vol->vbr.cluster_size;
+
+		if (!ri->waits)
+			ri->has = div_u64(i_size_read(inode) + cs - 1, cs);
+		n = div_u64(end + cs - 1, cs);
+		n = n > ri->has ? n - ri->has : 0;
+	}
+	sbi->waits += n - ri->waits;
+	ri->waits = n;
+	if (!end) {
+		sbi->waits -= ri->over;
+		ri->over = 0;
+	}
+}
+
+/* Is any byte of cluster @c dirty? Then the cluster is counted already */
+static bool kns_cluster_dirty(struct inode *inode, u64 c)
+{
+	u32 cs = REFS_SB(inode->i_sb)->vol->vbr.cluster_size;
+	pgoff_t first = (c * cs) >> PAGE_SHIFT;
+	pgoff_t end = (c * cs + cs - 1) >> PAGE_SHIFT;
+	XA_STATE(xas, &inode->i_mapping->i_pages, first);
+	void *folio;
+
+	rcu_read_lock();
+	do {
+		folio = xas_find_marked(&xas, end, PAGECACHE_TAG_DIRTY);
+	} while (xas_retry(&xas, folio));
+	rcu_read_unlock();
+	return folio;
+}
+
+/**
+ * refs_kns_waits_at() - the clusters a write within a file waits for
+ * @inode: the file
+ * @pos: where it writes
+ * @len: how much
+ *
+ * Data in the clusters a file has may take new ones on 3.x: with integrity
+ * streams, in shared or compressed clusters, in the holes of a sparse file.
+ * Which of them do is only known at the writeback, so each counts, once and
+ * whole, however little of it is written. Call it after refs_kns_waits().
+ *
+ * Context: holds the core lock.
+ */
+void refs_kns_waits_at(struct inode *inode, u64 pos, u32 len)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	u32 cs = sbi->vol->vbr.cluster_size;
+	u64 c, end, has;
+
+	if (!len || refs_wsess_fills(&sbi->kwr->w))
+		return;			/* 1.x: in place, no hole here */
+	end = div_u64(pos + len - 1, cs);
+	has = kns_fills(inode) ? ri->waits ? ri->has :
+	      div_u64(i_size_read(inode) + cs - 1, cs) : U64_MAX;
+	for (c = div_u64(pos, cs); c <= end && c < has; c++) {
+		if (kns_cluster_dirty(inode, c))
+			continue;
+		ri->over++;
+		sbi->waits++;
+	}
+}
+
+/* @len bytes at @pos are written: the file has the clusters for them */
+static void kns_waits_written(struct inode *inode, u64 pos, u32 len)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+	u32 cs = sbi->vol->vbr.cluster_size;
+	u64 lo, end, n;
+
+	if (!len)
+		return;
+	lo = div_u64(pos, cs);
+	end = div_u64(pos + len - 1, cs) + 1;
+	/* those within the file: the first may be from the write before */
+	n = ri->waits ? min(end, ri->has) : end;
+	if (lo == ri->last)
+		lo++;
+	ri->last = end - 1;
+	if (n > lo) {
+		n = min(n - lo, ri->over);
+		ri->over -= n;
+		sbi->waits -= n;
+	}
+	if (!ri->waits || end <= ri->has)
+		return;
+	n = min(end - ri->has, ri->waits);
+	ri->has += n;
+	ri->waits -= n;
+	sbi->waits -= n;
+}
+
+/**
+ * refs_kns_waits_done() - after a writeback: nothing dirty waits for nothing
+ * @inode: the file
+ *
+ * What was counted twice, or for folios truncated away, ends here.
+ */
+void refs_kns_waits_done(struct inode *inode)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+	struct refs_inode_info *ri = REFS_I(inode);
+
+	if (!READ_ONCE(ri->waits) && !READ_ONCE(ri->over))
+		return;
+	mutex_lock(&sbi->lock);
+	if (!atomic_read(&ri->adding) &&
+	    !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY))
+		refs_kns_waits(inode, 0);
+	mutex_unlock(&sbi->lock);
+}
+
+/*
+ * No room: the dirty data are written back, so that they no longer count
+ * with the room for names beside them, and the caller asks again. Holds
+ * neither the core lock nor a folio.
+ */
+bool refs_kns_room_wait(struct super_block *sb)
+{
+	if (!READ_ONCE(REFS_SB(sb)->waits))
+		return false;
+	try_to_writeback_inodes_sb(sb, WB_REASON_FS_FREE_SPACE);
+	return true;
+}
+
+/**
+ * refs_kns_waiting() - the clusters accepted data still waits for
+ * @sbi: the mount, with a writer
+ *
+ * On 3.x never less than the dirty bytes take (T018, refs_kresv_need()).
+ *
+ * Context: holds the core lock.
+ * Return: the number of clusters.
+ */
+u64 refs_kns_waiting(struct refs_sb_info *sbi)
+{
+	struct refs_kwr *k = sbi->kwr;
+
+	if (refs_wsess_fills(&k->w))
+		return sbi->waits;
+	return max(sbi->waits,
+		   refs_kresv_need(atomic64_read(&k->dirty), 0,
+				   sbi->vol->vbr.cluster_size, 0));
+}
+
+static void kns_ask(struct refs_sb_info *sbi, u64 bytes,
+		    struct refs_wsess_ask *q)
+{
+	q->waits = refs_kns_waiting(sbi);
+	q->data = q->waits +
+		  refs_kresv_need(0, bytes, sbi->vol->vbr.cluster_size, 0);
+}
+
+/*
+ * As refs-fuse (037 FR-015): the allocator must have room for the change and
+ * its metadata, and for the dirty data not yet written back (the
+ * reservations). When it has not and the open transaction holds changes, it
+ * commits first (what it freed comes back) and asks again. Returns 0,
+ * -ENOSPC, -EIO when that commit failed, or refs_kwr_check()'s error.
+ */
+static int kns_room(struct super_block *sb, u64 bytes, struct refs_wsess_ask *q)
 {
 	struct refs_kwr *k = REFS_SB(sb)->kwr;
-	u64 need;
 	int ret;
 
 	ret = refs_kwr_check(sb);
 	if (ret)
 		return ret;
-	need = refs_kresv_need(atomic64_read(&k->dirty), bytes,
-			       k->w.vol->vbr.cluster_size,
-			       k->w.vol->vbr.clusters_per_page);
-	if (refs_wsess_budget(&k->w) >= need)
+	kns_ask(REFS_SB(sb), bytes, q);
+	if (refs_wsess_room(&k->w, q))
 		return 0;
 	/*
 	 * the open transaction holds what it freed (pages and clusters come
@@ -1365,11 +1591,46 @@ int refs_kns_space(struct super_block *sb, u64 bytes)
 	 */
 	if (!k->w.changed || k->w.poisoned || refs_kwr_commit(sb) ||
 	    k->w.poisoned)
-		return -ENOSPC;
-	need = refs_kresv_need(atomic64_read(&k->dirty), bytes,
-			       k->w.vol->vbr.cluster_size,
-			       k->w.vol->vbr.clusters_per_page);
-	return refs_wsess_budget(&k->w) < need ? -ENOSPC : 0;
+		return refs_wsess_no_room(&k->w);
+	kns_ask(REFS_SB(sb), bytes, q);
+	return refs_wsess_room(&k->w, q) ? 0 : refs_wsess_no_room(&k->w);
+}
+
+/**
+ * refs_kns_space() - may @bytes of new data be accepted (FR-013)
+ * @sb: the super block
+ * @bytes: the data; 0 for a new name
+ *
+ * Context: holds the core lock.
+ * Return: as kns_room().
+ */
+int refs_kns_space(struct super_block *sb, u64 bytes)
+{
+	struct refs_wsess_ask q = {};
+
+	return kns_room(sb, bytes, &q);
+}
+
+/**
+ * refs_kns_space_file() - may a file be written or grown
+ * @inode: the file
+ * @end: where the change ends
+ * @bytes: the data written, 0 when only the size changes
+ *
+ * A file that is not sparse needs all clusters up to @end. Where only data
+ * past the end takes clusters (1.x), an overwrite needs no room (spec 057
+ * FR-023).
+ *
+ * Context: holds the core lock.
+ * Return: as kns_room().
+ */
+int refs_kns_space_file(struct inode *inode, u64 end, u64 bytes)
+{
+	struct refs_wsess_ask q = {
+		.file = true, .has = i_size_read(inode), .end = end,
+		.sparse = REFS_I(inode)->e.rec.attributes & REFS_ATTR_SPARSE };
+
+	return kns_room(inode->i_sb, bytes, &q);
 }
 
 /**
@@ -1400,6 +1661,16 @@ int refs_kns_write(struct inode *inode, loff_t pos, const void *data, u32 len)
 
 	nofs = memalloc_nofs_save();
 	mutex_lock(&sbi->lock);
+	/*
+	 * unlinked before its data were written, and held: they go with it,
+	 * and must not fail the sync of the volume
+	 */
+	if (ri->wgone) {
+		refs_kns_waits(inode, 0);
+		mutex_unlock(&sbi->lock);
+		memalloc_nofs_restore(nofs);
+		return 0;
+	}
 	refs_kns_addr(inode, &dir);
 	ret = refs_kwr_check(sb);
 	if (!ret) {
@@ -1413,8 +1684,12 @@ int refs_kns_write(struct inode *inode, loff_t pos, const void *data, u32 len)
 		if (ret == -EAGAIN)
 			ret = -EIO;
 		ret = refs_kwr_done(sb, ret, len);
-		if (!ret)
+		if (!ret) {
 			refs_kns_mark(inode);
+			kns_waits_written(inode, pos, len);
+		} else {
+			refs_kns_waits(inode, 0);	/* the data are lost */
+		}
 	}
 	mutex_unlock(&sbi->lock);
 	memalloc_nofs_restore(nofs);
@@ -1488,11 +1763,16 @@ int refs_kns_setattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 	if ((attr->ia_valid & (ATTR_SIZE | ATTR_MTIME | ATTR_ATIME)) &&
 	    refs_kns_ro(inode))
 		return -EPERM;
-	if (attr->ia_valid & ATTR_SIZE) {
-		/* the dirty folios first: the core's size is the written one */
+	if (attr->ia_valid & (ATTR_SIZE | ATTR_MTIME_SET | ATTR_ATIME_SET)) {
+		/*
+		 * the dirty folios first: the core's size is the written one,
+		 * and their writeback sets the times (cp -p, tar)
+		 */
 		ret = filemap_write_and_wait(inode->i_mapping);
 		if (ret)
 			return ret;
+	}
+	if (attr->ia_valid & ATTR_SIZE) {
 		if (attr->ia_valid & ATTR_FILE)
 			uh = refs_kns_uh(attr->ia_file);
 		/* the size change sets them (data_op(), F-WR-063) */
@@ -1521,19 +1801,21 @@ int refs_kns_setattr(REFS_IDMAP_CONST struct mnt_idmap *idmap,
 					  attr->ia_mode & 07777, &nattr);
 	if (!ret && (attr->ia_valid & ATTR_SIZE) &&
 	    attr->ia_size > i_size_read(inode))
-		ret = refs_kns_space(sb, 0);
+		ret = refs_kns_space_file(inode, attr->ia_size, 0);
 	if (!ret && (attr->ia_valid & ATTR_SIZE)) {
 		refs_kwr_ctx(sb, &c);
 		do {
 			c.usn_h = uh;
-			refs_alloc_margin_use(sbi->kwr->w.al,
+			refs_wsess_margin_use(&sbi->kwr->w,
 					      attr->ia_size < i_size_read(inode));
 			ret = refs_wns_setsize(sbi->kwr->w.tx, &c, dir,
 					       ri->e.name, ri->e.name_len,
 					       attr->ia_size, refs_kwr_now());
-			refs_alloc_margin_use(sbi->kwr->w.al, false);
+			refs_wsess_margin_use(&sbi->kwr->w, false);
 		} while (refs_kns_again(sb, ret, &c));
 		ret = refs_kns_done(sb, ret);
+		if (!ret)
+			refs_kns_waits(inode, 0);	/* all of it has a place */
 	}
 	if (!ret && (pw || pa) && inode != d_inode(sb->s_root)) {
 		refs_kwr_ctx(sb, &c);
@@ -2076,7 +2358,8 @@ static bool refs_kns_wsl(struct super_block *sb)
 	if (!sbi->opts.wsl)
 		return false;
 	mutex_lock(&sbi->lock);
-	wsl = !refs_wpolicy_feat_get(sbi->vol->vbr.minor, &fp) && fp->ea_wsl;
+	wsl = !refs_wpolicy_feat_get(refs_wver_key(&sbi->vol->vbr), &fp) &&
+	      fp->ea_wsl;
 	mutex_unlock(&sbi->lock);
 	return wsl;
 }
@@ -2234,7 +2517,7 @@ long refs_kns_fallocate(struct file *file, int mode, loff_t off, loff_t len)
 		goto unlock;
 	mutex_lock(&sbi->lock);
 	refs_kns_addr(inode, &dir);
-	ret = refs_kns_space(sb, 0);
+	ret = refs_kns_space_file(inode, end, 0);
 	if (!ret) {
 		refs_kwr_ctx(sb, &c);
 		do {

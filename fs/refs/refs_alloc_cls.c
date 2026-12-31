@@ -146,17 +146,17 @@ static const struct refs_ver_rules refs_vrules[] = {
 
 /**
  * refs_ver_rules() - what the allocator does on a version
- * @minor: minor version
+ * @vkey: version key (refs_wver_key())
  *
  * Return: the rules for 3.1 to 3.4, 3.7 and 3.14; NULL for every other
  * version (3.5, 3.6, 3.8 and the rest are refused).
  */
-const struct refs_ver_rules *refs_ver_rules(unsigned int minor)
+const struct refs_ver_rules *refs_ver_rules(unsigned int vkey)
 {
 	u32 i;
 
 	for (i = 0; i < ARRAY_SIZE(refs_vrules); i++)
-		if (refs_vrules[i].minor == minor)
+		if (refs_vrules[i].minor == vkey)
 			return &refs_vrules[i];
 	return NULL;
 }
@@ -280,7 +280,7 @@ static enum refs_acls old_class(const struct refs_alloc *al,
 
 	if (c->flags != REFS_CF_DATA && c->flags != REFS_CF_META &&
 	    c->flags != REFS_CF_OWN20 && c->flags != REFS_CF_OWN20_MIXED &&
-	    !(c->flags == REFS_CF_RESERVE40 && al->minor == 3))
+	    !(c->flags == REFS_CF_RESERVE40 && al->vkey == 3))
 		return REFS_ACLS_UNKNOWN;
 	log = al->fixed.have_log && c->start < al->fixed.log_end &&
 	      al->fixed.log_start < c->start + c->len;
@@ -325,8 +325,8 @@ static enum refs_acls old_class(const struct refs_alloc *al,
 enum refs_acls refs_alloc_class(const struct refs_alloc *al,
 				const struct refs_acont *c)
 {
-	u8 ver = al->minor == 4 ? VER34 : al->minor == 7 ? VER37 : VER314;
-	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	u8 ver = al->vkey == 4 ? VER34 : al->vkey == 7 ? VER37 : VER314;
+	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
 	enum refs_acls cls = REFS_ACLS_UNKNOWN;
 	enum refs_orel r20, r22;
 	bool log, tail;
@@ -397,7 +397,7 @@ bool refs_alloc_data_state(const struct refs_alloc *al, u32 k, u32 *state)
 	const struct refs_acont *c;
 	u64 alloc;
 
-	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
 
 	if (!vr || !vr->data_states || k >= al->ncont)
 		return false;
@@ -468,7 +468,7 @@ static bool old_take_ok(const struct refs_acont *c, enum refs_acls cls,
 static bool take_ok(const struct refs_alloc *al, const struct refs_acont *c,
 		    enum refs_acls cls, enum refs_walloc_kind k)
 {
-	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
 
 	/*
 	 * 3.1 to 3.3: past container 0 only with al->next_meta (W-7, set at
@@ -493,7 +493,7 @@ static bool take_ok(const struct refs_alloc *al, const struct refs_acont *c,
 static int free_table(const struct refs_alloc *al, enum refs_walloc_kind k,
 		      u64 lcn, u32 n, enum refs_atab *tbl)
 {
-	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
 	static const enum refs_atab bands[] = {
 		REFS_AT_CONTAINER, REFS_AT_SMALL
 	};
@@ -655,8 +655,8 @@ int refs_alloc_find(struct refs_alloc *al, enum refs_walloc_kind k, u32 n,
 			return ret;
 		if (k == REFS_WA_PAGE && !al->next_meta) {
 			/* 3.1 to 3.3: container 0 only (refs_alloc_open()) */
-			if (refs_ver_rules(al->minor) &&
-			    refs_ver_rules(al->minor)->old) {
+			if (refs_ver_rules(al->vkey) &&
+			    refs_ver_rules(al->vkey)->old) {
 				al->why = REFS_AQ_META_CONT0;
 				refs_log_ratelimited(REFS_LOG_WARN,
 						     "refs: no room for a page (ENOSPC): %s",
@@ -672,7 +672,7 @@ int refs_alloc_find(struct refs_alloc *al, enum refs_walloc_kind k, u32 n,
 	 * 3.1 to 3.3: where pages of tables 0x20 and 0x22 go once their runs
 	 * are full is open (F-WR-130 "Metadata space", W-7)
 	 */
-	if (refs_ver_rules(al->minor) && refs_ver_rules(al->minor)->old &&
+	if (refs_ver_rules(al->vkey) && refs_ver_rules(al->vkey)->old &&
 	    (k == REFS_WA_PAGE_ALLOC || k == REFS_WA_PAGE_CONT)) {
 		al->why = REFS_AQ_RUNS_FULL;
 		return -EOPNOTSUPP;
@@ -943,7 +943,7 @@ int refs_alloc_take(struct refs_alloc *al, enum refs_walloc_kind k, u32 n,
 static bool free_class_ok(const struct refs_alloc *al,
 			  enum refs_walloc_kind k, enum refs_acls cls)
 {
-	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
 
 	/*
 	 * 3.1 to 3.3: Windows puts pages and data where its allocator finds
@@ -1130,12 +1130,13 @@ void refs_alloc_poison(struct refs_alloc *al)
 }
 
 static int op_take(void *ctx, enum refs_walloc_kind k, u32 n,
-		   struct refs_walloc_place *out)
+		   struct refs_w1x_own *own, struct refs_walloc_place *out)
 {
 	return refs_alloc_take(ctx, k, n, out);
 }
 
-static int op_free_at(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n)
+static int op_free_at(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n,
+		      struct refs_w1x_own *own)
 {
 	return refs_alloc_free_at(ctx, k, lcn, n);
 }
@@ -1265,15 +1266,27 @@ void refs_alloc_margin_use(struct refs_alloc *al, bool open)
  * refs_alloc_free_avail() - the free space statfs reports (037 FR-015)
  * @al: the allocator
  *
- * refs_alloc_free_data() (data containers, held clusters left out, Total
- * Reserved never counted, F-WR-042, F-WR-096) less the writer's margin.
+ * The free space of the data containers, but not more than Windows shows: the
+ * free count less Total Reserved (F-WR-042, F-WR-096), of which more lies in
+ * the data containers the smaller the volume is (64 MiB at 2 GiB). Held
+ * clusters and the writer's margin are left out of both, so that this is 0
+ * where refs_alloc_budget() has nothing left.
  *
- * Return: clusters, 0 when the margin takes all.
+ * Return: clusters.
  */
 u64 refs_alloc_free_avail(const struct refs_alloc *al)
 {
+	u64 free = al->sum[REFS_AT_MEDIUM].free;
 	u64 f = refs_alloc_free_data(al);
+	u64 out = 0;
 
+	/* without a known reserve nothing enforces one: reserve_guard() */
+	if (!refs_alloc_reserve(al, &out)) {
+		out += held_free(al);
+		free = free > out ? free - out : 0;
+		if (f > free)
+			f = free;
+	}
 	return f > al->margin ? f - al->margin : 0;
 }
 
@@ -1365,7 +1378,7 @@ bool refs_alloc_is_free(const struct refs_alloc *al, u64 lcn)
 {
 	static const enum refs_atab own[2] = { REFS_AT_CONTAINER,
 					       REFS_AT_SMALL };
-	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
 	const struct refs_arow *r;
 	u32 i;
 
@@ -1403,7 +1416,7 @@ bool refs_alloc_is_free(const struct refs_alloc *al, u64 lcn)
 int refs_alloc_reserve(const struct refs_alloc *al, u64 *reserve)
 {
 	const struct refs_aarea *ar = &al->area[REFS_AT_MEDIUM];
-	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
 	u64 res, k;
 	u32 i;
 

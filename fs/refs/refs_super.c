@@ -37,6 +37,7 @@
 #include "refs_wgate.h"	/* refs_wgate_asked(), also in the read-only build */
 #ifdef REFS_FS_WRITE
 #include "refs_kwr.h"
+#include "refs_wver.h"
 #endif
 
 /* cache_mb= at most this many MiB (spec 012 T007) */
@@ -207,9 +208,10 @@ static int refs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	 * and the reservations of dirty data (T018)
 	 */
 	if (sbi->kwr && !sbi->kwr->stopped) {
+		u32 cs = sbi->vol->vbr.cluster_size;
+
 		buf->f_bfree = refs_kresv_free(refs_wsess_free_clusters(&sbi->kwr->w),
-					       atomic64_read(&sbi->kwr->dirty),
-					       sbi->vol->vbr.cluster_size);
+					       refs_kns_waiting(sbi) * cs, cs);
 		buf->f_bavail = buf->f_bfree;
 	}
 	mutex_unlock(&sbi->lock);
@@ -786,7 +788,8 @@ static int refs_reconfigure(struct fs_context *fc)
 		 */
 		mutex_lock(&sbi->lock);
 		ret = refs_kwr_reload(sb);
-		unclean = !ret && sbi->vol->ck.unclean;
+		unclean = !ret && sbi->vol->ck.unclean &&
+			  !refs_wver_rf1x(refs_wver_key(&sbi->vol->vbr));
 		mutex_unlock(&sbi->lock);
 		if (ret) {
 			errorfc(fc, "%pg: the volume cannot be opened again (%d)",
@@ -799,7 +802,10 @@ static int refs_reconfigure(struct fs_context *fc)
 			return ret;
 		/*
 		 * FR-013, Q-007: a replay would change what the read-only
-		 * mount has cached; only a fresh read-write mount replays
+		 * mount has cached; only a fresh read-write mount replays.
+		 * A ReFS 1.x checkpoint names no log (F-V1X-009): what was
+		 * read is what is written on, and the gates decide (spec 057
+		 * FR-009)
 		 */
 		if (unclean) {
 			errorfc(fc,

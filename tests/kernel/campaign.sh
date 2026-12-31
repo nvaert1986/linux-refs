@@ -19,7 +19,8 @@
 #   --corpus-dir DIR    the same, from the corpus files in DIR
 #   --count N           mutated volumes (default 1000)
 #   --seed S            first seed (default 1)
-#   --chunks A-B        only chunks A to B (segments; default all)
+#   --chunks A-B[,C-D]  only chunks A to B (and C to D ...; segments;
+#                       default all)
 #   --vms N             VMs side by side (default 1; the VM lock is shared)
 #   --append ARGS       more kernel arguments (default panic_on_warn=1)
 #   --bases compression the bases are the compressed lab volumes instead
@@ -128,13 +129,16 @@ for b in "$C"/refs-3.4/features_c4k_*.vhd "$C"/refs-3.7/features_c64k_*.vhd \
 done
 total=$((${#inputs[@]} + count))
 nchunks=$(((total + CHUNK - 1) / CHUNK))
-first=0 last=$((nchunks - 1))
-if [[ -n $range ]]; then
-	first=${range%-*}
-	last=${range#*-}
-	((last > nchunks - 1)) && last=$((nchunks - 1))
-fi
-echo "campaign: $total images (${#inputs[@]} corpus, $count mutated from seed $seed), chunks $first-$last of $nchunks, $vms VM(s)"
+[[ -n $range ]] || range=0-$((nchunks - 1))
+[[ $range =~ ^[0-9]+-[0-9]+(,[0-9]+-[0-9]+)*$ ]] ||
+	{ echo "campaign: --chunks $range: not A-B[,C-D...]"; exit 2; }
+chunks=()
+for part in ${range//,/ }; do
+	for ((k = ${part%-*}; k <= ${part#*-} && k < nchunks; k++)); do
+		chunks+=("$k")
+	done
+done
+echo "campaign: $total images (${#inputs[@]} corpus, $count mutated from seed $seed), chunks $range of $nchunks, $vms VM(s)"
 
 # Image i of the campaign into directory @2; prints its run.sh argument
 make_image() {
@@ -196,7 +200,7 @@ run_chunk() {
 }
 
 running=0
-for ((k = first; k <= last; k++)); do
+for k in "${chunks[@]}"; do
 	grep -qx "$k" "$dir/state" && continue
 	run_chunk "$k" &
 	running=$((running + 1))

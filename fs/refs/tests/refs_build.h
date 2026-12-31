@@ -239,6 +239,9 @@ enum rb_fault {
  * @per_leaf: rows per leaf
  * @per_inner: children per inner node (at least 2)
  * @fault: enum rb_fault
+ * @seps: rb_tree_rows(): the separator behind every leaf but the last, by
+ *	leaf number, instead of the leaf's last key (F-BTREE-061: a made-up
+ *	one); an entry without a key leaves the last key; or NULL
  * @limit_lcn: pages must end below this real LCN (0: the volume end)
  * @keyed_last: non-rightmost inner nodes end with a last row that carries
  *	the parent's separator for them, as on Windows volumes (F-BTREE-061)
@@ -257,6 +260,7 @@ struct rb_tree_args {
 	u32 per_inner;
 	int fault;
 	bool keyed_last;
+	const struct rb_row *seps;
 	u64 limit_lcn;
 	void (*val)(void *ctx, u64 id, u8 *buf, u32 *len);
 	void *ctx;
@@ -420,6 +424,13 @@ enum rb_ns_fault {
 	RB_NS_LINK_ON_34,	/* hard links also on 3.4 layouts */
 	RB_NS_CYCLE,		/* Many holds "loop", a reference to the root */
 	RB_NS_CASE_DUP,		/* Case: case duplicates on all, no flag */
+	RB_NS_CASE_ROOT,	/* README.TXT beside Readme.txt in the root */
+	/*
+	 * Many: every separator between two names is the next leaf's first
+	 * name in capitals, which sorts before it (F-BTREE-061). No defect:
+	 * Windows leaves these.
+	 */
+	RB_NS_SEP_CASE,
 	RB_NS_BAD_ORDER,	/* the first two name rows swapped */
 	RB_NS_SPOOF,		/* Readme.txt and Docs hold '>' and '/' in the name */
 	/*
@@ -503,6 +514,7 @@ u32 rb_nconts(const struct refs_bparams *bp);
 int rb_tree_rows(u8 *vol, const struct rb_tree_args *a,
 		 const struct rb_row *rows, u32 n, u8 *root_ref, u32 *npages);
 void rb_upcase_map(u16 *map);
+bool rb_case_pair(u32 n, u16 *low, u16 *up);
 u32 rb_upcase_rows(u8 *keys, struct rb_row *rows, const u8 *tab, u8 *cnt,
 		   int fault, u32 piece);
 
@@ -551,6 +563,7 @@ void rb_ns_record_info(const struct rb_nsent *e, struct refs_record *r);
 
 /* ReFS 1.x volumes (spec 016 T007, refs_build_v1x.c) */
 #define RB_V1X_BLOCKS	4096	/* 64 MiB: the smallest rounded count */
+#define RB_V1X_REC_LEN	1040	/* a record (F-V1X-046) */
 enum rb_v1x_fault {
 	RB_V1X_OK,
 	RB_V1X_BAD_SUPB0,	/* primary superblock damaged: a backup */
@@ -559,11 +572,20 @@ enum rb_v1x_fault {
 	RB_V1X_BAD_DATA_CSUM,	/* a block of integrity.bin damaged: EIO */
 	RB_V1X_BAD_DIRPAGE,	/* the page of Docs damaged: Docs refused */
 	RB_V1X_UNCLEAN,		/* no checkpoint payload: reported */
+	RB_V1X_MORE,		/* no fault: more kinds of objects */
+	RB_V1X_RARE,		/* the same and what is seldom left behind */
+	RB_V1X_OLD_FOLDER,	/* no fault: a file's page has another folder's ID */
+	RB_V1X_JOURNAL,		/* no fault: a change journal of 32 MiB */
+	RB_V1X_JOURNAL_VDL,	/* its valid data length is short: refused */
+	RB_V1X_JOURNAL_MAX,	/* its 0xF0 has another maximum: refused */
 	RB_V1X_NFAULTS
 };
 
+void rb_v1x_geom(struct refs_vbr *v, u8 minor, u64 blocks);
 u8 rb_v1x_data_byte(u64 block, u32 off);
 u32 rb_v1x_record(u8 *v, u64 fno);
 u8 *rb_v1x_volume(u8 minor, int fault, u64 *bytes);
+u8 *rb_v1x_volume_of(u8 minor, int fault, u32 ranges, u64 *bytes);
+void rb_v1x_to_4kn(u8 *vol, u64 bytes);
 
 #endif /* REFS_TEST_BUILD_H */

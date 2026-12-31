@@ -43,10 +43,10 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_wtx_int.h"
+#include "refs_wver.h"
 
 /* Extent flag: allocated but not written yet (V, F-WR-040 rule 5) */
 #define REFS_WTX_EXT_UNWRITTEN	0x40
-#define REF_LEN			REFS_REF_ROW_SIZE
 
 /* Build, checksum and write the page of one entry */
 static int seal_page(struct refs_wtx *tx, struct refs_wdirty *e)
@@ -58,7 +58,7 @@ static int seal_page(struct refs_wtx *tx, struct refs_wdirty *e)
 	u32 i;
 	int ret;
 
-	for (i = 0; i < v->clusters_per_page; i++)
+	for (i = 0; i < refs_wver_page_units(v); i++)
 		lcns[i] = e->place.vlcn + i;
 	refs_wnode_args(&e->node, &a);
 	a.volsig = tx->pc->volsig;
@@ -71,7 +71,10 @@ static int seal_page(struct refs_wtx *tx, struct refs_wdirty *e)
 	if (!ret)
 		ret = refs_wpage_seal(&pg);
 	if (!ret)
-		ret = refs_dev_write_clusters(tx->pc->dev, v, e->place.lcn,
+		ret = refs_wtx_1x(tx) ?
+		      refs_dev_write_block(tx->pc->dev, v, e->place.lcn,
+					   pg.data) :
+		      refs_dev_write_clusters(tx->pc->dev, v, e->place.lcn,
 					      pg.data, v->clusters_per_page);
 	if (!ret) {
 		e->pref = pg.ref;
@@ -91,7 +94,7 @@ static int seal_entry(struct refs_wtx *tx, struct refs_wdirty *e);
 static int ref_freed(const struct refs_wtx *tx, bool real,
 		     const struct refs_pageref *ref)
 {
-	u32 cpp = tx->pc->v->clusters_per_page, i;
+	u32 cpp = refs_wver_page_units(tx->pc->v), i;
 	u64 lcn, count;
 	u32 ci;
 
@@ -134,7 +137,7 @@ static int row_of(const struct refs_wdirty *e, const u8 *key, u16 klen)
  */
 static int fix_follow(struct refs_wtx *tx)
 {
-	u32 cpp = tx->pc->v->clusters_per_page, i, d;
+	u32 i, d;
 
 	for (i = 0; i < tx->nfix; i++) {
 		struct refs_wfix *f = &tx->fix[i];
@@ -159,9 +162,10 @@ static int fix_follow(struct refs_wtx *tx)
 			j = row_of(x, f->key, f->klen);
 			if (j < 0)
 				continue;
-			if (x->node.rows[j].val_len >= f->voff + REF_LEN &&
-			    !refs_pageref_parse(x->node.rows[j].val + f->voff,
-						REF_LEN, REF_LEN, cpp, &ref) &&
+			if (x->node.rows[j].val_len >=
+			    f->voff + refs_wtx_ref_len(tx) &&
+			    !refs_wtx_ref_get(tx, x->node.rows[j].val + f->voff,
+					      &ref) &&
 			    ref.lcn[0] == f->target_lcn)
 				f->e = x;
 			break;
@@ -172,19 +176,45 @@ static int fix_follow(struct refs_wtx *tx)
 	return 0;
 }
 
+/* So do the leaves with the clusters of a 1.x table, named behind its rows */
+static int seal_own(struct refs_wtx *tx, struct refs_w1x_own *own)
+{
+	u32 i;
+
+	for (i = 0; own && i < own->nleaf; i++) {
+		struct refs_w1x_oleaf *l = &own->leaf[i];
+		struct refs_wdirty *dep;
+		int ret;
+
+		dep = refs_wtx_find_new(tx, true, l->ref.lcn[0]);
+		if (!dep) {
+			if (!l->ref.digest || ref_freed(tx, true, &l->ref))
+				return -EINVAL;
+			continue;
+		}
+		ret = seal_entry(tx, dep);
+		if (ret)
+			return ret;
+		l->ref = dep->pref;
+	}
+	return 0;
+}
+
 /* The rows of a page that name pages of this transaction get their digest */
 static int seal_deps(struct refs_wtx *tx, struct refs_wdirty *e)
 {
-	u32 cpp = tx->pc->v->clusters_per_page, i;
-	int ret;
+	const u32 rlen = refs_wtx_ref_len(tx);
+	u32 i;
+	int ret = seal_own(tx, e->node.own);
 
+	if (ret)
+		return ret;
 	for (i = 0; e->node.level && i < e->node.nrows; i++) {
 		struct refs_wrow *r = &e->node.rows[i];
 		struct refs_wdirty *dep;
 		struct refs_pageref ref;
 
-		if (r->val_len != REF_LEN ||
-		    refs_pageref_parse(r->val, REF_LEN, REF_LEN, cpp, &ref))
+		if (r->val_len != rlen || refs_wtx_ref_get(tx, r->val, &ref))
 			return -EINVAL;
 		dep = refs_wtx_find_new(tx, e->real, ref.lcn[0]);
 		if (!dep) {
@@ -195,7 +225,7 @@ static int seal_deps(struct refs_wtx *tx, struct refs_wdirty *e)
 		}
 		ret = seal_entry(tx, dep);
 		if (!ret)
-			ret = refs_pageref_put(r->val, REF_LEN, &dep->pref);
+			ret = refs_wtx_ref_put(tx, r->val, &dep->pref);
 		if (ret)
 			return ret;
 	}
@@ -212,9 +242,8 @@ static int seal_deps(struct refs_wtx *tx, struct refs_wdirty *e)
 			    !memcmp(e->node.rows[j].key, f->key, f->klen))
 				break;
 		if (j == e->node.nrows ||
-		    e->node.rows[j].val_len < f->voff + REF_LEN ||
-		    refs_pageref_parse(e->node.rows[j].val + f->voff, REF_LEN,
-				       REF_LEN, cpp, &ref))
+		    e->node.rows[j].val_len < f->voff + rlen ||
+		    refs_wtx_ref_get(tx, e->node.rows[j].val + f->voff, &ref))
 			return -EINVAL;
 		dep = refs_wtx_find_new(tx, f->target_real, f->target_lcn);
 		if (!dep) {
@@ -224,8 +253,8 @@ static int seal_deps(struct refs_wtx *tx, struct refs_wdirty *e)
 		}
 		ret = seal_entry(tx, dep);
 		if (!ret)
-			ret = refs_pageref_put(e->node.rows[j].val + f->voff,
-					       REF_LEN, &dep->pref);
+			ret = refs_wtx_ref_put(tx, e->node.rows[j].val + f->voff,
+					       &dep->pref);
 		if (ret)
 			return ret;
 	}
@@ -289,21 +318,20 @@ static int seal_roots(struct refs_wtx *tx)
 {
 	u32 i;
 
-	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
+	for (i = 0; i < tx->base.nroots; i++) {
+		bool real = refs_wtx_1x(tx) || tx->base.groots[i].real;
 		struct refs_wdirty *dep;
 
 		if (!(tx->changed & REFS_WCKPT_ROOT(i))) {
-			if (ref_freed(tx, refs_global_roots[i].real,
-				      &tx->base.roots[i]))
+			if (ref_freed(tx, real, &tx->base.roots[i]))
 				return -EINVAL;
 			continue;
 		}
-		dep = refs_wtx_find_new(tx, refs_global_roots[i].real,
-					tx->roots[i].lcn[0]);
+		dep = refs_wtx_find_new(tx, real, tx->roots[i].lcn[0]);
 		if (dep)
 			tx->roots[i] = dep->pref;
 		else if (!tx->roots[i].digest ||
-			 ref_freed(tx, refs_global_roots[i].real, &tx->roots[i]))
+			 ref_freed(tx, real, &tx->roots[i]))
 			return -EINVAL;
 	}
 	return 0;
@@ -408,6 +436,9 @@ static int check_pairs(struct refs_wtx *tx)
 	u32 i;
 	int ret;
 
+	/* 1.x has no second copy of a table (F-V1X-010) */
+	if (refs_wtx_1x(tx))
+		return 0;
 	for (i = 0; i < ARRAY_SIZE(pairs); i++) {
 		unsigned int a = pairs[i][0], b = pairs[i][1];
 		const struct refs_wnode *na, *nb;
@@ -552,6 +583,16 @@ static int build_ckpt(struct refs_wtx *tx, u8 *out, const u64 *usn,
 	return refs_wckpt_build(v, &in, out);
 }
 
+/* The checkpoint into its slot */
+static int write_ckpt(struct refs_wtx *tx, const u8 *out)
+{
+	if (refs_wtx_1x(tx))
+		return refs_dev_write_block(tx->pc->dev, tx->pc->v,
+					    tx->target_lcn, out);
+	return refs_dev_write_clusters(tx->pc->dev, tx->pc->v, tx->target_lcn,
+				       out, 1);
+}
+
 /* The handle's base becomes the checkpoint it just wrote */
 static int advance(struct refs_wtx *tx, const u8 *out)
 {
@@ -571,7 +612,7 @@ static int advance(struct refs_wtx *tx, const u8 *out)
 	ck->other_clock = old_clock;
 	tx->base = *ck;
 	refs_free(ck);
-	memcpy(tx->base_buf, out, tx->pc->v->cluster_size);
+	memcpy(tx->base_buf, out, refs_wver_ckpt_size(tx->pc->v));
 	tx->target_lcn = old_lcn;
 	tx->new_clock = tx->base.clock + 1;
 	return 0;
@@ -627,7 +668,7 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 	if (tx->ndirty) {
 		struct refs_walloc_place leak;
 
-		tx->al->take(tx->al_ctx, REFS_WA_DATA, 1, &leak);
+		tx->al->take(tx->al_ctx, REFS_WA_DATA, 1, NULL, &leak);
 	}
 #endif
 	ret = tx->al->settle(tx->al_ctx, tx);
@@ -635,6 +676,10 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 		return commit_fail(tx, ret);
 	if (tx->state != REFS_WTX_OPEN)
 		return -EIO;
+	/* every page has its place: the owners are final (F-V1X-051) */
+	ret = refs_wtx_own_store(tx);
+	if (ret)
+		return commit_fail(tx, ret);
 	/*
 	 * nothing changed (fsync with nothing dirty): no checkpoint, no
 	 * error; a replay writes its discard checkpoint all the same (FR-038)
@@ -651,7 +696,7 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 		return 0;
 	}
 	/* the roots F-WR-022 allows, before a page is written */
-	ret = refs_wckpt_check_changed(tx->pc->v->minor,
+	ret = refs_wckpt_check_changed(refs_wver_key(tx->pc->v),
 				       tx->changed & ~tx->opts.roots_extra,
 				       (tx->opts.flags & REFS_WTX_REPLAY) &&
 				       !tx->changed ?
@@ -692,7 +737,7 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 		if (ret)
 			return commit_fail(tx, ret);
 	}
-	out = refs_zalloc(tx->pc->v->cluster_size);
+	out = refs_zalloc(refs_wver_ckpt_size(tx->pc->v));
 	if (!out)
 		return commit_fail(tx, -ENOMEM);
 	ret = tx->opts.ckpt ? tx->opts.ckpt(tx->opts.ckpt_ctx, tx, out) :
@@ -702,8 +747,7 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 		return commit_fail(tx, ret);
 	}
 	/* from here on the volume may hold the new checkpoint */
-	ret = refs_dev_write_clusters(tx->pc->dev, tx->pc->v, tx->target_lcn,
-				      out, 1);
+	ret = write_ckpt(tx, out);
 	if (ret) {
 		refs_free(out);
 		return commit_poison(tx, ret);
@@ -717,6 +761,7 @@ int refs_wtx_commit(struct refs_wtx *tx, bool sync)
 	refs_free(out);
 	if (ret)
 		return commit_poison(tx, ret);
+	refs_wtx_obj_counted(tx);
 	if (sync) {
 		ret = flush_now(tx);
 		if (ret)
@@ -747,7 +792,7 @@ static int dismount_one(struct refs_wtx *tx, const u64 *usn)
 		if (ret)
 			return commit_fail(tx, ret);
 	}
-	out = refs_zalloc(tx->pc->v->cluster_size);
+	out = refs_zalloc(refs_wver_ckpt_size(tx->pc->v));
 	if (!out)
 		return commit_fail(tx, -ENOMEM);
 	ret = build_ckpt(tx, out, usn, REFS_WCKPT_F_DISMOUNT);
@@ -755,8 +800,7 @@ static int dismount_one(struct refs_wtx *tx, const u64 *usn)
 		refs_free(out);
 		return commit_fail(tx, ret);
 	}
-	ret = refs_dev_write_clusters(tx->pc->dev, tx->pc->v, tx->target_lcn,
-				      out, 1);
+	ret = write_ckpt(tx, out);
 	if (ret) {
 		refs_free(out);
 		return commit_poison(tx, ret);

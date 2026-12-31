@@ -37,6 +37,7 @@ struct refs_row;
 #define REFS_WREC_SI_NUMBER	0x58
 #define REFS_WREC_SI_ORIG	0x60
 #define REFS_WREC_SI_LINKS	0x70
+#define REFS_WREC_SI_STREAM_ID	0x74	/* the last stream ID given (F-REC-025) */
 
 /* Attribute bits the writer names (F-NS-022, F-WR-063) */
 #define REFS_WREC_ATTR_ARCHIVE		0x20
@@ -49,7 +50,11 @@ struct refs_row;
 #define REFS_WREC_FLAG_CASE		0x2
 #define REFS_WREC_FLAG_RESIDENT		0x8
 
-/* A field of the standard information that refs_wrec_patch_si() changes */
+/*
+ * A field of the standard information that refs_wrec_patch_si() changes;
+ * where it is depends on the version (the facts are those of 3.x, 1.x:
+ * F-V1X-018)
+ */
 enum refs_wrec_field {
 	REFS_WREC_F_CTIME,	/* creation time, u64 (F-REC-010) */
 	REFS_WREC_F_WTIME,	/* last write time, u64 (F-REC-011) */
@@ -60,10 +65,17 @@ enum refs_wrec_field {
 	REFS_WREC_F_ALLOC,	/* allocated size, u64 (F-REC-018) */
 	REFS_WREC_F_USN,	/* USN, u64 (F-REC-019) */
 	REFS_WREC_F_JOURNAL,	/* journal ID, u64 (F-REC-019) */
-	REFS_WREC_F_NUMBER,	/* file number or counter, u64 (F-REC-022) */
+	REFS_WREC_F_NUMBER,	/* a file's number, u64 (F-REC-022) */
+	REFS_WREC_F_COUNTER,	/* a folder's counter, u64 (F-REC-022) */
 	REFS_WREC_F_ORIG_NUMBER, /* 3.4 original file number, u64 (F-REC-023) */
 	REFS_WREC_F_ORIG_DIR,	/* 3.4 original directory, u64 (F-REC-023) */
-	REFS_WREC_F_LINKS,	/* link count, u32 (F-REC-024) */
+	REFS_WREC_F_LINKS,	/* link count, u32 (F-REC-024), 1.x u16 */
+	REFS_WREC_F_FLAGS,	/* ReFS flags, u32 (F-REC-015) */
+	REFS_WREC_F_SEC,	/* hash, index of the descriptor (F-REC-016) */
+	REFS_WREC_F_EA,		/* EA size, u32 (F-REC-020) */
+	REFS_WREC_F_REPARSE,	/* reparse tag, u32 (F-REC-021) */
+	REFS_WREC_F_STREAM_ID,	/* 3.14: last stream ID, u32 (F-REC-025) */
+	REFS_WREC_F_HOME,	/* 1.x: the first folder, u64 (F-V1X-053) */
 	REFS_WREC_F_COUNT
 };
 
@@ -148,18 +160,21 @@ struct refs_wrec_new {
 
 void refs_wrec_si_put(u8 *si, const struct refs_wrec_si *s);
 u32 refs_wrec_inherit(u32 parent_attr, bool dir);
-int refs_wrec_i30_row(u8 minor, struct refs_row *r, u8 *buf, u32 buflen);
+int refs_wrec_i30_row(u8 vkey, struct refs_row *r, u8 *buf, u32 buflen);
 u32 refs_wrec_n38_len(u16 units);
 u32 refs_wrec_n38_word3(const struct refs_vbr *v);
-int refs_wrec_name_row(u8 minor, u64 parent, const u8 *name, u16 units,
+int refs_wrec_name_row(u8 vkey, u64 parent, const u8 *name, u16 units,
 		       const struct refs_wrec_n38 *n38, struct refs_row *r,
 		       u8 *buf, u32 buflen);
 int refs_wrec_build(const struct refs_vbr *v, u64 table_id, u32 schema,
 		    u16 root16, const u8 *si, const struct refs_row *rows,
 		    u32 n, u8 *out, u32 max, u32 *len);
-int refs_wrec_patch_si(u8 *rec, u32 len, enum refs_wrec_field f, u64 value);
-int refs_wrec_get_si(const u8 *rec, u32 len, enum refs_wrec_field f,
+int refs_wrec_patch_si(u8 vkey, u8 *rec, u32 len, enum refs_wrec_field f,
+		       u64 value);
+int refs_wrec_get_si(u8 vkey, const u8 *rec, u32 len, enum refs_wrec_field f,
 		     u64 *value);
+u64 refs_wrec_peek_si(u8 vkey, const u8 *rec, enum refs_wrec_field f);
+void refs_wrec_poke_si(u8 vkey, u8 *rec, enum refs_wrec_field f, u64 value);
 int refs_wrec_new_file(const struct refs_vbr *v, const struct refs_wrec_new *in,
 		       u8 *out, u32 max, u32 *len);
 int refs_wrec_new_dir(const struct refs_vbr *v, const struct refs_wrec_new *in,

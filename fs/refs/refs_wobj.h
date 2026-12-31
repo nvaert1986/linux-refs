@@ -74,7 +74,7 @@ struct refs_wfmt_val {
 
 /**
  * struct refs_wobj_policy - the object rules of one version (constants only)
- * @minor: 4, 7 or 14
+ * @minor: version key (refs_wver_key())
  * @id_rule: see enum refs_wobj_id_rule
  * @ctr_rule: see enum refs_wobj_ctr_rule
  * @id_floor: the least last ID: 0x700 (V, F-WR-039)
@@ -119,7 +119,8 @@ struct refs_wobj_policy {
 	struct refs_wfmt_val fmt_ctr_600;
 };
 
-int refs_wobj_policy_get(u8 minor, const struct refs_wobj_policy **out);
+int refs_wobj_policy_get(u8 vkey, const struct refs_wobj_policy **out);
+u32 refs_wobj_len_1x(u8 vkey);
 
 /**
  * struct refs_wids - the ID source of one mount
@@ -217,6 +218,7 @@ struct refs_wobj_hook {
  * @wp: the version's object rules
  * @pol: the tree writer's rules
  * @c: the two copies: root index 0 (table 0x2) and 5 (table 0x4)
+ * @copies: 2; 1 on 1.x, which has no second one
  * @open: the editor is open: refs_wobj_open() succeeded and no close or cancel
  *	followed
  *
@@ -236,6 +238,7 @@ struct refs_wobj_tx {
 		struct refs_wtree_tx ctx;
 		struct refs_wobj_hook hook;
 	} c[2];
+	int copies;
 	bool open;
 };
 
@@ -264,6 +267,7 @@ int refs_wobj_remove(struct refs_wtx *tx, u64 id);
 void refs_wobj_unfix(struct refs_wtx *tx, u64 id);
 int refs_wobj_set_root(struct refs_wtx *tx, u64 id,
 		       const struct refs_pageref *root);
+int refs_wobj_counter_1x(struct refs_wtx *tx, u64 id, u64 counter);
 int refs_wobj_set_counter(struct refs_wtx *tx, u64 dir_id, u64 counter,
 			  const u16 *upcase);
 
@@ -281,6 +285,8 @@ struct refs_wobjroot {
 	u64 highest;
 };
 
+int refs_wobj_highest(const struct refs_pctx *pc, const struct refs_cmap *cmap,
+		      const struct refs_pageref *root, u64 table_id, u64 *id);
 int refs_wobjroot_read(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 		       const struct refs_pageref *root, u64 table_id,
 		       struct refs_wobjroot *out);
@@ -292,6 +298,8 @@ void refs_wobjroot_fields(u8 *tsa, u32 tsa_len, u64 one, u64 last_id);
 /* Parent-child rows, root 4 (spec 033 part D) */
 int refs_pc_add(struct refs_wtx *tx, u64 parent, u64 child);
 int refs_pc_remove(struct refs_wtx *tx, u64 parent, u64 child);
+int refs_pc_has(struct refs_wtx *tx, u64 parent, u64 child, bool *has);
+int refs_pc_next(struct refs_wtx *tx, u64 parent, u64 after, u64 *child);
 void refs_pc_key(u8 *key, u64 parent, u64 child);
 int refs_pc_verify(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 		   const struct refs_pageref *obj_root,

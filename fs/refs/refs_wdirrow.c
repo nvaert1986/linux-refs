@@ -61,6 +61,17 @@ void refs_wdir_id_key(u64 number, u8 *k)
 }
 
 /**
+ * refs_wdir_id_key_1x() - the key of a file's 0x20 row on 1.x (F-V1X-053)
+ * @dir: the object ID of the folder the file was created in
+ * @number: the file number
+ * @k: REFS_WDIR_ID_KEY_LEN bytes
+ */
+void refs_wdir_id_key_1x(u64 dir, u64 number, u8 *k)
+{
+	id_like_key(REFS_WDIR_KEY_ID, dir, number, k);
+}
+
+/**
  * refs_wdir_id_named() - the named form of a 0x20 value (F-NS-004)
  * @name: the name, UTF-16LE, exactly the units of the 0x30 row
  * @units: its length, 1 to 255

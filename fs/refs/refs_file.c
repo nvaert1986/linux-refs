@@ -87,6 +87,9 @@ static int refs_stream_get(struct inode *inode, struct refs_stream **s)
 	 * a volume a commit closed since is opened again (spec 038)
 	 */
 	refs_kns_settle(inode);
+	/* its clusters may be another file's by now */
+	if (ri->wgone)
+		return -ENOENT;
 	if (ri->stream && ri->sgen != REFS_SB(inode->i_sb)->vgen) {
 		refs_stream_close(ri->stream);
 		ri->stream = NULL;
@@ -327,6 +330,18 @@ out:
 	return ret;
 }
 
+/* A write that ends before the end refs_write_begin() counted clusters for */
+static void refs_write_waits(struct inode *inode)
+{
+	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
+
+	if (!READ_ONCE(REFS_I(inode)->waits))
+		return;
+	mutex_lock(&sbi->lock);
+	refs_kns_waits(inode, i_size_read(inode));
+	mutex_unlock(&sbi->lock);
+}
+
 static int refs_write_begin(const struct kiocb *iocb,
 			    struct address_space *mapping, loff_t pos,
 			    unsigned int len, struct folio **foliop,
@@ -335,19 +350,31 @@ static int refs_write_begin(const struct kiocb *iocb,
 	struct inode *inode = mapping->host;
 	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
 	struct folio *folio;
-	int ret;
+	int ret, waited = 0;
 
-	mutex_lock(&sbi->lock);
-	ret = refs_kns_space(inode->i_sb, len);
-	mutex_unlock(&sbi->lock);
-	if (!ret && REFS_I(inode)->intg)
-		ret = refs_write_precheck(inode, pos, len);
+	do {
+		mutex_lock(&sbi->lock);
+		ret = refs_kns_space_file(inode, pos + len, len);
+		if (!ret) {
+			atomic_inc(&REFS_I(inode)->adding);
+			refs_kns_waits(inode, max_t(u64, pos + len,
+						    i_size_read(inode)));
+			refs_kns_waits_at(inode, pos, len);
+		}
+		mutex_unlock(&sbi->lock);
+	} while (ret == -ENOSPC && !waited++ && refs_kns_room_wait(inode->i_sb));
 	if (ret)
 		return ret;
+	if (REFS_I(inode)->intg)
+		ret = refs_write_precheck(inode, pos, len);
+	if (ret)
+		goto refused;
 	folio = __filemap_get_folio(mapping, pos / PAGE_SIZE, FGP_WRITEBEGIN,
 				    mapping_gfp_mask(mapping));
-	if (IS_ERR(folio))
-		return PTR_ERR(folio);
+	if (IS_ERR(folio)) {
+		ret = PTR_ERR(folio);
+		goto refused;
+	}
 	if (!folio_test_uptodate(folio) && len != folio_size(folio)) {
 		if (folio_pos(folio) >= i_size_read(inode)) {
 			folio_zero_range(folio, 0, folio_size(folio));
@@ -363,12 +390,16 @@ static int refs_write_begin(const struct kiocb *iocb,
 			if (ret) {
 				folio_unlock(folio);
 				folio_put(folio);
-				return ret;
+				goto refused;
 			}
 		}
 	}
 	*foliop = folio;
 	return 0;
+refused:
+	refs_write_waits(inode);
+	atomic_dec(&REFS_I(inode)->adding);
+	return ret;
 }
 
 static int refs_write_end(const struct kiocb *iocb,
@@ -383,6 +414,8 @@ static int refs_write_end(const struct kiocb *iocb,
 		if (copied < len) {
 			folio_unlock(folio);
 			folio_put(folio);
+			refs_write_waits(inode);
+			atomic_dec(&REFS_I(inode)->adding);
 			return 0;
 		}
 		folio_mark_uptodate(folio);
@@ -392,6 +425,9 @@ static int refs_write_end(const struct kiocb *iocb,
 	folio_mark_dirty(folio);
 	folio_unlock(folio);
 	folio_put(folio);
+	if (copied < len)
+		refs_write_waits(inode);
+	atomic_dec(&REFS_I(inode)->adding);
 	return copied;
 }
 
@@ -465,6 +501,7 @@ static int refs_writepages(struct address_space *mapping,
 	struct folio *folio = NULL;
 	int err = 0, ret;
 
+	WRITE_ONCE(REFS_I(inode)->last, U64_MAX);
 	b.buf = kvmalloc(REFS_WB_BATCH, GFP_NOFS);
 	b.fol = kmalloc_array(REFS_WB_BATCH / PAGE_SIZE, sizeof(*b.fol),
 			      GFP_NOFS);
@@ -507,6 +544,7 @@ static int refs_writepages(struct address_space *mapping,
 	err = err ? err : ret;
 	kfree(b.fol);
 	kvfree(b.buf);
+	refs_kns_waits_done(inode);
 	return err;
 }
 
@@ -757,14 +795,20 @@ static vm_fault_t refs_page_mkwrite(struct vm_fault *vmf)
 	struct refs_sb_info *sbi = REFS_SB(inode->i_sb);
 	struct folio *folio = page_folio(vmf->page);
 	vm_fault_t vret = VM_FAULT_LOCKED;
-	int ret;
+	int ret, waited = 0;
 
 	if (refs_kns_ro(inode))
 		return VM_FAULT_SIGBUS;	/* the read-only attribute */
 	sb_start_pagefault(inode->i_sb);
-	mutex_lock(&sbi->lock);
-	ret = refs_kns_space(inode->i_sb, PAGE_SIZE);
-	mutex_unlock(&sbi->lock);
+	atomic_inc(&REFS_I(inode)->adding);
+	do {
+		mutex_lock(&sbi->lock);
+		ret = refs_kns_space_file(inode, 0, PAGE_SIZE);	/* no growth */
+		if (!ret)
+			refs_kns_waits_at(inode, page_offset(vmf->page),
+					  PAGE_SIZE);
+		mutex_unlock(&sbi->lock);
+	} while (ret == -ENOSPC && !waited++ && refs_kns_room_wait(inode->i_sb));
 	if (!ret)
 		ret = refs_kns_unote(file, REFS_USN_DATA_OVERWRITE);
 	if (ret) {
@@ -782,6 +826,7 @@ static vm_fault_t refs_page_mkwrite(struct vm_fault *vmf)
 	folio_mark_dirty(folio);
 	folio_wait_stable(folio);
 out:
+	atomic_dec(&REFS_I(inode)->adding);
 	sb_end_pagefault(inode->i_sb);
 	return vret;
 }

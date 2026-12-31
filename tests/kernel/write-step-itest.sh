@@ -52,16 +52,24 @@ trap 'findmnt -n "$mnt" >/dev/null 2>&1 && fusermount3 -u "$mnt"; rm -rf "$work"
 mkdir -p "$work/steps" "$out"
 args=()
 names=()
+imgs=()
 i=0
 for d in "$set_dir"/*/; do
 	n=$(basename "$d")
 	[[ -f $d/step-run/step.txt && -e $d/seed.raw ]] || continue
-	cp --sparse=always "$(readlink -f "$d/seed.raw")" "$work/$n.raw" &&
-		chmod u+w "$work/$n.raw" || exit 1
+	# a volume with 4096-byte sectors on a disk with such: run.sh goes by
+	# the folder's name
+	img=$work/$n.raw
+	[[ $(od -An -tu4 -j32 -N4 "$d/seed.raw" | tr -d ' ') != 4096 ]] ||
+		img=$work/4kn/$n.raw
+	mkdir -p "$(dirname "$img")"
+	cp --sparse=always "$(readlink -f "$d/seed.raw")" "$img" &&
+		chmod u+w "$img" || exit 1
 	python3 -I "$repo/tests/kernel/step-flat.py" "$d/step-run/step.txt" \
 		>"$work/steps/rwstep$i.ops" || exit 1
-	args+=("$work/$n.raw::rw=step")
+	args+=("$img::rw=step")
 	names+=("$n")
+	imgs+=("$img")
 	i=$((i + 1))
 done
 fail=0
@@ -77,7 +85,7 @@ for i in "${!names[@]}"; do
 	mkdir -p "$o"
 	ver=${n#mkfs-}
 	ver=${ver%-*}
-	img=$work/$n.raw
+	img=${imgs[i]}
 	bad=0
 	if "$tools/refs-info" --check --strict "$img" >"$o/strict.txt" 2>&1; then
 		echo "strict: clean" >"$o/checks.txt"

@@ -129,14 +129,14 @@ static int fx_bitmap(enum refs_atab tbl, u64 start, u64 len)
 
 	r.start = start;
 	r.len = len;
-	r.minor = al.minor;
+	r.vkey = al.vkey;
 	ret = refs_arow_make_bitmap(&r);
 	if (ret)
 		return ret;
 	r.free = len;
 	r.flags = REFS_AF_BITMAP;
 	r.bmoff = REFS_AROW_BMOFF_BITMAP;
-	r.fmt = refs_arow_fmt(al.minor, tbl);
+	r.fmt = refs_arow_fmt(al.vkey, tbl);
 	r.table = tbl;
 	ret = refs_atable_insert(&al, tbl, &r);
 	if (ret)
@@ -152,7 +152,7 @@ static int fx_whole(enum refs_atab tbl, u64 start, u64 len, bool used)
 	r.len = len;
 	r.free = refs_arow_free_of(len, 0, false, used);
 	r.flags = REFS_AF_WHOLE;
-	r.fmt = refs_arow_fmt(al.minor, tbl);
+	r.fmt = refs_arow_fmt(al.vkey, tbl);
 	r.nc = used ? REFS_AROW_NC_USED : 0;
 	r.table = tbl;
 	return refs_atable_insert(&al, tbl, &r);
@@ -753,7 +753,7 @@ static void compare(struct model *m, unsigned int step)
 		 * empty one has +0x16 0. A row that holds pages (F-WR-117)
 		 * keeps its bitmap when full, so +0x16 keeps their count.
 		 */
-		if (al.minor != 4 && ci >= 0 && r->len == m->cs &&
+		if (al.vkey != 4 && ci >= 0 && r->len == m->cs &&
 		    refs_alloc_class(&al, &al.cont[ci]) == REFS_ACLS_DATA) {
 			u64 pages = 0;
 			bool used_row;

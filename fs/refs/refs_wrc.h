@@ -54,7 +54,7 @@ struct refs_wrc_row {
 
 /**
  * struct refs_wrc - the root 6 rows one operation touches
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  * @marks_void: a deduplicated volume whose weak marks no longer count
  *	(F-CKPT-055): entries are classed by their count alone
  * @n: rows held
@@ -62,7 +62,7 @@ struct refs_wrc_row {
  * @r: the rows, sorted by start
  */
 struct refs_wrc {
-	u8 minor;
+	u8 vkey;
 	bool marks_void;
 	u32 n;
 	u32 cap;
@@ -71,11 +71,11 @@ struct refs_wrc {
 
 enum refs_wrc_cls refs_wrc_class(u16 e);
 enum refs_wrc_cls refs_wrc_cls_of(const struct refs_wrc *rc, u16 e);
-bool refs_wrc_marks_void(u8 minor, u32 ckpt_flags);
-bool refs_wrc_row_ok(u8 minor, const u8 *key, u16 klen, const u8 *val,
+bool refs_wrc_marks_void(u8 vkey, u32 ckpt_flags);
+bool refs_wrc_row_ok(u8 vkey, const u8 *key, u16 klen, const u8 *val,
 		     u32 len);
 int refs_wrc_row_dec(u8 *val, u32 idx, bool marks_void);
-bool refs_wrc_old_rule(u8 minor, const struct refs_wext_map *m, u64 vcn,
+bool refs_wrc_old_rule(u8 vkey, const struct refs_wext_map *m, u64 vcn,
 		       u64 end);
 int refs_wrc_load(struct refs_wrc *rc, struct refs_wtx *tx,
 		  const struct refs_wext_map *m, u64 vcn, u64 end);

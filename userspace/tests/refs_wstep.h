@@ -50,6 +50,7 @@ enum ws_kind {
 	 */
 	WS_MKDEV,
 	WS_INTEG,	/* system.refs_integrity "0"/"1" (2.4, F-WR-075) */
+	WS_SPFLAG,	/* the sparse flag alone, 1.x (057 T106); tests only */
 };
 
 /* rename flags (renameat2) */
@@ -178,6 +179,8 @@ int ws_view_create(struct refs_dev *dev, struct refs_dev **out);
 int ws_start(struct ws *s, struct refs_dev *base, u64 data_bound, char *msg,
 	     size_t len);
 int ws_do(struct ws *s, const struct ws_op *op);
+int ws_low_rows(struct ws *s, const char *path, u64 rec, u64 tab);
+int ws_dir_leaf(struct ws *s, const char *path);
 int ws_commit(struct ws *s);
 int ws_finish(struct ws *s);
 void ws_free(struct ws *s);

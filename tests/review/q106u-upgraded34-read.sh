@@ -20,7 +20,7 @@
 # Exit: 0 clean, 1 a difference, 77 no lab images or python3.
 set -u
 B=${1:-userspace/build/test}
-src=${REFS_Q106U:-/mnt/vm/linux-refs-w21/q106u}
+src=${REFS_Q106U:-/mnt/vm/linux-refs-work/b6-seeds/q106u}
 command -v python3 >/dev/null || exit 77
 base=q106u-3.4-srv2019.raw
 up=(q106u-3.4-upgraded-srv2022-3.7.raw q106u-3.4-upgraded-srv2025-3.14.raw

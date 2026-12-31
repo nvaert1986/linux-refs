@@ -147,6 +147,7 @@ struct refs_wfreed {
 
 struct refs_wdirty;
 struct refs_wfix;
+struct refs_wtx_own;
 
 /**
  * struct refs_wtx - a write transaction
@@ -157,7 +158,7 @@ struct refs_wfix;
  * @al_ctx: context of @al
  * @opts: the caller's choices
  * @base: the newest valid checkpoint as read
- * @base_buf: its cluster, kept to make the next checkpoint from
+ * @base_buf: its cluster (1.x: its block), kept to make the next checkpoint from
  * @target_lcn: the slot of the older checkpoint
  * @new_clock: @base clock + 1
  * @roots: the new root references (provisional until the commit)
@@ -184,6 +185,15 @@ struct refs_wfix;
  * @flushes: flushes the handle issued (counts rule 5 of F-WR-040)
  * @ctl_calls: times @opts.ctl ran (recorded for the tests)
  * @page_writes: pages written by the last commit
+ * @own: 1.x: the tables and files opened for a change, whose clusters their
+ *	pages lie in (refs_wtx_own_table(), refs_wtx_own_file())
+ * @nown: their number
+ * @own_cap: room in @own
+ * @obj_counted: 1.x: the next two are set
+ * @obj_pages: pages below the root of the object table of @base
+ * @obj_rows: its rows, counted: Windows leaves the count of its root page too
+ *	low (F-V1X-045 (b)). The walk is made once, before the first change of
+ *	that root (refs_wtx_obj_count())
  * @cont_late: the commit seals the container table pages last, after the
  *	allocator's sealed() call (&struct refs_walloc_ops): until then a
  *	seal of one fails with -EIO
@@ -220,7 +230,13 @@ struct refs_wtx {
 	u32 flushes;
 	u32 ctl_calls;
 	u32 page_writes;
+	struct refs_wtx_own **own;
+	u32 nown;
+	u32 own_cap;
 	bool cont_late;
+	bool obj_counted;
+	u64 obj_pages;
+	u64 obj_rows;
 };
 
 int refs_wtx_begin(struct refs_wtx *tx, struct refs_pctx *pc,
@@ -234,12 +250,37 @@ void refs_wtx_release(struct refs_wtx *tx);
 /* Tables */
 int refs_wtx_global_tbl(unsigned int idx, struct refs_wtx_tbl *tbl);
 enum refs_walloc_kind refs_wtx_kind(u64 table_id);
+int refs_wtx_role(const struct refs_wtx *tx, unsigned int role);
+int refs_wtx_tbl(const struct refs_wtx *tx, unsigned int idx,
+		 struct refs_wtx_tbl *tbl);
+
+/* 1.x: the owner of a table's pages (refs_wtx_own.c) */
+int refs_wtx_own_table(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
+		       const struct refs_pageref *root,
+		       struct refs_wtx_own **out);
+int refs_wtx_own_read(struct refs_w1x_own *o, const u8 *val, u32 vlen,
+		      u64 nblocks);
+int refs_wtx_own_file(struct refs_wtx *tx, u64 table_id, const u8 *key,
+		      u16 klen, const u8 *val, u32 vlen,
+		      struct refs_wtx_own **out);
+void refs_wtx_own_forget(struct refs_wtx *tx, struct refs_wtx_own *own);
+u64 refs_wtx_own_owed(const struct refs_wtx *tx,
+		      const struct refs_wtx_own *own);
+int refs_wtx_own_settle(struct refs_wtx *tx, struct refs_w1x_alloc *a);
+struct refs_w1x_own *refs_wtx_own_next(struct refs_wtx *tx, u32 *i);
 
 /* Pages */
 int refs_wtx_put(struct refs_wtx *tx, struct refs_wnode *node,
 		 const struct refs_pageref *old, struct refs_pageref *out);
+int refs_wtx_put_own(struct refs_wtx *tx, struct refs_wnode *node,
+		     const struct refs_pageref *old, struct refs_wtx_own *own,
+		     struct refs_pageref *out);
 int refs_wtx_drop(struct refs_wtx *tx, u64 table_id,
 		  const struct refs_pageref *old);
+int refs_wtx_drop_own(struct refs_wtx *tx, u64 table_id,
+		      const struct refs_pageref *old, struct refs_wtx_own *own);
+int refs_wtx_obj_count(struct refs_wtx *tx, const struct refs_pageref *root,
+		       u64 *pages, u64 *rows);
 const struct refs_wnode *refs_wtx_peek(const struct refs_wtx *tx, u64 table_id,
 				       const struct refs_pageref *ref);
 struct refs_wnode *refs_wtx_dirty_node(struct refs_wtx *tx, u64 table_id,
@@ -247,6 +288,16 @@ struct refs_wnode *refs_wtx_dirty_node(struct refs_wtx *tx, u64 table_id,
 int refs_wtx_path(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 		  const struct refs_pageref *root, const u8 *key, u16 klen,
 		  struct refs_tree_step *steps, u32 max, u32 *depth, bool *found);
+/*
+ * A row refs_wtx_lookup_range() found; @dirty: on a page changed in the
+ * transaction. The row is only valid during the call. Returns 0 to go on,
+ * REFS_ITER_STOP or a negative errno.
+ */
+typedef int (*refs_wtx_row_fn)(void *ctx, const struct refs_wrow *row,
+			       bool dirty);
+int refs_wtx_lookup_range(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
+			  const struct refs_pageref *root, refs_key_cmp scmp,
+			  const u8 *key, u16 klen, refs_wtx_row_fn fn, void *ctx);
 int refs_wtx_load(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 		  const struct refs_pageref *ref, bool root,
 		  struct refs_wnode *out);

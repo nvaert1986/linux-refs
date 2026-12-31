@@ -34,18 +34,20 @@
  * REFS_WTREE_EMB_314_MAX for the other 3.14 roots; 0 for a schema without
  * a size rule
  */
-static u32 emb_cap(u8 minor, u32 schema)
+static u32 emb_cap(u8 vkey, u32 schema)
 {
 	u32 size;
 
-	if (minor == 14 && (schema == REFS_WTREE_SCHEMA_STREAM1 ||
-			    schema == REFS_WTREE_SCHEMA_STREAM2))
-		return refs_wbulk_emb_size(minor, schema, 0, &size) ? 0 :
+	if (refs_wver_rf1x(vkey))
+		return refs_wbulk_emb_size_v1x(schema);
+	if (vkey == 14 && (schema == REFS_WTREE_SCHEMA_STREAM1 ||
+			   schema == REFS_WTREE_SCHEMA_STREAM2))
+		return refs_wbulk_emb_size(vkey, schema, 0, &size) ? 0 :
 		       REFS_WTREE_EMB_314_STREAM_MAX;
-	if (minor == 14)
-		return refs_wbulk_emb_size(minor, schema, 0, &size) ? 0 :
+	if (vkey == 14)
+		return refs_wbulk_emb_size(vkey, schema, 0, &size) ? 0 :
 		       REFS_WTREE_EMB_314_MAX;
-	return refs_wbulk_emb_size(minor, schema, 0, &size) ? 0 : size;
+	return refs_wbulk_emb_size(vkey, schema, 0, &size) ? 0 : size;
 }
 
 /*
@@ -55,7 +57,7 @@ static u32 emb_cap(u8 minor, u32 schema)
  */
 static void rf31_rules(struct refs_wtree *wt, u32 schema)
 {
-	if (!wt->t->emb || !refs_wver_rf31(wt->t->pc->v->minor))
+	if (!wt->t->emb || !refs_wver_rf31(refs_wver_key(wt->t->pc->v)))
 		return;
 	if (schema == REFS_SCHEMA_FILE_31 || schema == REFS_SCHEMA_DIRREC_31)
 		wt->flags |= REFS_WTREE_EMB_LEAF;
@@ -93,9 +95,9 @@ u32 refs_wtree_emb_cap(const struct refs_vbr *v, u32 schema, u32 klen)
 {
 	u32 quarter;
 
-	if (v->minor != 14 || !fit_schema(schema) || !klen ||
+	if (refs_wver_key(v) != 14 || !fit_schema(schema) || !klen ||
 	    (u64)v->cluster_size * v->clusters_per_page != REFS_WTREE_FIT_PAGE)
-		return emb_cap(v->minor, schema);
+		return emb_cap(refs_wver_key(v), schema);
 	quarter = (REFS_WTREE_FIT_PAGE / 4) & ~7U;
 	if (klen >= quarter)
 		return 0;
@@ -125,8 +127,12 @@ void refs_wtree_emb_key(struct refs_wtree *wt, u32 klen)
  *
  * Reads the root and takes its two counters as the starting point of the
  * deltas, except for the tables whose counters Windows leaves one too high
- * (stream tables, global root 11; F-BTREE-024): those are counted again by
- * walking the tree, so that the writer writes exact counts (FR-005).
+ * (stream tables, global root 11; F-BTREE-024), the embedded roots of 1.x,
+ * which say 0 at level 0, and the object table of 1.x, whose rows Windows
+ * leaves too low, below zero too (F-V1X-045 (b)): those are counted again by
+ * walking the tree, so that the writer writes exact counts (FR-005). A
+ * transaction opens that object table by refs_wobj_tree_open(), which keeps
+ * the count.
  * For a root embedded in a row value the room the value may take is set
  * (@wt->emb_cap). Release with refs_wtree_close().
  *
@@ -150,13 +156,15 @@ int refs_wtree_open(struct refs_wtree *wt, const struct refs_tree *t,
 	if (!t->emb)
 		wt->root = *t->root;
 	else
-		wt->emb_cap = emb_cap(t->pc->v->minor, pg->schema);
+		wt->emb_cap = emb_cap(refs_wver_key(t->pc->v), pg->schema);
 	rf31_rules(wt, pg->schema);
 	wt->pages_below = pg->pages_below;
 	wt->tree_rows = pg->tree_rows;
 	if (pg->schema == REFS_WTREE_SCHEMA_STREAM1 ||
 	    pg->schema == REFS_WTREE_SCHEMA_STREAM2 ||
 	    pg->schema == REFS_SCHEMA_STREAM_120 ||
+	    ((t->emb || t->table_id == REFS_TID_OBJECT) &&
+	     refs_wver_rf1x(refs_wver_key(t->pc->v))) ||
 	    t->table_id == REFS_WTREE_TID_GLOBAL11)
 		ret = refs_wtree_recount(t, &wt->pages_below, &wt->tree_rows);
 	refs_page_put(pg);
@@ -196,7 +204,7 @@ int refs_wtree_open_counted(struct refs_wtree *wt, const struct refs_tree *t,
 	if (!t->emb)
 		wt->root = *t->root;
 	else
-		wt->emb_cap = emb_cap(t->pc->v->minor, pg->schema);
+		wt->emb_cap = emb_cap(refs_wver_key(t->pc->v), pg->schema);
 	rf31_rules(wt, pg->schema);
 	wt->pages_below = pages_below;
 	wt->tree_rows = tree_rows;
@@ -265,6 +273,7 @@ static int count_below(const struct refs_tree *t, const struct refs_page *pg,
 		       u32 depth, u64 max_pages, u64 *pages, u64 *rows)
 {
 	u32 i, cpp = t->pc->v->clusters_per_page;
+	u32 rlen = refs_wpage_ref_size(refs_wver_key(t->pc->v));
 	int ret = 0;
 
 	if (!pg->level) {
@@ -279,8 +288,7 @@ static int count_below(const struct refs_tree *t, const struct refs_page *pg,
 		struct refs_row row;
 
 		refs_page_row(pg, i, &row);
-		ret = refs_pageref_parse(row.val, row.val_len, REFS_REF_ROW_SIZE,
-					 cpp, &ref);
+		ret = refs_pageref_parse(row.val, row.val_len, rlen, cpp, &ref);
 		if (ret)
 			return ret;
 		if (++*pages > max_pages)
@@ -316,16 +324,18 @@ static int count_below(const struct refs_tree *t, const struct refs_page *pg,
 int refs_wtree_recount(const struct refs_tree *t, u64 *pages_below,
 		       u64 *tree_rows)
 {
+	const struct refs_vbr *v = t->pc->v;
 	struct refs_page *root = NULL;
-	u64 pages = 0, rows = 0;
+	u64 pages = 0, rows = 0, max;
 	int ret;
 
 	ret = refs_tree_root(t, &root);
 	if (ret)
 		return ret;
-	ret = count_below(t, root, 0,
-			  t->pc->v->clusters / t->pc->v->clusters_per_page,
-			  &pages, &rows);
+	/* a page of 1.x is a block of its own (F-V1X-004) */
+	max = refs_wver_rf1x(refs_wver_key(v)) ? v->v1x_blocks :
+	      v->clusters / v->clusters_per_page;
+	ret = count_below(t, root, 0, max, &pages, &rows);
 	refs_page_put(root);
 	if (ret)
 		return ret;
@@ -340,7 +350,8 @@ int refs_wtree_recount(const struct refs_tree *t, u64 *pages_below,
  *
  * The counters kept by deltas, and the ones in the current root page (when
  * it is written), must both equal a recount (FR-005): exact, not an upper
- * bound.
+ * bound. Only the rows of 1.x's object table are not compared with a root page
+ * no edit wrote: Windows leaves them too low there (F-V1X-045 (b)).
  *
  * Return: 0, -REFS_EFSCORRUPTED when a counter is off, or the error of
  * the recount.
@@ -367,6 +378,12 @@ int refs_wtree_check(const struct refs_wtree *wt)
 	ret = refs_tree_root(&t, &root);
 	if (ret)
 		return ret;
+	/* a 1.x root in a row value counts from level 1 on (F-V1X-045 (b)) */
+	if (t.emb && !root->level && refs_wver_rf1x(refs_wver_key(t.pc->v)))
+		rows = 0;
+	if (!wt->root_changed && t.table_id == REFS_TID_OBJECT &&
+	    refs_wver_rf1x(refs_wver_key(t.pc->v)))
+		rows = root->tree_rows;
 	if (root->pages_below != pages || root->tree_rows != rows)
 		ret = -REFS_EFSCORRUPTED;
 	refs_page_put(root);

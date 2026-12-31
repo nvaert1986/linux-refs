@@ -3,10 +3,13 @@
  * refs_strict.h - the strict checker (spec 029 FR-009, plan part A):
  * what Windows does not check (docs/format/write-side.md F-WR-014,
  * F-WR-015), on ReFS 3.1 to 3.4, 3.7 and 3.14 (3.1 to 3.3: spec 049).
+ * 1.1 and 1.2: spec 057, refs_strict_v1x.c, F-WR-102.
  * Read-only, userspace only; it reports, it never repairs.
  */
 #ifndef REFS_STRICT_H
 #define REFS_STRICT_H
+
+#include <stdarg.h>
 
 #include "refs_volume.h"
 
@@ -19,7 +22,7 @@ enum refs_strict_sev {
 /**
  * struct refs_strict_finding - one finding
  * @sev: severity
- * @check: the plan's check number ("S4")
+ * @check: the plan's check number ("S4"; "X1" to "X12" on 1.x only)
  * @fact: the fact it rests on ("F-REC-017")
  * @text: what was found, with the object, page or cluster
  */
@@ -43,7 +46,7 @@ struct refs_strict_finding {
  * @names: names seen
  * @pages: pages read (each read counted)
  * @alloc_rows: allocator rows checked
- * @alloc_free: free clusters by table 0x21's rows
+ * @alloc_free: free clusters by table 0x21's rows (1.x: table 0xd)
  * @reserve: Total Reserved (F-WR-096, refs_alloc_reserve()) in clusters,
  *	when @have_reserve
  * @have_reserve: the allocator opened and the reserve is known
@@ -118,6 +121,10 @@ struct refs_strict_ver {
 const struct refs_strict_ver *refs_strict_ver_get(u32 minor);
 bool refs_strict_supported(const struct refs_volume *vol);
 int refs_strict_run(struct refs_volume *vol, struct refs_strict_report *r);
+int refs_strict_v1x_run(struct refs_volume *vol, struct refs_strict_report *r);
+void refs_strict_vadd(struct refs_strict_report *r, enum refs_strict_sev sev,
+		      const char *check, const char *fact, const char *fmt,
+		      va_list ap) __printf(5, 0);
 void refs_strict_free(struct refs_strict_report *r);
 
 #endif /* REFS_STRICT_H */

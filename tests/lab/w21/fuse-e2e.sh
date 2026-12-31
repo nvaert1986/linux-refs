@@ -31,6 +31,8 @@
 # --format v2 [--profile P] (spec 044): a step of format v2; then also
 #   errno   every operation ended as the writer fuzzer's model says (ok, or
 #           the rule's errno; EOPNOTSUPP counted; wfuzz.py errno_check())
+#   and with P fullvol ENOSPC is right for every operation, and the files of
+#   those that got it are left out of the model's comparison
 # REFS_WRITE_LOG (with --tools of the crashlog build) records the rw
 # mount's writes for crash-run.sh (fuse-fuzz.sh --cuts).
 # --mnt must be an empty directory the caller owns (it is unmounted at the
@@ -214,8 +216,9 @@ filt = expf + ".step"
 with open(filt, "w") as f:
     f.write("\n".join(head + kept) + "\n")
 st = steplib.read_step(filt)
+unknown = None
 try:
-    m = steplib.load_manifest(bef, steplib.RULES[ver]())
+    m = steplib.load_manifest(bef, steplib.RULES[ver](), other_ok=True)
     m.apply_step(st)
     # the end of the step: run-step.py exits and refs-fuse unmounts with
     # every file closed, so a handle the step left held is closed and a
@@ -223,12 +226,21 @@ try:
     # same rule as wfuzz.py judge() (corpus 0004-held-delete-at-finish)
     m.close_held()
     want = m.manifest()
+    if os.environ.get("PROFILE") == "fullvol":
+        # a call that ran out of space may leave a part of its work, which
+        # the model does not know: those files are left out
+        sys.path.insert(0, os.environ["WFUZZ"])
+        from wfuzz import opstate
+        unknown = opstate.Unknown()
+        opstate.build_history(steplib.read_step(stepf), bef, ver, recs_by,
+                              unknown, opstate.partials(recs))
 except (steplib.ModelError, steplib.StepError) as e:
     # the ops that returned ok no longer form a valid sequence for the
     # model: a refused op changed what a later op meets (e.g. a delete of
     # a read-only file, which Linux allows and the model refuses)
     print("model: skipped: diverged at %s" % e)
     want = False
+    unknown = None
 json.dump(want, open(expf, "w"), indent=1)
 live, after, reader = (json.load(open(p)) if os.path.getsize(p) else None
                        for p in (livef, aftf, readf))
@@ -250,6 +262,12 @@ for name, a, b in (("live", live, after), ("reader", reader, after_nr),
         continue
     if a is None or b is None:
         print("%s: no manifest" % name); bad = 1; continue
+    if name == "model" and unknown is not None:
+        a, b = (dict(m, entries=[e for e in m["entries"]
+                                 if not unknown.has(e["path"])])
+                for m in (a, b))
+        if unknown.names():
+            print("not known: %s" % ", ".join(unknown.names()))
     d = steplib.compare_manifests(a, b, ignore_streams=True)
     print("%s: %s" % (name, "equal" if not d else "%d differences: %s"
                       % (len(d), "; ".join(d[:5]))))
@@ -262,7 +280,8 @@ if head and head[0].startswith("step v2"):
     unfollowed = []
     mism = wfuzz.errno_check(full, ver, bef,
                              {r["index"]: r["return"] for r in recs},
-                             os.environ.get("PROFILE", "mixed"), unfollowed)
+                             os.environ.get("PROFILE", "mixed"), unfollowed,
+                             wfuzz.opstate.partials(recs))
     print("errno: %s" % ("ok" if not mism else "%d differences: %s"
                          % (len(mism), "; ".join(mism[:3]))))
     for u in unfollowed:

@@ -243,7 +243,7 @@ static void sum_nc_refuse(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, refs_alloc_init(al, 7, 0x20000, 0x4000), 0);
 	r.start = 0;
 	r.len = 0x4000;
-	r.minor = 7;
+	r.vkey = 7;
 	r.table = REFS_AT_MEDIUM;
 	r.fmt = 2;
 	KUNIT_ASSERT_EQ(test, refs_arow_make_bitmap(&r), 0);
@@ -384,7 +384,7 @@ static void sum_settle_idle(struct kunit *test)
 	refs_alloc_release(al);
 	/* a version the allocator does not write */
 	KUNIT_ASSERT_EQ(test, refs_alloc_init(al, 14, 0x20000, 0x4000), 0);
-	al->minor = 5;
+	al->vkey = 5;
 	KUNIT_EXPECT_EQ(test, refs_alloc_settle(al, tx), -EINVAL);
 	refs_alloc_release(al);
 }

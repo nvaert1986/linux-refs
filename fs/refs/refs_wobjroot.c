@@ -57,6 +57,33 @@ static int high_row(void *ctx, const struct refs_row *row)
 }
 
 /**
+ * refs_wobj_highest() - the highest object ID of an object table
+ * @pc: device, geometry and volume signature
+ * @cmap: container map
+ * @root: the root page of the table as the checkpoint names it
+ * @table_id: its table ID
+ * @id: set to the ID of the rightmost row, 0 for an empty table
+ *
+ * Return: 0 or the reader's error.
+ */
+int refs_wobj_highest(const struct refs_pctx *pc, const struct refs_cmap *cmap,
+		      const struct refs_pageref *root, u64 table_id, u64 *id)
+{
+	struct refs_tree t = { .pc = pc, .cmap = cmap, .root = root,
+			       .table_id = table_id, .cmp = refs_cmp_obj_key };
+	struct high_ctx h = {};
+	u8 key[REFS_OBJ_KEY_LEN];
+	int ret;
+
+	memset(key, 0xFF, sizeof(key));
+	ret = refs_tree_floor(&t, key, sizeof(key), high_row, &h, NULL);
+	if (ret && ret != -ENOENT)
+		return ret;
+	*id = h.seen ? h.id : 0;
+	return 0;
+}
+
+/**
  * refs_wobjroot_read() - the fields of an object table root page
  * @pc: device, geometry and volume signature
  * @cmap: container map (the object tables are virtually addressed)
@@ -72,11 +99,7 @@ int refs_wobjroot_read(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 		       const struct refs_pageref *root, u64 table_id,
 		       struct refs_wobjroot *out)
 {
-	struct refs_tree t = { .pc = pc, .cmap = cmap, .root = root,
-			       .table_id = table_id, .cmp = refs_cmp_obj_key };
-	struct high_ctx h = {};
 	struct refs_page *pg;
-	u8 key[REFS_OBJ_KEY_LEN];
 	u32 tl;
 	int ret;
 
@@ -90,14 +113,8 @@ int refs_wobjroot_read(const struct refs_pctx *pc, const struct refs_cmap *cmap,
 		out->last_id = refs_le64(pg->data + REFS_OBJROOT_LASTID_OFF);
 	}
 	refs_page_put(pg);
-	if (ret)
-		return ret;
-	memset(key, 0xFF, sizeof(key));
-	ret = refs_tree_floor(&t, key, sizeof(key), high_row, &h, NULL);
-	if (ret && ret != -ENOENT)
-		return ret;
-	out->highest = h.seen ? h.id : 0;
-	return 0;
+	return ret ? ret : refs_wobj_highest(pc, cmap, root, table_id,
+					     &out->highest);
 }
 
 /**

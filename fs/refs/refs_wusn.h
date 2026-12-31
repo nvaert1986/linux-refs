@@ -17,6 +17,7 @@
 #define REFS_WUSN_H
 
 #include "refs_env.h"
+#include "refs_wver.h"
 
 /* Reason values (F-USN-008; the same on 3.4, 3.7, 3.14) */
 #define REFS_USN_DATA_OVERWRITE		0x00000001u
@@ -63,10 +64,29 @@
 /* Most queued records between two commits (a bound of ours, III) */
 #define REFS_WUSN_QUEUE_MAX	65536u
 
+/* The one maximum size of a 1.x journal the facts state (F-V1X-054) */
+#define REFS_WUSN_MAX_V1X	0x2000000u
+
+/**
+ * refs_wusn_ref() - a file or parent reference of a record
+ * @vkey: version key (refs_wver_key())
+ * @dir: object ID of the folder that holds the file, or the folder's own
+ * @number: the file number, 0 for a folder
+ * @ref: gets the two halves: the number first (F-USN-006), on 1.x the
+ *	object ID first (F-V1X-019, F-V1X-048 (b))
+ */
+static inline void refs_wusn_ref(u8 vkey, u64 dir, u64 number, u64 ref[2])
+{
+	bool v1x = refs_wver_rf1x(vkey);
+
+	ref[0] = v1x ? dir : number;
+	ref[1] = v1x ? number : dir;
+}
+
 /**
  * struct refs_wusn_ent - what a record says about its entry
- * @file: file reference (F-USN-006): file number, directory object ID; a
- *	directory's own reference is (0, its object ID)
+ * @file: file reference (refs_wusn_ref()): file number, directory object
+ *	ID; a directory's own reference is (0, its object ID)
  * @parent: the parent directory's own reference (F-USN-006)
  * @time: the operation time, FILETIME (F-WR-060)
  * @attributes: the attributes as Windows reports them (F-WR-032)
@@ -112,7 +132,7 @@ struct refs_wusn_q {
 
 /**
  * struct refs_wusn - the change journal of one mount
- * @minor: the volume's minor version (4, 7, 14)
+ * @vkey: version key (refs_wver_key())
  * @journal_id: the journal ID (the journal file's times, F-USN-001)
  * @max_size: the maximum size (0xF0, F-USN-002), equal to @size
  * @size: the stream length (a multiple of 4 KiB)
@@ -136,7 +156,7 @@ struct refs_wusn_q {
  * @cluster_size: with @unw, bytes per cluster
  */
 struct refs_wusn {
-	u8 minor;
+	u8 vkey;
 	u64 journal_id;
 	u64 max_size;
 	u64 size;
@@ -207,7 +227,7 @@ int refs_wusn_info_row(const u8 *key, u32 klen, const u8 *val, u32 vlen,
 int refs_wusn_open(struct refs_ns *ns, struct refs_wusn **out);
 int refs_wusn_open_recreated(struct refs_ns *ns, struct refs_wusn **out);
 void refs_wusn_close(struct refs_wusn *j);
-int refs_wusn_init(struct refs_wusn *j, u8 minor, u64 journal_id,
+int refs_wusn_init(struct refs_wusn *j, u8 vkey, u64 journal_id,
 		   u64 max_size, u64 size, const u64 payload[4]);
 void refs_wusn_release(struct refs_wusn *j);
 void refs_wusn_payload(const struct refs_wusn *j, u64 out[4]);

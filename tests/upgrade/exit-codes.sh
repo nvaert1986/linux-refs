@@ -61,6 +61,18 @@ expect() {
 	pass "$desc"
 }
 
+# the warning after a run whose records keep the old form (Windows does not
+# read such files from a read-only disk): on stdout of the last run, or not
+WARNING="warning: Windows may not read some files while the disk is read-only"
+warned() {
+	grep -qF -- "$WARNING" "$TMP/out" || fail "$1: no warning about a read-only disk: $(shown)"
+	pass "$1: the warning about a read-only disk"
+}
+not_warned() {
+	! grep -qF -- "$WARNING" "$TMP/out" "$TMP/err" || fail "$1: a warning about a read-only disk"
+	pass "$1: no warning about a read-only disk"
+}
+
 SRC34="$TMP/src34.img"
 SRC37="$TMP/src37.img"
 upg_mkimg "$B" 3.4 "$SRC34"
@@ -87,6 +99,7 @@ fresh
 expect "--check on a 3.4 image would run" 0 "would run" "$TOOL" --check --to 3.14 "$work"
 upg_same "$SRC34" "$work" || fail "--check changed the image"
 pass "--check left the image byte-identical"
+not_warned "--check"
 expect "-n is --check" 0 "would run" "$TOOL" -n --to 3.14 "$work"
 upg_same "$SRC34" "$work" || fail "-n changed the image"
 pass "-n left the image byte-identical"
@@ -104,9 +117,11 @@ pass "no terminal and no -y: exit 1, image unchanged"
 
 # --- a real run, twice -------------------------------------------------------
 expect "-y --to 3.14 on 3.4" 0 "the volume is 3.14" "$TOOL" -y --to 3.14 "$work"
+warned "3.4 to 3.14"
 [[ "$(upg_version "$work" "$B")" == 3.14 ]] || fail "the image is not 3.14 after the run"
 pass "the image reads as 3.14"
 expect "second run says already" 0 "already 3.14" "$TOOL" -y --to 3.14 "$work"
+not_warned "a second run"
 cp -- "$work" "$TMP/after.img"
 run "$TOOL" -y --to 3.14 "$work"
 upg_same "$TMP/after.img" "$work" || fail "the second run changed the image"
@@ -126,12 +141,14 @@ pass "-q prints nothing on success"
 # U1, 3.4 to 3.7: the backup VBR is written too
 fresh
 expect "U1 3.4 to 3.7" 0 "the volume is 3.7" "$TOOL" -y --to 3.7 "$work"
+warned "3.4 to 3.7"
 [[ "$(upg_version "$work" "$B")" == 3.7 ]] || fail "the image is not 3.7 after U1"
 pass "the image reads as 3.7"
 
 # the 3.7 source to 3.14 (U3)
 upg_copy "$SRC37" "$work"
 expect "U3 3.7 to 3.14" 0 "the volume is 3.14" "$TOOL" -y --to 3.14 "$work"
+warned "3.7 to 3.14"
 
 # G-10: U1's result (3.7, VBR flags 0x06) to 3.14 is U13; the shipped build
 # runs it since U-11 is a fact (F-WR-126: the container root words are not
@@ -156,6 +173,9 @@ for n in 1 3 4 5; do
 done
 fresh
 run "$TOOL" -y -q --stop-after 3 --to 3.14 "$work"
+fresh
+expect "--stop-after 3 says so" 0 "stopped after line 3" "$TOOL" -y --stop-after 3 --to 3.14 "$work"
+not_warned "a run stopped on request"
 expect "--check on a half-done upgrade" 0 "rest of the upgrade would run" "$TOOL" --check --to 3.14 "$work"
 
 # --- the shipped build takes the steps (F-WR-126) -------------------------------
@@ -209,6 +229,8 @@ rm -f -- "$TMP/old.img"
 upg_mkimg "$B" 3.1 "$TMP/old.img"
 upg_copy "$TMP/old.img" "$work"
 expect "U4 for the backup VBR case" 0 "the volume is 3.4" "$SHIPPED" -y --to 3.4 "$work"
+# to 3.4 nothing converts the records afterwards (F-WR-086)
+not_warned "3.1 to 3.4"
 cp --sparse=always -- "$work" "$TMP/u4.img"
 last=$(($(stat -c %s "$TMP/old.img") / 512 - 1))
 dd if="$TMP/old.img" of="$work" bs=512 skip="$last" seek="$last" count=1 conv=notrunc status=none

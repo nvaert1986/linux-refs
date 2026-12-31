@@ -40,12 +40,17 @@
 #include "refs_util.h"
 #include "refs_wobj.h"
 #include "refs_wtx_int.h"
+#include "refs_wver.h"
 
 /* Largest object table value this code handles: 248 plus the grown payload */
 #define OBJ_VAL_MAX		256
 /* The own record of a directory: key type 0x10, u16 0 (F-NS-002) */
 #define DIR_OWN_KEY_LEN		4
 #define DIR_OWN_TYPE		0x10
+/* Next file number in an object's value on 1.2 (F-V1X-047 (a)) */
+#define OBJ_1X_COUNTER_OFF	0x28
+/* The offset and length of that number, both 8, where it is (F-V1X-047) */
+#define OBJ_1X_PAYLOAD_OFF	0x20
 /* Counter of the directory's own record, from the value start */
 #define DIR_REC_COUNTER_OFF	(REFS_REC_STDINFO_OFF + 0x58)
 
@@ -339,6 +344,7 @@ int refs_wobj_tree_open(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 			const u16 *upcase)
 {
 	const struct refs_wnode *n;
+	u64 pages, rows;
 	int ret;
 
 	memset(t, 0, sizeof(*t));
@@ -358,6 +364,13 @@ int refs_wobj_tree_open(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
 		wt->root = *root;
 		wt->pages_below = n->pages_below;
 		wt->tree_rows = n->tree_rows;
+	} else if (refs_wtx_1x(tx) && tbl->table_id == REFS_TID_OBJECT) {
+		/* its stored count can be too low; walked once per mount */
+		ret = refs_wtx_obj_count(tx, root, &pages, &rows);
+		if (!ret)
+			ret = refs_wtree_open_counted(wt, t, pol, pages, rows);
+		if (ret)
+			return ret;
 	} else {
 		ret = refs_wtree_open(wt, t, pol);
 		if (ret)
@@ -385,13 +398,17 @@ int refs_wobj_open(struct refs_wobj_tx *o, struct refs_wtx *tx)
 		return -EINVAL;
 	memset(o, 0, sizeof(*o));
 	o->tx = tx;
-	ret = refs_wobj_policy_get(tx->pc->v->minor, &o->wp);
+	/* 1.x has one object table (F-V1X-010), its rows none of @o->wp's rules */
+	o->copies = refs_wver_rf1x(refs_wver_key(tx->pc->v)) ? 1 : 2;
+	ret = o->copies == 1 ? 0 :
+	      refs_wobj_policy_get(refs_wver_key(tx->pc->v), &o->wp);
 	if (!ret)
-		ret = refs_wpolicy_get(tx->pc->v->minor, &o->pol);
-	for (i = 0; !ret && i < 2; i++) {
-		unsigned int idx = i ? REFS_ROOT_OBJECT2 : REFS_ROOT_OBJECT;
+		ret = refs_wpolicy_get(refs_wver_key(tx->pc->v), &o->pol);
+	for (i = 0; !ret && i < o->copies; i++) {
+		unsigned int idx = i ? REFS_ROOT_OBJECT2 :
+				   refs_wtx_role(tx, REFS_ROOT_OBJECT);
 
-		ret = refs_wtx_global_tbl(idx, &o->c[i].tbl);
+		ret = refs_wtx_tbl(tx, idx, &o->c[i].tbl);
 		if (!ret)
 			ret = refs_wobj_tree_open(tx, &o->c[i].tbl, tx->cmap,
 						  refs_wtx_root(tx, idx), o->pol,
@@ -437,7 +454,7 @@ int refs_wobj_apply(struct refs_wobj_tx *o, enum refs_wobj_op op, u64 id,
 	if (!o || !o->open)
 		return -EINVAL;
 	refs_wobj_key(key, id);
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < o->copies; i++) {
 		struct refs_wtree *wt = &o->c[i].wt;
 
 		switch (op) {
@@ -496,12 +513,14 @@ int refs_wobj_close(struct refs_wobj_tx *o)
 	if (!o || !o->open)
 		return -EINVAL;
 	o->open = false;
-	if (o->c[0].wt.root_changed != o->c[1].wt.root_changed)
+	if (o->copies == 2 &&
+	    o->c[0].wt.root_changed != o->c[1].wt.root_changed)
 		return refs_wtx_fail(o->tx, -EUCLEAN);
 	if (!o->c[0].wt.root_changed)
 		return o->c[0].hook.set_last ? -EINVAL : 0;
-	ret = refs_wtree_store_root(&o->c[0].wt, REFS_ROOT_OBJECT);
-	if (!ret)
+	ret = refs_wtree_store_root(&o->c[0].wt,
+				    refs_wtx_role(o->tx, REFS_ROOT_OBJECT));
+	if (!ret && o->copies == 2)
 		ret = refs_wtree_store_root(&o->c[1].wt, REFS_ROOT_OBJECT2);
 	return ret ? refs_wtx_fail(o->tx, ret) : 0;
 }
@@ -526,16 +545,16 @@ int refs_wobj_get(struct refs_wtx *tx, u64 id, u8 *val, u32 max, u32 *len,
 	u8 key[REFS_OBJ_KEY_LEN];
 	u32 depth, pos;
 	bool found;
-	int ret;
+	int ret, idx = refs_wtx_role(tx, REFS_ROOT_OBJECT);
 
-	ret = refs_wtx_global_tbl(REFS_ROOT_OBJECT, &tbl);
+	ret = refs_wtx_tbl(tx, idx, &tbl);
 	if (ret)
 		return ret;
 	steps = refs_zalloc(REFS_MAX_DEPTH * sizeof(*steps));
 	if (!steps)
 		return -ENOMEM;
 	refs_wobj_key(key, id);
-	ret = refs_wtx_path(tx, &tbl, refs_wtx_root(tx, REFS_ROOT_OBJECT), key,
+	ret = refs_wtx_path(tx, &tbl, refs_wtx_root(tx, idx), key,
 			    sizeof(key), steps, REFS_MAX_DEPTH, &depth, &found);
 	if (!ret && !found)
 		ret = -ENOENT;
@@ -634,6 +653,29 @@ int refs_wobj_verify_pair(const struct refs_pctx *pc,
 	return ret;
 }
 
+/*
+ * A new object's value on 1.x (F-V1X-047 (a)): the reference of its root; on
+ * 1.2 the next file number, @r's payload, behind it
+ */
+static int build_1x(u8 vkey, const struct refs_wobjrow *r, u8 *val, u32 max,
+		    u32 *len)
+{
+	u32 l = refs_wobj_len_1x(vkey);
+
+	if (!l || l > max || !r->has_payload)
+		return -EINVAL;
+	memset(val, 0, l);
+	if (refs_pageref_put_v1x(val, &r->root))
+		return -EINVAL;
+	if (l > OBJ_1X_COUNTER_OFF) {
+		refs_put_le32(val + OBJ_1X_PAYLOAD_OFF, 8);
+		refs_put_le32(val + OBJ_1X_PAYLOAD_OFF + 4, 8);
+		refs_put_le64(val + OBJ_1X_COUNTER_OFF, r->payload);
+	}
+	*len = l;
+	return 0;
+}
+
 /**
  * refs_wobj_add() - add the object table row of a new object to both copies
  * @tx: the transaction
@@ -644,11 +686,15 @@ int refs_wobj_verify_pair(const struct refs_pctx *pc,
  *	0 to leave the field as found; it goes into the same root write as
  *	the row
  *
+ * 1.x has one table and no such field: only the ID, the root and the payload
+ * of @r count there.
+ *
  * Return: 0, -EEXIST, -EOPNOTSUPP, -EINVAL (@last_id set but below the new
  * ID), or the editor's errors.
  */
 int refs_wobj_add(struct refs_wtx *tx, const struct refs_wobjrow *r, u64 last_id)
 {
+	u8 vkey = tx ? refs_wver_key(tx->pc->v) : 0;
 	u8 val[OBJ_VAL_MAX];
 	struct refs_wobj_tx *o;
 	u32 len;
@@ -661,8 +707,10 @@ int refs_wobj_add(struct refs_wtx *tx, const struct refs_wobjrow *r, u64 last_id
 		return -ENOMEM;
 	ret = refs_wobj_open(o, tx);
 	if (!ret)
-		ret = refs_wobj_build(o->wp, r, val, sizeof(val), &len);
-	if (!ret && last_id && o->wp->root_fields)
+		ret = refs_wver_rf1x(vkey) ?
+		      build_1x(vkey, r, val, sizeof(val), &len) :
+		      refs_wobj_build(o->wp, r, val, sizeof(val), &len);
+	if (!ret && last_id && !refs_wver_rf1x(vkey) && o->wp->root_fields)
 		ret = refs_wobjroot_set_last_id(o, last_id);
 	if (!ret)
 		ret = refs_wobj_apply(o, REFS_WOBJ_INSERT, r->id, val, len, 0);
@@ -792,9 +840,10 @@ static int dir_rec_prepare(struct refs_wtx *tx, struct dir_rec *dr,
 
 	dr->tbl = (struct refs_wtx_tbl){ .table_id = dir_id,
 					 .schema = REFS_SCHEMA_DIRECTORY,
-					 .cmp = refs_ns_key_cmp,
+					 .cmp = refs_ns_cmp_of(refs_wver_key(tx->pc->v),
+							 false),
 					 .cmp_ctx = upcase };
-	ret = refs_wpolicy_get(tx->pc->v->minor, &dr->pol);
+	ret = refs_wpolicy_get(refs_wver_key(tx->pc->v), &dr->pol);
 	if (ret)
 		return ret;
 	steps = refs_zalloc(REFS_MAX_DEPTH * sizeof(*steps));
@@ -892,7 +941,7 @@ int refs_wobj_set_counter(struct refs_wtx *tx, u64 dir_id, u64 counter,
 	c = refs_zalloc(sizeof(*c));
 	if (!c)
 		return -ENOMEM;
-	ret = refs_wobj_policy_get(tx->pc->v->minor, &wp);
+	ret = refs_wobj_policy_get(refs_wver_key(tx->pc->v), &wp);
 	if (!ret)
 		ret = refs_wobj_get(tx, dir_id, c->old, sizeof(c->old), &olen,
 				    &flags);
@@ -934,5 +983,50 @@ int refs_wobj_set_counter(struct refs_wtx *tx, u64 dir_id, u64 counter,
 out:
 	refs_free(c->dr.val);
 	refs_free(c);
+	return ret;
+}
+
+/**
+ * refs_wobj_counter_1x() - the next file number in an object row of 1.2
+ * @tx: the transaction
+ * @id: the folder's object ID
+ * @counter: the number its next file gets
+ *
+ * u64 +0x28 of the 48-byte value (F-V1X-047 (a)), kept equal to the one in
+ * the folder's own record, which the caller writes. A row of 1.1 is the page
+ * reference only: nothing to do. No other byte changes.
+ *
+ * Return: 0; -ENOENT or -EROFS (a value of another version, FR-004 item 4)
+ * with the transaction untouched; otherwise the editor's error with the
+ * transaction failed.
+ */
+int refs_wobj_counter_1x(struct refs_wtx *tx, u64 id, u64 counter)
+{
+	u8 vkey = refs_wver_key(tx->pc->v), val[OBJ_VAL_MAX];
+	struct refs_wobj_tx *o;
+	u16 flags;
+	u32 len;
+	int ret;
+
+	ret = refs_wobj_get(tx, id, val, sizeof(val), &len, &flags);
+	if (!ret && len != refs_wobj_len_1x(vkey))
+		ret = -EROFS;
+	if (ret || len < OBJ_1X_COUNTER_OFF + 8)
+		return ret;
+	o = refs_zalloc(sizeof(*o));
+	if (!o)
+		return -ENOMEM;
+	refs_put_le64(val + OBJ_1X_COUNTER_OFF, counter);
+	ret = refs_wobj_open(o, tx);
+	if (!ret) {
+		ret = refs_wobj_apply(o, REFS_WOBJ_UPDATE, id, val, len, flags);
+		if (!ret)
+			ret = refs_wobj_close(o);
+		else
+			refs_wobj_cancel(o);
+		if (ret)
+			ret = refs_wtx_fail(tx, ret);
+	}
+	refs_free(o);
 	return ret;
 }

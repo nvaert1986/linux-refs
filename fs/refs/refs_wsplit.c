@@ -51,7 +51,10 @@
  *    count is read from a 12-byte extent key only (any other key covers
  *    its first VCN); a separator that is not at or above the left key and
  *    below the right one falls back to the right page's first VCN minus 1,
- *    and that to the left key.
+ *    and that to the left key;
+ *  - the allocator tables and second index roots of ReFS 1.x: the last block
+ *    of the left page's last range, then 1 (F-V1X-061, V). It does not have
+ *    to be raised later: a range above it goes into the page on its right.
  */
 #include "refs_le.h"
 #include "refs_util.h"
@@ -424,6 +427,26 @@ static int sep_vcn(refs_key_cmp cmp, const void *cmp_ctx, const u8 *left,
 	return sep_last(left, llen, out, outmax, outlen);
 }
 
+/* Ranges (first, count): the last one the left page covers, then 1 */
+static int sep_range(const u8 *left, u16 llen, const u8 *right, u16 rlen,
+		     u8 *out, u16 outmax, u16 *outlen)
+{
+	u64 first, n;
+
+	if (llen != REFS_WSEP_VCN_KEY_LEN || rlen != llen)
+		return -EINVAL;
+	if (outmax < llen)
+		return -ENOSPC;
+	first = refs_le64(left);
+	n = refs_le64(left + 8);
+	if (!n || first + (n - 1) < first || first + (n - 1) >= refs_le64(right))
+		return -EINVAL;
+	refs_put_le64(out, first + (n - 1));
+	refs_put_le64(out + 8, 1);
+	*outlen = llen;
+	return 0;
+}
+
 /**
  * refs_wsep_key() - the separator between two pages, by kind of table
  * @kind: from refs_wsep_table_of()
@@ -440,7 +463,8 @@ static int sep_vcn(refs_key_cmp cmp, const void *cmp_ctx, const u8 *left,
  * @outlen: set to its length
  *
  * Names of a directory table (key type 0x30) are cut by refs_wsep_name();
- * a stream table's separator is the last VCN the left page covers; every
+ * a stream table's separator is the last VCN the left page covers, a range
+ * table's the last block of its last range; every
  * other key is the left page's last key unchanged (no rule in the facts,
  * and a separator only has to order the children, F-BTREE-056).
  *
@@ -468,6 +492,8 @@ int refs_wsep_key(enum refs_wsep_table kind, const u16 *upcase,
 	case REFS_WSEP_VCN:
 		return sep_vcn(cmp, cmp_ctx, left, llen, right, rlen, out,
 			       outmax, outlen);
+	case REFS_WSEP_RANGE:
+		return sep_range(left, llen, right, rlen, out, outmax, outlen);
 	case REFS_WSEP_LAST:
 		break;
 	}

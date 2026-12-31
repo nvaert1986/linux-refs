@@ -14,6 +14,7 @@
 #include "../refs_le.h"
 #include "../refs_util.h"
 #include "../refs_wsd.h"
+#include "../refs_wver.h"
 
 /* SIDs as S-1-<auth>-<sub...> */
 struct tsid {
@@ -394,6 +395,12 @@ static void wsd_hash37(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_wsd_hash_ver(sd, l, 4), refs_wsd_hash(sd, l));
 	KUNIT_EXPECT_EQ(test, refs_wsd_hash_ver(sd, l, 14),
 			refs_wsd_hash(sd, l));
+	/* 1.x follows 3.4 (F-V1X-054 (c)): the minor is not the version */
+	KUNIT_EXPECT_EQ(test, refs_wsd_hash_ver(sd, l, REFS_WVER_11),
+			refs_wsd_hash(sd, l));
+	KUNIT_EXPECT_EQ(test, refs_wsd_hash_ver(sd, l, REFS_WVER_12),
+			refs_wsd_hash(sd, l));
+	KUNIT_EXPECT_EQ(test, refs_wsd_hash_ver(sd, l, 0x87), refs_wsd_hash(sd, l));
 	/* every later copy is left out */
 	l = sd_put(sd, 0x8004, three, 4, &BA, &GRP);
 	KUNIT_EXPECT_EQ(test, refs_wsd_hash_ver(sd, l, 7),
@@ -538,6 +545,17 @@ static void wsd_hash(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_wsd_hash(sd, 12), 0x80000050u);
 }
 
+/* The descriptors Windows gives new objects on 1.x (F-V1X-046 (b)) */
+static void wsd_default_1x(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, refs_wsd_default_1x(REFS_WVER_11, false), 0x63858262u);
+	KUNIT_EXPECT_EQ(test, refs_wsd_default_1x(REFS_WVER_11, true), 0xE30E0590u);
+	KUNIT_EXPECT_EQ(test, refs_wsd_default_1x(REFS_WVER_12, false), 0xF666B620u);
+	KUNIT_EXPECT_EQ(test, refs_wsd_default_1x(REFS_WVER_12, true), 0x75EF3987u);
+	KUNIT_EXPECT_EQ(test, refs_wsd_default_1x(1, false), 0u);
+	KUNIT_EXPECT_EQ(test, refs_wsd_default_1x(4, true), 0u);
+}
+
 static struct kunit_case refs_wsd_test_cases[] = {
 	KUNIT_CASE(wsd_inherit),
 	KUNIT_CASE(wsd_refuse),
@@ -548,6 +566,7 @@ static struct kunit_case refs_wsd_test_cases[] = {
 	KUNIT_CASE(wsd_legacy),
 	KUNIT_CASE(wsd_hash37),
 	KUNIT_CASE(wsd_collide),
+	KUNIT_CASE(wsd_default_1x),
 	{}
 };
 

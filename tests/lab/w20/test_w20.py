@@ -8,6 +8,7 @@ Run: cd tests/lab/w20 && TMPDIR=<dir> python3 -I test_w20.py -v
 
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import step as steplib  # noqa: E402
 import scan as scanlib  # noqa: E402
+import wrapdisk  # noqa: E402
 
 PY = [sys.executable, "-I"]
 
@@ -202,6 +204,69 @@ class GenTests(unittest.TestCase):
             for _, node in model.walk():
                 if node.kind == "file":
                     self.assertLessEqual(node.blob.size, 5000)
+
+
+class ContinueTests(TempDirCase):
+    """gen --after and model with several steps (spec 057 T091): turns of
+    two writers in one folder"""
+
+    def turns(self, version, count=4, seed=57):
+        steps = []
+        for i in range(count):
+            steps.append(steplib.gen_step(seed + i, 25, version,
+                                          max_size=65536, prefix="rt",
+                                          after=steps))
+        return steps
+
+    def test_every_turn_changes_what_the_others_left(self):
+        for version in ("1.1", "1.2", "3.4"):
+            for seed in range(1, 12):
+                steps = self.turns(version, seed=seed * 100)
+                model = steplib.Model(steplib.RULES[version]())
+                for i, step in enumerate(steps):
+                    old = {p for p, _ in model.walk()}
+                    made = [op for op in step["ops"] if op["op"] == "mkdir"
+                            and op["path"] == "/rt"]
+                    self.assertEqual(len(made), 0 if i else 1)
+                    self.assertTrue(all(op.get("path", "/rt").startswith("/rt")
+                                        for op in step["ops"]))
+                    model.apply_step(step)      # valid after the others
+                    if i:
+                        self.assertTrue(any(op.get("path") in old - {"/rt"}
+                                            for op in step["ops"]))
+
+    def test_a_plain_step_is_as_before(self):
+        self.assertEqual(steplib.gen_step(3, 30, "1.2", prefix="rt"),
+                         steplib.gen_step(3, 30, "1.2", prefix="rt", after=[]))
+
+    def test_after_needs_the_folder(self):
+        first = steplib.gen_step(1, 5, "1.2", prefix="a")
+        for kw in ({}, {"prefix": "b"}, {"prefix": "a", "fmt": "v2"}):
+            with self.assertRaises(steplib.StepError):
+                steplib.gen_step(2, 5, "1.2", after=[first], **kw)
+
+    def test_command_line(self):
+        def tool(*args):
+            r = subprocess.run([sys.executable, "-I",
+                                os.path.join(HERE, "step.py")] + list(args),
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+        files = []
+        for i in range(3):
+            args = ["gen", "--seed", str(i), "--ops", "20", "--version", "1.2",
+                    "--max-size", "20000", "--prefix", "rt"]
+            for f in files:
+                args += ["--after", f]
+            files.append(os.path.join(self.tmp, "s%d.txt" % i))
+            with open(files[-1], "w", encoding="utf-8") as f:
+                f.write(tool(*args))
+        man = json.loads(tool("model", "-", *files, "--version", "1.2"))
+        model = steplib.Model(steplib.RULES["1.2"]())
+        for f in files:
+            model.apply_step(steplib.read_step(f))
+        self.assertEqual(man["entries"], model.manifest()["entries"])
 
 
 class ModelTests(unittest.TestCase):
@@ -577,6 +642,29 @@ class GeneratedRunTests(ExecutorCase):
                 with open(stepfile, "w") as f:
                     f.write(gen.stdout)
                 self.check_file(stepfile, version)
+
+
+class WrapDiskCopy(unittest.TestCase):
+    """wrapdisk.py skips holes; every byte has to arrive all the same."""
+
+    def test_many_small_areas(self):
+        rnd = random.Random(57)
+        with tempfile.TemporaryDirectory() as d:
+            src, disk, vhd = (os.path.join(d, n) for n in ("src", "disk", "vhd"))
+            size = 48 * 1024 * 1024
+            with open(src, "wb") as f:
+                f.truncate(size)
+                for _ in range(400):
+                    f.seek(rnd.randrange(size // 4096 - 8) * 4096)
+                    f.write(rnd.randbytes(4096 * rnd.randint(1, 8)))
+                f.seek(size - 512)
+                f.write(rnd.randbytes(512))
+            wrapdisk.wrap(src, disk, 512)
+            wrapdisk.fixed_vhd(disk, vhd)
+            out = os.path.join(d, "out")
+            wrapdisk.unwrap(vhd, out)
+            with open(src, "rb") as a, open(out, "rb") as b:
+                self.assertEqual(a.read(), b.read())
 
 
 if __name__ == "__main__":

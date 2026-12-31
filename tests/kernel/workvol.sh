@@ -34,3 +34,13 @@ refs_workvol_check() {
 	done
 	return 0
 }
+
+# refs_source_id REPO: a sum over the driver and the options of the test
+# kernels in the work tree REPO, written into each kernel that is built from
+# them (build-kernel.sh) and asked for by the release gate: all work trees
+# share the kernels' folder, so a kernel there may hold another driver.
+refs_source_id() {
+	(cd "$1" && git ls-files -z -- fs/refs tests/kernel/config \
+		tests/kernel/build-kernel.sh scripts/kernel-integrate.sh |
+		xargs -0 sha256sum | sha256sum | cut -c1-16)
+}

@@ -17,9 +17,11 @@
 #include "../refs_ns.h"
 #include "../refs_upcase.h"
 #include "../refs_util.h"
+#include "../refs_wbulk.h"
 #include "../refs_wsplit.h"
 #include "../refs_wpolicy.h"
 #include "../refs_wtree.h"
+#include "../refs_wver.h"
 #include "refs_build.h"
 #include "refs_wchk.h"
 
@@ -27,6 +29,7 @@
 #define NLAY		6
 #define ST_FIRST	8	/* first cluster of the page store */
 #define MAXLEAVES	256
+#define V1X_NAMES	1000000	/* IDs of WK_V1X from here on are names */
 
 /* Volumes of the store: large enough for the trees of the tests */
 static const struct refs_bparams stbp[NLAY] = {
@@ -34,7 +37,7 @@ static const struct refs_bparams stbp[NLAY] = {
 	{ 4, 65536, 512 }, { 7, 65536, 512 }, { 14, 65536, 512 },
 };
 
-enum wk { WK_OBJ, WK_NAME, WK_KEYED };
+enum wk { WK_OBJ, WK_NAME, WK_KEYED, WK_V1X };
 enum order { ORD_IN, ORD_REV, ORD_SHUF, ORD_N };
 
 struct mrow {
@@ -188,7 +191,20 @@ static u16 mkkey(const struct wh *h, u64 id, u8 *k)
 	u32 i, nl = h->namelen;
 	u64 x = id;
 
-	if (h->kind != WK_NAME) {
+	if (h->kind == WK_V1X && id < V1X_NAMES) {
+		/*
+		 * a 1.x file-ID row (F-V1X-043): @id gives the low word of
+		 * the file number first, so rows in the order of @id are not
+		 * in the order of the number
+		 */
+		memset(k, 0, 24);
+		refs_put_le16(k, 0x20);
+		refs_put_le16(k + 2, 0x8000);
+		refs_put_le64(k + 8, 0x701);
+		refs_put_le64(k + 16, (id % 5) << 32 | (id / 5 + 1));
+		return 24;
+	}
+	if (h->kind != WK_NAME && h->kind != WK_V1X) {
 		rb_obj_key(k, id);
 		return 16;
 	}
@@ -460,6 +476,10 @@ static void wh_open(struct kunit *test, struct wh *h, unsigned int lay,
 	if (kind == WK_NAME) {
 		h->upcase = upcase_map(test);
 		h->cmp = refs_ns_key_cmp;
+		h->cmp_ctx = h->upcase;
+	} else if (kind == WK_V1X) {
+		h->upcase = upcase_map(test);
+		h->cmp = refs_ns_cmp_of(REFS_WVER_12, false);
 		h->cmp_ctx = h->upcase;
 	} else {
 		h->cmp = refs_cmp_obj_key;
@@ -1596,6 +1616,61 @@ static void wedit_name_seps(struct kunit *test)
 	}
 }
 
+/* --- spec 057 T025: the order of 1.x directory tables ---------------------- */
+
+/*
+ * A folder of 10,000 names and as many file-ID rows with numbers above
+ * 2^32, put in out of order: the tree reads back in the 1.x order. The
+ * pages are 3.x ones; the order is the comparator's alone.
+ */
+static void wedit_v1x_order(struct kunit *test)
+{
+	enum { N = 10000 };
+	static struct wh h;
+	u32 *ids = refs_alloc(2 * N * sizeof(*ids)), i, j, below = 0;
+	u8 a[64], b[64];
+	int c;
+
+	KUNIT_ASSERT_NOT_NULL(test, ids);
+	wh_open(test, &h, 3, WK_V1X, 0x130, 12);
+	h.vbase = 16;
+	h.sparse = true;
+	for (i = 0; i < N; i++) {
+		ids[i] = i;
+		ids[N + i] = V1X_NAMES + i;
+	}
+	for (i = 2 * N; i > 1; i--) {
+		u32 t = ids[i - 1];
+
+		j = rnd(&h) % i;
+		ids[i - 1] = ids[j];
+		ids[j] = t;
+	}
+	for (i = 0; i < 2 * N; i++) {
+		int ret = do_insert(test, &h, ids[i], 0, h.vbase, false);
+
+		KUNIT_ASSERT_EQ(test, ret, 0);
+	}
+	wh_check(test, &h);
+	KUNIT_EXPECT_EQ(test, h.nm, 2 * N);
+	/* the model's order is the 1.x one, and not that of the numbers */
+	for (i = 1; i < 2 * N; i++) {
+		u16 al = mkkey(&h, h.m[i - 1].id, a);
+		u16 bl = mkkey(&h, h.m[i].id, b);
+
+		KUNIT_ASSERT_EQ(test, h.cmp(h.upcase, a, al, b, bl, &c), 0);
+		KUNIT_ASSERT_TRUE(test, c < 0);
+		if (i < N && refs_le64(a + 16) > refs_le64(b + 16))
+			below++;
+	}
+	KUNIT_EXPECT_GT(test, below, 0);
+	for (i = 0; i < 2 * N; i += 3)
+		KUNIT_ASSERT_EQ(test, do_delete(test, &h, ids[i], false), 0);
+	wh_check(test, &h);
+	wh_close(&h);
+	refs_free(ids);
+}
+
 /* --- Q-107 (3): records of the old schema in 0x520 ------------------------ */
 
 #define K520_N		4
@@ -1766,6 +1841,220 @@ static void wedit_fail(struct kunit *test)
 	}
 }
 
+/* ---- ReFS 1.x: roots in a row value (spec 057 T024, FR-018, FR-052) ---- */
+
+#define V1X_BLOCKS	256
+/* child rows of an inner page: 24-byte keys, the last without; index entries */
+#define INNER_ROWS	((0x4000 - 0x58 - 44) / 68 + 1)
+
+/* A page store: the old copy of a page is free after the new one is put */
+struct v1xst {
+	struct refs_vbr v;
+	struct refs_dev *dev;
+	struct refs_pctx pc;
+	bool *used;
+	u32 puts;
+};
+
+static int v1xst_free(void *ctx, const struct refs_pageref *ref)
+{
+	struct v1xst *s = ctx;
+
+	if (ref->lcn[0] >= V1X_BLOCKS || !s->used[ref->lcn[0]])
+		return -EINVAL;
+	s->used[ref->lcn[0]] = false;
+	return 0;
+}
+
+static int v1xst_put(void *ctx, const struct refs_wnode *n,
+		     const struct refs_pageref *old, struct refs_pageref *out)
+{
+	struct v1xst *s = ctx;
+	u64 lcn[REFS_REF_LCNS] = { 0 };
+	struct refs_wpage_args a;
+	struct refs_wpage pg;
+	int ret;
+
+	while (lcn[0] < V1X_BLOCKS && s->used[lcn[0]])
+		lcn[0]++;
+	if (lcn[0] == V1X_BLOCKS)
+		return -ENOSPC;
+	refs_wnode_args(n, &a);
+	a.lcns = lcn;
+	ret = refs_wpage_init(&pg, &a);
+	if (!ret)
+		ret = refs_wnode_emit(n, &pg);
+	if (!ret)
+		ret = refs_wpage_seal(&pg);
+	if (!ret)
+		ret = refs_dev_write_block(s->dev, &s->v, lcn[0], pg.data);
+	*out = pg.ref;
+	refs_wpage_free(&pg);
+	s->used[lcn[0]] = true;
+	s->puts++;
+	return ret || !old ? ret : v1xst_free(ctx, old);
+}
+
+static const struct refs_wtree_ops v1xst_ops = {
+	.put = v1xst_put,
+	.free = v1xst_free,
+};
+
+/* Extent @i of a stream table, or a record's row of 200 bytes */
+static int v1x_add(struct refs_wtree *wt, u32 i)
+{
+	u8 b[24 + 200] = {};
+
+	refs_put_le64(b, i + 1);
+	refs_put_le64(b + 8, 1);
+	refs_put_le64(b + 16, 4 * i);
+	if (wt->schema == 0x120)
+		return refs_wtree_insert(wt, b, 16, b, 32, 0);
+	return refs_wtree_insert(wt, b, 24, b + 24, 200, 8);
+}
+
+static void v1x_root(struct kunit *test, const struct refs_wtree *wt, u32 level,
+		     u64 pages, u64 rows)
+{
+	const u8 *b = wt->emb;
+	const u8 *h = b + refs_le32(b);
+
+	KUNIT_EXPECT_EQ(test, wt->emb_len, wt->schema == 0x120 ? 0x160 : 0x410);
+	KUNIT_EXPECT_EQ(test, h[0x0C], level);
+	KUNIT_EXPECT_EQ(test, h[0x0D], level ? 3 : 2);
+	KUNIT_EXPECT_EQ(test, refs_le64(b + 0x18), pages);
+	KUNIT_EXPECT_EQ(test, refs_le64(b + 0x20), level ? rows : 0);
+	KUNIT_EXPECT_EQ(test, refs_wtree_check(wt), 0);
+}
+
+/*
+ * A record and a stream table grow into pages when their value is full, at
+ * the row count of the facts, and stay there: a record over its root gets one
+ * inner page (F-V1X-045 (c)). What no fact shows, a second leaf of a stream table
+ * and a second inner page, is refused before the first page is put, and the
+ * handle stays usable
+ */
+static void wedit_v1x_embedded(struct kunit *test)
+{
+	static const struct refs_wpolicy pol = { .insert_split_pct = 90,
+		.grow_split_pct = 90, .empty = REFS_WPOL_EMPTY_KEEP_ROOT };
+	static const u32 schema[2] = { 0x120, 0x110 };
+	u8 *img = refs_zalloc(V1X_BLOCKS * 0x4000);
+	bool *used = refs_zalloc(V1X_BLOCKS);
+	u32 k;
+
+	KUNIT_ASSERT_NOT_NULL(test, img);
+	KUNIT_ASSERT_NOT_NULL(test, used);
+	for (k = 0; k < 2; k++) {
+		const u32 fit = k ? 2 : 3, tsa = k ? 0x80 : 0x60;
+		struct refs_wnode n = {};
+		struct refs_wtree wt;
+		struct refs_tree t = {};
+		struct v1xst s = { .used = used };
+		u8 val[0x410], key[24] = {};
+		u32 len, i, j, puts;
+		bool level2 = false;
+		int ret = 0;
+
+		memset(used, 0, V1X_BLOCKS);
+		rb_v1x_geom(&s.v, 1 + k, V1X_BLOCKS);
+		KUNIT_ASSERT_EQ(test, refs_memdev_create_rw(img, V1X_BLOCKS * 0x4000,
+							    &s.dev), 0);
+		s.pc.dev = s.dev;
+		s.pc.v = &s.v;
+		KUNIT_ASSERT_EQ(test, refs_wnode_init(&n, &s.v, 0x701, schema[k],
+						      0, true, NULL, tsa,
+						      refs_cmp_extent_key, NULL),
+				0);
+		KUNIT_ASSERT_EQ(test, refs_wnode_emit_emb(&n, val, sizeof(val),
+							  &len), 0);
+		refs_wnode_release(&n);
+		t.pc = &s.pc;
+		t.table_id = 0x701;
+		t.cmp = refs_cmp_extent_key;
+		t.emb = val;
+		t.emb_len = len;
+		KUNIT_ASSERT_EQ(test, refs_wtree_open(&wt, &t, &pol), 0);
+		wt.ops = &v1xst_ops;
+		wt.ops_ctx = &s;
+		for (i = 0; i < fit; i++) {
+			KUNIT_ASSERT_EQ(test, v1x_add(&wt, i), 0);
+			v1x_root(test, &wt, 0, 0, i + 1);
+		}
+		KUNIT_EXPECT_EQ(test, s.puts, 0);
+		KUNIT_ASSERT_EQ(test, v1x_add(&wt, i), 0);
+		KUNIT_EXPECT_EQ(test, s.puts, 1);
+		v1x_root(test, &wt, 1, 1, ++i);
+		for (;; i++) {
+			puts = s.puts;
+			ret = v1x_add(&wt, i);
+			if (ret || i > 20000)
+				break;
+			/* level 2: the new leaf, its neighbour, the inner page */
+			if (k && !level2 && wt.emb[refs_le32(wt.emb) + 0x0C] == 2) {
+				KUNIT_EXPECT_EQ(test, s.puts, puts + 3);
+				KUNIT_EXPECT_GE(test, wt.pages_below, 10);
+				v1x_root(test, &wt, 2, wt.pages_below, i + 1);
+				level2 = true;
+			}
+		}
+		/* the next leaf, or the leaf the inner page has no room for */
+		KUNIT_EXPECT_EQ(test, ret, -EFBIG);
+		KUNIT_EXPECT_EQ(test, s.puts, puts);
+		KUNIT_EXPECT_FALSE(test, wt.failed);
+		if (!k)
+			KUNIT_EXPECT_EQ(test, i, (0x4000 - 0x58) / 52);
+		else
+			KUNIT_EXPECT_EQ(test, wt.pages_below, INNER_ROWS + 1);
+		v1x_root(test, &wt, 1 + k, wt.pages_below, i);
+
+		/* it does not go back into the value */
+		while (i-- > 0) {
+			refs_put_le64(key, i + 1);
+			refs_put_le64(key + 8, 1);
+			refs_put_le64(key + 16, 4 * i);
+			KUNIT_ASSERT_EQ(test, refs_wtree_delete(&wt, key,
+								k ? 24 : 16), 0);
+		}
+		for (j = 0, puts = 0; j < V1X_BLOCKS; j++)
+			puts += s.used[j];
+		KUNIT_EXPECT_EQ(test, puts, 1 + k);
+		v1x_root(test, &wt, 1 + k, 1 + k, 0);
+		refs_wtree_close(&wt);
+
+		/* a tree of a level or width the writer does not write */
+		KUNIT_ASSERT_EQ(test, refs_wnode_init(&n, &s.v, 0x701, schema[k],
+						      1 + k, true, NULL, tsa,
+						      refs_cmp_extent_key, NULL),
+				0);
+		memset(val, 0, sizeof(val));
+		refs_put_le64(key, 5);
+		for (i = 0; i < 2; i++) {
+			struct refs_pageref ref;
+			u64 lcn[REFS_REF_LCNS] = { 8 + i };
+
+			KUNIT_ASSERT_EQ(test, refs_pageref_build(&ref, REFS_CSUM_CRC64,
+								 lcn, 1, val, 64), 0);
+			KUNIT_ASSERT_EQ(test, refs_wnode_add_child(&n, key, i ? 0 : 16,
+								   &ref, i), 0);
+		}
+		n.pages_below = 2;
+		KUNIT_ASSERT_EQ(test, refs_wnode_emit_emb(&n, val, sizeof(val),
+							  &len), 0);
+		refs_wnode_release(&n);
+		KUNIT_ASSERT_EQ(test, refs_wtree_open_counted(&wt, &t, &pol, 2, 9),
+				0);
+		wt.ops = &v1xst_ops;
+		wt.ops_ctx = &s;
+		KUNIT_EXPECT_EQ(test, v1x_add(&wt, 1), -EFBIG);
+		KUNIT_EXPECT_FALSE(test, wt.failed);
+		refs_wtree_close(&wt);
+		refs_dev_put(s.dev);
+	}
+	refs_free(used);
+	refs_free(img);
+}
+
 static struct kunit_case refs_wedit_test_cases[] = {
 	KUNIT_CASE(wedit_basic),
 	KUNIT_CASE(wedit_split_orders),
@@ -1784,8 +2073,10 @@ static struct kunit_case refs_wedit_test_cases[] = {
 	KUNIT_CASE(wedit_merge),
 	KUNIT_CASE(wedit_every_second),
 	KUNIT_CASE(wedit_name_seps),
+	KUNIT_CASE(wedit_v1x_order),
 	KUNIT_CASE(wedit_sys520_kept),
 	KUNIT_CASE(wedit_fail),
+	KUNIT_CASE(wedit_v1x_embedded),
 	{}
 };
 

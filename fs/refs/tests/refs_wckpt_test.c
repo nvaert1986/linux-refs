@@ -11,6 +11,7 @@
 #include "../refs_le.h"
 #include "../refs_util.h"
 #include "../refs_wckpt.h"
+#include "../refs_wver.h"
 #include "refs_wfix.h"
 
 #define NLAYOUT	6
@@ -135,6 +136,30 @@ static void wckpt_table(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, refs_wckpt_required(minor), 0);
 		}
 	KUNIT_EXPECT_FALSE(test, refs_wckpt_root_allowed(14, 13));
+}
+
+/*
+ * Spec 057 T001: 1.1 and 1.2 get a row of their own or none, never the one
+ * of 3.1 or 3.2, whose minor versions they have
+ */
+static void wckpt_v1x(struct kunit *test)
+{
+	struct refs_vbr v = { .major = 1, .v1x = true };
+
+	for (v.minor = 1; v.minor <= 2; v.minor++) {
+		u8 key = refs_wver_key(&v);
+		const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(key);
+
+		KUNIT_ASSERT_NOT_NULL(test, ver);
+		KUNIT_EXPECT_EQ(test, ver->minor, key);
+		KUNIT_EXPECT_EQ(test, ver->ref_size, REFS_V1X_REF_SIZE);
+		KUNIT_EXPECT_EQ(test, refs_wckpt_required(key), 0);
+		/* one object table: no pair to change with it */
+		KUNIT_EXPECT_EQ(test, refs_wckpt_check_changed(key, 1, 0), 0);
+		KUNIT_EXPECT_EQ(test, refs_wckpt_check_changed(key, 1U << 4, 0),
+				-EINVAL);
+		KUNIT_EXPECT_EQ(test, refs_wr_ckpt_ref_size(key, 8), -EOPNOTSUPP);
+	}
 }
 
 /* T026: clocks, own LCN, the slots */
@@ -824,6 +849,7 @@ static void wckpt_w11_layout(struct kunit *test)
 
 static struct kunit_case refs_wckpt_test_cases[] = {
 	KUNIT_CASE(wckpt_table),
+	KUNIT_CASE(wckpt_v1x),
 	KUNIT_CASE(wckpt_clocks),
 	KUNIT_CASE(wckpt_roots),
 	KUNIT_CASE(wckpt_log),

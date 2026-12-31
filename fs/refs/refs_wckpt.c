@@ -38,6 +38,7 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_wckpt.h"
+#include "refs_wver.h"
 
 /*
  * Roots 7, 8 and 12 change in every step on 3.4 only (F-WR-022); on 3.7 and
@@ -67,6 +68,15 @@
 			 REFS_WCKPT_ROOT(REFS_ROOT_ALLOC_CONTAINER))
 
 /*
+ * 1.x (spec 057 FR-025, F-WR-091): the object table and the allocators,
+ * each when its table changes; the schema table never, the parent-child
+ * table (root 5) on 1.2 only. No root has to change in every step.
+ */
+#define V1X_ROOTS	(REFS_WCKPT_ROOT(REFS_V1X_ROOT_OBJ) | \
+			 REFS_WCKPT_ROOT(1) | REFS_WCKPT_ROOT(2) | \
+			 REFS_WCKPT_ROOT(3))
+
+/*
  * The table of F-WR-022, F-CSUM-008 and F-CKPT-052, one entry per version.
  * Flags: 0x2 on 3.4 and 3.7, 0x2682 on 3.14 (V, F-WR-022). Self offset and
  * payload offset of the driver that formats the version itself: Server
@@ -94,40 +104,44 @@ static const struct refs_wckpt_ver wckpt_vers[] = {
 	  ALWAYS_ALL,
 	  REFS_WCKPT_ROOT(REFS_ROOT_PARENT_CHILD) | V34_CONT | RC_ROOT6 |
 	  CZ_ROOT10 },
+	{ REFS_WVER_11, REFS_V1X_REF_SIZE, 0, 0x80, 0x128, 0, V1X_ROOTS },
+	{ REFS_WVER_12, REFS_V1X_REF_SIZE, 0, 0x80, 0x128, 0,
+	  V1X_ROOTS | REFS_WCKPT_ROOT(REFS_V1X_ROOT_PARENT) },
 };
 
 /**
  * refs_wckpt_ver_get() - the writer's table entry of a version
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  *
- * Return: the entry for 3.1, 3.2, 3.3, 3.4, 3.7 or 3.14, NULL for any other
- * version.
+ * Return: the entry for 1.1, 1.2, 3.1, 3.2, 3.3, 3.4, 3.7 or 3.14, NULL
+ * for any other version.
  */
-const struct refs_wckpt_ver *refs_wckpt_ver_get(u8 minor)
+const struct refs_wckpt_ver *refs_wckpt_ver_get(u8 vkey)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(wckpt_vers); i++)
-		if (wckpt_vers[i].minor == minor)
+		if (wckpt_vers[i].minor == vkey)
 			return &wckpt_vers[i];
 	return NULL;
 }
 
 /**
  * refs_wckpt_root_allowed() - may a transaction change a global root
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  * @idx: root index, 0 to 12
  *
  * The roots that change in a step or may change (F-WR-022); roots 3, 9, 10
  * and 11 never do, root 6 when a shared cluster's count changes
  * (F-WR-046); roots 7, 8 and 12 always on 3.4 and on 3.7 and 3.14 only
- * with a data container's state word (F-WR-100).
+ * with a data container's state word (F-WR-100). The six roots of 1.x:
+ * spec 057 FR-025.
  *
  * Return: true when the root may be set.
  */
-bool refs_wckpt_root_allowed(u8 minor, unsigned int idx)
+bool refs_wckpt_root_allowed(u8 vkey, unsigned int idx)
 {
-	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(minor);
+	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(vkey);
 
 	if (!ver || idx >= REFS_CKPT_ROOT_COUNT)
 		return false;
@@ -136,13 +150,13 @@ bool refs_wckpt_root_allowed(u8 minor, unsigned int idx)
 
 /**
  * refs_wckpt_required() - the roots every step must change
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  *
  * Return: the mask (0 for an unknown version).
  */
-u32 refs_wckpt_required(u8 minor)
+u32 refs_wckpt_required(u8 vkey)
 {
-	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(minor);
+	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(vkey);
 
 	return ver ? ver->always : 0;
 }
@@ -177,7 +191,7 @@ static u32 root_array(const u8 *buf, u32 flags)
 
 /**
  * refs_wckpt_check_changed() - is a set of changed roots one F-WR-022 allows
- * @minor: minor version of the volume
+ * @vkey: version key (refs_wver_key())
  * @changed: bit per root index (REFS_WCKPT_ROOT())
  * @flags: REFS_WCKPT_F_*
  *
@@ -188,9 +202,9 @@ static u32 root_array(const u8 *buf, u32 flags)
  *
  * Return: 0, -EINVAL, -EOPNOTSUPP for an unknown version.
  */
-int refs_wckpt_check_changed(u8 minor, u32 changed, unsigned int flags)
+int refs_wckpt_check_changed(u8 vkey, u32 changed, unsigned int flags)
 {
-	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(minor);
+	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(vkey);
 
 	if (!ver)
 		return -EOPNOTSUPP;
@@ -199,6 +213,8 @@ int refs_wckpt_check_changed(u8 minor, u32 changed, unsigned int flags)
 	/* a root outside the table of F-WR-022 is refused before any write */
 	if (changed & ~(ver->always | ver->optional))
 		return -EINVAL;
+	if (refs_wver_rf1x(vkey))	/* no second copies (F-V1X-010) */
+		return 0;
 	/* the pairs change together (F-WR-022, F-CKPT-043) */
 	if (!(changed & REFS_WCKPT_ROOT(REFS_ROOT_OBJECT)) !=
 	    !(changed & REFS_WCKPT_ROOT(REFS_ROOT_OBJECT2)))
@@ -217,7 +233,7 @@ static int check_roots(const struct refs_vbr *v, const struct refs_wckpt_in *in)
 	u32 i, j;
 	int ret;
 
-	ret = refs_wckpt_check_changed(v->minor, in->changed & ~in->extra,
+	ret = refs_wckpt_check_changed(refs_wver_key(v), in->changed & ~in->extra,
 				       in->flags);
 	if (ret)
 		return ret;
@@ -441,7 +457,8 @@ static int put_payload(const struct refs_wckpt_in *in, u8 *out, u32 size,
  *	payload choice
  * @out: one cluster; the new checkpoint, sealed
  *
- * Copies the base cluster, then sets the clock (+0x60 and +0x10, F-WR-022),
+ * ReFS 1.1 and 1.2 have a checkpoint of their own (refs_w1x_ckpt_build(), one
+ * 16 KiB block). On 3.x: copies the base cluster, then sets the clock (+0x60 and +0x10, F-WR-022),
  * the allocator clock (+0x68), the own LCN (+0x20) and the self reference,
  * replaces the changed root references with the size of the base's
  * references (F-CSUM-008) and writes the payload as asked. The self
@@ -476,11 +493,13 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 	int type, ret;
 	bool replay, same, w11;
 
-	if (!v || !in || !in->base || !out || v->v1x)
+	if (!v || !in || !in->base || !out)
 		return -EINVAL;
-	ver = refs_wckpt_ver_get(v->minor);
+	ver = refs_wckpt_ver_get(refs_wver_key(v));
 	if (!ver)
 		return -EOPNOTSUPP;
+	if (refs_wver_rf1x(refs_wver_key(v)))
+		return refs_w1x_ckpt_build(v, in, out);
 	ret = refs_wr_vbr_csum_check(v);
 	if (ret)
 		return ret;
@@ -538,7 +557,7 @@ int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 	 * A deduplicated volume: weak references off from the first commit
 	 * on, the marks are neither kept nor broken (F-CKPT-055, V)
 	 */
-	if (v->minor == 14 && ck->flags == REFS_WCKPT_DEDUP_314)
+	if (refs_wver_key(v) == 14 && ck->flags == REFS_WCKPT_DEDUP_314)
 		refs_put_le32(out + REFS_CKPT_FLAGS_OFF,
 			      ck->flags & ~REFS_WCKPT_FLAG_WEAKREF);
 	arr = root_array(out, ck->flags);
@@ -595,10 +614,10 @@ int refs_wckpt_format(const struct refs_vbr *v, const struct refs_wckpt_fmt *in,
 	u32 size, self_off, ref_size, pl_off, i;
 	int type, ret;
 
-	if (!v || !in || !in->roots || !out || v->v1x || !in->log_lsn)
+	if (!v || !in || !in->roots || !out || !in->log_lsn)
 		return -EINVAL;
-	ver = refs_wckpt_ver_get(v->minor);
-	if (!ver)
+	ver = refs_wckpt_ver_get(refs_wver_key(v));
+	if (!ver || refs_wver_rf1x(refs_wver_key(v)))	/* 1.x is never formatted */
 		return -EOPNOTSUPP;
 	ret = refs_wr_vbr_csum_check(v);
 	if (ret)
@@ -610,11 +629,11 @@ int refs_wckpt_format(const struct refs_vbr *v, const struct refs_wckpt_fmt *in,
 	ref_size = ver->ref_size;
 	self_off = ver->self_off;
 	/* the Windows 11 layout (self offset 0xE0, no extra area) is not stated */
-	if (v->minor == 14 && !(in->flags & REFS_WCKPT_FLAG_EXTRA))
+	if (refs_wver_key(v) == 14 && !(in->flags & REFS_WCKPT_FLAG_EXTRA))
 		return -EOPNOTSUPP;
 	/* any other flag word: the layout below is not the one it needs */
 	if (in->flags != ver->flags &&
-	    (v->minor != 14 ||
+	    (refs_wver_key(v) != 14 ||
 	     in->flags != (ver->flags | REFS_WCKPT_FLAG_DEV_DRIVE)))
 		return -EOPNOTSUPP;
 	pl_off = self_off + 14 * ref_size;
@@ -635,14 +654,14 @@ int refs_wckpt_format(const struct refs_vbr *v, const struct refs_wckpt_fmt *in,
 	refs_put_le64(out + REFS_CKPT_LOG_LSN_OFF, in->log_lsn);
 	refs_put_le32(out + REFS_CKPT_FLAGS_OFF, in->flags);
 	refs_put_le32(out + REFS_CKPT_ROOT_COUNT_OFF, REFS_CKPT_ROOT_COUNT);
-	if (v->minor == 14) {
+	if (refs_wver_key(v) == 14) {
 		/* indirect list: the offset array at 0xB0, 0x38 bytes (F-CKPT-020) */
 		refs_put_le32(out + REFS_CKPT_ROOT_LIST_OFF, 0xB0);
 		refs_put_le32(out + REFS_CKPT_ROOT_ARRAY_LEN_OFF, 0x38);
 	}
 	for (i = 0; i < REFS_CKPT_ROOT_COUNT; i++) {
 		u32 off = self_off + (i + 1) * ref_size;
-		u32 slot = v->minor == 14 ? 0xB0 + 4 * i :
+		u32 slot = refs_wver_key(v) == 14 ? 0xB0 + 4 * i :
 			   REFS_CKPT_ROOT_LIST_OFF + 4 * i;
 
 		refs_put_le32(out + slot, off);
@@ -721,7 +740,7 @@ static int conv_ref(const u8 *p, u32 cpp, bool any_pad, struct refs_pageref *r)
 static int conv_check_roots(const struct refs_vbr *v,
 			    const struct refs_wckpt_conv *in)
 {
-	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(v->minor);
+	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(refs_wver_key(v));
 	u32 allowed, i, j;
 
 	if (in->extra_roots & ~CONV_SCHEMA_PAIR)
@@ -784,7 +803,7 @@ static bool conv_step_ok(u8 from, const struct refs_wckpt_conv *in)
 static int conv_base(const struct refs_vbr *v, const struct refs_wckpt_conv *in,
 		     struct refs_ckpt *ck)
 {
-	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(v->minor);
+	const struct refs_wckpt_ver *ver = refs_wckpt_ver_get(refs_wver_key(v));
 	const u8 *b = in->base;
 	int ret;
 
@@ -911,10 +930,13 @@ int refs_wckpt_convert(const struct refs_vbr *v,
 	struct refs_ckpt *ck;
 	u32 size, arr, i, self_off, rs;
 	int type, ret;
+	u8 from;
 
-	if (!v || !in || !in->base || !out || v->v1x)
+	if (!v || !in || !in->base || !out)
 		return -EINVAL;
-	if (v->minor < 1 || v->minor > 7 || !conv_step_ok(v->minor, in))
+	from = refs_wver_key(v);
+	if (!refs_wver_3x_from(from, 1) || refs_wver_3x_from(from, 8) ||
+	    !conv_step_ok(from, in))
 		return -EOPNOTSUPP;
 	tver = refs_wckpt_ver_get(in->to_minor);
 	ret = refs_wr_vbr_csum_check(v);
@@ -949,7 +971,8 @@ int refs_wckpt_convert(const struct refs_vbr *v,
 			continue;
 		}
 		ret = conv_ref(in->base + refs_le32(in->base + arr + 4 * i),
-			       v->clusters_per_page, v->minor < 4, &roots[i]);
+			       v->clusters_per_page, refs_wver_old_layout(from),
+			       &roots[i]);
 		if (ret)
 			goto out;
 	}

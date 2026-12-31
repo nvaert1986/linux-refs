@@ -35,10 +35,13 @@
 #include "refs_page.h"
 #include "refs_stream.h"
 #include "refs_strict.h"
+#include "refs_upcase.h"
 #include "refs_upgrade.h"
 #include "refs_util.h"
 #include "refs_wckpt.h"
+#include "refs_wconv.h"
 #include "refs_wsd.h"
+#include "refs_wver.h"
 
 /* Allocator rows (F-WR-016) */
 #define ALLOC_FREE		0x10
@@ -120,6 +123,8 @@ struct strict {
 	u64 nclusters;
 	bool s8_off;		/* something S8 cannot account for: skipped */
 	bool upg_half;		/* a half-done refs-upgrade (S-UPG) */
+	u32 old_files;		/* S18: records of an older version's form */
+	u32 old_dirs;
 	const char *s8_why;
 	struct arow *rows;
 	u32 nrows;
@@ -144,6 +149,9 @@ struct strict {
 	u32 idncap;
 	u64 own_work;		/* clusters marked so far, against OWN_BUDGET */
 	bool own_over;
+	u8 *last_name;		/* the listing's last name, to compare the next */
+	u16 last_units;
+	int nocase;		/* the listed directory: 1, 0, or -1: not asked */
 	u64 entries;		/* entries listed by check_names, against NAMES_BUDGET */
 	u64 *leaves;		/* S19: the leaf pages of records, by first LCN */
 	u32 nleaves;
@@ -152,6 +160,9 @@ struct strict {
 	u32 sys_seen;		/* S18: the system objects found */
 	bool upg_pending;	/* 3.1 to 3.3 with VBR flag 0x80 */
 };
+
+/* Object 0x520: the folder of the system files */
+#define S19_SYSDIR		0x520
 
 /*
  * Work budgets against hostile volumes: marking clusters costs at most a
@@ -165,7 +176,6 @@ struct strict {
 static void add(struct refs_strict_report *r, enum refs_strict_sev sev,
 		const char *check, const char *fact, const char *fmt, ...)
 {
-	struct refs_strict_finding *f;
 	bool lag;
 	va_list ap;
 
@@ -182,29 +192,14 @@ static void add(struct refs_strict_report *r, enum refs_strict_sev sev,
 	      !strcmp(check, "S13");
 	if (sev == REFS_STRICT_ERR && !r->clean && lag)
 		sev = REFS_STRICT_WARN;
-	if (sev == REFS_STRICT_ERR)
-		r->errors++;
-	else if (sev == REFS_STRICT_WARN)
-		r->warnings++;
-	if (r->n == r->cap) {
-		u32 cap = r->cap ? 2 * r->cap : 64;
-		void *p = realloc(r->f, cap * sizeof(*r->f));
-
-		if (!p)
-			return;		/* counted, not listed */
-		r->f = p;
-		r->cap = cap;
-	}
-	f = &r->f[r->n++];
-	f->sev = sev;
-	f->check = check;
-	f->fact = fact;
 	va_start(ap, fmt);
-	vsnprintf(f->text, sizeof(f->text), fmt, ap);
+	refs_strict_vadd(r, sev, check, fact, fmt, ap);
 	va_end(ap);
 }
 
 static void s8_skip(struct strict *st, const char *why);
+static void s18_count_old(struct strict *st, const struct refs_recval *rv,
+			  bool is_dir);
 static void check_record(struct strict *st, const struct refs_recval *rv,
 			 u64 dir, u64 num, bool is_dir);
 static void check_dir_own(struct strict *st, u64 dir);
@@ -270,12 +265,17 @@ static void s8_skip(struct strict *st, const char *why)
  * refs_strict_supported() - whether the strict checks know this version
  * @vol: the volume
  *
- * Return: true on ReFS 3.4, 3.7 and 3.14 (the 2.0 versions, plan-2.x) and
- * 3.1, 3.2, 3.3 (spec 049 FR-001); the others follow with their writer.
+ * Return: true on ReFS 3.4, 3.7 and 3.14 (the 2.0 versions, plan-2.x),
+ * 3.1, 3.2, 3.3 (spec 049 FR-001) and 1.1, 1.2 (spec 057, F-WR-102); the
+ * others follow with their writer.
  */
 bool refs_strict_supported(const struct refs_volume *vol)
 {
-	if (vol->vbr.v1x || vol->vbr.major != REFS_MAJOR)
+	if (vol->vbr.v1x)
+		return vol->vbr.major == REFS_MAJOR_V1X &&
+		       (vol->vbr.minor == REFS_MINOR_V11 ||
+			vol->vbr.minor == REFS_MINOR_V12);
+	if (vol->vbr.major != REFS_MAJOR)
 		return false;
 	return refs_strict_ver_get(vol->vbr.minor) || vol->vbr.minor == 4 ||
 	       vol->vbr.minor == 7 || vol->vbr.minor == 14;
@@ -1101,6 +1101,22 @@ static int read_summary(struct strict *st, int root, u64 *total, u64 *free)
 }
 
 /*
+ * +0x16 of table 0x21 on a volume an older refs-upgrade brought from 3.4: a
+ * warning, no reader uses it
+ */
+static void strict_nc(struct strict *st, const struct refs_alloc *al)
+{
+	if (al->nc.failed)
+		add(st->r, REFS_STRICT_WARN, "S6", "F-WR-016",
+		    "table 0x21: counts of metadata clusters are wrong and cannot be counted again (written by refs-upgrade 2.0.0-beta3 to beta6; harmless for reading, writing is refused)");
+	else if (al->nc.n)
+		add(st->r, REFS_STRICT_WARN, "S6", "F-WR-016",
+		    "table 0x21: wrong count of metadata clusters in %u rows, the first at 0x%llx: %u, counted %u (written by refs-upgrade 2.0.0-beta3 to beta6; harmless for reading, corrected as Linux changes the volume)",
+		    al->nc.n, (unsigned long long)al->nc.r[0].start,
+		    al->nc.r[0].disk, al->nc.r[0].nc);
+}
+
+/*
  * Total Reserved (F-WR-096) as the writer computes it (refs_alloc_reserve()),
  * so a test can compare it before and after a fill (spec 038 T018: the
  * writer never takes from it). Versions the writer does not know: not shown.
@@ -1116,6 +1132,7 @@ static void strict_reserve(struct strict *st)
 		return;
 	if (!refs_alloc_open(st->vol, NULL, al)) {
 		st->r->have_reserve = !refs_alloc_reserve(al, &st->r->reserve);
+		strict_nc(st, al);
 		refs_alloc_release(al);
 	}
 	free(al);
@@ -1733,6 +1750,7 @@ static void check_file(struct strict *st, const struct refs_entry *e)
 		    (unsigned long long)e->file_number, ret);
 		return;
 	}
+	s18_count_old(st, &rv, false);
 	check_record(st, &rv, e->dir_id, e->file_number, false);
 	ret = refs_stream_open_rec(st->vol, &rv, REFS_S_DATA_EXT, NULL, 0, &s);
 	sys0 = e->dir_id == REFS_DIR_SYSTEM && !rv.rec.size &&
@@ -1839,6 +1857,7 @@ static void own_dir_record(struct strict *st, const struct refs_entry *e)
 		s8_skip(st, "a directory record is unreadable");
 		return;
 	}
+	s18_count_old(st, &rv, true);
 	own_named(st, &rv, e, true);
 	check_ea(st, e, &rv);
 	refs_recval_free(&rv);
@@ -2114,6 +2133,49 @@ static bool number_twice(struct strict *st, const struct refs_entry *e,
 	return true;
 }
 
+/* Whether the names of the directory ignore case (F-NS-024) */
+static bool ignores_case(struct strict *st, u64 dir)
+{
+	struct refs_entry e = { .dir_id = dir, .is_dir = true };
+	struct refs_recval rv;
+	struct refs_record rec;
+
+	if (st->nocase >= 0)
+		return st->nocase;
+	st->nocase = 0;
+	if (refs_ns_record(st->ns, &e, &rv))
+		return false;	/* the listing reports it */
+	if (!refs_record_parse(rv.val, rv.len, REFS_REC_DIR, &rec))
+		st->nocase = !(rec.flags_raw & REFS_NS_CASE_SENSITIVE);
+	refs_recval_free(&rv);
+	return st->nocase;
+}
+
+/*
+ * S5: a name that differs from the one before it only in case. Such rows are
+ * neighbours (F-NS-028), and outside a case-sensitive directory a lookup
+ * finds one of them for both. Not damage: Windows made such a pair on 1.x
+ * (F-V1X-057 (d)).
+ */
+static void check_same_name(struct strict *st, const struct refs_entry *e)
+{
+	u32 len = 2 * (u32)e->name_len;
+
+	if (!st->last_name)
+		return;
+	if (st->last_units == e->name_len && e->name_len &&
+	    refs_name_eq_nocase(st->ns->upcase, st->last_name, st->last_units,
+				e->name, e->name_len) &&
+	    !refs_name_eq_exact(st->last_name, st->last_units, e->name,
+				e->name_len) &&
+	    ignores_case(st, e->dir_id))
+		add(st->r, REFS_STRICT_WARN, "S5", "F-NS-028",
+		    "directory 0x%llx: two names differ only in case",
+		    (unsigned long long)e->dir_id);
+	st->last_units = e->name_len;
+	memcpy(st->last_name, e->name, len);
+}
+
 static int on_entry(void *ctx, const struct refs_entry *e)
 {
 	struct strict *st = ctx;
@@ -2123,6 +2185,7 @@ static int on_entry(void *ctx, const struct refs_entry *e)
 
 	if (++st->entries > NAMES_BUDGET)
 		return -E2BIG;
+	check_same_name(st, e);
 
 	if (e->is_dir) {
 		own_dir_record(st, e);
@@ -2195,6 +2258,11 @@ static void check_names(struct strict *st)
 	u64 i, n;
 	int ret;
 
+	st->last_name = malloc(2 * 0x10000);
+	if (!st->last_name) {
+		s8_skip(st, "out of memory");
+		return;
+	}
 	ret = add_dir(st, REFS_NS_ROOT);
 	global_tree(st->vol, REFS_ROOT_PARENT_CHILD, &t);
 	if (!ret)
@@ -2213,6 +2281,8 @@ static void check_names(struct strict *st)
 	for (i = 0; i < st->ndirs; i++) {
 		load_ids(st, st->dirs[i]);
 		check_dir_own(st, st->dirs[i]);
+		st->last_units = 0;
+		st->nocase = -1;
 		ret = refs_ns_list(st->ns, st->dirs[i], REFS_NS_INFO, on_entry,
 				   st);
 		r->dirs++;
@@ -2614,6 +2684,38 @@ static void s18_record(struct strict *st, const struct refs_recval *rv,
 		    want);
 }
 
+/*
+ * S18 on 3.7 and 3.14: the records an upgrade left in the form of the version
+ * before (F-REC-083, F-WR-126). Windows leaves them too, until something
+ * opens the file, so this is never a finding against the volume; but it is
+ * the one thing that differs from a volume whose files Windows has read.
+ * Not counted: object 0x520, where Server 2025 leaves three for good
+ * (F-WR-125, Q-106), and the root folder, which is no entry of a folder.
+ */
+static void s18_count_old(struct strict *st, const struct refs_recval *rv,
+			  bool is_dir)
+{
+	enum refs_wconv_from f;
+
+	if (st->ov || rv->holder == S19_SYSDIR)
+		return;
+	f = refs_wconv_kind(refs_wver_key(&st->vol->vbr), rv->rec.schema, is_dir);
+	if (f != REFS_WCONV_FROM34 && f != REFS_WCONV_FROM37)
+		return;
+	if (is_dir)
+		st->old_dirs++;
+	else
+		st->old_files++;
+}
+
+static void s18_old_done(struct strict *st)
+{
+	if (st->old_files || st->old_dirs)
+		add(st->r, REFS_STRICT_INFO, "S18", "F-REC-083",
+		    "%u file and %u folder records have the form of the version before the upgrade (Windows converts one when it opens it)",
+		    st->old_files, st->old_dirs);
+}
+
 static int cmp_lcn(const void *a, const void *b)
 {
 	return cmp_u64(a, b);
@@ -2687,7 +2789,6 @@ static void s19_page(struct strict *st, const struct refs_recval *rv,
 }
 
 /* S19: object 0x520 and the index root word +0x14 (F-BTREE-022) */
-#define S19_SYSDIR	0x520
 #define S19_VOLVAL	0x14
 
 static void s19_leaf(struct strict *st, const struct refs_recval *rv, u64 dir,
@@ -3073,6 +3174,8 @@ int refs_strict_run(struct refs_volume *vol, struct refs_strict_report *r)
 
 	if (!refs_strict_supported(vol))
 		return -EOPNOTSUPP;
+	if (vol->vbr.v1x)
+		return refs_strict_v1x_run(vol, r);
 	st.nclusters = vol->vbr.clusters;
 	st.owned = calloc((st.nclusters + 7) / 8, 1);
 	st.data = calloc((st.nclusters + 7) / 8, 1);
@@ -3122,6 +3225,7 @@ int refs_strict_run(struct refs_volume *vol, struct refs_strict_report *r)
 	} else {
 		load_counters(&st);
 		check_names(&st);
+		s18_old_done(&st);
 		check_object_ids(&st);
 	}
 	check_sd(&st);
@@ -3164,6 +3268,7 @@ out:
 	free(st.dirs);
 	free(st.ids);
 	free(st.idnames);
+	free(st.last_name);
 	free(st.dc);
 	for (i = 0; i < st.nrows; i++)
 		free((void *)st.rows[i].bm);

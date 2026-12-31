@@ -20,6 +20,7 @@ refuses on the gaps); a gate runner must count it as "not passed yet".
 | Script | What | Gate part (plan "Gate parts") | Runs now | Blocked on |
 |---|---|---|---|---|
 | `exit-codes.sh [BUILD]` | exit codes 0 to 3, messages, `--check` leaves the image alone, no terminal, `-q`, `--stop-after`, in use, 64 KiB (T004) | upg-unit (part of `make test`) | yes, 2 s, no root | nothing |
+| `old-records.sh [BUILD]` | the strict checker counts the records an upgrade left in the old form (F-REC-083), and the writer converts the ones it changes | upg-unit (part of `make test`) | yes, no root | nothing |
 | `refusals.sh [--source NAME=IMG]... [--corpus IMG]...` | every refusal of FR-006, FR-008 to FR-016 on copies, image byte-identical, `--check` equal to the run (T050) | upg-refuse, upg-check | the mkfs part yes; lab sources and corpus need images | lab sources: the Windows-made refusal sources (`--source`) |
 | `journal.sh [--build DIR] [SOURCE]` | an active change journal: U1 keeps it, U2 restarts it (new ID, no record, Next USN 0), the files and the strict check (T013) | upg-journal | yes with the lab cache (EXP-232 step 3), else 77 | nothing |
 | `compare.py`, `test_compare.py` | oracle compare U(S) against W(S) with FR-029's allowed table (T044) | upg-oracle | unit test yes | no tool exposes schema rows, object list, record schemas, container flags (listed in `compare.py` as GAPS) |

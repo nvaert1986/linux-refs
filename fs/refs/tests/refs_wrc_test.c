@@ -120,7 +120,7 @@ static void wrc_dec(struct kunit *test)
 static void wrc_marks_void(struct kunit *test)
 {
 	static u8 val[REFS_WRC_VAL_LEN];
-	struct refs_wrc rc = { .minor = 14, .marks_void = true };
+	struct refs_wrc rc = { .vkey = 14, .marks_void = true };
 
 	KUNIT_EXPECT_TRUE(test, refs_wrc_marks_void(14, 0x27B2));
 	KUNIT_EXPECT_TRUE(test, refs_wrc_marks_void(14, 0x2792));
@@ -149,7 +149,7 @@ static void wrc_held(struct kunit *test)
 	struct refs_wrc_row rows[2] = {
 		{ .start = 0x400, .val = v0 }, { .start = 0x800, .val = v1 },
 	};
-	struct refs_wrc rc = { .minor = 14, .n = 2, .cap = 2, .r = rows };
+	struct refs_wrc rc = { .vkey = 14, .n = 2, .cap = 2, .r = rows };
 	struct refs_wext r[2] = {
 		{ .vcn = 0, .vlcn = 0x3F0, .n = 32, .flags = REFS_WEXT_WRITTEN },
 		{ .vcn = 32, .vlcn = 0x7F8, .n = 16,

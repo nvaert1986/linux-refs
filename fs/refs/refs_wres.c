@@ -211,7 +211,7 @@ int refs_wres_stream_value(const struct refs_vbr *v, const u8 *data, u32 size,
 	refs_put_le64(out + 0x18, size);
 	refs_put_le64(out + 0x20, size);
 	refs_put_le64(out + 0x28, size);
-	refs_put_le32(out + 0x30, refs_wver_rf34(v->minor) ? 0 : size);
+	refs_put_le32(out + 0x30, refs_wver_rf34(refs_wver_key(v)) ? 0 : size);
 	refs_put_le32(out + 0x38, low);
 	if (size)
 		memcpy(out + WR_HDR, data, size);
@@ -219,11 +219,11 @@ int refs_wres_stream_value(const struct refs_vbr *v, const u8 *data, u32 size,
 }
 
 /* The logical key of a named stream (F-STRM-003, F-STRM-004) */
-static u32 stream_key(u8 minor, const u8 *name, u16 units, u8 *k)
+static u32 stream_key(u8 vkey, const u8 *name, u16 units, u8 *k)
 {
 	u32 at;
 
-	if (refs_wver_rf34(minor)) {
+	if (refs_wver_rf34(vkey)) {
 		refs_put_le16(k, WR_ATTR_STREAM);
 		refs_put_le16(k + 2, 0);
 		at = 4;
@@ -266,12 +266,13 @@ u32 refs_wres_part_len(const struct refs_vbr *v, u32 klen)
  * @buflen: its size
  *
  * The value of F-STRM-018 is cut into parts by the chunk rule (F-WR-030,
- * F-STRM-007, F-STRM-008); a value that fits one part is one row.
+ * F-STRM-007, F-STRM-008); a value that fits one part is one row. 1.2 has the
+ * rows of 3.4 (F-V1X-021, F-V1X-045 (c)).
  *
- * Return: 0; -EFBIG above 131,072 bytes on 3.4 and 3.7 (F-STRM-015); on
+ * Return: 0; -EFBIG above 131,072 bytes on 1.2, 3.4 and 3.7 (F-STRM-015); on
  * 3.14 -E2BIG from 2,048 bytes: the stream is non-resident there
  * (F-STRM-018, refs_wres_stream_ref()); -ENOSPC when @rows or @buf is too
- * small; -EINVAL for a bad name; -EOPNOTSUPP for another version.
+ * small; -EINVAL for a bad name; -EOPNOTSUPP for 1.1 and another version.
  */
 int refs_wres_stream_rows(const struct refs_vbr *v, const u8 *name, u16 units,
 			  const u8 *data, u32 size, bool integrity,
@@ -286,16 +287,18 @@ int refs_wres_stream_rows(const struct refs_vbr *v, const u8 *name, u16 units,
 
 	if (!v || !name || !units || units > 255 || !rows || !n || !buf)
 		return -EINVAL;
-	ret = refs_wdata_policy_get(v->minor, &p);
+	ret = refs_wdata_policy_get(refs_wver_key(v), &p);
 	if (ret)
 		return ret;
+	if (p->no_streams)
+		return -EOPNOTSUPP;
 	if (p->stream_max && size > p->stream_max)
 		return -EFBIG;
 	if (p->stream_nonres && size > p->resident_max)
 		return -E2BIG;
 	if (!stream_low(v, integrity))
 		return -EOPNOTSUPP;
-	klen = stream_key(v->minor, name, units, lk);
+	klen = stream_key(refs_wver_key(v), name, units, lk);
 	vlen = refs_wres_stream_value_len(size);
 	part = refs_wres_part_len(v, klen);
 	*n = (vlen + part - 1) / part;
@@ -342,7 +345,7 @@ bool refs_wres_stays_resident(const struct refs_vbr *v, bool named,
 {
 	const struct refs_wdata_policy *p;
 
-	if (refs_wdata_policy_get(v->minor, &p))
+	if (refs_wdata_policy_3x(refs_wver_key(v), &p))
 		return false;
 	if (!p->resident_ok)
 		return named;
@@ -375,7 +378,7 @@ int refs_wres_data_row(const struct refs_vbr *v, const u8 *data, u32 size,
 	u32 vlen = refs_wres_value_len(size, exact);
 	int ret;
 
-	ret = refs_wdata_policy_get(v->minor, &p);
+	ret = refs_wdata_policy_3x(refs_wver_key(v), &p);
 	if (ret)
 		return ret;
 	if (!p->resident_ok)
@@ -474,7 +477,7 @@ int refs_wres_table_summary(const struct refs_vbr *v,
 {
 	const struct refs_wdata_policy *p;
 	struct refs_iroot ir;
-	int ret = refs_wdata_policy_get(v->minor, &p);
+	int ret = refs_wdata_policy_3x(refs_wver_key(v), &p);
 
 	if (ret)
 		return ret;
@@ -542,7 +545,7 @@ int refs_wres_table(const struct refs_vbr *v, const struct refs_wext_map *m,
 	u32 i, l, at = 0;
 	int ret;
 
-	ret = refs_wdata_policy_get(v->minor, &p);
+	ret = refs_wdata_policy_3x(refs_wver_key(v), &p);
 	if (ret)
 		return ret;
 	if (integrity && !m->g.csum_type)
@@ -552,7 +555,7 @@ int refs_wres_table(const struct refs_vbr *v, const struct refs_wext_map *m,
 	if (rlen > max)
 		return -E2BIG;
 	/* 3.1/3.2: a 0x120 root holds at most 5 extent rows (F-WR-131 W-3b) */
-	if (refs_wver_rf31(v->minor) && m->n > REFS_WTREE_ROOT_MAX_S31)
+	if (refs_wver_rf31(refs_wver_key(v)) && m->n > REFS_WTREE_ROOT_MAX_S31)
 		return -E2BIG;
 	ret = wr_summary(v, p, m, size, sparse, sum);
 	if (ret)
@@ -678,7 +681,7 @@ int refs_wres_stream_ref(const struct refs_vbr *v, const u8 *name, u16 units,
 
 	if (!v || !name || !units || units > 255 || buflen < 1024)
 		return -EINVAL;
-	if (v->minor != 14)
+	if (refs_wver_key(v) != 14)
 		return -EOPNOTSUPP;
 	low = stream_low(v, integrity);
 	if (!low)
@@ -778,7 +781,7 @@ int refs_wres_stream_ref_patch(const struct refs_vbr *v, const u8 *old, u32 len,
 	u64 alloc;
 	u32 i;
 
-	if (!v || !old || !out || v->minor != 14 ||
+	if (!v || !old || !out || refs_wver_key(v) != 14 ||
 	    len != WR_BODY_OFF + WR_REF_BODY ||
 	    refs_le32(old) != WR_FLAG_REF ||
 	    refs_le32(old + 0x04) != WR_REF_BODY ||

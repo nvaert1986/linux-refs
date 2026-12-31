@@ -774,7 +774,8 @@ static int open_named(struct refs_stream *s, const struct refs_recval *rv,
 			     s->vdl != p.v.vdl))
 			ret = st_bad(s, "snapshot sizes differ from its layer");
 	}
-	if (!ret && s->vdl != s->size)		/* F-REC-086 */
+	/* 1.x: below the size, the rest reads as zeros (F-REC-086) */
+	if (!ret && (s->v1x ? s->vdl > s->size : s->vdl != s->size))
 		ret = st_unsup(s, "valid data length below the size");
 	return ret;
 }
@@ -1387,7 +1388,11 @@ int refs_stream_read(struct refs_stream *s, u64 off, void *buf, u32 len,
 		return 0;
 	end = off + min_u64(len, s->size - off);
 	if (s->resident) {
-		memcpy(buf, s->res + off, end - off);
+		u64 data = off < s->vdl ? min_u64(end, s->vdl) - off : 0;
+
+		/* zeros from the valid data length on (F-REC-086) */
+		memcpy(buf, s->res + off, data);
+		memset((u8 *)buf + data, 0, end - off - data);
 		*done = end - off;
 		return 0;
 	}

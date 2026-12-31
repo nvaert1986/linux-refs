@@ -14,7 +14,7 @@
 struct refs_wtx;
 
 /* Room for a refusal message, the terminating zero included */
-#define REFS_WGATE_MSG_LEN	96
+#define REFS_WGATE_MSG_LEN	160
 
 /*
  * The 2.1 opt-in's name (034 FR-033): since 2.2 an alias of rw, accepted
@@ -69,19 +69,23 @@ struct refs_wgate {
 };
 
 /* The allow-list's items (refs_wpolicy_allow.c), one test each */
-bool refs_wallow_vbr_flags(u8 minor, u32 flags);
-bool refs_wallow_ckpt_flags(u8 minor, u32 flags);
-bool refs_wallow_cont_flags(u8 minor, u32 flags);
-bool refs_wallow_cont_root(u8 minor, u32 flags);
+bool refs_wallow_vbr_flags(u8 vkey, u32 flags);
+bool refs_wallow_ckpt_flags(u8 vkey, u32 flags);
+bool refs_wallow_cont_flags(u8 vkey, u32 flags);
+bool refs_wallow_cont_root(u8 vkey, u32 flags);
 int refs_wallow_cont_root_flags(struct refs_volume *vol, u32 *flags);
 int refs_wallow_cont_root_u64(struct refs_volume *vol, u32 off, u64 *val);
-bool refs_wallow_schema(u8 minor, u32 schema);
-bool refs_wallow_schema_row(u8 minor, u32 vbr, u32 ck, u32 schema);
-bool refs_wallow_object(u8 minor, u64 id);
-bool refs_wallow_root6_row(u8 minor, const u8 *val, u32 len);
-bool refs_wallow_sysfile(u8 minor, const u8 *name, u16 units);
+bool refs_wallow_schema(u8 vkey, u32 schema);
+bool refs_wallow_schema_row(u8 vkey, u32 vbr, u32 ck, u32 schema);
+bool refs_wallow_object(u8 vkey, u64 id);
+bool refs_wallow_root6_row(u8 vkey, const u8 *val, u32 len);
+bool refs_wallow_sysfile(u8 vkey, const u8 *name, u16 units);
+bool refs_wallow_attr(u8 vkey, u16 type, bool journal);
+bool refs_wallow_extent_csum(u8 vkey, u8 type);
+bool refs_wallow_voltab_row(u8 vkey, u64 id);
+bool refs_wallow_root2(u8 vkey, const u8 *ir, u32 avail);
 int refs_wallow_volume(struct refs_volume *vol, char *msg, size_t len);
-int refs_wgate_path(u8 minor, u32 vbr, u32 ck, u32 log, char *msg,
+int refs_wgate_path(u8 vkey, u32 vbr, u32 ck, u32 log, char *msg,
 		    size_t len);
 u32 refs_wgate_log_poff(struct refs_volume *vol);
 
@@ -126,7 +130,12 @@ int refs_wgate_check(const struct refs_wgate *g);
 #define REFS_WGATE_F_SCHEMA	0x10
 /* the deduplication tag 0x80000013: rename and move only (051 FR-001) */
 #define REFS_WGATE_F_DEDUPTAG	0x20
-#define REFS_WGATE_F_LAST	REFS_WGATE_F_DEDUPTAG
+/* 1.x: an attribute, row flag or extent form off the list (057 FR-008) */
+#define REFS_WGATE_F_UNKNOWN	0x40
+/* 1.x: integrity checks turned off (FR-053), an unknown state (FR-055) */
+#define REFS_WGATE_F_NOENFORCE	0x80
+#define REFS_WGATE_F_INTEGRITY	0x100
+#define REFS_WGATE_F_LAST	REFS_WGATE_F_INTEGRITY
 
 struct refs_pctx;
 struct refs_cmap;

@@ -17,11 +17,15 @@
  *	(F-WR-050, F-BTREE-061), every other row kind is @REFS_WSEP_LAST
  * @REFS_WSEP_VCN: a stream table: the last VCN the left page covers
  *	(F-WR-118, F-BTREE-063)
+ * @REFS_WSEP_RANGE: table 0x0D of ReFS 1.x, keys (first block, blocks): the
+ *	last block of the left page's last range, then 1. Never from
+ *	refs_wsep_table_of(): the table's policy asks for it
  */
 enum refs_wsep_table {
 	REFS_WSEP_LAST,
 	REFS_WSEP_DIR,
 	REFS_WSEP_VCN,
+	REFS_WSEP_RANGE,
 };
 
 /* A stream table separator: u64 VCN, then 1 (F-WR-054) */

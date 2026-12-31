@@ -76,14 +76,14 @@ enum refs_wckpt_payload {
 
 /**
  * struct refs_wckpt_ver - what the checkpoint writer knows of one version
- * @minor: minor version of the volume (4, 7 or 14)
+ * @minor: version key (refs_wver_key())
  * @ref_size: size of every page reference of the checkpoint (F-CSUM-008)
  * @flags: checkpoint flags of a checkpoint a new volume gets (F-WR-022);
  *	an existing checkpoint keeps its own
  * @self_off: self reference offset of a new volume's checkpoint
  *	(F-CKPT-052, written by the driver of the version's own Windows)
  * @payload_off: payload offset of a new volume's checkpoint: @self_off +
- *	14 x @ref_size (F-CKPT-052)
+ *	14 x @ref_size (F-CKPT-052); on 1.x the only one, after 7 (F-V1X-032)
  * @always: roots that change in every step (F-WR-022)
  * @optional: roots that may change (F-WR-022: root 4 when a directory is
  *	made)
@@ -241,18 +241,24 @@ struct refs_wckpt_conv {
 	bool usn_zero;
 };
 
-const struct refs_wckpt_ver *refs_wckpt_ver_get(u8 minor);
+const struct refs_wckpt_ver *refs_wckpt_ver_get(u8 vkey);
 int refs_wckpt_format(const struct refs_vbr *v, const struct refs_wckpt_fmt *in,
 		      u8 *out);
-bool refs_wckpt_root_allowed(u8 minor, unsigned int idx);
-u32 refs_wckpt_required(u8 minor);
-int refs_wckpt_check_changed(u8 minor, u32 changed, unsigned int flags);
+bool refs_wckpt_root_allowed(u8 vkey, unsigned int idx);
+u32 refs_wckpt_required(u8 vkey);
+int refs_wckpt_check_changed(u8 vkey, u32 changed, unsigned int flags);
 int refs_wckpt_log_ok(u64 pos, u64 floor);
 bool refs_wckpt_w11_layout(const u8 *ck, u32 len);
 int refs_wckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
 		     u8 *out);
 int refs_wckpt_convert(const struct refs_vbr *v,
 		       const struct refs_wckpt_conv *in, u8 *out);
+int refs_w1x_ckpt_build(const struct refs_vbr *v, const struct refs_wckpt_in *in,
+			u8 *out);
+int refs_w1x_ckpt_copy(const struct refs_vbr *v, const u8 *base, u64 base_lcn,
+		       u64 target_lcn, u8 *out);
+bool refs_w1x_ckpt_layout(const u8 *ck);
+bool refs_w1x_ckpt_payload_known(const u8 *ck);
 int refs_wckpt_twin(const struct refs_vbr *v, const u8 *a, u64 a_lcn,
 		    u64 target_lcn, u8 *out);
 

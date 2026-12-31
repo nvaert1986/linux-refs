@@ -61,7 +61,8 @@
  *    a quarter of the metadata page less the row's key, which the caller
  *    applies with the key) and its old pages go to the caller to free; a
  *    result Windows would put into a new page below a page-reference root
- *    is refused.
+ *    is refused, but for a folder on 3.7 (a long name, F-WR-138), whose
+ *    page the caller makes (refs_wconv_dir_split()).
  *
  * Writer choices, not format facts: the rows are laid out by the bulk
  * builder of embedded roots (refs_wbulk_embedded(), F-WR-095's layout;
@@ -82,6 +83,7 @@
 #include "refs_wbulk.h"
 #include "refs_wconv.h"
 #include "refs_wrec.h"
+#include "refs_wver.h"
 
 /* The 8-byte prefix of an attribute row's key (F-REC-027) */
 #define WC_PREFIX	8
@@ -151,7 +153,7 @@
 
 /**
  * refs_wconv_kind() - which conversion a record needs
- * @minor: the volume's minor version (the target)
+ * @vkey: version key (refs_wver_key())
  * @schema: the record's schema (index root +0x0C)
  * @dir: a directory's own record (a 0x10 row), else a file record
  *
@@ -160,11 +162,11 @@
  * REFS_WCONV_OTHER for any other schema (a file schema on a directory row
  * included).
  */
-enum refs_wconv_from refs_wconv_kind(u8 minor, u32 schema, bool dir)
+enum refs_wconv_from refs_wconv_kind(u8 vkey, u32 schema, bool dir)
 {
 	u32 cur;
 
-	switch (minor) {
+	switch (vkey) {
 	case 4:
 		cur = dir ? WC_DIR34 : WC_FILE34;
 		break;
@@ -179,11 +181,11 @@ enum refs_wconv_from refs_wconv_kind(u8 minor, u32 schema, bool dir)
 	}
 	if (schema == cur)
 		return REFS_WCONV_NONE;
-	if (minor != 4 && schema == (dir ? WC_DIR34 : WC_FILE34))
+	if (vkey != 4 && schema == (dir ? WC_DIR34 : WC_FILE34))
 		return REFS_WCONV_FROM34;
-	if (minor != 4 && schema == (dir ? WC_DIR31 : WC_FILE31))
+	if (vkey != 4 && schema == (dir ? WC_DIR31 : WC_FILE31))
 		return REFS_WCONV_FROM34;
-	if (minor == 14 && schema == (dir ? WC_DIR37 : WC_FILE37))
+	if (vkey == 14 && schema == (dir ? WC_DIR37 : WC_FILE37))
 		return REFS_WCONV_FROM37;
 	return REFS_WCONV_OTHER;
 }
@@ -191,7 +193,7 @@ enum refs_wconv_from refs_wconv_kind(u8 minor, u32 schema, bool dir)
 /**
  * refs_wconv_old_row() - would a directory table row hold an old-form
  *	record (the tree writer's last check, spec 045 FR-006)
- * @minor: the volume's minor version
+ * @vkey: version key (refs_wver_key())
  * @key: the row's key in a directory table
  * @klen: its length
  * @val: the value about to be written
@@ -205,14 +207,14 @@ enum refs_wconv_from refs_wconv_kind(u8 minor, u32 schema, bool dir)
  *
  * Return: true for such a row.
  */
-bool refs_wconv_old_row(u8 minor, const u8 *key, u16 klen, const u8 *val,
+bool refs_wconv_old_row(u8 vkey, const u8 *key, u16 klen, const u8 *val,
 			u32 vlen)
 {
 	enum refs_wconv_from f;
 	bool dir;
 	u16 t;
 
-	if (minor == 4 || !key || klen < 2 || !val || vlen < REFS_REC_IHDR_OFF ||
+	if (vkey == 4 || !key || klen < 2 || !val || vlen < REFS_REC_IHDR_OFF ||
 	    refs_le32(val) != REFS_REC_IHDR_OFF)
 		return false;
 	t = refs_le16(key);
@@ -223,7 +225,7 @@ bool refs_wconv_old_row(u8 minor, const u8 *key, u16 klen, const u8 *val,
 		dir = false;
 	else
 		return false;
-	f = refs_wconv_kind(minor, refs_le32(val + REFS_IROOT_SCHEMA_OFF), dir);
+	f = refs_wconv_kind(vkey, refs_le32(val + REFS_IROOT_SCHEMA_OFF), dir);
 	return f == REFS_WCONV_FROM34 || f == REFS_WCONV_FROM37;
 }
 
@@ -323,13 +325,13 @@ static int conv_table(const struct refs_vbr *v, const u8 *val, u32 len,
 			      refs_le64(s + WC_SUM34_BYTES) : alloc);
 	refs_put_le32(sum + WC_SUM37_FLAGS, flags);
 	w.v = v;
-	w.schema = v->minor == 14 ? WC_STREAM314 : WC_STREAM34;
+	w.schema = refs_wver_key(v) == 14 ? WC_STREAM314 : WC_STREAM34;
 	w.tsa = sum;
 	w.tsa_len = sizeof(sum);
 	w.root16 = refs_le16(val + WC_IR_16);
 	w.vol_value = refs_le16(val + WC_IR_VOL);
 	/* 376 on 3.7 (the fixed size); on 3.14 the old length */
-	w.emb_size = v->minor == 14 ? len : 0;
+	w.emb_size = refs_wver_key(v) == 14 ? len : 0;
 	w.plain_keys = true;
 	ret = refs_wbulk_embedded(&w, rows, n, out, max, olen);
 	if (ret == -E2BIG)
@@ -553,10 +555,37 @@ static int si_check(const u8 *rec, const char **why)
 	return 0;
 }
 
+/* The name row of a folder's rows @w->rows, taken out into @name and @buf */
+static int name_out(struct wc_work *w, u32 *n, struct refs_row *name, u8 *buf,
+		    u32 max, const char **why)
+{
+	u32 i;
+
+	for (i = 0; i < *n; i++) {
+		const struct refs_row *r = &w->rows[i];
+
+		if (r->key_len != WC_PREFIX + WC_COMP_HDR ||
+		    refs_le16(r->key + WC_PREFIX + 4) != WC_T_N38)
+			continue;
+		if (r->key_len + r->val_len > max)
+			return -ENOSPC;
+		memcpy(buf, r->key, r->key_len);
+		memcpy(buf + r->key_len, r->val, r->val_len);
+		*name = (struct refs_row){ .key = buf, .key_len = r->key_len,
+					   .val = buf + r->key_len,
+					   .val_len = r->val_len };
+		for (--*n; i < *n; i++)
+			w->rows[i] = w->rows[i + 1];
+		return 0;
+	}
+	return no(why, "a folder without a name row");
+}
+
+/* @name: a folder's name row is left out of the result (name_out()) */
 static int from34(const struct refs_vbr *v, const struct refs_pctx *pc,
 		  const struct refs_cmap *cmap, const u8 *rec, u32 len,
 		  bool dir, u64 table_id, u8 *out, u32 max, u32 *out_len,
-		  const char **why)
+		  struct refs_row *name, u8 *nbuf, u32 nmax, const char **why)
 {
 	struct refs_wbulk b = {};
 	struct wc_work *w;
@@ -572,9 +601,11 @@ static int from34(const struct refs_vbr *v, const struct refs_pctx *pc,
 	ret = gather(pc, cmap, rec, len, table_id, w, &spilled, why);
 	if (!ret)
 		ret = conv_rows(v, w, w->nold, dir, &m, why);
+	if (!ret && name)
+		ret = name_out(w, &m, name, nbuf, nmax, why);
 	if (ret)
 		goto out;
-	schema = v->minor == 14 ? (dir ? WC_DIR314 : WC_FILE314) :
+	schema = refs_wver_key(v) == 14 ? (dir ? WC_DIR314 : WC_FILE314) :
 				  (dir ? WC_DIR37 : WC_FILE37);
 	b.v = v;
 	b.table_id = table_id;
@@ -591,13 +622,14 @@ static int from34(const struct refs_vbr *v, const struct refs_pctx *pc,
 	 * caller takes off the row's key.
 	 */
 	if (ret == -E2BIG ||
-	    (!ret && spilled && v->minor == 14 &&
+	    (!ret && spilled && refs_wver_key(v) == 14 &&
 	     *out_len > ((u64)v->cluster_size * v->clusters_per_page / 4 &
 			 ~7ULL)))
 		ret = no(why, "a record that stays in a page below it");
 	if (!ret)
 		root_keep(out, rec, schema,
-			  refs_le64(rec + REFS_IROOT_ROW_COUNT_OFF) + !dir);
+			  refs_le64(rec + REFS_IROOT_ROW_COUNT_OFF) + !dir -
+			  !!name);
 out:
 	refs_free(w);
 	return ret;
@@ -861,7 +893,7 @@ int refs_wconv_record(const struct refs_vbr *v, const struct refs_pctx *pc,
 	    refs_le32(rec) != REFS_REC_IHDR_OFF ||
 	    refs_le16(rec + REFS_IROOT_FIXED_SIZE_OFF) != REFS_IROOT_MIN_FIXED)
 		return -REFS_EFSCORRUPTED;
-	kind = refs_wconv_kind(v->minor, refs_le32(rec + REFS_IROOT_SCHEMA_OFF),
+	kind = refs_wconv_kind(refs_wver_key(v), refs_le32(rec + REFS_IROOT_SCHEMA_OFF),
 			       dir);
 	if ((kind == REFS_WCONV_FROM34 || kind == REFS_WCONV_FROM37) &&
 	    !geometry_covered(v))
@@ -869,7 +901,7 @@ int refs_wconv_record(const struct refs_vbr *v, const struct refs_pctx *pc,
 	switch (kind) {
 	case REFS_WCONV_FROM34:
 		ret = from34(v, pc, cmap, rec, len, dir, table_id, out, max,
-			     out_len, why);
+			     out_len, NULL, NULL, 0, why);
 		if (!ret)
 			*row_flags = REFS_ROW_FLAG_EMBEDDED;
 		return ret;
@@ -888,6 +920,46 @@ int refs_wconv_record(const struct refs_vbr *v, const struct refs_pctx *pc,
 	default:
 		return -EINVAL;
 	}
+}
+
+/**
+ * refs_wconv_dir_split() - a 3.4 folder record whose rows do not fit a 3.7
+ *	record, converted without its name row (F-WR-129 "Spilled records",
+ *	F-WR-138)
+ * @v: as refs_wconv_record(), 3.7
+ * @pc: as refs_wconv_record()
+ * @cmap: as refs_wconv_record()
+ * @rec: as refs_wconv_record(), rows in a page below it
+ * @len: its length
+ * @table_id: the folder's own table
+ * @out: gets the converted record, one level
+ * @max: room in @out
+ * @out_len: set to its length
+ * @name: gets the name row in the new form, in @nbuf
+ * @nbuf: its bytes
+ * @nmax: room in @nbuf
+ * @why: as refs_wconv_record()
+ *
+ * The caller puts @name into the record, whose rows go to a new page then: the
+ * root over one leaf that a long name has on 3.7.
+ *
+ * Return: as refs_wconv_record().
+ */
+int refs_wconv_dir_split(const struct refs_vbr *v, const struct refs_pctx *pc,
+			 const struct refs_cmap *cmap, const u8 *rec, u32 len,
+			 u64 table_id, u8 *out, u32 max, u32 *out_len,
+			 struct refs_row *name, u8 *nbuf, u32 nmax,
+			 const char **why)
+{
+	*why = NULL;
+	if (refs_wver_key(v) != 7 || len < REFS_REC_IHDR_OFF ||
+	    refs_wconv_kind(7, refs_le32(rec + REFS_IROOT_SCHEMA_OFF), true) !=
+	    REFS_WCONV_FROM34)
+		return -EINVAL;
+	if (!geometry_covered(v))
+		return no(why, "a cluster or sector size the conversion rule does not cover");
+	return from34(v, pc, cmap, rec, len, true, table_id, out, max, out_len,
+		      name, nbuf, nmax, why);
 }
 
 /**
@@ -928,7 +1000,7 @@ int refs_wconv_unspill(const struct refs_vbr *v, const struct refs_pctx *pc,
 	int ret;
 
 	if (!v || !pc || !cmap || !rec || !out || !out_len || v->v1x ||
-	    v->major != 3 || v->minor != 14 || len < REFS_REC_IHDR_OFF ||
+	    v->major != 3 || refs_wver_key(v) != 14 || len < REFS_REC_IHDR_OFF ||
 	    refs_le32(rec) != REFS_REC_IHDR_OFF ||
 	    refs_le16(rec + REFS_IROOT_FIXED_SIZE_OFF) != REFS_IROOT_MIN_FIXED ||
 	    !refs_le64(rec + REFS_IROOT_PAGES_BELOW_OFF))

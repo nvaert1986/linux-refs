@@ -25,6 +25,10 @@
  *    of its pages that the newest bitmap shows free go on the hold with
  *    sequence 0, released by the first durable checkpoint of this
  *    session); data clusters are not part of it (spec 031 T025, 2.1);
+ *  - +0x16 of table 0x21 is counted again on a volume where refs-upgrade
+ *    2.0.0-beta3 to beta6 left it wrong (nc_find()): the rows are
+ *    right in memory and go to disk with the first commit when they are few,
+ *    else as commits change them;
  *  - when that walk cannot be made (no valid older checkpoint, a read
  *    error) the hold is unknown and take refuses with -EROFS.
  */
@@ -37,6 +41,7 @@
 #include "refs_shim.h"
 #include "refs_stream.h"
 #include "refs_util.h"
+#include "refs_wver.h"
 
 #define LOG_OBJ_INFO		0x09	/* F-LOG-001, copy 0x0A */
 #define REFS_DIR_SYSTEM		0x520	/* F-OBJ-019 */
@@ -98,7 +103,7 @@ static int cont_row(void *ctx, const struct refs_row *row)
 	    row->val_len < CONT_MIN_LEN)
 		return -REFS_EFSCORRUPTED;
 	e = &w->vol->cmap.e[w->rows++];
-	if ((e->flags & cz) == cz && w->vol->vbr.minor == 14)
+	if ((e->flags & cz) == cz && refs_wver_key(&w->vol->vbr) == 14)
 		return 0;	/* spec 053: not an allocator container */
 	if (e->flags & cz)
 		return -EOPNOTSUPP;
@@ -118,7 +123,7 @@ static int cont_row(void *ctx, const struct refs_row *row)
 
 static int load_conts(struct refs_volume *vol, struct refs_alloc *al)
 {
-	const struct refs_ver_rules *vr = refs_ver_rules(al->minor);
+	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
 	struct cwalk w = { .vol = vol,
 			   .live = vr && vr->cmode == REFS_CM_LIVE };
 	struct refs_tree t;
@@ -158,7 +163,7 @@ static int table_row(void *ctx, const struct refs_row *row)
 
 	if (++w->rows > w->max_rows)
 		return -EFBIG;
-	ret = refs_arow_decode(row, w->al->minor, w->al->cont_clusters, w->tbl,
+	ret = refs_arow_decode(row, w->al->vkey, w->al->cont_clusters, w->tbl,
 			       &a);
 	if (ret)
 		return ret;
@@ -481,6 +486,243 @@ static int seed_hold(struct refs_volume *vol, struct refs_alloc *al)
 	return 0;
 }
 
+/* The metadata clusters of each container, by a walk of the newest state */
+struct metaw {
+	struct seed s;
+	u8 **seen;	/* a bit per cluster, made at a container's first page */
+	u32 *n;
+};
+
+static u32 cont_find(const struct refs_alloc *al, u64 lcn)
+{
+	u32 lo = 0, hi = al->ncont;
+
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (al->cont[mid].start + al->cont[mid].len > lcn)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	return lo;
+}
+
+static void meta_seen(void *ctx, const u64 *lcns, u32 nlcns,
+		      const struct refs_page *pg)
+{
+	struct metaw *m = ctx;
+	const struct refs_alloc *al = m->s.al;
+	u32 i;
+
+	for (i = 0; i < nlcns && !m->s.err; i++) {
+		u32 k = cont_find(al, lcns[i]);
+		u64 b;
+
+		if (k == al->ncont || al->cont[k].start > lcns[i])
+			continue;
+		b = lcns[i] - al->cont[k].start;
+		if (!m->seen[k])
+			m->seen[k] = refs_zalloc((al->cont[k].len + 7) / 8);
+		if (!m->seen[k]) {
+			m->s.err = -ENOMEM;
+			return;
+		}
+		if (m->seen[k][b >> 3] & (1u << (b & 7)))
+			continue;
+		m->seen[k][b >> 3] |= 1u << (b & 7);
+		m->n[k]++;
+	}
+}
+
+static int meta_walk(struct refs_volume *vol, struct refs_alloc *al, u32 *n)
+{
+	struct refs_open_opts oo = { .copies = vol->pc.copies };
+	struct metaw m = { .s.al = al, .n = n };
+	u32 i;
+	int ret;
+
+	m.seen = refs_zalloc((size_t)al->ncont * sizeof(*m.seen));
+	if (!m.seen)
+		return -ENOMEM;
+	ret = refs_volume_open(vol->dev, &oo, &m.s.vol);
+	if (!ret) {
+		m.s.vol->pc.seen = meta_seen;
+		m.s.vol->pc.seen_ctx = &m;
+		ret = walk_older(&m.s);
+		refs_free(m.s.dirs);
+		refs_volume_close(m.s.vol);
+	}
+	for (i = 0; i < al->ncont; i++)
+		refs_free(m.seen[i]);
+	refs_free(m.seen);
+	return ret ? ret : m.s.err;
+}
+
+/*
+ * What table 0x21's summary says about +0x16 (F-WR-018, F-WR-016: +0x20
+ * is the metadata clusters of the whole table, V on every 3.7 and 3.14 image
+ * from a source of 3.2 or later). The ranges of the log and of the tables
+ * 0x20 and 0x22 have used rows without a bitmap, which count whole. Such a
+ * row of another container holds data, and may hold pages too (up to @open
+ * clusters, @n where the walk was made).
+ */
+static s64 nc_rest(const struct refs_alloc *al, const u32 *n, u64 *open)
+{
+	const struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	s64 rest = al->sum[REFS_AT_MEDIUM].meta;
+	u32 i, k;
+
+	*open = 0;
+	for (i = 0; i < t->n; i++) {
+		const struct refs_arow *r = &t->rows[i];
+		u64 at = r->start, end = r->start + r->len;
+
+		if (r->bm) {
+			rest -= r->nc;
+			continue;
+		}
+		if (r->free)
+			continue;
+		for (k = cont_find(al, at); at < end; k++) {
+			enum refs_acls c = REFS_ACLS_UNKNOWN;
+			u64 next = end;
+
+			if (k < al->ncont && al->cont[k].start > at) {
+				next = al->cont[k].start;
+				k--;
+			} else if (k < al->ncont) {
+				next = al->cont[k].start + al->cont[k].len;
+				c = refs_alloc_class(al, &al->cont[k]);
+				if (n && c != REFS_ACLS_LOG &&
+				    c != REFS_ACLS_OWN20 &&
+				    c != REFS_ACLS_OWN22)
+					rest -= n[k];
+			}
+			if (next > end)
+				next = end;
+			if (c == REFS_ACLS_LOG || c == REFS_ACLS_OWN20 ||
+			    c == REFS_ACLS_OWN22)
+				rest -= next - at;
+			else
+				*open += next - at;
+			at = next;
+		}
+	}
+	return rest;
+}
+
+/* Put the counts into the rows in memory; a list from an earlier open too */
+static void nc_apply(struct refs_alloc *al)
+{
+	struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	u32 i;
+
+	for (i = 0; i < al->nc.n; i++) {
+		int k = refs_atable_lookup(t, al->nc.r[i].start);
+
+		if (k >= 0 && t->rows[k].bm)
+			t->rows[k].nc = al->nc.r[i].nc;
+	}
+}
+
+/*
+ * The boot sector flags word of a 3.7 or 3.14 volume that was 3.4: 0x06, or
+ * 0x86 (F-WR-125 Q-107 (2), F-VBR-031); 3.1 and 3.2 leave 0x0A
+ */
+static bool from34(const struct refs_vbr *v)
+{
+	return (v->flags & ~0x80U) == 0x06;
+}
+
+/*
+ * refs-upgrade 2.0.0-beta3 to beta6 left 3.4's value in +0x16, a clock
+ * (F-WR-016, H), where 3.7 and 3.14 count metadata clusters. The writer
+ * takes freed pages off it, so it would find less than it frees and take the
+ * row for damaged. Where nc_rest() leaves nothing, the counts are right and
+ * nothing is read; else the walk decides: a row with less than the pages
+ * seen in it is wrong, and then every count of the volume is made new. Too
+ * high alone proves nothing (Windows counts data it cannot move, too) and
+ * stops no free; write_row() keeps such a count within the row's set bits.
+ *
+ * The right count is the pages seen; clusters the summary counts besides
+ * those (pages nothing names any more, F-WR-125 Q-107 (4)) are the row's of
+ * cluster 0, where format and the upgrade put them. With it a row has never
+ * less than its live pages.
+ */
+static int nc_find(struct refs_volume *vol, struct refs_alloc *al)
+{
+	struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	u64 open, set;
+	bool bad = false;
+	s64 rest;
+	u32 *n;
+	u32 i, k;
+	int ret;
+
+	al->nc.known = true;
+	if (!from34(&vol->vbr) || refs_arow_fmt(al->vkey, REFS_AT_MEDIUM) != 2)
+		return 0;
+	al->nc.bound = true;
+	if (!al->sum[REFS_AT_MEDIUM].have)
+		return 0;
+	rest = nc_rest(al, NULL, &open);
+	if (!rest)
+		return 0;
+	n = refs_zalloc((size_t)al->ncont * sizeof(*n));
+	if (!n)
+		return -ENOMEM;
+	ret = meta_walk(vol, al, n);
+	if (ret) {
+		/* more clusters than full data rows can hold: a row has too few */
+		al->nc.failed = rest > 0 && (u64)rest > open;
+		goto out;
+	}
+	rest = nc_rest(al, n, &open);
+	for (i = 0; i < t->n; i++) {
+		if (!t->rows[i].bm)
+			continue;
+		k = cont_find(al, t->rows[i].start);
+		if (k == al->ncont || al->cont[k].start != t->rows[i].start)
+			continue;
+		if (t->rows[i].nc < n[k])
+			bad = true;
+		rest += t->rows[i].nc;
+		rest -= n[k];
+	}
+	if (!bad)
+		goto out;
+	al->nc.r = refs_alloc((size_t)t->n * sizeof(*al->nc.r));
+	if (!al->nc.r) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < t->n; i++) {
+		struct refs_arow *r = &t->rows[i];
+		u64 want;
+
+		if (!r->bm)
+			continue;
+		k = cont_find(al, r->start);
+		if (k == al->ncont || al->cont[k].start != r->start)
+			continue;
+		want = n[k];
+		if (!r->start && rest > 0)
+			want += rest;
+		set = refs_arow_set_bits(r);
+		if (want > set)
+			want = set;
+		if (want == r->nc || want >= REFS_AROW_NC_USED)
+			continue;
+		al->nc.r[al->nc.n].start = r->start;
+		al->nc.r[al->nc.n].disk = r->nc;
+		al->nc.r[al->nc.n++].nc = (u16)want;
+	}
+out:
+	refs_free(n);
+	return ret == -ENOMEM ? ret : 0;
+}
+
 /*
  * 3.1 to 3.3 (spec 046 FR-016, FR-017; F-WR-103, F-WR-130 "Allocator
  * summaries"): where file data starts. 3.1 and 3.2: word +0x00 is 0 and
@@ -502,7 +744,7 @@ static int old_data_start(struct refs_alloc *al)
 
 	if (ar->len < REFS_AAREA_ZONES + 2 * OLD_ZONE_LEN || !cc)
 		return -EOPNOTSUPP;
-	if (al->minor != 3) {
+	if (al->vkey != 3) {
 		p = refs_le64(ar->b + OLD_DATA_P);
 		if (refs_le64(ar->b) != 0 || !p || p >= al->clusters || p % cc)
 			return -EOPNOTSUPP;
@@ -531,7 +773,8 @@ static int old_data_start(struct refs_alloc *al)
  * Reads the three tables of the newest checkpoint (F-WR-016), the container
  * rows (F-CONT-*, 3.4 counters live), the summary areas (F-WR-018), builds
  * the fixed set (F-WR-033) and seeds the hold (F-WR-021). Without a log
- * table (REFS_AOPEN_NO_LOG) take and free refuse with -EROFS.
+ * table (REFS_AOPEN_NO_LOG) take and free refuse with -EROFS. A wrong +0x16
+ * that an older refs-upgrade left is right in memory afterwards (al->nc).
  *
  * Return: 0; -EOPNOTSUPP for a version without allocator rules, for
  * compacted or compressed containers and for a 3.1 to 3.3 summary
@@ -559,9 +802,9 @@ int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
 	int ret;
 
 	memset(al, 0, sizeof(*al));
-	if (vol->vbr.v1x || !refs_ver_rules(vol->vbr.minor))
+	if (!refs_ver_rules(refs_wver_key(&vol->vbr)))
 		return -EOPNOTSUPP;
-	ret = refs_alloc_init(al, vol->vbr.minor, vol->vbr.clusters,
+	ret = refs_alloc_init(al, refs_wver_key(&vol->vbr), vol->vbr.clusters,
 			      vol->vbr.clusters_per_container);
 	if (ret)
 		return ret;
@@ -576,7 +819,7 @@ int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
 		if (!ret)
 			ret = load_area(vol, tabs[i].root, tabs[i].tbl, al);
 	}
-	if (!ret && refs_ver_rules(al->minor)->old)
+	if (!ret && refs_ver_rules(al->vkey)->old)
 		ret = old_data_start(al);
 	if (ret)
 		goto fail;
@@ -608,14 +851,22 @@ int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
 	 * container that already holds slots (Windows-made) when a commit
 	 * frees or rewrites clusters there; it never places new metadata
 	 */
-	al->cslot = al->minor == 1 && vol->vbr.cluster_size == 4096;
-	al->next_meta = !refs_ver_rules(al->minor)->old;
+	al->cslot = al->vkey == 1 && vol->vbr.cluster_size == 4096;
+	al->next_meta = !refs_ver_rules(al->vkey)->old;
 	al->meta_cont0 = !al->next_meta;
 	al->clock = vol->ck.clock;
 	if (!ret)
 		ret = seed_hold(vol, al);
-	if (!ret)
+	if (!ret && o && o->nc && o->nc->known) {
+		al->nc = *o->nc;
+		memset(o->nc, 0, sizeof(*o->nc));
+	} else if (!ret) {
+		ret = nc_find(vol, al);
+	}
+	if (!ret) {
+		nc_apply(al);
 		return 0;
+	}
 fail:
 	refs_alloc_release(al);
 	return ret;

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import conslines  # noqa: E402
 import opstate  # noqa: E402
+import payload1x  # noqa: E402
+import unclean1x  # noqa: E402
 import replay  # noqa: E402
 import synth  # noqa: E402
 
@@ -283,6 +286,16 @@ class CutTests(Case):
         with self.assertRaises(FileExistsError):
             replay.apply_cut(img, log, out, 8, 1, "none")
 
+    def test_read_only_seed(self):
+        """A lab capture is mode 0444; its cut must be writable"""
+        img = self.image()
+        os.chmod(img, 0o444)
+        log = self.log([("write", 0, b"x" * 512), ("flush",)])
+        out = self.path("cut.img")
+        replay.apply_cut(img, log, out)
+        with open(out, "rb") as f:
+            self.assertEqual(f.read(3), b"xxx")
+
     def test_the_seed_image_is_not_touched(self):
         img = self.image(9)
         before = read_file(img)
@@ -397,6 +410,45 @@ class OpStateTests(Case):
     def run_classify(self, observed, recs=None, log=None, cut=None):
         return opstate.classify(self.step, recs or self.records(), "-",
                                 observed, self.version, log, cut)
+
+    def test_partial_and_reparse_point(self):
+        """A refused operation that left a file; a reparse point of the seed
+        (type "other"), which no step touches"""
+        before = {"entries": [steplib.make_entry("rp", "other", 0, None, [],
+                                                 False, 1, None)]}
+        step = steplib.parse_text("""step v2 seed=1 gen=3
+sparse /a size=9000 zero=0,4096 seed=1
+mkdir /d
+""")
+        made = "create /a size=9000 pattern=lab seed=1"
+        model = steplib.load_manifest(before, steplib.RULES["1.1"](),
+                                      other_ok=True)
+        model.apply(steplib.parse_line(made.split(), 0, True))
+        model.apply(step["ops"][1])
+        recs = [{"index": 0, "return": "ENOTSUP", "end_ns": 2, "start_ns": 1},
+                {"index": 1, "return": "ok", "end_ns": 4, "start_ns": 3}]
+        rep = opstate.classify(step, recs, before, model.manifest(), "1.1")
+        self.assertTrue(rep["violations"])
+        recs[0]["partial"] = [made]
+        rep = opstate.classify(step, recs, before, model.manifest(), "1.1")
+        self.assertEqual(rep["violations"], [])
+
+    def test_refused_and_not_tried(self):
+        """A stream the executor cannot write and 1.2 does not take"""
+        step = steplib.parse_text("""step v2 seed=1 gen=3
+mkdir /d
+create /f size=10 pattern=lab seed=1
+stream /f:s1 size=179055 seed=2 expect=EFBIG
+""")
+        model = steplib.load_manifest({"entries": []}, steplib.RULES["1.2"]())
+        for op in step["ops"][:2]:
+            model.apply(op)
+        recs = [{"index": i, "return": r, "end_ns": 2 * i + 2,
+                 "start_ns": 2 * i + 1}
+                for i, r in enumerate(("ok", "ok", "unsupported"))]
+        rep = opstate.classify(step, recs, {"entries": []}, model.manifest(),
+                               "1.2")
+        self.assertEqual(rep["violations"], [])
 
     def test_every_prefix_is_consistent(self):
         n = len(self.step["ops"])
@@ -532,6 +584,58 @@ class OpStateTests(Case):
         self.assertEqual(flags, [True, True, True, False, False, False,
                                  False, False])
 
+    # the volume filled up at operations 1 and 3 (made with plain POSIX
+    # calls: the refused create leaves its empty file behind)
+    FULL = """step v1 seed=12
+create /d-less size=5000 pattern=lab seed=1
+create /big size=900000 pattern=lab seed=2
+write /big off=0 len=4000 seed=3
+append /d-less len=9000 seed=4
+rename /big /big2
+create /other size=70 pattern=lab seed=5
+fsync /other
+"""
+
+    def full_run(self, change=None):
+        """classify() of a run with refused operations: @change edits the
+        manifest of the image."""
+        with open(self.stepfile, "w") as f:
+            f.write(self.FULL)
+        self.step = steplib.read_step(self.stepfile)
+        recs = self.records()
+        recs[1]["return"] = recs[3]["return"] = "ENOSPC"
+        model = steplib.load_manifest("-", steplib.RULES[self.version]())
+        for i in (0, 5):
+            model.apply(self.step["ops"][i])
+        man = model.manifest()
+        first = next(e for e in man["entries"] if e["path"] == "d-less")
+        first["size"], first["sha256"] = 8192, "0" * 64
+        man["entries"].append(dict(first, path="big2", size=4000))
+        if change:
+            change(man["entries"])
+        return self.run_classify(man, recs)
+
+    def test_refused_for_space(self):
+        """What a call that ran out of space left of its file is not known,
+        under its later names too; every other path is still judged"""
+        rep = self.full_run()
+        self.assertTrue(rep["ok"], rep["violations"])
+        self.assertEqual(rep["unknown"], ["big", "big2", "d-less"])
+        self.assertEqual(rep["ops"][5]["state"], "new")
+
+    def test_refused_for_space_loss_is_found(self):
+        def drop(entries):
+            entries[:] = [e for e in entries if e["path"] != "other"]
+
+        rep = self.full_run(drop)
+        self.assertFalse(rep["ok"])
+        self.assertIn("returned before a sync", " ".join(rep["violations"]))
+
+        def stray(entries):
+            entries.append(dict(entries[0], path="stray"))
+
+        self.assertFalse(self.full_run(stray)["ok"])
+
     def test_cli_report(self):
         obs = self.path("obs.json")
         put_json(obs, self.state_after(8))
@@ -639,7 +743,40 @@ class LegalStateTests(Case):
         u = self.judge(obs, self.recs(upto=3))
         self.assertTrue(u["ok"], u)
 
+    def killed_in(self, first, obs):
+        """@first: what the create under way at a kill returned; the file
+        system is gone for the operations after it"""
+        self.load("step v1 seed=26\ncreate  /a size=10 seed=14\n"
+                  "create  /f size=9000 seed=15\n"
+                  "write   /f off=5 len=20 seed=16\ncreate  /g size=0\n")
+        recs = self.recs()
+        for r, res in zip(recs[1:], (first, "ENOTCONN", "ENOTCONN")):
+            r["return"] = res
+        return opstate.classify(self.step, recs, "-", obs(), self.version)
+
+    def created(self):
+        obs = self.state(2)
+        e = self.entry(obs, "f")
+        e["size"], e["sha256"] = 0, opstate.EMPTY_SHA256
+        return obs
+
+    def test_create_under_way_at_a_kill(self):
+        # the gate's kill-1.2-fullvol: a commit between the open and the
+        # write of the create that the kill interrupted
+        for first in ("ECONNABORTED", "ENOTCONN"):
+            rep = self.killed_in(first, self.created)
+            self.assertTrue(rep["unsynced"]["ok"], rep)
+            for k in (1, 2):        # not begun, and all of it
+                rep = self.killed_in(first, lambda: self.state(k))
+                self.assertTrue(rep["ok"], rep)
+
     # -- shapes that must fail
+
+    def test_after_a_kill_nothing_ran(self):
+        # only the first operation without a file system was under way
+        rep = self.killed_in("ECONNABORTED", lambda: self.state(4))
+        self.assertFalse(rep["ok"])
+        self.assertIn("g", rep["unsynced"]["illegal"])
 
     def test_synced_data_lost(self):
         self.load("step v1 seed=24\ncreate  /f size=1000 seed=10\n"
@@ -648,6 +785,80 @@ class LegalStateTests(Case):
         u = self.judge(obs, self.recs())
         self.assertFalse(u["ok"])
         self.assertIn("f", u["illegal"])
+
+    def test_synced_data_emptied(self):
+        # a synced file at size 0 or cut to whole pages has lost data, also
+        # when an operation that changes no content follows
+        self.load("step v1 seed=31\ncreate  /f size=9000 seed=25\nsync\n"
+                  "rename  /f /g\ncreate  /h size=5000 seed=26\n")
+        for size in (0, 4096, 8192):
+            obs = self.state(4)
+            e = self.entry(obs, "g")
+            e["size"], e["sha256"] = size, opstate.EMPTY_SHA256
+            u = self.judge(obs, self.recs())
+            self.assertEqual(u["illegal"], ["g"], size)
+        # the data of the file made after the sync may be missing
+        obs = self.state(4)
+        e = self.entry(obs, "h")
+        e["size"], e["sha256"] = 0, opstate.EMPTY_SHA256
+        self.assertTrue(self.judge(obs, self.recs())["ok"])
+
+    def test_synced_data_shorter_than_every_later_size(self):
+        # an append after the sync may be missing, what was synced not
+        self.load("step v1 seed=34\ncreate  /f size=9000 seed=32\nsync\n"
+                  "append  /f len=20000 seed=33\n")
+        for size, ok in ((0, False), (4096, False), (8192, False),
+                         (12288, True), (28672, True)):
+            obs = self.state(3)
+            e = self.entry(obs, "f")
+            e["size"], e["sha256"] = size, opstate.EMPTY_SHA256
+            self.assertEqual(self.judge(obs, self.recs())["ok"], ok, size)
+        # a truncate after the sync gives the lower size back
+        self.load("step v1 seed=35\ncreate  /f size=9000 seed=34\nsync\n"
+                  "trunc   /f size=0\nappend  /f len=20000 seed=35\n")
+        obs = self.state(4)
+        e = self.entry(obs, "f")
+        e["size"], e["sha256"] = 4096, opstate.EMPTY_SHA256
+        self.assertTrue(self.judge(obs, self.recs())["ok"])
+
+    def test_synced_overwrite_emptied(self):
+        # the file emptied by an overwrite is no state after its sync
+        self.load("step v1 seed=32\ncreate  /f size=5000 seed=27\nsync\n"
+                  "overwrite /f size=6000 seed=28\nsync\nmkdir   /d\n")
+        obs = self.state(5)
+        e = self.entry(obs, "f")
+        e["size"], e["sha256"] = 0, opstate.EMPTY_SHA256
+        self.assertEqual(self.judge(obs, self.recs())["illegal"], ["f"])
+
+    def test_name_made_again_is_not_the_old_file(self):
+        # kfuzz-1.2-1 cut 666 (beta7 trial): /f was made empty, got data,
+        # was synced, replaced and moved away, and made again; the new one
+        # is at size 0, as the first one once was: nothing synced is lost
+        text = ("step v1 seed=33\ncreate  /f size=0\n"
+                "append  /f len=5000 seed=29\ncreate  /a size=9000 seed=30\n"
+                "sync\nrename  /a /f\nsync\nrename  /f /b\n"
+                "create  /f size=7000 seed=31\n")
+        self.load(text)
+        obs = self.state(8)
+        e = self.entry(obs, "f")
+        e["size"], e["sha256"] = 0, opstate.EMPTY_SHA256
+        rep = opstate.classify(self.step, self.recs(), "-", obs, self.version)
+        self.assertFalse(rep["ok"])
+        self.assertTrue(rep["unsynced"]["ok"], rep["unsynced"])
+        self.assertNotIn("before a sync", " ".join(rep["violations"]))
+        # the moved file at size 0 is a loss: its data was synced
+        e = self.entry(obs, "b")
+        e["size"], e["sha256"] = 0, opstate.EMPTY_SHA256
+        rep = opstate.classify(self.step, self.recs(), "-", obs, self.version)
+        self.assertEqual(rep["unsynced"]["illegal"], ["b"])
+        # without the second create, /f at size 0 is a loss
+        self.load(text.rsplit("rename  /f /b", 1)[0])
+        obs = self.state(6)
+        e = self.entry(obs, "f")
+        e["size"], e["sha256"] = 0, opstate.EMPTY_SHA256
+        rep = opstate.classify(self.step, self.recs(), "-", obs, self.version)
+        self.assertEqual(rep["unsynced"]["illegal"], ["f"])
+        self.assertIn("before a sync", " ".join(rep["violations"]))
 
     def test_content_of_an_unrelated_file(self):
         self.load("step v1 seed=25\ncreate  /a size=1500 seed=12\n"
@@ -777,6 +988,26 @@ class ConsoleTests(unittest.TestCase):
                      "REFS-OP: rwstep0 7 k0", "REFS-OP: rwstep0 x ok0"):
             self.assertIsNone(conslines.op_result(line), line)
 
+    def test_partial(self):
+        """A sparse whose zeros were refused, its file there"""
+        self.assertEqual(conslines.op_result(
+            "REFS-OP: rwstep0 1 e95+1,0,1"), ("rwstep0", 1, "e95+1,0,1"))
+        step = steplib.parse_text("""step v1 seed=1
+mkdir /d
+sparse /a size=9000 zero=0,4096;5000,100 seed=7
+sparse /b size=50 zero=0,9 seed=8
+""")
+        lines = ["10 rwstep0 0 ok0\n", "11 rwstep0 1 e95+1,0,1\n",
+                 "12 rwstep0 2 e95+0,3,0\n"]
+        self.assertEqual(conslines.stamped_results(lines)[1],
+                         (11, "ENOTSUP"))
+        self.assertEqual(
+            {i: steplib.format_op(op).split() for i, op in
+             conslines.stamped_partial(lines, step).items()},
+            {1: ["create", "/a", "size=9000", "pattern=lab", "zero=0,4096",
+                 "seed=7"],
+             2: ["trunc", "/b", "size=50", "zero=0,3"]})
+
     def test_stamped_results(self):
         got = conslines.stamped_results(["10 rwstep0 0 ok0\n",
                                          "11 rwstep0 1 e95\n",
@@ -800,6 +1031,8 @@ class CutClassTests(Case):
         for n, (lines, sizes) in enumerate(reports):
             d = os.path.join(out, "cuts", "cut-%d" % n)
             os.makedirs(d)
+            if not lines[0].startswith("opstate.py: "):
+                lines = lines + ["summary (paths): new 3; ..."]
             with open(os.path.join(d, "ops.txt"), "w") as f:
                 f.write("\n".join(lines) + "\n")
             put_json(os.path.join(d, "observed.json"),
@@ -827,13 +1060,15 @@ class CutClassTests(Case):
             ([nostate], {"f": 3060}),                  # other (old report)
             ([lost, legal], {}),                       # lost whatever
             (["summary (prefix): new 3; ok"], {}),     # clean
+            (["opstate.py: op 5 (delete  /f): ENOENT"], {}),  # not judged
         ])
         self.assertEqual(got[:6], ["cut-0 unsynced-earlier",
                                    "cut-1 unsynced-earlier", "cut-2 other",
                                    "cut-3 prefix", "cut-4 other",
                                    "cut-5 lost"])
+        self.assertEqual(got[6], "cut-7 other (not judged)")
         self.assertEqual(got[-1], "classes: clean 1, prefix 1, "
-                         "unsynced-earlier 2, lost 1, other 2")
+                         "unsynced-earlier 2, lost 1, other 3")
 
 
 class MemberTests(Case):
@@ -887,6 +1122,260 @@ class MemberTests(Case):
         rc = replay.main(["cut-members", "--images", img, img, "--logs", a,
                           "--outdir", self.path("o")])
         self.assertEqual(rc, 2)
+
+
+def volume_1x(ckpts, version=2):
+    """The blocks of a 1.x volume the payload check reads: @ckpts are two
+    (clock, offset, length)."""
+    img = bytearray(64 * payload1x.BLOCK)
+    img[3:7] = b"ReFS"
+    img[0x28:0x2A] = bytes([1, version])
+    sb = payload1x.SUPERBLOCK * payload1x.BLOCK
+    struct.pack_into("<II", img, sb + 0x50, 0xA0, 2)
+    for i, (clock, off, length) in enumerate(ckpts):
+        block = 40 + i
+        struct.pack_into("<Q", img, sb + 0xA0 + 8 * i, block)
+        page = bytearray(payload1x.BLOCK)
+        struct.pack_into("<Q", page, 0, block)
+        struct.pack_into("<II", page, 0x38, 0x80, 0x18)
+        struct.pack_into("<QII", page, 0x40, clock, off, length)
+        put_sum(page)
+        img[block * payload1x.BLOCK:(block + 1) * payload1x.BLOCK] = page
+    return bytes(img)
+
+
+def put_sum(page):
+    """The self checksum of a checkpoint after a change of it"""
+    struct.pack_into("<Q", page, 0x90, payload1x.self_sum(page, 0x80, 0x18))
+
+
+class PayloadTests(Case):
+    """The payload words of ReFS 1.x (spec 057 CR-2, T085)"""
+
+    SEED = ((8, 0x128, 0x20), (7, 0x128, 0x20))
+
+    def slots(self, ckpts):
+        p = self.path("v1x.img")
+        with open(p, "wb") as f:
+            f.write(volume_1x(ckpts))
+        return payload1x.slots(p)
+
+    def check(self, ckpts, **kw):
+        return payload1x.check(self.slots(self.SEED), self.slots(ckpts), **kw)
+
+    def test_crc64(self):
+        """CRC-64/NVME's check value"""
+        self.assertEqual(payload1x.crc64(b"123456789"), 0xAE8B14860A799888)
+
+    def test_right(self):
+        for name, ckpts, kw in (
+                ("no commit yet", self.SEED, {}),
+                ("first commit", ((8, 0x128, 0x20), (9, 0, 0)), {}),
+                ("second commit", ((10, 0, 0), (9, 0, 0)), {}),
+                ("inside the unmount", ((10, 0, 0), (11, 0x128, 0x20)),
+                 {"ended": True}),
+                ("unmounted", ((12, 0x128, 0x20), (11, 0x128, 0x20)),
+                 {"ended": True, "whole": True})):
+            with self.subTest(name):
+                self.assertEqual(self.check(ckpts, **kw), [])
+
+    def test_planted(self):
+        """Each wrong payload is found, and named"""
+        for name, ckpts, kw, want in (
+                ("clean after a commit", ((8, 0x128, 0x20), (9, 0x128, 0x20)),
+                 {}, "not 0/0"),
+                ("clean after more commits", ((10, 0x128, 0x20), (9, 0, 0)),
+                 {}, "not 0/0"),
+                ("other words", ((8, 0x128, 0x20), (9, 0x128, 0)),
+                 {}, "FR-056"),
+                ("other words in the older", ((10, 0, 0), (9, 0x130, 0x20)),
+                 {}, "FR-056"),
+                ("the seed's marked without a commit",
+                 ((8, 0, 0), (7, 0x128, 0x20)), {}, "no commit yet"),
+                ("an older volume", ((6, 0, 0), (7, 0, 0)), {}, "the seed's"),
+                ("unclean after the unmount", ((10, 0, 0), (9, 0, 0)),
+                 {"ended": True, "whole": True}, "after the clean unmount"),
+                ("one slot only", ((10, 0, 0), (11, 0x128, 0x20)),
+                 {"ended": True, "whole": True}, "after the clean unmount"),
+                ("clocks two apart", ((13, 0x128, 0x20), (11, 0x128, 0x20)),
+                 {"ended": True, "whole": True}, "consecutive")):
+            with self.subTest(name):
+                bad = self.check(ckpts, **kw)
+                self.assertTrue(bad)
+                self.assertIn(want, bad[0])
+
+    def test_torn_checkpoint_does_not_count(self):
+        """A checkpoint half written: the other one is the newest"""
+        img = bytearray(volume_1x(((8, 0x128, 0x20), (9, 0x128, 0x20))))
+        img[42 * payload1x.BLOCK - 600] ^= 0xFF
+        p = self.path("torn.img")
+        with open(p, "wb") as f:
+            f.write(img)
+        two = payload1x.slots(p)
+        self.assertIsNone(two[1])
+        self.assertEqual(payload1x.check(self.slots(self.SEED), two), [])
+
+    def test_made_unclean(self):
+        """unclean1x.py: the states a cut leaves, on a disk with an offset"""
+        for how, want in (
+                ("mark", [(7, payload1x.CLEAN), (8, payload1x.UNCLEAN)]),
+                ("torn", [None, (8, payload1x.CLEAN)]),
+                ("page", [None, (8, payload1x.CLEAN)])):
+            img = bytearray(volume_1x(((7, 0x128, 0x20), (8, 0x128, 0x20))))
+            page = 41 * payload1x.BLOCK
+            struct.pack_into("<Q", img, page + 0x110, 50)
+            ck = img[page:page + payload1x.BLOCK]
+            put_sum(ck)
+            img[page:page + payload1x.BLOCK] = ck
+            p = self.path("disk.img")
+            with open(p, "wb") as f:
+                f.write(bytes(1 << 20) + img)
+            self.assertEqual(unclean1x.main([how, p]), 0)
+            with open(p, "rb") as f:
+                now = f.read()[1 << 20:]
+            with open(p, "wb") as f:
+                f.write(now)
+            self.assertEqual([c and (c["clock"], c["payload"])
+                              for c in payload1x.slots(p)], want)
+            at = 50 * payload1x.BLOCK
+            self.assertEqual(now[at:at + payload1x.BLOCK] !=
+                             img[at:at + payload1x.BLOCK], how == "page")
+        self.assertEqual(unclean1x.main(["mark", self.path("none.img")]), 2)
+
+    def test_cli(self):
+        """The times of the log and of the operations place the unmount"""
+        seed, late, v3 = (self.path(n) for n in ("s.img", "l.img", "v3.img"))
+        for p, c in ((seed, self.SEED),
+                     (late, ((10, 0, 0), (11, 0x128, 0x20)))):
+            with open(p, "wb") as f:
+                f.write(volume_1x(c))
+        with open(v3, "wb") as f:
+            f.write(b"\0\0\0ReFS".ljust(0x28, b"\0") + b"\3\7" + bytes(512))
+        log = self.path("w.wlog")
+        synth.write_log(log, [("write", 0, b"x" * 512), ("flush",)] * 3,
+                        t0=1000, step_ns=1000)
+        times = [e.time_ns for e in replay.Log(log).events]
+        for end, cut, want in ((times[2], 4, 0), (times[5], 4, 1)):
+            ops = self.path("ops.json")
+            with open(ops, "w", encoding="utf-8") as f:
+                json.dump([{"index": 0, "return": "ok", "end_ns": end}], f)
+            r = tool("payload1x.py", seed, late, "--log", log, "--cut",
+                     str(cut), "--ops", ops)
+            self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+        r = tool("payload1x.py", seed, late, "--unmounted")
+        self.assertEqual(r.returncode, 1)
+        r = tool("payload1x.py", v3, v3)
+        self.assertEqual((r.returncode, r.stdout),
+                         (0, "payload: not ReFS 1.x\n"))
+        self.assertEqual(tool("payload1x.py", seed, v3).returncode, 1)
+        self.assertEqual(tool("payload1x.py", seed, log).returncode, 2)
+
+
+BUILD = os.environ.get("REFS_BUILD", os.path.join(HERE, "..", "..",
+                                                  "userspace", "build"))
+RSET_1X = os.environ.get("REFS_RSET_1X", "/mnt/vm/linux-refs-w21/wfuzz-1x")
+
+
+@unittest.skipUnless(all(os.access(os.path.join(BUILD, x), os.X_OK)
+                         for x in ("refs-wstep", "refs-info",
+                                   "refs-extract")),
+                     "refs-wstep, refs-info or refs-extract not built")
+@unittest.skipUnless(os.path.isdir(RSET_1X), "no 1.x seed set at %s (tests/"
+                     "lab/w21/roundtrip-set.sh --v1x)" % RSET_1X)
+class CrashRun1xTests(Case):
+    """crash-run.sh on ReFS 1.1 and 1.2: a write log of the core executor on
+    a volume Windows wrote"""
+
+    def record(self, version):
+        """A run on the fresh seed: (seed, log, step, ops.json)"""
+        seed = os.path.join(RSET_1X, version + "-64k-fresh", "seed.raw")
+        step = steplib.gen_step(9, 30, version, 32 << 10, "c", fmt="v2")
+        with open(self.path(version + ".step"), "w", encoding="utf-8") as f:
+            f.write(steplib.format_step(step))
+        lines = subprocess.run(
+            PY + [os.path.join(HERE, "..", "kernel", "step-flat.py"),
+                  self.path(version + ".step")], capture_output=True, check=True)
+        with open(self.path(version + ".flat"), "wb") as f:
+            f.write(lines.stdout)
+        log = self.path(version + ".wlog")
+        subprocess.run([os.path.join(BUILD, "refs-wstep"), "--image", seed,
+                        "--ops", self.path(version + ".flat"), "--out",
+                        self.path(version + ".x"), "--log", log],
+                       check=True, capture_output=True)
+        with open(self.path(version + ".x/ops.json"), encoding="utf-8") as f:
+            recs = json.load(f)
+        # the executor's clock counts the events
+        at = [e.time_ns for e in replay.Log(log).events]
+        ops = self.path(version + ".ops.json")
+        with open(ops, "w", encoding="utf-8") as f:
+            json.dump([{"index": r["index"], "end_ns": at[r["end_ns"] - 1]
+                        if r["end_ns"] else 0,
+                        "return": errno.errorcode[r["errno"]]
+                        if r["errno"] else "ok"} for r in recs], f)
+        return seed, log, self.path(version + ".step"), ops
+
+    def crash_run(self, version, seed, log, step, ops, *more):
+        out = self.path("out")
+        shutil.rmtree(out, ignore_errors=True)
+        r = subprocess.run(
+            ["bash", os.path.join(HERE, "crash-run.sh"), "--image", seed,
+             "--log", log, "--out", out, "--step", step, "--ops", ops,
+             "--version", version, "--unmounted", "--tools", BUILD] +
+            list(more), capture_output=True, text=True)
+        return r.returncode, r.stdout
+
+    def test_cuts(self):
+        """Every cut passes, the payload words of each one are checked"""
+        for v in ("1.1", "1.2"):
+            run = self.record(v)
+            n = len(replay.Log(run[1]).events)
+            rc, out = self.crash_run(v, *run, "--points", ",".join(
+                map(str, sorted({1, n // 3, n // 2, n - 3, n - 1, n}))),
+                "--data-in-place")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(out.count(" payload=ok "), 6, out)
+
+    def test_planted_payload(self):
+        """A writer that leaves the clean mark in its commits: the strict
+        checker, the reader and the states accept the cut, the payload
+        check does not"""
+        for v in ("1.1", "1.2"):
+            seed, log, step, ops = self.record(v)
+            events = replay.Log(log)
+            blocks = {c["block"] for c in payload1x.slots(seed)}
+            items, first = [], None
+            for i, e in enumerate(events.events):
+                if not e.is_write:
+                    items.append(("flush",))
+                    continue
+                data = bytearray(events.data(e))
+                if e.off // payload1x.BLOCK in blocks and \
+                        e.len == payload1x.BLOCK:
+                    struct.pack_into("<II", data, 0x48, *payload1x.CLEAN)
+                    put_sum(data)
+                    first = first or i
+                items.append(("write", e.off, bytes(data)) + ((e.flags,)
+                             if e.flags else ()))
+            self.assertIsNotNone(first)
+            bad = self.path("bad.wlog")
+            synth.write_log(bad, items, image_size=events.image_size,
+                            t0=events.events[0].time_ns, step_ns=0)
+            # the cut right after the flush of the first commit
+            cut = next(i for i in range(first, len(items))
+                       if items[i][0] == "flush") + 1
+            with open(ops, encoding="utf-8") as f:
+                recs = json.load(f)
+            for x in recs:
+                x["end_ns"] = events.events[-1].time_ns
+            with open(ops, "w", encoding="utf-8") as f:
+                json.dump(recs, f)
+            rc, out = self.crash_run(v, seed, bad, step, ops, "--points",
+                                     str(cut), "--data-in-place")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("strict=ok reader=ok payload=FAIL", out)
+            with open(self.path("out/cut-%d/payload.txt" % cut),
+                      encoding="utf-8") as f:
+                self.assertIn("not 0/0 (CR-2)", f.read())
 
 
 if __name__ == "__main__":

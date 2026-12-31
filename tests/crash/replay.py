@@ -238,6 +238,8 @@ def copy_image(src, dst, force=False):
         raise FileExistsError("%s exists (use --force)" % dst)
     subprocess.run(["cp", "--sparse=always", "--reflink=auto", "--", src, dst],
                    check=True)
+    # cp gives the copy of a read-only seed (a lab capture) its mode
+    os.chmod(dst, os.stat(dst).st_mode | 0o600)
 
 
 def apply_cut(image, log, out, n=None, seed=0, loss="tear", force=False):

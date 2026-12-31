@@ -118,7 +118,7 @@ enum refs_aq {
  * @bm_len: bytes of bitmap held; at least (@len + 7) / 8, rows of less than
  *	64 clusters hold a multiple of 8 bytes on the Windows images
  * @table: the table the row belongs to
- * @minor: minor version of the volume (decides the padding bits of a short
+ * @vkey: version key of the volume (decides the padding bits of a short
  *	bitmap, refs_arow_make_bitmap())
  * @bmax: the longest bitmap row, the container's clusters; 0 when not known
  *	(REFS_AROW_BM_MAX)
@@ -140,7 +140,7 @@ struct refs_arow {
 	u8 *bm;
 	u32 bm_len;
 	u8 table;
-	u8 minor;
+	u8 vkey;
 	u32 bmax;
 	bool pinned;
 	bool stamp;
@@ -310,7 +310,7 @@ enum refs_cmode {
 /**
  * struct refs_ver_rules - what differs between the versions the allocator
  *	writes (spec 031 plan, "Per version")
- * @minor: 1, 2, 3, 4, 7 or 14
+ * @minor: version key (refs_wver_key())
  * @fmt: row format +0x15 per table (D, F-WR-016; 1 everywhere on 3.1 to 3.3,
  *	F-WR-130, V)
  * @nc: the rule for +0x16
@@ -573,9 +573,40 @@ struct refs_aupg {
 };
 
 /**
+ * struct refs_ancrow - a table 0x21 row whose +0x16 on disk is wrong
+ * @start: the row
+ * @disk: +0x16 as found
+ * @nc: its metadata clusters
+ */
+struct refs_ancrow {
+	u64 start;
+	u16 disk;
+	u16 nc;
+};
+
+/**
+ * struct refs_ancfix - the wrong +0x16 of a volume refs-upgrade 2.0.0-beta3
+ *	to beta6 brought from 3.4 to 3.7 or 3.14 (nc_find() of
+ *	refs_alloc_load.c)
+ * @r: the rows not written yet, by start; in memory they have @nc already
+ * @n: rows in @r
+ * @known: looked for (a session passes the list from open to open)
+ * @bound: a 3.4 volume once: a row may count more than it holds, which
+ *	write_row() of refs_alloc_settle.c limits
+ * @failed: there are such rows, but the count was not possible
+ */
+struct refs_ancfix {
+	struct refs_ancrow *r;
+	u32 n;
+	bool known;
+	bool bound;
+	bool failed;
+};
+
+/**
  * struct refs_alloc - the allocator's in-memory state (the parts of spec
  *	031 Parts A and B)
- * @minor: minor version of the volume: 4, 7 or 14
+ * @vkey: version key (refs_wver_key())
  * @clusters: the volume's clusters
  * @cont_clusters: clusters per container (F-CONT-011)
  * @t: the three tables
@@ -639,9 +670,11 @@ struct refs_aupg {
  *	slots (F-CONT-010) of a run-time container that holds slots (Windows-made)
  *	and where it frees or rewrites clusters (&struct refs_acont @cslot,
  *	refs_alloc_cslot_seal()); it places no new metadata there
+ * @nc: the rows of table 0x21 with a wrong +0x16 (nc_find() of
+ *	refs_alloc_load.c)
  */
 struct refs_alloc {
-	u32 minor;
+	u32 vkey;
 	u64 clusters;
 	u64 cont_clusters;
 	struct refs_atable t[REFS_AT_COUNT];
@@ -672,6 +705,7 @@ struct refs_alloc {
 	u64 data_start;
 	bool meta_cont0;
 	bool cslot;
+	struct refs_ancfix nc;
 };
 
 /*
@@ -711,11 +745,11 @@ struct refs_acheck {
 };
 
 /* refs_alloc_row.c: the row codec */
-u8 refs_arow_fmt(unsigned int minor, enum refs_atab tbl);
+u8 refs_arow_fmt(unsigned int vkey, enum refs_atab tbl);
 u16 refs_arow_free_of(u64 len, u64 set, bool bitmap, bool used);
 u32 refs_arow_bm_bytes(u64 len);
 u32 refs_arow_val_len(const struct refs_arow *a);
-int refs_arow_decode(const struct refs_row *row, unsigned int minor,
+int refs_arow_decode(const struct refs_row *row, unsigned int vkey,
 		     u64 cont_clusters, enum refs_atab tbl,
 		     struct refs_arow *out);
 int refs_arow_make_bitmap(struct refs_arow *r);
@@ -782,7 +816,7 @@ int refs_arow_clear(struct refs_arow *r, u64 lcn, u32 n, bool meta,
 		    struct refs_atxn *tx);
 int refs_arow_find_run(const struct refs_arow *r, u32 n, u64 from, u64 *at);
 
-int refs_alloc_init(struct refs_alloc *al, unsigned int minor, u64 clusters,
+int refs_alloc_init(struct refs_alloc *al, unsigned int vkey, u64 clusters,
 		    u64 cont_clusters);
 void refs_alloc_release(struct refs_alloc *al);
 int refs_alloc_set_conts(struct refs_alloc *al, const struct refs_acont *c,
@@ -792,6 +826,11 @@ u64 refs_alloc_cont_alloc(const struct refs_alloc *al, u64 start, u64 len);
 u64 refs_alloc_free_in(const struct refs_alloc *al, u64 start, u64 len);
 int refs_alloc_cslot(const struct refs_alloc *al, struct refs_dev *dev,
 		     const struct refs_vbr *v, u32 k, u32 *p);
+/*
+ * Tests only: +0x16 as refs-upgrade 2.0.0-beta3 to beta6 wrote it. Never set
+ * in the kernel or in the tools that are installed.
+ */
+extern bool refs_alloc_test_upg_clock;
 int refs_atable_lookup(const struct refs_atable *t, u64 lcn);
 u32 refs_atable_lower(const struct refs_atable *t, u64 lcn);
 int refs_atable_insert(struct refs_alloc *al, enum refs_atab tbl,
@@ -827,7 +866,7 @@ void refs_atxn_release(struct refs_atxn *tx);
 void *refs_alloc_grow(void *p, u32 *cap, size_t esz, u32 need);
 
 /* refs_alloc_cls.c: version rules, classes, placement, the walloc calls */
-const struct refs_ver_rules *refs_ver_rules(unsigned int minor);
+const struct refs_ver_rules *refs_ver_rules(unsigned int vkey);
 bool refs_alloc_data_state(const struct refs_alloc *al, u32 k, u32 *state);
 enum refs_acls refs_alloc_class(const struct refs_alloc *al,
 				const struct refs_acont *c);
@@ -980,9 +1019,9 @@ struct refs_aemit {
 };
 
 /* refs_alloc_sum.c: the summaries, the zones, the container counters */
-u32 refs_alloc_state_word(unsigned int minor, enum refs_acls cls, u32 ordinal);
+u32 refs_alloc_state_word(unsigned int vkey, enum refs_acls cls, u32 ordinal);
 u64 refs_alloc_r5(u32 cluster_size, u64 part_clusters);
-u64 refs_alloc_r6(unsigned int minor, u32 cluster_size);
+u64 refs_alloc_r6(unsigned int vkey, u32 cluster_size);
 int refs_alloc_zones(u32 cluster_size, u64 clusters, u64 cont_clusters,
 		     struct refs_azone *z, u32 *nz);
 int refs_alloc_area_fmt(const struct refs_alloc *al, u32 cluster_size,

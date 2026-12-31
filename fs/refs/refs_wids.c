@@ -32,6 +32,7 @@
 #include "refs_format.h"
 #include "refs_util.h"
 #include "refs_wobj.h"
+#include "refs_wver.h"
 
 /**
  * refs_wids_init() - start an ID source from values already read
@@ -91,7 +92,22 @@ int refs_wids_open(struct refs_wids *ids, const struct refs_pctx *pc,
 	u64 highest;
 	int ret;
 
-	ret = refs_wobj_policy_get(pc->v->minor, &pol);
+	/*
+	 * 1.x: one object table, no ID stored, new ones above the highest
+	 * from 0x701 on (spec 057 FR-031, F-V1X-035)
+	 */
+	if (refs_wver_rf1x(refs_wver_key(pc->v))) {
+		ret = refs_wobj_highest(pc, cmap, root0, REFS_TID_OBJECT,
+					&highest);
+		if (ret)
+			return ret;
+		memset(ids, 0, sizeof(*ids));
+		ids->last_id = highest > REFS_WOBJ_ID_FLOOR ? highest :
+							  REFS_WOBJ_ID_FLOOR;
+		ids->committed = ids->last_id;
+		return 0;
+	}
+	ret = refs_wobj_policy_get(refs_wver_key(pc->v), &pol);
 	if (ret)
 		return ret;
 	ret = refs_wobjroot_read(pc, cmap, root0, REFS_TID_OBJECT, &a);

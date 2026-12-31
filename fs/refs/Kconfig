@@ -30,9 +30,10 @@ config REFS_FS_WRITE
 	help
 	  The ReFS writer (release 2.1, experimental): a volume may be
 	  mounted read-write only with "-o rw,experimental_write", and only
-	  when it passes the writer's checks (versions 3.4, 3.7 and 3.14,
-	  cleanly shut down, nothing on it the writer does not know). Every
-	  other mount stays read-only as before.
+	  when it passes the writer's checks (versions 1.1, 1.2,
+	  3.1 to 3.4, 3.7 and 3.14, cleanly shut down, nothing on it the
+	  writer does not know). Every other mount stays read-only as
+	  before.
 
 	  Say N to build the read-only driver only: the writer is left out
 	  and "experimental_write" is refused with a message.

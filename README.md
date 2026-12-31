@@ -17,28 +17,44 @@ All three share the same core code, so they see a volume the same way.
 
 ## Which version should I use?
 
-**Use the 1.6.x series** (or 1.5.x). Both are read-only and the
-recommended versions for everyone who reads ReFS volumes (backups,
-recovery, migrations). 1.5 is the long-term-support series: it keeps
-getting bug and security fixes ([SECURITY.md](SECURITY.md)).
+**Use the 1.6.x series.** It is read-only and the recommended version for
+everyone who reads ReFS volumes (backups, recovery, migrations). 1.6 is
+the long-term-support series: it keeps getting bug and security fixes
+([SECURITY.md](SECURITY.md)). It reads everything 1.5 reads; 1.5.x gets no
+more fixes, so please move to 1.6.x.
 
 **2.0.x is a beta (pre-releases of the 2.x line) and may still have
 bugs.** It reads volumes as 1.6 does and adds `mkfs.refs`, which makes a
-new ReFS volume, and, from 2.0.0-beta2, writing to existing ReFS 3.4, 3.7
-and 3.14 volumes with both drivers. Writing is **beta**, and read-only
+new ReFS volume, and, from 2.0.0-beta2, writing to existing ReFS volumes
+with both drivers: ReFS 3.4, 3.7 and 3.14, from 2.0.0-beta4 also 3.1 to 3.3,
+and from 2.0.0-beta7 also 1.1 and 1.2. Writing is **beta**, and read-only
 stays the default: a mount writes only when you ask with `-o rw`
 (2.0.0-beta3; in beta1 and beta2 `-o rw,experimental_write`, still
 accepted).
 **Back up first:** use `mkfs.refs` and writing only on disks and images
 you can afford to lose, never on data you need, and keep a copy. Choose
-2.0.x only if you want to try them; for reading, stay on 1.6.x or 1.5.x.
+2.0.x only if you want to try them; for reading, stay on 1.6.x.
+
+> **Warning: do not use a ReFS 3.14 volume (Windows Server 2025, Windows 11)
+> in Windows any more after 2.0.0-beta2 to beta7 wrote to it.** A change in
+> Windows, such as deleting one file, can make Windows refuse the volume from
+> then on. Linux still reads it. Wait with that for 2.0.0-beta8, which
+> corrects such a volume.
+>
+> **Do not write to a ReFS 3.x volume that Windows filled for a large part**,
+> also not with 2.0.0-beta7. Deleting a file can fail there; the mount then
+> stops writing and your last changes are lost. This is fixed in 2.0.0-beta8.
+> Details of both are in the [release notes](RELEASE-NOTES.md).
+> The read-only 1.6.x series is not affected.
 
 **Status:** 2.0 adds `mkfs.refs` and `refs-info --check --strict`;
 2.0.0-beta2 adds writing in refs-fuse and the kernel driver behind an
 opt-in; 2.0.0-beta3 makes it a plain `rw` mount, replays the redo log of volumes
 that were not shut down cleanly, adds `refs-upgrade` (3.4 to 3.7, 3.4 to
 3.14, 3.7 to 3.14), writes volumes Windows or `refs-upgrade` upgraded, and
-carries the 1.6 features (see [RELEASE-NOTES.md](RELEASE-NOTES.md)). The other tools never write.
+carries the 1.6 features; 2.0.0-beta7 adds writing to ReFS 1.1 and 1.2
+(Windows Server 2012 and 2012 R2) (see
+[RELEASE-NOTES.md](RELEASE-NOTES.md)). The other tools never write.
 Release gate: [docs/TESTING.md](docs/TESTING.md).
 
 ## Safe by design
@@ -94,18 +110,27 @@ More in [docs/USAGE.md](docs/USAGE.md) and the manual pages.
 
 ## What it does not do (yet)
 
-Writing (beta) covers ReFS 3.4, 3.7 and 3.14
-volumes that were shut down cleanly, raw images and devices only; other
-versions, volumes not shut down cleanly and files that use
-features the writer cannot write yet (compressed, EFS-encrypted, reparse
-points, ...) are refused with the reason
-([RELEASE-NOTES.md](RELEASE-NOTES.md)). On Storage Spaces, ReFS volumes on
-simple and mirror spaces are written from 2.0.0-beta6 (experimental),
+Writing (beta) covers ReFS 1.1 and 1.2 (from 2.0.0-beta7), 3.1 to 3.3 (from
+2.0.0-beta4), 3.4, 3.7 and 3.14, raw images and devices only. A volume that
+was not shut down cleanly is written only when its redo log can be replayed.
+ReFS 1.x has no redo log: there writing goes on from the last checkpoint,
+when that is intact and no change journal is active. Other versions, and
+changes the writer cannot make yet, are refused with the reason
+([docs/USAGE.md](docs/USAGE.md), [RELEASE-NOTES.md](RELEASE-NOTES.md)).
+
+On ReFS 1.1 and 1.2 the writer makes no hard links or symbolic links, no
+named streams on 1.1 and none over 128 KiB on 1.2, and no files with
+integrity streams over about 12 MiB; the full list with the error codes is in
+[docs/USAGE.md](docs/USAGE.md#writing-to-refs-11-and-12-200-beta7). Run
+`refs-info --check --strict` on such a volume before you mount it read-write
+for the first time.
+
+On Storage Spaces, ReFS volumes on simple and mirror spaces are written from 2.0.0-beta6 (experimental),
 through the separate project linux-storage-spaces 2.0.0-beta1 or later;
 parity, tiered and degraded spaces stay read-only; on a mirror, a
 damaged metadata page or integrity data can be read from a good copy
 (never repaired). `mkfs.refs` (2.0, experimental)
-makes empty ReFS 3.4, 3.7 and 3.14 volumes (see
+makes empty ReFS 3.1 to 3.4, 3.7 and 3.14 volumes (see
 [docs/USAGE.md](docs/USAGE.md)). Windows may upgrade a 3.4 volume when it
 mounts it.
 
@@ -153,8 +178,8 @@ Released: 1.0 (ReFS 3.4 to 3.14), 1.1 (ReFS 3.1, compressed files,
 faster metadata reads), 1.2 (ReFS 1.x, stream snapshots as files,
 extended attributes), 1.3 (EFS decryption with your own key in the
 tools and FUSE, Windows sockets), 1.4 (ReFS on Storage Spaces through
-the separate project linux-storage-spaces) and 1.5 (the long-term-support
-series: forensics in the userspace tools: the volume as of its older
+the separate project linux-storage-spaces) and 1.5
+(forensics in the userspace tools: the volume as of its older
 checkpoint, deleted files recovered where intact, timelines from the
 redo log and the change journal; VHDX, VHD and qcow2 images in the tools;
 4096-byte sectors on every ReFS version 3.1 to 3.14; ReFS 3.2 and 3.3).
@@ -164,7 +189,7 @@ redo log and the change journal; VHDX, VHD and qcow2 images in the tools;
   explicit opt-in; 2.0.0-beta2); 2.2 plain `rw` and writing volumes that
   were not shut down cleanly (the redo log replayed); later releases
   ReFS 3.1 to 3.3, the remaining features, Storage Spaces simple and
-  mirror (2.0.0-beta6), the older ReFS versions, repair, then Storage
+  mirror (2.0.0-beta6), ReFS 1.1 and 1.2 (2.0.0-beta7), repair, then Storage
   Spaces parity and tiers.
 - Later: WSL's special files (FIFOs, devices, WSL symlinks) as Linux file
   types.

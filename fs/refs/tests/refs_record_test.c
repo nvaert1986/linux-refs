@@ -143,7 +143,7 @@ static void record_refusals(struct kunit *test)
 static void record_original_id(struct kunit *test)
 {
 	struct refs_record s = src, r;
-	u8 val[RB_REC_LEN], v1x[0x200] = {};
+	u8 val[RB_REC_LEN], v1x[RB_V1X_REC_LEN] = {};
 	u8 *si = val + REFS_REC_STDINFO_OFF;
 	unsigned int i;
 	u32 len;

@@ -229,7 +229,7 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 	 * 3.x reads as of its newest checkpoint as before (F-CKPT-046), its
 	 * state is shown by refs-info
 	 */
-	if (vol->vbr.v1x && vol->ck.unclean)
+	if (vol->vbr.v1x && vol->ck.unclean && !(opts && opts->again))
 		refs_warn("ReFS %u.%u volume was not shut down cleanly: changes of its last seconds (renames above all) may be missing",
 			  vol->vbr.major, vol->vbr.minor);
 

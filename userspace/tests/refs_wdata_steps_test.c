@@ -844,11 +844,14 @@ static void wdata_steps_streams(struct kunit *test)
 	struct refs_wext_geom g;
 	u32 i, j, found = 0, refs_eq = 0, sums_eq = 0, shape_eq = 0, one = 0;
 	u32 one_eq = 0;
-	u8 *data = malloc(MAX_DATA), *ours = malloc(65536);
-	struct snlist *sl = malloc(sizeof(*sl));
+	u8 *data, *ours;
+	struct snlist *sl;
 
 	if (!dir)
 		kunit_skip(test, "REFS_W20_DIR not set");
+	data = malloc(MAX_DATA);
+	ours = malloc(65536);
+	sl = malloc(sizeof(*sl));
 	KUNIT_ASSERT_TRUE(test, data && ours && sl);
 	w = calloc(1, sizeof(*w));
 	KUNIT_ASSERT_NOT_NULL(test, w);

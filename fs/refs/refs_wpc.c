@@ -22,6 +22,8 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_wobj.h"
+#include "refs_wtx_int.h"
+#include "refs_wver.h"
 
 /* Table ID of the parent-child table (F-CKPT-033) */
 #define REFS_PC_TABLE_ID	0x03
@@ -53,29 +55,32 @@ static int pc_edit(struct refs_wtx *tx, u64 parent, u64 child, bool add)
 	struct refs_wtree_tx ctx;
 	const struct refs_wpolicy *pol;
 	u8 key[REFS_PC_KEY_LEN];
-	int ret;
+	int ret, idx;
 
 	if (!tx || tx->state != REFS_WTX_OPEN)
 		return -EINVAL;
 	/* spec 056 FR-012: a refused directory gets no child, nor moves */
 	if (refs_dmg_blocked(tx->pc, parent) || refs_dmg_blocked(tx->pc, child))
 		return -EIO;
-	ret = refs_wpolicy_get(tx->pc->v->minor, &pol);
+	ret = refs_wpolicy_get(refs_wver_key(tx->pc->v), &pol);
 	if (!ret)
-		ret = refs_wtx_global_tbl(REFS_ROOT_PARENT_CHILD, &tbl);
+		ret = refs_wtx_role(tx, REFS_ROOT_PARENT_CHILD);
+	idx = ret;
+	if (ret >= 0)
+		ret = refs_wtx_tbl(tx, idx, &tbl);
 	if (ret)
 		return ret;
 	tbl.cmp = refs_cmp_pc_key;
 	refs_pc_key(key, parent, child);
 	ret = refs_wobj_tree_open(tx, &tbl, tx->cmap,
-				  refs_wtx_root(tx, REFS_ROOT_PARENT_CHILD),
+				  refs_wtx_root(tx, idx),
 				  pol, &t, &wt, &ctx, NULL);
 	if (!ret)
 		ret = add ? refs_wtree_insert(&wt, key, sizeof(key), key,
 					      sizeof(key), 0) :
 			    refs_wtree_delete(&wt, key, sizeof(key));
 	if (!ret)
-		ret = refs_wtree_store_root(&wt, REFS_ROOT_PARENT_CHILD);
+		ret = refs_wtree_store_root(&wt, idx);
 	return ret;
 }
 
@@ -103,6 +108,136 @@ int refs_pc_add(struct refs_wtx *tx, u64 parent, u64 child)
 int refs_pc_remove(struct refs_wtx *tx, u64 parent, u64 child)
 {
 	return pc_edit(tx, parent, child, false);
+}
+
+/**
+ * refs_pc_has() - is there a parent-child row, as the transaction sees it
+ * @tx: the transaction
+ * @parent: parent object ID
+ * @child: the directory's object ID
+ * @has: set to the answer
+ *
+ * For a writer that has to know before its first change that the row it will
+ * remove is there and the one it will add is not.
+ *
+ * Return: 0 or the reader's error.
+ */
+int refs_pc_has(struct refs_wtx *tx, u64 parent, u64 child, bool *has)
+{
+	int idx = refs_wtx_role(tx, REFS_ROOT_PARENT_CHILD), ret;
+	struct refs_tree_step *steps;
+	struct refs_wtx_tbl tbl;
+	u8 key[REFS_PC_KEY_LEN];
+	u32 depth;
+
+	ret = idx < 0 ? idx : refs_wtx_tbl(tx, idx, &tbl);
+	if (ret)
+		return ret;
+	tbl.cmp = refs_cmp_pc_key;
+	steps = refs_zalloc(REFS_MAX_DEPTH * sizeof(*steps));
+	if (!steps)
+		return -ENOMEM;
+	refs_pc_key(key, parent, child);
+	ret = refs_wtx_path(tx, &tbl, refs_wtx_root(tx, idx), key, sizeof(key),
+			    steps, REFS_MAX_DEPTH, &depth, has);
+	refs_free(steps);
+	return ret;
+}
+
+/* The first row of the page after the leaf of @steps, -ENOENT without one */
+static int pc_next_leaf(struct refs_wtx *tx, const struct refs_wtx_tbl *tbl,
+			const struct refs_tree_step *steps, u32 depth,
+			struct refs_wnode *leaf)
+{
+	struct refs_pageref ref;
+	u32 d = depth - 1, pos;
+	int ret;
+
+	while (d && steps[d - 1].pos + 1 >= steps[d - 1].nrows)
+		d--;
+	if (!d)
+		return -ENOENT;
+	ref = steps[d - 1].ref;
+	pos = steps[d - 1].pos + 1;
+	for (; d < depth; d++) {
+		ret = refs_wtx_load(tx, tbl, &ref, d == 1, leaf);
+		if (ret)
+			return ret;
+		if (!leaf->level || pos >= leaf->nrows ||
+		    leaf->rows[pos].val_len != refs_wtx_ref_len(tx))
+			ret = -REFS_EFSCORRUPTED;
+		else
+			ret = refs_wtx_ref_get(tx, leaf->rows[pos].val, &ref);
+		refs_wnode_release(leaf);
+		if (ret)
+			return ret;
+		pos = 0;
+	}
+	ret = refs_wtx_load(tx, tbl, &ref, false, leaf);
+	if (!ret && (leaf->level || !leaf->nrows)) {
+		refs_wnode_release(leaf);
+		ret = -REFS_EFSCORRUPTED;
+	}
+	return ret;
+}
+
+/**
+ * refs_pc_next() - go through the rows a directory is the parent in
+ * @tx: the transaction, whose own changes count
+ * @parent: its object ID
+ * @after: the child of the last row, 0 at the start
+ * @child: set to the child of the next one, 0 when there is none
+ *
+ * One without names can have rows: rmdir on 1.x keeps the object and the row
+ * of a directory that files were moved out of (F-V1X-053).
+ *
+ * Return: 0 or the reader's error.
+ */
+int refs_pc_next(struct refs_wtx *tx, u64 parent, u64 after, u64 *child)
+{
+	int idx = refs_wtx_role(tx, REFS_ROOT_PARENT_CHILD), ret;
+	struct refs_tree_step *steps;
+	struct refs_wnode leaf;
+	struct refs_wtx_tbl tbl;
+	u8 key[REFS_PC_KEY_LEN];
+	u32 depth, pos;
+	bool found;
+
+	ret = idx < 0 ? idx : refs_wtx_tbl(tx, idx, &tbl);
+	if (ret)
+		return ret;
+	tbl.cmp = refs_cmp_pc_key;
+	steps = refs_zalloc(REFS_MAX_DEPTH * sizeof(*steps));
+	if (!steps)
+		return -ENOMEM;
+	refs_pc_key(key, parent, after + 1);
+	ret = refs_wtx_path(tx, &tbl, refs_wtx_root(tx, idx), key, sizeof(key),
+			    steps, REFS_MAX_DEPTH, &depth, &found);
+	if (ret)
+		goto out;
+	pos = steps[depth - 1].pos;
+	if (pos < steps[depth - 1].nrows) {
+		ret = refs_wtx_load(tx, &tbl, &steps[depth - 1].ref, depth == 1,
+				    &leaf);
+	} else {
+		pos = 0;
+		ret = pc_next_leaf(tx, &tbl, steps, depth, &leaf);
+	}
+	*child = 0;
+	if (ret == -ENOENT) {
+		ret = 0;
+	} else if (!ret) {
+		if (leaf.rows[pos].key_len != REFS_PC_KEY_LEN)
+			ret = -REFS_EFSCORRUPTED;
+		else if (refs_le64(leaf.rows[pos].key +
+				   REFS_PC_PARENT_OFF) == parent)
+			*child = refs_le64(leaf.rows[pos].key +
+					   REFS_PC_CHILD_OFF);
+		refs_wnode_release(&leaf);
+	}
+out:
+	refs_free(steps);
+	return ret;
 }
 
 struct pcv {

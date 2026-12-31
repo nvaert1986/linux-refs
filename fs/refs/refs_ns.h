@@ -69,7 +69,9 @@ struct refs_entry {
  * @number: low half: the file number; 0 for a directory
  * @moved: a file moved to another directory on 3.4: @dir and @number are
  *	its original file ID (F-REC-023). Moved files form a key space of
- *	their own, so they never share an identity with an unmoved file.
+ *	their own, so they never share an identity with an unmoved file. Not
+ *	set for a moved 1.x file, whose ID is unique as it is (F-V1X-053);
+ *	set for a 1.x record without a file ID, known by its location only.
  */
 struct refs_file_id {
 	u64 dir;
@@ -101,6 +103,7 @@ int refs_ns_row_entry(const struct refs_row *row, u64 dir_id,
 int refs_ns_row_entry_ex(const struct refs_row *row, u64 dir_id, bool v1x,
 			 struct refs_entry *e);
 void refs_entry_id(const struct refs_entry *e, struct refs_file_id *id);
+void refs_entry_key(const struct refs_entry *e, u64 *dir, u64 *number);
 int refs_ns_stat_dir(struct refs_ns *ns, u64 dir_id, struct refs_record *r);
 int refs_ns_parent(struct refs_ns *ns, u64 dir_id, u64 *parent);
 int refs_ns_list(struct refs_ns *ns, u64 dir_id, unsigned int flags,
@@ -118,6 +121,7 @@ int refs_ns_key_cmp(const void *ctx, const u8 *a, u16 alen, const u8 *b,
 		    u16 blen, int *res);
 int refs_ns_key_cmp_nocase(const void *ctx, const u8 *a, u16 alen,
 			   const u8 *b, u16 blen, int *res);
+refs_key_cmp refs_ns_cmp_of(u8 vkey, bool nocase);
 int refs_ns_resolve(struct refs_ns *ns, const u8 *path, u16 path_len,
 		    struct refs_entry *out, u8 *namebuf);
 int refs_ns_record(struct refs_ns *ns, const struct refs_entry *e,

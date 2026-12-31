@@ -476,7 +476,8 @@ static int release_one(struct refs_wsnap_op *x, u64 vlcn, bool other)
 	if (other)
 		return 0;
 	ret = refs_vlcn_to_lcn(c->cmap, vlcn, &lcn);
-	return ret ? ret : c->al->free_at(c->al_ctx, REFS_WA_DATA, lcn, 1);
+	return ret ? ret : c->al->free_at(c->al_ctx, REFS_WA_DATA, lcn,
+						1, NULL);
 }
 
 /*
@@ -561,7 +562,7 @@ static int cow(struct refs_wsnap_op *x, u64 vcn, u64 n, const u8 *data,
 		} else {
 			for (;;) {
 				ret = c->al->take(c->al_ctx, REFS_WA_DATA, want,
-						  &pl);
+						  NULL, &pl);
 				if (ret != -ENOSPC || want == 1)
 					break;
 				want /= 2;

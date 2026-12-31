@@ -1,3 +1,330 @@
+# linux-refs 2.0.0-beta7 release notes (pre-release)
+
+Release date: 2026-12-31. Release gate: passed, with the exceptions named
+under "Release gate" at the end of this section.
+
+The seventh pre-release of the 2.x line (release 2.6 of the plan). New is
+writing to ReFS 1.1 and 1.2.
+**Which version to use:** the 1.6.x series stays the recommended, read-only
+version, and it is now the long-term-support series: 1.5.x gets no more
+fixes, and 1.6.x reads everything it reads. 2.0.x is a beta;
+writing is **beta** too. Back up the volume or image first, use writing
+only on disks and images you can afford to lose, and keep the copy until
+Windows has mounted the result.
+
+**Warning: do not use a ReFS 3.14 volume in Windows any more after this
+version, or an older beta, wrote to it.** Windows Server 2025 can refuse the
+volume for good after a change there, such as deleting a single file. How full
+the volume is does not matter. 2.0.0-beta8 corrects these volumes; wait with
+Windows until then.
+
+**Warning: do not write to a ReFS 3.x volume that Windows filled for a large
+part**, with this version or an older beta. Deleting a file can fail there; the
+mount then stops writing and your last changes are lost. This is fixed in
+2.0.0-beta8. More on both is under "Known limitations".
+
+**If you write with 2.0.0-beta6 or an older beta, update.** Three faults can
+cost you data; the details are under "Fixed":
+
+- **Nearly full volumes:** your last changes can be lost, also files that were
+  already accepted as written. Until you have updated, keep much more space
+  free than you are about to write.
+- **Volumes upgraded with `refs-upgrade` from ReFS 3.4:** after a few older
+  files or folders are deleted, writing stops and the changes since the last
+  commit are lost. This version corrects such a volume by itself at a
+  read-write mount; you do not have to do anything.
+- **A new file with the name of one just deleted** can get the old data
+  (kernel driver only, and only while a program holds the deleted file by an
+  `O_PATH` descriptor, which is uncommon).
+
+## Changed since 2.0.0-beta6
+
+- **Writing to ReFS 1.1 and 1.2** (Windows Server 2012 and 2012 R2), with the
+  kernel driver and refs-fuse, `-o rw` as for the other versions. Files and
+  folders can be made, changed, renamed, moved and deleted; sparse files,
+  files with integrity streams, named streams (1.2 only) and volumes with an
+  active change journal are covered. The volume keeps its version. What is
+  refused is under "Known limitations"; more is in USAGE, "Writing to ReFS
+  1.1 and 1.2".
+  - **Before the first writable mount, run `refs-info --check --strict` on
+    the volume**, and mount it read-write only when it reports no errors. A
+    mount does not look for every kind of damage that writing could make
+    worse.
+  - **A volume that was not shut down cleanly** is written on from its last
+    checkpoint, when that is intact and no change journal is active. These
+    versions have no redo log, so changes after that checkpoint are lost, as
+    in Windows. The mount first reads all file system structures, which takes
+    time on a large volume. With an active change journal such a volume stays
+    read-only until Windows has mounted it once.
+- **Long folder names on ReFS 3.3, 3.4 and 3.7.** Folder names can have up to
+  255 characters, as in Windows. Before, making or renaming a folder failed
+  with "Argument list too long" (`E2BIG`) from about 52 characters on 3.3 and
+  3.4, from 97 on 3.7, and from about 55 on a 3.7 volume that was 3.4 before.
+  Files were not affected.
+- **`refs-info --check --strict` checks ReFS 1.1 and 1.2** too, down to the
+  owner of every cluster. Only errors count: Windows itself leaves some things
+  behind on these versions that the check reports as a warning. One is a row
+  count of table 0x2 that is too low, after a folder was made and removed
+  shortly after. It does no harm, and linux-refs stores the right number with
+  its first change. On every version the check now also warns about two names
+  in one folder that differ only in upper and lower case.
+- **`refs-usn` lists the change journal of ReFS 1.1 and 1.2.**
+- **Tested on newer kernels:** the write tests of the kernel driver now also
+  run on Linux 6.18.71 and 7.3.11, the current versions of both long-term
+  series, and on 7.4.
+- **ReFS 1.1 and 1.2 on disks with 4096-byte sectors** are no longer refused,
+  for reading and for writing. This was tried on volumes made by Windows Server
+  2012 and 2012 R2, which also read and went on writing to what refs-fuse had
+  written there.
+- **refs-fuse, read-write mounts: looking up names takes longer**, the price
+  of finding names in another case (below). 10,000 `stat` calls three folders
+  deep take 0.6 to 0.8 s instead of 0.03 s, `ls -l` of those files 0.55 s
+  instead of 0.14 s. Read-only mounts and the kernel driver are as fast as
+  before.
+
+## Fixed since 2.0.0-beta6
+
+"All betas" below means 2.0.0-beta2 to beta6, whose drivers can write.
+
+### Lost or wrong data
+
+- **Data loss on a nearly full volume** (all betas, ReFS 3.x). The driver
+  accepted changes there was no room for. Later writing stopped with an I/O
+  error, the mount could only be read from then on, and everything since the
+  last commit was lost; what had been committed before stayed intact. There
+  were two causes:
+  - Kernel driver: it counted the bytes to be written, not the clusters they
+    need. With 64 KiB clusters, 1,000 files of 3,500 bytes counted as 4 MiB
+    but take 64 MiB.
+  - Kernel driver and refs-fuse: a file made much larger in one step
+    (`truncate`, `fallocate`, or a write far past its end) was not checked
+    against the free space.
+
+  Now both fail with "No space left on device" (`ENOSPC`) before anything
+  changes, and the mount goes on writing.
+- **Old data in a new file with the same name** (kernel driver, all betas,
+  ReFS 3.x). A file was deleted before its data had reached the disk (that
+  takes some seconds), a program still held it by an `O_PATH` descriptor, and
+  a new file got its name: the old data were then written into the new file.
+  Now they go with the deleted file. refs-fuse is not affected.
+- **A program that held a deleted file or folder could change the new one with
+  that name** (both drivers, all betas), for example a shell whose current
+  folder was removed and made again. A change of permissions, times or
+  attributes reached the new one, and refs-fuse also showed the details of the
+  new one for the old one. Now such a change fails.
+- **Wrong content on mounted ReFS 1.1 and 1.2 volumes** (both drivers, every
+  release since 1.2.0 except 1.6.2). After a file was moved to another folder,
+  it and a file of that folder could be taken for the same file: the mount
+  showed the content of one under both names, without an error. `refs-cat` and
+  `refs-extract` always gave the right content.
+- **Wrong file times after `cp -p`, `tar` and `rsync`** (kernel driver, all
+  betas, every ReFS version). A time set right after writing a file was
+  replaced a moment later by the current time. Copies got the time of the
+  copy, and `rsync` saw them as changed at its next run. The contents were
+  right.
+
+### Volumes upgraded with `refs-upgrade` or by Windows
+
+- **Writing stopped on a volume upgraded with `refs-upgrade`** (upgraded with
+  2.0.0-beta3 to beta6 from ReFS 3.4 to 3.7 or 3.14). `refs-upgrade` stored a
+  wrong number of metadata clusters for some parts of the volume. After a few
+  deletes of older files or folders the drivers took that for damage: the
+  delete failed with an I/O error, the mount could only be read from then on,
+  and the changes since the last commit were lost.
+  - **Your volume is corrected by itself.** The drivers find the wrong numbers
+    at a read-write mount and store the right ones with the first change.
+    Until then `refs-info --check --strict` reports them as a warning.
+  - `refs-upgrade` now stores the number Windows stores.
+  - Reading was never affected, and volumes Windows upgraded do not have this
+    fault.
+- **Removing a folder could fail with an I/O error** (both drivers, volumes
+  `refs-upgrade` upgraded from ReFS 3.4), when it was the first change after a
+  commit and the folder was still in the form of the old version. Nothing was
+  lost.
+- **Folders from before an upgrade:** junctions made before an upgrade to
+  ReFS 3.14 can be renamed and moved, and folders with long names from ReFS
+  3.4 can be changed on 3.7.
+
+### Files and names that were not found or not readable
+
+- **Fragmented files on ReFS 1.1 and 1.2 that were moved to another folder
+  could not be opened** (the tools and both drivers; every release since
+  1.2.0, also 1.6.2 and 1.5.4). They were reported as damaged although
+  nothing was wrong with them.
+- **Named streams on ReFS 1.2 that were made longer without writing to them**
+  could not be read ("Operation not supported"). The part never written now
+  reads as zeros, as in Windows.
+- **Names typed in another case than they are stored:**
+  - Reading (the tools and both drivers, every ReFS version, every release
+    except 1.6.2): in some larger folders such a name was not found, or the
+    lookup reported a damaged volume. The exact name always worked.
+  - Writing (both drivers, all betas): a second name that differs only in case
+    could be made in one folder, for example `Abc` and then `aBC`, which
+    Windows does not allow; and in some larger folders an existing name could
+    not be deleted, renamed or linked. To find such pairs on a volume a beta
+    has written, run `refs-info --check --strict`.
+  - refs-fuse (all betas): after `rm FILE.TXT` the name `file.txt` could still
+    be found for up to a day, and after `mv A.TXT b.txt` the old name `a.txt`
+    still read the moved file. The volume itself was right.
+  - Kernel driver (all betas): `mv from.txt To.txt` replaced an existing
+    `to.txt` or was refused, depending on what had been looked up before; and
+    a new file could get the spelling of an earlier lookup. Now a target in
+    another case is always refused (`EOPNOTSUPP`), as in refs-fuse.
+
+### Errors and free space
+
+- **The I/O error is reported when the disk fails** (both drivers, every ReFS
+  version they write). When a change found too little room, the driver first
+  wrote out the earlier changes to get space back. If the disk failed at that
+  moment, the program was told that the volume was full, although the mount
+  had stopped writing. Now it gets `EIO`.
+- **"Device or resource busy" (`EBUSY`) right after closing a file**
+  (refs-fuse, all betas). Renaming a file over one that had just been closed,
+  as many programs do when they save, failed about once in 1,000 times. The
+  rename now waits up to half a second for the close. A target that stays open
+  is refused as before.
+- **`df` showed free space nobody can use** (both drivers, all betas, ReFS
+  3.x): on a full volume 64 to 89 MiB (volume of 2 GiB) or 7 to 25 MiB (10
+  GiB). It now shows 0 where writing is refused. How much can be written has
+  not changed.
+
+## Known limitations
+
+- **Writing to ReFS 1.1 and 1.2** refuses the following. Nothing is changed
+  then, and the mount goes on writing. The full list is in USAGE, "Writing to
+  ReFS 1.1 and 1.2":
+  - hard links (`EPERM`); new symbolic links, FIFOs, sockets and device
+    nodes; setting or removing reparse points and Windows' extended
+    attributes (`EOPNOTSUPP`). Existing links and junctions can be renamed,
+    moved and deleted;
+  - named streams on 1.1 (`EOPNOTSUPP`; Windows Server 2012 has none), on
+    1.2 named streams of folders (`EOPNOTSUPP`) and named streams over 128 KiB
+    (`EFBIG`);
+  - files with integrity streams over about 12 MiB, and files in more than
+    about 300 pieces (`EFBIG`); holes, zeroed ranges and named streams in
+    files with integrity streams, and turning integrity streams on or off
+    (`EOPNOTSUPP`);
+  - on 1.2, new file and folder names with one of 113 mostly rare lower-case
+    letters (`EINVAL`): Windows Server 2012 R2 lists such names but cannot
+    open many of them.
+- **ReFS 1.1 and 1.2 volumes that are not mounted read-write:** a 1.1 volume
+  that a newer Windows has written to, and a volume that was not shut down
+  cleanly when it has an active change journal or its last checkpoint is
+  damaged. They can still be mounted read-only. `mkfs.refs` and `refs-upgrade`
+  do not handle 1.1 and 1.2.
+- **Windows keeps a part of a 1.x volume free**, and so does the writer:
+  about 134 MiB, or about 415 MiB on 1.2 volumes over 704 MiB. `df` does not
+  count it, and a write that needs it fails with `ENOSPC`.
+- **After an upgrade to ReFS 3.7 or 3.14, Windows may not be able to read some
+  files while the disk is read-only.** This concerns files Windows has not
+  opened since the upgrade. Windows Server 2022 (3.7) reports error 793 ("The
+  volume repair was not successful"), Windows Server 2025 (3.14) error 2 ("The
+  system cannot find the file specified").
+  - No data is damaged, and Windows' own upgrade does the same. linux-refs
+    reads these files.
+  - To prevent it, attach the disk writable in Windows once and open every
+    file there. Mounting the volume is not enough by itself. After that
+    Windows also reads the files from a read-only disk.
+  - This was tested on volumes upgraded from 3.4, by `refs-upgrade` and by
+    Windows. It applies to volumes from every `refs-upgrade` since
+    2.0.0-beta3.
+  - `refs-upgrade` now ends with a warning about this, and `refs-info --check
+    --strict` says how many files and folders have not been converted yet.
+- **ReFS 3.14: linux-refs can show an older change time for a folder that
+  Windows renamed.** Windows stores the time of the rename in another place
+  than the one linux-refs reads. Only the change time (`ctime`) of the folder
+  differs from what Windows shows; nothing is damaged.
+- **ReFS 3.x: a folder cannot move and get a new name in one step.**
+  `mv a/dir b/other` fails with `EOPNOTSUPP`; use `mv a/dir b/dir` and then
+  `mv b/dir b/other`. Files can.
+- **Renaming over an existing file**, or on ReFS 1.1 and 1.2 over an empty
+  folder, works only when its name is given in the upper and lower case it is
+  stored in (`EOPNOTSUPP` otherwise).
+- **Windows can refuse a ReFS 3.14 volume that linux-refs wrote to** (both
+  drivers, 2.0.0-beta2 to beta7). The drivers store a wrong limit in the table
+  of free space when they divide a page of that table, which happens on nearly
+  every volume larger than about 1 GiB. Windows Server 2025 mounts the volume.
+  When it then changes a part of 64 MiB that is completely full or completely
+  empty and lies at such a limit, it stops saving changes, and every later
+  mount fails with "The device is not in a valid state to perform this
+  request".
+  - **What to do:** do not write to such a volume in Windows; attach the disk
+    read-only if you have to read it there. 2.0.0-beta8 corrects the volume
+    with its first change to it.
+  - **If Windows already refuses the volume**, mount it in Linux with `-o ro`
+    and copy off your files. What Windows changed last may be missing. Do not
+    mount it read-write with this version: Windows left changes in the redo
+    log, and this version does not notice them.
+  - The same limits are wrong on the other ReFS 3.x versions. Tests with
+    Windows Server 2019 (3.4) and 2022 (3.7) did not show the failure, but it
+    can probably happen there too.
+- **Deleting files can fail on ReFS 3.x volumes that Windows filled for a large
+  part** (both drivers, 2.0.0-beta2 to beta7). There are two cases:
+  - On ReFS 3.7 and 3.14 Windows writes several completely full parts of 64 MiB
+    as one entry in the table of free space. The drivers cannot free anything
+    inside such an entry. This was seen on volumes that were about half full.
+  - When a volume is nearly full, Windows also uses its last 64 MiB. The drivers
+    cannot free file data there (ReFS 3.4, 3.7 and 3.14).
+
+  refs-fuse gives an I/O error; the kernel driver can fail a little later, when
+  it saves the changes. The mount can only be read from then on, and the changes
+  since the last commit (normally a few seconds) are lost. In the tests with
+  refs-fuse the volume itself stayed intact. With 64 KiB clusters the kernel
+  driver could write a damaged entry; this was seen in a unit test only. Shrinking
+  and overwriting files can fail in the same way. Until 2.0.0-beta8, do not
+  write to such volumes.
+- **Reserving a large file in one step can stop the mount on ReFS 3.14** (both
+  drivers). When the first change to a new file needs more than 138 separate
+  pieces of free space, it fails with an I/O error; the mount can only be read
+  from then on, and the changes since the last commit are lost. This is
+  `fallocate` or `truncate` to more than about 6 GB, or a write on a nearly
+  full, scattered volume. Copying a large file works. Fixed in 2.0.0-beta8.
+- **Writing can stop on ReFS 3.14 volumes with compressed files** (both
+  drivers, since 2.0.0-beta5). When one commit gives back the space of
+  compressed data and also fills or empties a part of the volume, it fails
+  with an I/O error. The mount can only be read from then on, and the changes
+  since the last commit are lost; what was committed before stays intact. The
+  fix comes in 2.0.0-beta8; until then, do not write to such volumes.
+- **ReFS 3.14 volumes on which Windows' `refsutil leak /a` repaired something**
+  are mounted read-only. Windows marks these volumes with a flag this version
+  does not know. Reading works as usual, and nothing is damaged. A fix is
+  planned.
+- The limitations of 2.0.0-beta6 (below) on `refs-efs restore`, on turning
+  integrity streams on for large files and on Storage Spaces still apply.
+
+## Release gate
+
+Passed (spec 039 and the gate of releases 2.3 to 2.6), with the exceptions
+named here. The gate ran on 25fa280 from 2026-12-30 to 2026-12-31. After
+it only documents and four test scripts or lists changed; the driver, the
+FUSE driver and the tools are the tested ones.
+
+- write: 701 of 702 steps passed. One test that kills the machine in the
+  middle of its work failed because the machine had finished before the
+  kill came. The same step passed when it ran again.
+- checks: 46 steps passed, 4 failed on the tests themselves: a new
+  version of ShellCheck objected to `cp -r` in two test scripts, which
+  stopped `make test` and the two integration tests that start with it,
+  and two expected refusals were out of date (reparse points on folders,
+  which this version may change). With the tests corrected all four
+  passed, on the same driver code. Windows Server read the two volumes
+  of the last point without an error.
+- Storage Spaces, reading and writing: passed 2026-12-30.
+- refs-upgrade: passed 2026-12-30, no findings.
+- Windows sample, short form, 2026-12-30: Windows Server 2012, 2012 R2,
+  2016, 2019, 2022 and 2025 together read 58 of 58 images correctly: the
+  9 Storage Spaces pools the gate had written, 8 volumes after the write
+  tests and 41 images of simulated power cuts (29 of ReFS 3.4, 3.7 and
+  3.14, 12 of 1.1 and 1.2). Not done before this release: the rest of
+  the usual 10 % of the power-cut images, and power cuts and error cases
+  on mirror spaces checked by Windows. The sample did not show the two
+  faults of the warnings above; they turned up in other tests.
+- Fuzzing: segments 1 and 2 passed 2026-12-30, segments 3 and 4
+  2026-12-31, no findings. They ran for the full time but most fuzzers
+  made fewer runs than for 2.0.0-beta6 (67 to 105 % per fuzzer), because
+  other work shared the machine and the writer fuzzer now also covers
+  1.1 and 1.2.
+
 # linux-refs 2.0.0-beta6 release notes (pre-release)
 
 Release date: 2026-12-24. Release gate: passed (spec 039 and the gate of

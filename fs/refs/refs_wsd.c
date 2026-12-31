@@ -37,6 +37,7 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_wsd.h"
+#include "refs_wver.h"
 
 #define SD_HDR		20
 #define SD_CONTROL	0x8C04	/* F-WR-116 */
@@ -99,26 +100,50 @@ static u32 off_word(const u8 *sd, u32 at, u32 end, u32 cut)
 }
 
 /**
+ * refs_wsd_default_1x() - the descriptors Windows gives new objects on 1.x
+ * @vkey: version key (refs_wver_key())
+ * @dir: a folder's, else a file's
+ *
+ * The two of F-V1X-046 (b), the same on every volume the lab made. The file's
+ * and the folder's are what an object inherits from a folder with the
+ * latter. They hold the group of the server's own accounts, so a volume of
+ * another server has other ones: use one only when the volume has its row.
+ *
+ * Return: the hash, whose row has index 1; 0 on 3.x.
+ */
+u32 refs_wsd_default_1x(unsigned int vkey, bool dir)
+{
+	switch (vkey) {
+	case REFS_WVER_11:
+		return dir ? 0xE30E0590 : 0x63858262;
+	case REFS_WVER_12:
+		return dir ? 0x75EF3987 : 0xF666B620;
+	}
+	return 0;
+}
+
+/**
  * refs_wsd_hash_ver() - the hash a version's Windows gives a descriptor
  *	(F-WR-044 with its "3.7 exception")
  * @sd: the self-relative descriptor (the stored bytes)
  * @len: its length
- * @minor: the ReFS minor version (4, 7, 14)
+ * @vkey: version key (refs_wver_key())
  *
  * On 3.7 a DACL entry byte-identical to an earlier one is left out of the
  * hashed bytes (DACL size and count lowered, the owner, group and SACL
  * offsets past the DACL moved up by its size); the stored bytes keep it.
- * 3.4 and 3.14 hash the stored bytes. A descriptor whose DACL cannot be
- * walked (or is not word-aligned) is hashed as stored.
+ * 3.4 and 3.14 hash the stored bytes, and so do 1.1 and 1.2 (F-V1X-054 (c)).
+ * A descriptor whose DACL cannot be walked (or is not word-aligned) is
+ * hashed as stored.
  *
  * Return: the hash.
  */
-u32 refs_wsd_hash_ver(const u8 *sd, u32 len, unsigned int minor)
+u32 refs_wsd_hash_ver(const u8 *sd, u32 len, unsigned int vkey)
 {
 	u32 dacl, dlen, p, q, cut = 0, h, end;
 	u16 n, kept = 0, i;
 
-	if (minor != 7 || len < SD_HDR || !(refs_le16(sd + 2) & SD_DACL_PRES))
+	if (vkey != 7 || len < SD_HDR || !(refs_le16(sd + 2) & SD_DACL_PRES))
 		return refs_wsd_hash(sd, len);
 	dacl = refs_le32(sd + 16);
 	if (dacl < SD_HDR || dacl % 4 || dacl > len - ACL_HDR)

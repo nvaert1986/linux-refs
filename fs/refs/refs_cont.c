@@ -44,6 +44,22 @@ int refs_cmap_init(struct refs_cmap *m, const struct refs_vbr *v)
 }
 
 /**
+ * refs_cmap_init_ident() - the map of a volume without containers
+ * @m: the map
+ * @count: addresses it translates, from 0: the metadata blocks for a map of
+ *	page places, the clusters for a map of data places
+ *
+ * On ReFS 1.x an address is the place on disk (F-V1X-004), so the map gives
+ * back what it gets, below @count. It allocates nothing; refs_cmap_free()
+ * may be called on it.
+ */
+void refs_cmap_init_ident(struct refs_cmap *m, u64 count)
+{
+	memset(m, 0, sizeof(*m));
+	m->ident = count;
+}
+
+/**
  * refs_cmap_free() - free a container map
  * @m: the map
  */
@@ -301,7 +317,8 @@ static int xlat_bad(u64 vlcn)
  * and 0x8 (compressed and compacted, F-FEAT-027, F-CONT-016 step 2) goes
  * to the decompression path; its offset must lie inside the container
  * (F-FEAT-037: the bitmap has one bit per cluster). Either flag alone was
- * never seen (F-FEAT-037: format 0, D) and is refused.
+ * never seen (F-FEAT-037: format 0, D) and is refused. A map of
+ * refs_cmap_init_ident() gives every address below its count itself.
  *
  * Return: 0 (plain), REFS_XLAT_COMPRESSED, -REFS_EFSCORRUPTED (no such
  * container, offset beyond it) or -EOPNOTSUPP.
@@ -309,11 +326,22 @@ static int xlat_bad(u64 vlcn)
 int refs_vlcn_map(const struct refs_cmap *m, u64 vlcn, u64 n, u64 *lcn,
 		  u64 *count, u32 *ci)
 {
-	u64 id = vlcn / (2 * m->n), off = vlcn % (2 * m->n);
-	const struct refs_cont *c;
-	int i = cmap_find(m, id);
 	u32 both = REFS_CONT_FLAG_COMPRESSED | REFS_CONT_FLAG_COMPACTED;
+	const struct refs_cont *c;
+	u64 id, off;
+	int i;
 
+	if (!m->n) {	/* no containers: ReFS 1.x */
+		if (vlcn >= m->ident)
+			return xlat_bad(vlcn);
+		*lcn = vlcn;
+		*count = n < m->ident - vlcn ? n : m->ident - vlcn;
+		*ci = 0;
+		return 0;
+	}
+	id = vlcn / (2 * m->n);
+	off = vlcn % (2 * m->n);
+	i = cmap_find(m, id);
 	if (i < 0)
 		return xlat_bad(vlcn);
 	c = &m->e[i];

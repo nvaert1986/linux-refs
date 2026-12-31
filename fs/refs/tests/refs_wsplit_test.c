@@ -806,6 +806,24 @@ static void wsep_dispatch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_wsep_key(REFS_WSEP_LAST, NULL, NULL, NULL, l,
 					    16, r, 16, out, 8, &ol), -ENOSPC);
 
+	/* ranges (first, count): the last one covered, then 1 (EXP-916) */
+	refs_put_le64(l, 0x26000);
+	refs_put_le64(l + 8, 0x1000);
+	refs_put_le64(r, 0x27000);
+	refs_put_le64(r + 8, 0x1000);
+	KUNIT_ASSERT_EQ(test, refs_wsep_key(REFS_WSEP_RANGE, NULL, NULL, NULL, l,
+					    16, r, 16, out, sizeof(out), &ol), 0);
+	KUNIT_EXPECT_EQ(test, ol, 16);
+	KUNIT_EXPECT_EQ(test, refs_le64(out), 0x26FFF);
+	KUNIT_EXPECT_EQ(test, refs_le64(out + 8), 1);
+	refs_put_le64(r, 0x26FFF);	/* ranges that overlap */
+	KUNIT_EXPECT_EQ(test, refs_wsep_key(REFS_WSEP_RANGE, NULL, NULL, NULL, l,
+					    16, r, 16, out, sizeof(out), &ol),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, refs_wsep_key(REFS_WSEP_RANGE, NULL, NULL, NULL, l,
+					    12, r, 16, out, sizeof(out), &ol),
+			-EINVAL);
+
 	/*
 	 * stream tables: the last VCN the left page covers, then 1
 	 * (F-WR-118, F-BTREE-063); a key that is not a 12-byte extent key

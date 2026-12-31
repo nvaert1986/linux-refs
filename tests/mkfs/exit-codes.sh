@@ -50,6 +50,13 @@ expect 0 "mkfs.refs (linux-refs)" -- --version
 mkimg ok 1200
 sum_before=$(sha256sum <"$tmp/ok")
 
+# spec 057 FR-050: ReFS 1.x is not formatted, and 1.1 is not taken for 3.1
+for v in 1.1 1.2; do
+	expect 2 "unknown version" -- -V "$v" "$tmp/ok"
+	[[ $(sha256sum <"$tmp/ok") == "$sum_before" ]] ||
+		fail "-V $v changed the image"
+done
+
 # below the minimum: 1; the minimum is in the message
 mkimg small 1000
 expect 1 "1152 MiB" -- -V 3.7 "$tmp/small"

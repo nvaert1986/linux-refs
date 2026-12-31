@@ -69,16 +69,24 @@ drive letter.
 | File | Purpose |
 |---|---|
 | `wincheck.sh IMAGE [--step FILE] [--out DIR] [--keep]` | refuses versions other than 3.4/3.7/3.14 (srv2019/srv2022/srv2025, F-WR-001), takes the VM lock (waits), works on a private copy (raw partition wrapped into a GPT disk, raw GPT disk or fixed VHD, as a fixed VHD on SATA port 1), runs the guest script, brings back `result.json`, `manifest-ro.json`, `manifest-after.json` (with `--step`), `ops.json`, `guest-script.log`, `guest.log` (guest stdout), and `after.raw` (the volume as Windows left it); restores snapshot `clean`. Exit 0 only when `result.json` says `complete` with no error and no stage `ok=false` (complete alone only means every stage ran). Work dir default `/mnt/vm/linux-refs/w20run/<UTC>-<name>`; needs `/mnt/vm` mounted as f2fs. |
-| `wrapdisk.py wrap\|unwrap` | raw partition image to a GPT disk (Basic Data partition at 1 MiB, 512-byte sectors, protective MBR, both GPTs with CRCs, sparse) and back; `is-vhd FILE` tests for a fixed VHD footer |
+| `wrapdisk.py wrap\|unwrap` | raw partition image to a GPT disk (Basic Data partition at 1 MiB, 512-byte sectors, protective MBR, both GPTs with CRCs, sparse) and back, with the sectors of the volume (512 or 4096 bytes); `carrier`, `uncarrier` for 4Kn; `is-vhd FILE` tests for a fixed VHD footer |
 | `../generator/Test-RefsWrittenVolume.ps1` | the guest side: read-only mount and scan, read-write mount, event 4 fields, System log ReFS events (133/135, errors, warnings), `refsutil salvage -D` and `leak /d /v` (never a repair mode), optional step plus second scan, clean dismount; all in `result.json` |
+| `../generator/guest-usn.ps1` | with `wincheck.sh --usn`: Windows' own list of the change journal (`fsutil usn queryjournal`, `readjournal csv`), before the first scan and after the step; `../usn-check.py` compares it with `refs-usn` |
 | `test_wincheck.py` | offline tests: wrap/unwrap round trip, GPT CRCs, `--help`, `bash -n`, shellcheck, pwsh parse of the guest script, refusal of an unreadable image |
 
 `result.json` fields: `stages.<name>` with `ok`, `seconds`, `data` (stages
 `mount-ro`, `mount-rw`, `event4`, `systemlog`, `refsutil`, `step`,
 `dismount`), `errors` (list of `{step, message}`), `complete` (the script ran
 to the end; failures are in `errors`, the disk is taken offline in any case).
-Judging the results is part D. Volumes with 4096-byte sectors (4Kn) are not
-meant for this runner.
+Judging the results is part D.
+
+Volumes with 4096-byte sectors (4Kn, raw partition images only): the lab's
+virtual disks have 512-byte sectors, where Windows shows such a volume as RAW
+(Q-117). `wincheck.sh` attaches a carrier instead (`wrapdisk.py carrier`: a
+header and the bytes of a whole 4Kn disk), the guest script runs with
+`-Disk4k`, makes a VHDX with 4096-byte sectors of it (`../generator/Disk4k.cs`,
+the virtual disk API of Server 2012 and later) and brings back what Windows
+changed. Stages `disk-4kn` and `disk-4kn-back` in `result.json`.
 
 ## Compare and report (part D)
 
@@ -98,6 +106,21 @@ totals fails; salvage must exit 0), `strict-before` / `strict-after` (`refs-info
 `model-vs-windows` (`step.compare_manifests`, up to 20 differences). Exit 0
 when nothing failed, 1 otherwise, 2 usage. Tests: `test_compare.py` (fake run
 directories on a cached lab image, no VM).
+
+On ReFS 1.1 and 1.2 `refsutil` is skipped (there is none) and `--expected` is
+compared with `manifest-rw.json`.
+
+## Sequences (part E)
+
+`sequence.sh IMAGE --steps N --seed S` lets Windows run N steps on one
+volume, each from where the last one ended. On ReFS 1.1 and 1.2 (spec 057 T091,
+T092) a step is a turn: Linux writes (`--linux fuse`, or
+`--linux kernel:BZIMAGE` in the test VM), then Windows checks the volume and
+goes on with the same files in the folder `/rt` (`step.py gen --after`). One
+model follows both sides, and `listing.py` gives our reader's view with
+named streams of every size. `WINCHECK=../w21/rehearse-wincheck.py` tries it
+without a Windows. The sets of T087 and T091 to T093 are run by
+`../w21/v1x-windows.sh`.
 
 ## wincheck.sh options for refs-upgrade (spec 043)
 

@@ -32,31 +32,31 @@ static void walloc_bump(struct kunit *test)
 	struct refs_wbump b;
 
 	wbump_init(&b, 0x100, 0x110, 0x10000);
-	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_PAGE, 4, &p), 0);
+	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_PAGE, 4, NULL, &p), 0);
 	KUNIT_EXPECT_EQ(test, p.lcn, 0x100);
 	KUNIT_EXPECT_EQ(test, p.vlcn, 0x10100);
 	KUNIT_EXPECT_EQ(test, p.n, 4);
-	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_PAGE_CONT, 4, &q), 0);
+	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_PAGE_CONT, 4, NULL, &q), 0);
 	KUNIT_EXPECT_EQ(test, q.lcn, 0x104);
 	KUNIT_EXPECT_EQ(test, q.vlcn, 0x104);
-	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_PAGE_ALLOC, 4, &q), 0);
+	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_PAGE_ALLOC, 4, NULL, &q), 0);
 	KUNIT_EXPECT_EQ(test, q.lcn, 0x108);
 	KUNIT_EXPECT_EQ(test, q.vlcn, 0x10108);
 	/* a freed place is not handed out again */
-	KUNIT_EXPECT_EQ(test, op->free_at(&b, REFS_WA_PAGE, 0x100, 4), 0);
+	KUNIT_EXPECT_EQ(test, op->free_at(&b, REFS_WA_PAGE, 0x100, 4, NULL), 0);
 	KUNIT_EXPECT_FALSE(test, op->can_reuse(&b, 0x100));
 	KUNIT_EXPECT_TRUE(test, op->can_reuse(&b, 0x10C));
 	KUNIT_EXPECT_EQ(test, b.nfree, 1);
 	KUNIT_EXPECT_EQ(test, b.nfreed, 4);
 	/* past the end: refused, nothing taken */
-	KUNIT_EXPECT_EQ(test, op->take(&b, REFS_WA_DATA, 5, &q), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, op->take(&b, REFS_WA_DATA, 5, NULL, &q), -ENOSPC);
 	KUNIT_EXPECT_EQ(test, b.next, 0x10C);
-	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_DATA, 4, &q), 0);
-	KUNIT_EXPECT_EQ(test, op->take(&b, REFS_WA_DATA, 1, &q), -ENOSPC);
+	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_DATA, 4, NULL, &q), 0);
+	KUNIT_EXPECT_EQ(test, op->take(&b, REFS_WA_DATA, 1, NULL, &q), -ENOSPC);
 	/* bad arguments */
-	KUNIT_EXPECT_EQ(test, op->take(&b, REFS_WA_KINDS, 1, &q), -EINVAL);
-	KUNIT_EXPECT_EQ(test, op->take(&b, REFS_WA_PAGE, 0, &q), -EINVAL);
-	KUNIT_EXPECT_EQ(test, op->free_at(&b, REFS_WA_PAGE, 0x110, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, op->take(&b, REFS_WA_KINDS, 1, NULL, &q), -EINVAL);
+	KUNIT_EXPECT_EQ(test, op->take(&b, REFS_WA_PAGE, 0, NULL, &q), -EINVAL);
+	KUNIT_EXPECT_EQ(test, op->free_at(&b, REFS_WA_PAGE, 0x110, 1, NULL), -EINVAL);
 }
 
 static void walloc_lifecycle(struct kunit *test)
@@ -66,13 +66,13 @@ static void walloc_lifecycle(struct kunit *test)
 	struct refs_wbump b;
 
 	wbump_init(&b, 0x40, 0x80, 0);
-	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_PAGE, 4, &p), 0);
+	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_PAGE, 4, NULL, &p), 0);
 	KUNIT_EXPECT_EQ(test, op->settle(&b, NULL), 0);
 	op->durable(&b, 7);
 	KUNIT_EXPECT_EQ(test, b.clock, 7);
 	KUNIT_EXPECT_EQ(test, b.nsettle, 1);
 	/* abort puts back what the open transaction took */
-	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_PAGE, 4, &p), 0);
+	KUNIT_ASSERT_EQ(test, op->take(&b, REFS_WA_PAGE, 4, NULL, &p), 0);
 	KUNIT_EXPECT_EQ(test, b.next, 0x48);
 	op->abort(&b);
 	KUNIT_EXPECT_EQ(test, b.next, 0x44);

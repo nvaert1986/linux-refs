@@ -10,6 +10,7 @@
 
 #include "refs_fs.h"
 #include "refs_vbr.h"
+#include "refs_wver.h"
 
 static int __init refs_init(void)
 {
@@ -45,4 +46,4 @@ MODULE_PARM_DESC(test_any_container_size,
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Microsoft ReFS support");
 /* the release (userspace/Makefile VERSION): modinfo names it */
-MODULE_VERSION("2.0.0-beta6");
+MODULE_VERSION("2.0.0-beta7");

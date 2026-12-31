@@ -65,6 +65,7 @@
 #define REFS_V1X_LEN_ROUND		(64ULL << 20)	/* F-V1X-029 */
 #define REFS_V1X_HDR_SIZE		0x30	/* F-V1X-005 */
 #define REFS_V1X_HDR_BLOCK_OFF		0x00	/* F-V1X-005, u64 */
+#define REFS_V1X_HDR_CLOCK_OFF		0x08	/* F-V1X-005, u64 */
 #define REFS_V1X_HDR_TABLE_HI_OFF	0x10	/* F-V1X-005, u64, zero */
 #define REFS_V1X_HDR_TABLE_OFF		0x18	/* F-V1X-005, u64 */
 #define REFS_V1X_REF_SIZE		0x18	/* F-V1X-006 */
@@ -76,6 +77,9 @@
 #define REFS_V1X_IHDR_SIZE		0x20	/* F-V1X-011 */
 #define REFS_V1X_IHDR_KIDX_END_OFF	0x18	/* F-V1X-011, u32 */
 #define REFS_V1X_IROOT_SEL_OFF		0x06	/* F-V1X-034, u16: root selector */
+#define REFS_V1X_IROOT_CHAIN_OFF	0x08	/* F-V1X-034, F-V1X-051, u32 */
+#define REFS_V1X_IROOT_LAST		0x1	/* F-V1X-034: no root follows */
+#define REFS_V1X_IROOT_NOENFORCE	0x2	/* F-V1X-038: checksums unchecked */
 #define REFS_V1X_IROOT_SCHEMA2_OFF	0x10	/* F-V1X-035, u32: schema again */
 #define REFS_V1X_ROW_FLAG_EMBEDDED	0x0008	/* F-V1X-012 */
 #define REFS_V1X_SUPB_BLOCK		0x1E	/* F-V1X-007, F-V1X-031 */
@@ -100,10 +104,15 @@
 #define REFS_V1X_CKPT_ROOT_BASE		0x60	/* F-V1X-032: + 4 x count */
 #define REFS_V1X_ROOT_COUNT		6	/* F-V1X-010, F-V1X-032 */
 #define REFS_V1X_VBR_FLAG_PC_DOOMED	0x10	/* F-V1X-029, F-V1X-033 */
+#define REFS_V1X_SI_HOME_OFF		0x28	/* F-V1X-046, F-V1X-053, u64 */
 #define REFS_V1X_SI_FILENO_OFF		0x30	/* F-V1X-018, u64 */
+#define REFS_V1X_SI_SEC_OFF		0x38	/* F-V1X-037, F-V1X-046, 2 x u32 */
 #define REFS_V1X_SI_SIZE_OFF		0x40	/* F-V1X-018, u64 */
 #define REFS_V1X_SI_ALLOC_OFF		0x48	/* F-V1X-018, u64 */
+#define REFS_V1X_SI_USN_OFF		0x50	/* F-V1X-037: and journal ID */
+#define REFS_V1X_SI_EA_OFF		0x60	/* F-V1X-036, u32 */
 #define REFS_V1X_SI_REPARSE_OFF		0x64	/* F-V1X-036, u32 */
+#define REFS_V1X_SI_COUNTER_OFF		0x68	/* F-V1X-037: a folder's, u64 */
 #define REFS_V1X_SI_LINKS_OFF		0x70	/* F-V1X-018, F-V1X-037, u16 */
 #define REFS_SCHEMA_REC_V1X		0x110	/* F-V1X-017: files, directories */
 #define REFS_V1X_EXT_VCN		0x00	/* F-V1X-016, u64, blocks */
@@ -393,6 +402,7 @@
 /* Windows attributes as reported (F-NS-022) */
 #define REFS_ATTR_DIRECTORY		0x10
 #define REFS_ATTR_NORMAL		0x80
+#define REFS_ATTR_SPARSE		0x200		/* F-NS-039 */
 #define REFS_ATTR_ENCRYPTED		0x4000		/* EFS (F-FEAT-039) */
 #define REFS_ATTR_REF_DIRECTORY		0x10000000	/* in references */
 /*

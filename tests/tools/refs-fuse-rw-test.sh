@@ -6,8 +6,10 @@
 # writer state (lazy transaction, commit= timer, data bound, poisoning),
 # namespace, data, modes and times, streams, pending deletes, fsync, a
 # full volume, a changeless session, a kill (the next read-write mount
-# replays the empty window, spec 041). After each session the
-# strict checker and the readers. Every mount is unmounted in a trap.
+# replays the empty window, spec 041), names that differ only in case (on
+# new 3.1, 3.4, 3.7 and 3.14 volumes), and with the test switch 1.1 and 1.2
+# (tests/kernel/v1x-rw.h). After each session the strict checker and the
+# readers. Every mount is unmounted in a trap.
 # Run by "make test" with the test build (its REFS_FUSE_BOUND and
 # REFS_FUSE_FAIL_AFTER hooks); skipped (exit 0) without refs-fuse,
 # /dev/fuse, fusermount3 or the step images (REFS_W20_DIR, default the
@@ -79,6 +81,12 @@ strict() {
 
 # spec 042: plain rw writes (FR-010); the 2.1 opt-in is an alias (FR-008)
 RW=rw
+
+fsync_dir() {
+	python3 -I -c 'import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+os.fsync(fd)' "$1"
+}
 
 # ---- T001 to T003, T015: start, findmnt, a changeless session ----
 copy a exp205
@@ -248,6 +256,29 @@ assert os.read(fd, 10) == b"held"
 os.close(fd)
 assert "held" not in os.listdir(w)
 PY
+	# a rename over a file: refused while it is open, never after its close,
+	# although FUSE sends RELEASE after close(2) returned (a race: without
+	# the wait in op_rename() about 1 in 1,000 fails)
+	python3 -I - "$w" <<'PY' || fail "rename over a file just closed"
+import errno, os, sys
+new, old = sys.argv[1] + "/rc-new", sys.argv[1] + "/rc-old"
+def make(p):
+    os.close(os.open(p, os.O_CREAT | os.O_WRONLY, 0o644))
+make(new)
+make(old)
+fd = os.open(old, os.O_RDONLY)
+try:
+    os.rename(new, old)
+    raise SystemExit("rename over an open file succeeded")
+except OSError as e:
+    assert e.errno == errno.EBUSY, e
+os.close(fd)
+for i in range(5000):
+    make(new)
+    os.close(os.open(old, os.O_RDONLY))
+    os.rename(new, old)
+os.unlink(old)
+PY
 	# fsync (T013 basic): returns, the change is committed
 	python3 -I -c "import os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); os.fsync(fd); os.close(fd)" "$w/d" ||
 		fail "fsync"
@@ -367,6 +398,24 @@ grep -q 'log replay: window' "$tmp/log" || fail "unclean: no replay: $(cat "$tmp
 "$B/refs-info" "$itmp/c.raw" 2>/dev/null | grep -q 'Shut down cleanly: *yes' ||
 	fail "unclean: not clean after the replay mount"
 
+# ---- a full volume whose commit for more room fails: EIO, not ENOSPC ----
+copy p exp205
+REFS_FUSE_FAIL_AFTER=1 start "$itmp/p.raw" "$RW,commit=60" && {
+	printf 'kept' >"$m/A/k1"
+	fsync_dir "$m/A" || fail "room: first fsync"
+	mkdir "$m/A/k2" || fail "room: a change before it"
+	truncate -s 1T "$m/A/k1" 2>"$tmp/err" && fail "room: 1 TiB fits"
+	grep -q 'Input/output error' "$tmp/err" ||
+		fail "room: a failed commit is not EIO: $(cat "$tmp/err")"
+	mkdir "$m/A/k3" 2>"$tmp/err" && fail "room: a later change succeeded"
+	grep -q 'Read-only file system' "$tmp/err" ||
+		fail "room: a later change not EROFS: $(cat "$tmp/err")"
+	stop
+}
+"$B/refs-cat" "$itmp/p.raw" /A/k1 2>/dev/null | grep -qx kept ||
+	fail "room: committed file"
+rm -f "$itmp/p.raw"
+
 # ---- T016: a kill after a commit ----
 copy d exp205
 start "$itmp/d.raw" "$RW,commit=60" && {
@@ -399,6 +448,41 @@ start "$itmp/e.raw" "$RW,commit=60" && {
 	stop
 }
 strict "$itmp/e.raw" "full"
+# a file gets clusters up to its end, also where nothing is written: a write
+# or a truncate far past the end that does not fit is refused, and the mount
+# goes on (it ended there with EIO, and the open transaction was lost)
+for v in 3.4 3.14; do
+	"$B/mkfs.refs" -q -V "$v" -c 65536 --size 2G "$itmp/f.raw" >"$tmp/out" 2>&1 ||
+		{ fail "far $v: mkfs: $(cat "$tmp/out")"; continue; }
+	start "$itmp/f.raw" "$RW,commit=60" && {
+		dd if=/dev/zero of="$m/fill" bs=1M 2>/dev/null
+		truncate -s -$((400 * 65536)) "$m/fill" && sync "$m/fill" ||
+			fail "far $v: 400 clusters free"
+		python3 -I - "$m/f" >"$tmp/out" 2>&1 <<'PY' || fail "far $v: $(cat "$tmp/out")"
+import errno, os, sys
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR)
+os.write(fd, b"kept")
+far = 1000 << 16
+for what, f in (("truncate", lambda: os.ftruncate(fd, far)),
+                ("fallocate", lambda: os.posix_fallocate(fd, 0, far)),
+                ("write", lambda: os.pwrite(fd, b"x", far))):
+    try:
+        f()
+        raise SystemExit(what + ": succeeded")
+    except OSError as e:
+        assert e.errno == errno.ENOSPC, (what, e)
+assert os.fstat(fd).st_size == 4
+os.pwrite(fd, b"end", 200 << 16)		# this one fits
+os.fsync(fd)
+PY
+		stop
+	}
+	strict "$itmp/f.raw" "far $v"
+	{ [[ $("$B/refs-cat" "$itmp/f.raw" /f | head -c 4) == kept ]] &&
+	  [[ $("$B/refs-cat" "$itmp/f.raw" /f | tail -c 3) == end ]]; } ||
+		fail "far $v: content"
+	rm -f "$itmp/f.raw"
+done
 
 # ---- T012: journal records per file handle, path operations without ----
 if [[ -f $W/exp234_step01.raw ]]; then
@@ -917,6 +1001,399 @@ PY
 }
 strict "$itmp/j.raw" "GETFLAGS on rw handles"
 rm -f "$itmp/j.raw"
+
+# ---- names that differ only in case (F-NS-028), on every version ----
+# As the kernel's case_checks() (tests/kernel/init.c): the splits of the
+# first 300 names leave page separators that equal a name of the second 300
+# but for the case (F-BTREE-061). A new name that exists in another case is
+# refused with EEXIST, in the open transaction and after a new mount; then
+# renames and deletes by another case.
+cat >"$tmp/case.py" <<'PY'
+import ctypes, errno, os, sys
+m, step, links = sys.argv[1], sys.argv[2], sys.argv[3] == "links"
+N, D = 300, m + "/d/"
+libc = ctypes.CDLL(None, use_errno=True)
+bad = {}
+
+def create(p):
+    os.close(os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+
+def noreplace(p):
+    if libc.renameat2(-100, (m + "/src").encode(), -100, p.encode(), 1):
+        raise OSError(ctypes.get_errno(), "renameat2")
+    os.rename(p, m + "/src")    # the source back, for the next name
+
+def want(what, err, fn, *a):
+    try:
+        fn(*a)
+        got = 0
+    except OSError as e:
+        got = e.errno
+    if got != err:
+        bad.setdefault(what, []).append((a[0], errno.errorcode.get(got, got)))
+
+if step == "make":
+    create(m + "/src")
+    os.mkdir(m + "/d")
+    for c in "Bc":
+        for i in range(N):
+            want("create", 0, create, D + "n%03u%s" % (i, c))
+if step in ("make", "again"):
+    for i in range(N):
+        for f in ("N%03uB", "N%03uc", "N%03ub", "N%03uC", "n%03ub", "n%03uC"):
+            want("found in another case", 0, os.stat, D + f % i)
+    ops = [("create", create), ("mkdir", os.mkdir), ("rename", noreplace)]
+    if links:
+        ops.append(("link", lambda p: os.link(m + "/src", p)))
+    for k, (what, fn) in enumerate(ops):
+        for i in range(N):
+            want(what + " refused", errno.EEXIST, fn, D + "%s%03u%s" %
+                 ("n" if k & 1 else "N", i, "C" if (i ^ k) & 1 else "b"))
+if step == "change":
+    for i in range(N):
+        old = D + "N%03u%s" % (i, "b" if i % 3 == 2 else "C")
+        if i % 3 == 1:
+            want("delete", 0, os.unlink, old)
+        else:
+            want("rename", 0, os.rename, old,
+                 D + "%s%03u" % ("y" if i % 3 else "x", i))
+        want("old name gone", errno.ENOENT, os.stat,
+             D + "n%03u%s" % (i, "B" if i % 3 == 2 else "c"))
+    for i in range(1, N, 3):
+        want("made again in another case", 0, create, D + "N%03uC" % i)
+names = sorted(os.listdir(D))
+if step == "change":
+    exp = ["n%03u%s" % (i, "c" if i % 3 == 2 else "B") for i in range(N)]
+    exp += [("x%03u", "N%03uC", "y%03u")[i % 3] % i for i in range(N)]
+else:
+    exp = ["n%03u%s" % (i, c) for i in range(N) for c in "Bc"]
+if names != sorted(exp):
+    bad["listing"] = sorted(set(names) ^ set(exp))
+for what, l in bad.items():
+    print("%s: %s: %d wrong, first %s" % (step, what, len(l), l[0]))
+sys.exit(bool(bad))
+PY
+# small data on a nearly full volume, as the init does on the driver
+if command -v cc >/dev/null; then
+	cc -O2 -Wall -D_GNU_SOURCE -DSMALL_RW_MAIN -x c -o "$tmp/small-rw" \
+		"$(dirname "$0")/../kernel/small-rw.h" || fail "small-rw does not build"
+	"$B/mkfs.refs" -q -V 3.14 -c 65536 --size 2G "$itmp/s.raw" >"$tmp/out" 2>&1 ||
+		fail "small data: mkfs: $(cat "$tmp/out")"
+	start "$itmp/s.raw" "$RW,commit=60" && {
+		"$tmp/small-rw" "$m" >"$tmp/out" 2>&1 ||
+			fail "small data: $(cat "$tmp/out")"
+		stop
+	}
+	strict "$itmp/s.raw" "small data"
+	rm -f "$itmp/s.raw"
+fi
+# the names cached in several spellings, as the init does on the driver
+if ! command -v cc >/dev/null; then
+	echo "refs-fuse-rw-test: names cached in several spellings: skipped (no cc)"
+	ln -s "$(command -v true)" "$tmp/case-cached"
+	ln -s "$(command -v true)" "$tmp/dead-names"
+else
+	cc -O2 -Wall -DCASE_CACHED_MAIN -x c -o "$tmp/case-cached" \
+		"$(dirname "$0")/../kernel/case-cached.h" ||
+		fail "case-cached does not build"
+	# what is gone and still held, its name given to another one
+	cc -O2 -Wall -DDEAD_NAMES_MAIN -x c -o "$tmp/dead-names" \
+		"$(dirname "$0")/../kernel/dead-names.h" ||
+		fail "dead-names does not build"
+fi
+for v in 3.1 3.4 3.7 3.14; do
+	# 3.1 is only made at some sizes, this is one
+	"$B/mkfs.refs" -q -V "$v" -c 4096 --size 2080374784 "$itmp/n.raw" \
+		>"$tmp/out" 2>&1 || { fail "case $v: mkfs: $(cat "$tmp/out")"; continue; }
+	links=links	# 3.1 and 3.4 have none
+	[[ $v == 3.1 || $v == 3.4 ]] && links=none
+	# commit=60: the first checks run in the open transaction
+	start "$itmp/n.raw" "$RW,commit=60" && {
+		python3 -I "$tmp/case.py" "$m" make $links >"$tmp/out" 2>&1 ||
+			fail "case $v: $(cat "$tmp/out")"
+		stop
+	}
+	start "$itmp/n.raw" "$RW,commit=60" && {
+		python3 -I "$tmp/case.py" "$m" again $links >"$tmp/out" 2>&1 ||
+			fail "case $v, new mount: $(cat "$tmp/out")"
+		python3 -I "$tmp/case.py" "$m" change $links >"$tmp/out" 2>&1 ||
+			fail "case $v: $(cat "$tmp/out")"
+		"$tmp/case-cached" "$m" $links >"$tmp/out" 2>&1 ||
+			fail "case $v, cached names: $(cat "$tmp/out")"
+		"$tmp/dead-names" "$m" none >"$tmp/out" 2>&1 ||
+			fail "$v, held after the end: $(cat "$tmp/out")"
+		stop
+	}
+	strict "$itmp/n.raw" "case $v"
+	rm -f "$itmp/n.raw"
+done
+
+# ---- 1.1 and 1.2 (spec 057): a volume with no cluster left for data takes
+# what needs none (FR-023) ----
+for v in 1.1 1.2; do
+	src=$(ls "${REFS_V1X_DIR:-$HOME/Projects/linux-refs-images/cache}/refs-$v"/base_*.vhd 2>/dev/null | head -1)
+	[[ -n $src ]] || { echo "refs-fuse-rw-test: $v skipped (no image)"; continue; }
+	# a fixed VHD without its footer is a raw disk
+	cp --sparse=always "$src" "$itmp/o.raw" && chmod u+w "$itmp/o.raw" &&
+		truncate -s -512 "$itmp/o.raw"
+	start "$itmp/o.raw" "$RW,commit=60" && {
+		head -c 100000 /dev/zero >"$m/full.bin" || fail "$v full: first file"
+		k=0
+		while avail=$(df --output=avail -B65536 "$m" | tail -1)
+		      ((avail > 0 && k < 200)); do
+			: >"$m/fill$k" || fail "$v full: fill$k"
+			# free clusters in many places take several files
+			for ((n = avail; n; n /= 2)); do
+				truncate -s $((n * 65536)) "$m/fill$k" 2>/dev/null && break
+			done
+			k=$((k + 1))
+			sync -f "$m"
+		done
+		((avail == 0)) || fail "$v full: $avail clusters left"
+		printf 'over' | dd of="$m/full.bin" bs=1 seek=70000 conv=notrunc status=none ||
+			fail "$v full: overwrite"
+		printf 'tail' >>"$m/full.bin" || fail "$v full: append in the last cluster"
+		touch -d @1000000000 "$m/full.bin" || fail "$v full: times"
+		: >"$m/new name" || fail "$v full: new name"
+		truncate -s 200000 "$m/full.bin" 2>"$tmp/out" && fail "$v full: grown"
+		grep -q 'No space left' "$tmp/out" || fail "$v full: $(cat "$tmp/out")"
+		# folders and moves take none either
+		{ mkdir "$m/from" "$m/to" && : >"$m/from/a" && : >"$m/from/b"; } ||
+			fail "$v full: mkdir"
+		ino=$(stat -c %i "$m/from/a")
+		mv "$m/from/a" "$m/to/c" || fail "$v full: move"
+		mv "$m/full.bin" "$m/to/full" || fail "$v full: move with data"
+		[[ $(stat -c %i "$m/to/c") == "$ino" ]] || fail "$v full: a move changed the number"
+		rmdir "$m/from" 2>"$tmp/out" && fail "$v full: rmdir of a folder with a file"
+		grep -q 'not empty' "$tmp/out" || fail "$v full: $(cat "$tmp/out")"
+		mv "$m/from/b" "$m/to/" || fail "$v full: second move"
+		# from is still in the ID of two files
+		rmdir "$m/from" || fail "$v full: rmdir"
+		sync -f "$m"
+		[[ ! -e "$m/from" ]] || fail "$v full: from is still there"
+		: >"$m/to/late" || fail "$v full: a name after the moves"
+		mv -f "$m/to/late" "$m/to/b" || fail "$v full: replace"
+		rm "$m/to/c" || fail "$v full: delete"
+		mkdir "$m/to/up" && mv "$m/to/up" "$m/" || fail "$v full: move a folder"
+		mv "$m/up" "$m/renamed" || fail "$v full: rename a folder"
+		mv "$m/to/full" "$m/full.bin" || fail "$v full: move back"
+		mv "$m/to" "$m/to/x" 2>/dev/null && fail "$v full: a folder into itself"
+		truncate -s 70004 "$m/full.bin" || fail "$v full: truncate"
+		stop
+	}
+	"$B/refs-info" --check --strict "$itmp/o.raw" >"$tmp/out" 2>&1 ||
+		fail "$v full: strict: $(tail -3 "$tmp/out")"
+	[[ $("$B/refs-cat" "$itmp/o.raw" /full.bin 2>/dev/null | tail -c 6 | tr '\0' .) == ..over ]] ||
+		fail "$v full: read back"
+	"$B/refs-ls" -R "$itmp/o.raw" 2>/dev/null | grep -v fill | sort >"$tmp/out"
+	for k in renamed to/b full.bin; do
+		grep -q "$k\$" "$tmp/out" || fail "$v full: $k is not on the volume"
+	done
+	grep -qE '(from|to/c|to/late|up)$' "$tmp/out" && fail "$v full: a removed name is there"
+	rm -f "$itmp/o.raw"
+done
+
+# ---- 1.1 and 1.2: holes and, on 1.2, named streams (spec 057 T074, T076) ----
+for v in 1.1 1.2; do
+	src=$(ls "${REFS_V1X_DIR:-$HOME/Projects/linux-refs-images/cache}/refs-$v"/base_*.vhd 2>/dev/null | head -1)
+	[[ -n $src ]] || continue	# said above
+	img=$itmp/o.raw
+	cp --sparse=always "$src" "$img" && chmod u+w "$img" &&
+		truncate -s -512 "$img"
+	seq 100000 | head -c 400000 >"$tmp/want"
+	start "$img" "$RW" && {
+		cat "$tmp/want" >"$m/holes.bin" || fail "$v holes: create"
+		sync -f "$m"
+		python3 -I - "$m/holes.bin" "$tmp/want" "$v" >"$tmp/out" 2>&1 <<-'PY' || fail "$v holes: $(cat "$tmp/out")"
+			import ctypes, errno, os, sys
+			libc = ctypes.CDLL(None, use_errno=True)
+			libc.fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64)
+			for p in sys.argv[1:3]:
+			    fd = os.open(p, os.O_RDWR)
+			    # keep the size and punch: 60,000 to 330,000, then data in it
+			    if p == sys.argv[1]:
+			        used = os.fstat(fd).st_blocks
+			        if libc.fallocate(fd, 3, 60000, 270000):
+			            sys.exit("punch: " + os.strerror(ctypes.get_errno()))
+			        os.fsync(fd)
+			        if os.fstat(fd).st_blocks >= used:
+			            sys.exit("a hole gave nothing back")
+			    else:
+			        os.pwrite(fd, bytes(270000), 60000)
+			    os.pwrite(fd, b"in the hole", 200000)
+			    os.close(fd)
+			p, name = sys.argv[1], "user.Str\u00e9am"
+			data = bytes(i * 7 % 251 for i in range(60000))
+			try:
+			    os.setxattr(p, "user.first", b"one")
+			    if sys.argv[3] == "1.1":
+			        sys.exit("1.1 took a named stream")
+			except OSError as e:
+			    if sys.argv[3] != "1.1" or e.errno != errno.EOPNOTSUPP:
+			        raise
+			    sys.exit(0)
+			os.setxattr(p, name, data)
+			os.setxattr(p, "user.gone", data[:9000])
+			os.removexattr(p, "user.gone")
+			if sorted(x for x in os.listxattr(p) if x.startswith("user.")) != [name, "user.first"]:
+			    sys.exit("names %s" % os.listxattr(p))
+			if os.getxattr(p, name) != data:
+			    sys.exit("another content")
+		PY
+		cmp "$m/holes.bin" "$tmp/want" || fail "$v holes: content"
+		stop
+	}
+	strict "$img" "$v holes"
+	"$B/refs-cat" "$img" /holes.bin 2>/dev/null | cmp - "$tmp/want" ||
+		fail "$v holes: read back"
+	if [[ $v == 1.2 ]]; then
+		[[ $("$B/refs-cat" --stream first "$img" /holes.bin 2>/dev/null) == one ]] ||
+			fail "$v streams: read back"
+	fi
+	rm -f "$img"
+done
+
+# ---- 1.1 and 1.2: the steps the init runs on the driver too (T083) ----
+here=$(cd "$(dirname "$0")/../kernel" && pwd)
+v1x=$tmp/v1x-rw
+if ! command -v gcc >/dev/null || ! gcc -O2 -Wall -D_GNU_SOURCE \
+	-DV1X_RW_MAIN -x c -o "$v1x" "$here/v1x-rw.h"; then
+	fail "v1x-rw.h does not build"
+	v1x=
+fi
+# free clusters the strict checker counts, less what Windows holds back
+v1x_free() {
+	"$B/refs-info" --check --strict "$1" 2>/dev/null |
+		awk -v held="$2" '/Allocator rows:/ { print $(NF - 2) - held }'
+}
+for v in 1.1 1.2; do
+	src=$(ls "${REFS_V1X_DIR:-$HOME/Projects/linux-refs-images/cache}/refs-$v"/base_*.vhd 2>/dev/null | head -1)
+	[[ -n $src && -n $v1x ]] || continue	# said above
+	held=2140
+	[[ $v == 1.2 ]] && held=6640
+	cp --sparse=always "$src" "$itmp/base.raw" && chmod u+w "$itmp/base.raw" &&
+		truncate -s -512 "$itmp/base.raw"
+	img=$itmp/o.raw
+	cp --sparse=always "$itmp/base.raw" "$img"
+	# read-only: not a byte written
+	start "$img" "ro" && {
+		find "$m" -type f -name '*[13579]*' -exec cat {} + >/dev/null 2>&1
+		touch "$m/new" 2>/dev/null && fail "$v read-only: written"
+		stop
+	}
+	cmp "$img" "$itmp/base.raw" || fail "$v read-only: the image changed"
+	start "$img" "ro" && { ls -lR "$m" >/dev/null 2>&1; stop; }
+	start "$img" "$RW" && {
+		ls -lR "$m" >/dev/null 2>&1
+		avail=$(df --output=avail -B65536 "$m" | tail -1)
+		((avail == $(v1x_free "$itmp/base.raw" $held))) ||
+			fail "$v statfs: $avail clusters"
+		stop
+	}
+	cmp "$img" "$itmp/base.raw" || fail "$v without a change: the image changed"
+	start "$img" "$RW,commit=60" && {
+		"$v1x" steps "$m" driver >"$tmp/out" 2>&1 ||
+			fail "$v steps: $(cat "$tmp/out")"
+		"$tmp/case-cached" "$m" none >"$tmp/out" 2>&1 ||
+			fail "$v cached names: $(cat "$tmp/out")"
+		"$tmp/dead-names" "$m" over >"$tmp/out" 2>&1 ||
+			fail "$v, held after the end: $(cat "$tmp/out")"
+		stop
+	}
+	strict "$img" "$v steps"
+	"$here/v1x-check.sh" "$B" "$img" "$tmp" >"$tmp/out" 2>&1 ||
+		fail "$v steps: $(cat "$tmp/out")"
+	# each commit opens the volume again: that is no unclean volume
+	grep -q 'not shut down cleanly' "$tmp/log" && fail "$v: called unclean while written"
+	cp --sparse=always "$itmp/base.raw" "$img"
+	start "$img" "$RW,commit=60" && {
+		"$v1x" full "$m" driver >"$tmp/out" 2>&1 ||
+			fail "$v full: $(cat "$tmp/out")"
+		stop
+	}
+	strict "$img" "$v full"
+	# commit=: on the volume without a sync; a write error stops the writing
+	cp --sparse=always "$itmp/base.raw" "$img"
+	start "$img" "$RW,commit=1" && {
+		printf 'timer' >"$m/timer"
+		sleep 2.5
+		cp --sparse=always "$img" "$itmp/o2.raw"
+		"$B/refs-cat" "$itmp/o2.raw" /timer 2>/dev/null | grep -qx timer ||
+			fail "$v commit=1: not on disk after 2.5 s"
+		stop
+	}
+	strict "$img" "$v commit=1"
+	REFS_FUSE_FAIL_AFTER=1 start "$img" "$RW,commit=60" && {
+		printf 'kept' >"$m/k1"
+		fsync_dir "$m" || fail "$v write error: first fsync"
+		# the first new cluster of a session already meets the error
+		printf 'lost' 2>/dev/null >"$m/k2"
+		fsync_dir "$m" 2>/dev/null && fail "$v write error: fsync succeeded"
+		mkdir "$m/k3" 2>"$tmp/err" && fail "$v write error: a later change"
+		grep -q 'Read-only file system' "$tmp/err" ||
+			fail "$v write error: not EROFS: $(cat "$tmp/err")"
+		[[ $(cat "$m/timer") == timer ]] || fail "$v write error: reading stopped"
+		stop
+		[[ $(grep -c 'writing stopped' "$tmp/log") == 1 ]] ||
+			fail "$v write error: log line"
+	}
+	"$B/refs-cat" "$img" /k1 2>/dev/null | grep -qx kept ||
+		fail "$v write error: the committed file"
+	"$B/refs-ls" "$img" / 2>/dev/null | grep -q 'k[23]$' &&
+		fail "$v write error: a lost name is there"
+	# not shut down cleanly (T097): killed, without the mark, one slot torn
+	cp --sparse=always "$itmp/base.raw" "$img"
+	start "$img" "$RW,commit=60" && {
+		mkdir "$m/k" && printf 'durable' >"$m/k/kd" &&
+			head -c 200000 /dev/zero | tr '\0' d >"$m/k/big"
+		fsync_dir "$m/k" || fail "$v kill: fsync"
+		printf 'gone' >"$m/k/kg"
+		kill -KILL "$pid"
+		wait "$pid" 2>/dev/null
+		pid=
+		fusermount3 -u "$m" 2>/dev/null || fusermount3 -uz "$m"
+	}
+	for how in killed mark torn; do
+		w="$v $how"
+		[[ $how == killed ]] || "$here/../crash/unclean1x.py" "$how" "$img" ||
+			fail "$w: unclean1x.py"
+		"$B/refs-info" "$img" 2>/dev/null | grep -q 'Shut down cleanly: *no' ||
+			[[ $how == torn ]] || fail "$w: called clean"
+		cp --sparse=always "$img" "$itmp/o2.raw"
+		start "$img" ro && {
+			[[ $(cat "$m/k/kd") == durable ]] || fail "$w: ro read"
+			stop
+		}
+		cmp "$img" "$itmp/o2.raw" || fail "$w: a read-only mount wrote"
+		# with nothing changed the unmount makes it clean
+		start "$itmp/o2.raw" "$RW" && stop
+		strict "$itmp/o2.raw" "$w, nothing changed"
+		start "$img" "$RW,commit=60" && {
+			[[ $(cat "$m/k/kd") == durable ]] || fail "$w: read"
+			[[ -e $m/k/kg ]] && fail "$w: the lost file"
+			rm "$m/k/big" && mkdir "$m/k/$how" &&
+				head -c 300000 /dev/zero | tr '\0' e >"$m/k/big" ||
+				fail "$w: writing"
+			stop
+		}
+		strict "$img" "$w"
+		[[ $("$B/refs-cat" "$img" /k/big 2>/dev/null | tr -d e | wc -c) == 0 &&
+			$("$B/refs-cat" "$img" /k/big 2>/dev/null | wc -c) == 300000 ]] ||
+			fail "$w: read back"
+	done
+	# a damaged page the last checkpoint needs: refused, with the reason
+	"$here/../crash/unclean1x.py" page "$img" || fail "$v, a damaged page: unclean1x.py"
+	start "$img" ro && stop
+	cp --sparse=always "$img" "$itmp/o2.raw"
+	if "$F" -o "$RW" "$img" "$m" >"$tmp/log" 2>&1; then
+		fail "$v, a damaged page: mounted"
+		stop
+	fi
+	grep -q 'whose last checkpoint is not whole' "$tmp/log" ||
+		fail "$v, a damaged page: $(cat "$tmp/log")"
+	cmp "$img" "$itmp/o2.raw" || fail "$v, a damaged page: written"
+	rm -f "$img" "$itmp/o2.raw" "$itmp/base.raw"
+done
 
 if ((fails)); then
 	echo "refs-fuse-rw-test: $fails failed"

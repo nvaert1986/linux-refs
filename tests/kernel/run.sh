@@ -40,6 +40,12 @@
 # at once; tests/soak/kernel-soak.sh; rw=soakwsl: serial rwsoak<N>wsl,
 # mounted with -o wsl), rw=p16 (serial rwp16<N>: the 1.6
 # features on a writable mount, 2.2; write-itest.sh checks the image),
+# rw=case (serial rwcase<N>: names that differ only in case, the same),
+# rw=small (serial rwsmall<N>: small data on a nearly full volume),
+# rw=long (serial rwlong<N>: long folder names, long_checks() in the init),
+# rw=v1x, rw=v1full, rw=v1err, rw=v1cut, rw=v1torn, rw=v1bad (spec 057:
+# writing 1.1 and 1.2, see v1x_checks() in the init; every write to a v1err
+# disk fails), rw=v1case (rw=case on one of them),
 # rw=nbdspace (with nbd: a Storage Spaces space served by sspaces-export
 # --read-write; the init runs the step file on its ReFS partition, serial
 # rwnbdsp<N>), nbd (with rw=...: IMAGE is the
@@ -119,6 +125,10 @@ for arg in "$@"; do
 		[[ $arg == *::rw=soak* ]] && serial=rwsoak$i
 		[[ $arg == *::rw=soakwsl* ]] && serial=rwsoak${i}wsl
 		[[ $arg == *::rw=p16* ]] && serial=rwp16$i
+		[[ $arg == *::rw=case* ]] && serial=rwcase$i
+		[[ $arg == *::rw=small* ]] && serial=rwsmall$i
+		[[ $arg == *::rw=long* ]] && serial=rwlong$i
+		[[ $arg =~ ::rw=v1(x|full|err|case|cut|torn|bad) ]] && serial=rwv1${BASH_REMATCH[1]}$i
 		[[ $arg =~ ::rw=wsl([0-9]+) ]] && serial=rwwsl${BASH_REMATCH[1]}x$i
 		[[ $arg == *::rw=replay* ]] && serial=rwreplay$i
 		[[ $arg == *::rw=replayref* ]] && serial=rwreplayref$i
@@ -152,6 +162,10 @@ for arg in "$@"; do
 	if [[ $arg == *::nbd* ]]; then
 		# IMAGE is the unix socket of an NBD server (tests/crash/logdev)
 		disks+=(-drive "driver=nbd,server.type=unix,server.path=$img,if=none,id=d$i,cache=none"
+			-device "$dev")
+	elif [[ $arg == *::rw=v1err* ]]; then
+		# every write of the guest fails (EIO), reads go on
+		disks+=(-drive "driver=raw,file.driver=blkdebug,file.image.driver=file,file.image.filename=$img,file.inject-error.0.event=none,file.inject-error.0.iotype=write,file.inject-error.0.errno=5,if=none,id=d$i"
 			-device "$dev")
 	else
 		disks+=(-drive "file=$img,format=$fmt,if=none,id=d$i,readonly=$ro" -device "$dev")
@@ -271,6 +285,11 @@ if ! flock -s -n 9; then
 	flock -s 9
 fi
 flock -u 8
+# a lab VM that was just shut down: its process ends a little later
+for ((i = 0; i < 30; i++)); do
+	ps -C VBoxHeadless >/dev/null || break
+	sleep 1
+done
 ps -C VBoxHeadless >/dev/null &&
 	{ echo "run: a VirtualBox VM runs without holding $vmlock"; exit 1; }
 accel=(-accel tcg)
@@ -299,15 +318,16 @@ grep -q 'REFS-INIT: done' "$log" || { echo "run: the init did not finish"; fail=
 # tests/kernel/config/base.config)
 grep -q 'smp: Brought up 1 node, 4 CPUs' "$log" ||
 	{ echo "run: the guest did not bring up 4 CPUs"; fail=1; }
-tests=$(grep -c '^REFS-TEST: ok' "$log")
-if grep -q '^REFS-TEST: FAIL' "$log"; then
-	grep '^REFS-TEST: FAIL' "$log"
+tests=$(grep -ac 'REFS-TEST: ok' "$log")
+# anywhere in a line: a kernel line may be printed right before it
+if grep -aq 'REFS-TEST: FAIL' "$log"; then
+	grep -a 'REFS-TEST: FAIL' "$log"
 	fail=1
 fi
 ((tests)) && echo "run: $tests init checks passed"
 # the init's own count: kernel lines on the same console can split a
-# check's line, so a FAIL may not start a line (the counts above vary
-# for the same reason)
+# check's line in the middle of "FAIL" itself (the counts above vary for
+# the same reason)
 nfail=$(sed -n 's/^.*REFS-INIT: done, \([0-9]*\) failed.*$/\1/p' "$log" | tail -1)
 if [[ -n $nfail && $nfail != 0 ]]; then
 	echo "run: the init counted $nfail failed checks"
@@ -318,8 +338,8 @@ if grep -qE 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more th
 	grep -E -m5 'Kernel panic|Oops|BUG:|KASAN|UBSAN|WARNING: CPU|blocked for more than|write to read-only|possible (circular|recursive) locking|inconsistent lock state|sleeping function called' "$log"
 	fail=1
 fi
-suites=$(grep -cE '^\[ *[0-9.]+\] ok [0-9]+ refs_' "$log")
-bad=$(grep -cE '^\[ *[0-9.]+\] not ok [0-9]+ refs_' "$log")
+read -r suites bad results announced \
+	< <("$repo/tests/kernel/kunit-count.sh" "$log")
 echo "run: KUnit: $suites suites passed, $bad failed (console: $log)"
 ((bad)) && fail=1
 # dm-sspaces runs its own KUnit suite when it loads
@@ -331,6 +351,12 @@ fi
 # REFS_NO_KUNIT=1: campaign boots run with kunit.enable=0
 if [[ -z ${REFS_NO_KUNIT:-} ]]; then
 	((suites)) || { echo "run: no KUnit results"; fail=1; }
+	# a suite whose result is not in the log did not pass (with
+	# kunit.enable=0 the kernel announces its suites and runs none)
+	if [[ $announced != - && $announced != "$results" ]]; then
+		echo "run: KUnit: $results results, the kernel announced $announced suites"
+		fail=1
+	fi
 fi
 # every image's tree against its manifest
 i=0

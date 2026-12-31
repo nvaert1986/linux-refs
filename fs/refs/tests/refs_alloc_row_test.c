@@ -423,7 +423,7 @@ static void arow_short_rows(struct kunit *test)
 		/* a row made by the allocator */
 		r.start = 0x24;
 		r.len = 12;
-		r.minor = want[i].minor;
+		r.vkey = want[i].minor;
 		KUNIT_ASSERT_EQ(test, refs_arow_make_bitmap(&r), 0);
 		KUNIT_EXPECT_EQ(test, r.bm_len, 8);
 		KUNIT_EXPECT_MEMEQ(test, r.bm, want[i].bytes, 8);

@@ -131,23 +131,23 @@ static u32 put_name(u8 *p, const u8 *name, u16 units)
 
 /**
  * refs_wrec_i30_row() - the `$I30` row of a directory record (F-WR-043)
- * @minor: 4, 7 or 14
+ * @vkey: version key (refs_wver_key())
  * @r: gets the row; key and value point into @buf
  * @buf: storage
  * @buflen: its size (REFS_WREC_ROWBUF)
  *
  * Return: 0, -EINVAL for another version, -ENOSPC for a small @buf.
  */
-int refs_wrec_i30_row(u8 minor, struct refs_row *r, u8 *buf, u32 buflen)
+int refs_wrec_i30_row(u8 vkey, struct refs_row *r, u8 *buf, u32 buflen)
 {
 	static const u8 i30[8] = { '$', 0, 'I', 0, '3', 0, '0', 0 };
 	u32 vlen = WR_I30_HDR + WR_I30_BODY;
 	u8 *k = buf, *val = buf + WR_I30_KEYROOM;
 	u32 kl;
 
-	if (!refs_wver_rf_built(minor))
+	if (!refs_wver_rf_built(vkey))
 		return -EINVAL;
-	if (refs_wver_rf34(minor))
+	if (refs_wver_rf34(vkey))
 		vlen += WR_I30_PAD_34;
 	if (buflen < WR_I30_KEYROOM + vlen)
 		return -ENOSPC;
@@ -156,7 +156,7 @@ int refs_wrec_i30_row(u8 minor, struct refs_row *r, u8 *buf, u32 buflen)
 	refs_put_le32(val + 8, WR_I30_HDR);
 	memcpy(val + WR_I30_HDR, wr_i30_start, sizeof(wr_i30_start));
 	refs_put_le32(k, vlen);
-	if (refs_wver_rf34(minor)) {
+	if (refs_wver_rf34(vkey)) {
 		/* simple key: type 0x90, u16 0, the name (F-REC-028) */
 		refs_put_le16(k + WR_PREFIX, WR_ATTR_I30);
 		memcpy(k + WR_PREFIX + 4, i30, sizeof(i30));
@@ -204,14 +204,14 @@ u32 refs_wrec_n38_len(u16 units)
  */
 u32 refs_wrec_n38_word3(const struct refs_vbr *v)
 {
-	if (!v || refs_wver_rf34(v->minor) || !refs_wns_rules34(v))
+	if (!v || refs_wver_rf34(refs_wver_key(v)) || !refs_wns_rules34(v))
 		return 0;
-	return v->minor == 7 ? 0x1000C : 0xC;
+	return refs_wver_key(v) == 7 ? 0x1000C : 0xC;
 }
 
 /**
  * refs_wrec_name_row() - the own name row of a directory record
- * @minor: 4, 7 or 14
+ * @vkey: version key (refs_wver_key())
  * @parent: the parent directory's object ID
  * @name: the name, UTF-16LE
  * @units: its length, 1 to 255 code units
@@ -232,7 +232,7 @@ u32 refs_wrec_n38_word3(const struct refs_vbr *v)
  * Return: 0, -EINVAL for a bad argument or a 3.4 length that does not
  * hold the name, -ENOSPC for a small @buf.
  */
-int refs_wrec_name_row(u8 minor, u64 parent, const u8 *name, u16 units,
+int refs_wrec_name_row(u8 vkey, u64 parent, const u8 *name, u16 units,
 		       const struct refs_wrec_n38 *n38, struct refs_row *r,
 		       u8 *buf, u32 buflen)
 {
@@ -240,9 +240,9 @@ int refs_wrec_name_row(u8 minor, u64 parent, const u8 *name, u16 units,
 	u32 kp, i;
 
 	if (!name || !units || units > 255 ||
-	    !refs_wver_rf_built(minor) || (refs_wver_rf34(minor) && !n38))
+	    !refs_wver_rf_built(vkey) || (refs_wver_rf34(vkey) && !n38))
 		return -EINVAL;
-	if (!refs_wver_rf34(minor) && n38 && n38->word3) {
+	if (!refs_wver_rf34(vkey) && n38 && n38->word3) {
 		u32 vl = n38->val_len;
 
 		if (vl < WR_N38_HDR + WR_N38_NAME + 2u * units)
@@ -266,7 +266,7 @@ int refs_wrec_name_row(u8 minor, u64 parent, const u8 *name, u16 units,
 					.val_len = vl };
 		return 0;
 	}
-	if (refs_wver_rf34(minor)) {
+	if (refs_wver_rf34(vkey)) {
 		u32 vl = n38->val_len;
 
 		if (vl < WR_N38_HDR + WR_N38_NAME + 2u * units)
@@ -341,76 +341,161 @@ int refs_wrec_build(const struct refs_vbr *v, u64 table_id, u32 schema,
 	return refs_wbulk_embedded(&w, rows, n, out, max, len);
 }
 
-/* Offset and width of each patchable field (F-REC-010 to F-REC-024) */
-static const struct {
+/* Offset and width of a field of the standard information; no width: none */
+struct wr_field {
 	u8 off;
 	u8 width;
-} wr_fields[REFS_WREC_F_COUNT] = {
+};
+
+/* 3.x (F-REC-010 to F-REC-025) */
+static const struct wr_field wr_fields[REFS_WREC_F_COUNT] = {
 	[REFS_WREC_F_CTIME] = { REFS_WREC_SI_CTIME, 8 },
 	[REFS_WREC_F_WTIME] = { REFS_WREC_SI_WTIME, 8 },
 	[REFS_WREC_F_CHTIME] = { REFS_WREC_SI_CHTIME, 8 },
 	[REFS_WREC_F_ATIME] = { REFS_WREC_SI_ATIME, 8 },
 	[REFS_WREC_F_ATTR] = { REFS_WREC_SI_ATTR, 4 },
+	[REFS_WREC_F_FLAGS] = { REFS_WREC_SI_FLAGS, 4 },
+	[REFS_WREC_F_SEC] = { REFS_WREC_SI_SEC, 8 },
 	[REFS_WREC_F_SIZE] = { REFS_WREC_SI_SIZE, 8 },
 	[REFS_WREC_F_ALLOC] = { REFS_WREC_SI_ALLOC, 8 },
 	[REFS_WREC_F_USN] = { REFS_WREC_SI_USN, 8 },
 	[REFS_WREC_F_JOURNAL] = { REFS_WREC_SI_USN + 8, 8 },
+	[REFS_WREC_F_EA] = { REFS_WREC_SI_EA, 4 },
+	[REFS_WREC_F_REPARSE] = { REFS_WREC_SI_REPARSE, 4 },
 	[REFS_WREC_F_NUMBER] = { REFS_WREC_SI_NUMBER, 8 },
+	[REFS_WREC_F_COUNTER] = { REFS_WREC_SI_NUMBER, 8 },
 	[REFS_WREC_F_ORIG_NUMBER] = { REFS_WREC_SI_ORIG, 8 },
 	[REFS_WREC_F_ORIG_DIR] = { REFS_WREC_SI_ORIG + 8, 8 },
 	[REFS_WREC_F_LINKS] = { REFS_WREC_SI_LINKS, 4 },
+	[REFS_WREC_F_STREAM_ID] = { REFS_WREC_SI_STREAM_ID, 4 },
 };
 
 /*
- * The standard information of a found record: the index root's header
- * offset 0xA8 and fixed size 0x28 put it at +0x28 (F-REC-009, F-WR-095); a
- * record of another form is not edited
+ * 1.1 and 1.2 (F-V1X-018, F-V1X-036, F-V1X-037, F-V1X-046). A moved file
+ * keeps its first folder and number there, so there are no fields for them;
+ * the link count is a u16.
  */
-static int si_at(const u8 *rec, u32 len, enum refs_wrec_field f, u32 *off)
+static const struct wr_field wr_fields_1x[REFS_WREC_F_COUNT] = {
+	[REFS_WREC_F_CTIME] = { REFS_WREC_SI_CTIME, 8 },
+	[REFS_WREC_F_WTIME] = { REFS_WREC_SI_WTIME, 8 },
+	[REFS_WREC_F_CHTIME] = { REFS_WREC_SI_CHTIME, 8 },
+	[REFS_WREC_F_ATIME] = { REFS_WREC_SI_ATIME, 8 },
+	[REFS_WREC_F_ATTR] = { REFS_WREC_SI_ATTR, 4 },
+	[REFS_WREC_F_FLAGS] = { REFS_WREC_SI_FLAGS, 4 },
+	[REFS_WREC_F_HOME] = { REFS_V1X_SI_HOME_OFF, 8 },
+	[REFS_WREC_F_NUMBER] = { REFS_V1X_SI_FILENO_OFF, 8 },
+	[REFS_WREC_F_SEC] = { REFS_V1X_SI_SEC_OFF, 8 },
+	[REFS_WREC_F_SIZE] = { REFS_V1X_SI_SIZE_OFF, 8 },
+	[REFS_WREC_F_ALLOC] = { REFS_V1X_SI_ALLOC_OFF, 8 },
+	[REFS_WREC_F_USN] = { REFS_V1X_SI_USN_OFF, 8 },
+	[REFS_WREC_F_JOURNAL] = { REFS_V1X_SI_USN_OFF + 8, 8 },
+	[REFS_WREC_F_EA] = { REFS_V1X_SI_EA_OFF, 4 },
+	[REFS_WREC_F_REPARSE] = { REFS_V1X_SI_REPARSE_OFF, 4 },
+	[REFS_WREC_F_COUNTER] = { REFS_V1X_SI_COUNTER_OFF, 8 },
+	[REFS_WREC_F_LINKS] = { REFS_V1X_SI_LINKS_OFF, 2 },
+};
+
+/* The place of @f in the records of a version, NULL when they have none */
+static const struct wr_field *wr_field(u8 vkey, enum refs_wrec_field f)
+{
+	const struct wr_field *t = refs_wver_rf1x(vkey) ? wr_fields_1x :
+							  wr_fields;
+
+	return (u32)f < REFS_WREC_F_COUNT && t[f].width ? &t[f] : NULL;
+}
+
+/*
+ * The standard information of a found record: the index root's header
+ * offset 0xA8 and fixed size 0x28 put it at +0x28 (F-REC-009, F-WR-095,
+ * F-V1X-018); a record of another form is not edited
+ */
+static int si_check(const u8 *rec, u32 len, enum refs_wrec_field f)
 {
 	if (!rec || (u32)f >= REFS_WREC_F_COUNT)
 		return -EINVAL;
 	if (len < REFS_REC_IHDR_OFF || refs_le32(rec) != REFS_REC_IHDR_OFF ||
 	    refs_le16(rec + 4) != REFS_WREC_SI0)
 		return -REFS_EFSCORRUPTED;
-	*off = REFS_WREC_SI0 + wr_fields[f].off;
 	return 0;
+}
+
+/**
+ * refs_wrec_peek_si() - a field of a record the caller has checked
+ * @vkey: version key of the volume (refs_wver_key())
+ * @rec: the record value, at least REFS_REC_IHDR_OFF bytes
+ * @f: the field
+ *
+ * Return: the field, 0 when the version's records do not have it.
+ */
+u64 refs_wrec_peek_si(u8 vkey, const u8 *rec, enum refs_wrec_field f)
+{
+	const struct wr_field *w = wr_field(vkey, f);
+
+	if (!w)
+		return 0;
+	rec += REFS_WREC_SI0 + w->off;
+	return w->width == 2 ? refs_le16(rec) :
+	       w->width == 4 ? refs_le32(rec) : refs_le64(rec);
+}
+
+/**
+ * refs_wrec_poke_si() - set a field of a record the caller has checked
+ * @vkey: version key of the volume
+ * @rec: the record value, at least REFS_REC_IHDR_OFF bytes
+ * @f: the field; one the version's records do not have is not written
+ * @value: the new value, cut to the field's width
+ */
+void refs_wrec_poke_si(u8 vkey, u8 *rec, enum refs_wrec_field f, u64 value)
+{
+	const struct wr_field *w = wr_field(vkey, f);
+
+	if (!w)
+		return;
+	rec += REFS_WREC_SI0 + w->off;
+	if (w->width == 2)
+		refs_put_le16(rec, (u16)value);
+	else if (w->width == 4)
+		refs_put_le32(rec, (u32)value);
+	else
+		refs_put_le64(rec, value);
 }
 
 /**
  * refs_wrec_patch_si() - change one field of a record's standard
  *	information in place (T013, 035 T016)
+ * @vkey: version key of the volume (refs_wver_key())
  * @rec: the record value (a copy of the found value; its length stays)
  * @len: its length
  * @f: the field
- * @value: the new value (a u32 field takes the low half; a larger value
- *	is refused)
+ * @value: the new value (a narrower field takes the low part; a larger
+ *	value is refused)
  *
  * Only the field's bytes change; the caller writes the record back through
  * 032's update of the row that holds it.
  *
- * Return: 0, -EINVAL, -ERANGE for a value wider than the field,
- * -REFS_EFSCORRUPTED for a record without the standard information form.
+ * Return: 0, -EINVAL, -EOPNOTSUPP for a field the version's records do not
+ * have, -ERANGE for a value wider than the field, -REFS_EFSCORRUPTED for a
+ * record without the standard information form.
  */
-int refs_wrec_patch_si(u8 *rec, u32 len, enum refs_wrec_field f, u64 value)
+int refs_wrec_patch_si(u8 vkey, u8 *rec, u32 len, enum refs_wrec_field f,
+		       u64 value)
 {
-	u32 off;
-	int ret = si_at(rec, len, f, &off);
+	const struct wr_field *w = wr_field(vkey, f);
+	int ret = si_check(rec, len, f);
 
 	if (ret)
 		return ret;
-	if (wr_fields[f].width == 4) {
-		if (value > 0xFFFFFFFFULL)
-			return -ERANGE;
-		refs_put_le32(rec + off, (u32)value);
-	} else {
-		refs_put_le64(rec + off, value);
-	}
+	if (!w)
+		return -EOPNOTSUPP;
+	if (w->width < 8 && value >> (8 * w->width))
+		return -ERANGE;
+	refs_wrec_poke_si(vkey, rec, f, value);
 	return 0;
 }
 
 /**
  * refs_wrec_get_si() - read one field of a record's standard information
+ * @vkey: version key of the volume
  * @rec: the record value
  * @len: its length
  * @f: the field
@@ -418,25 +503,25 @@ int refs_wrec_patch_si(u8 *rec, u32 len, enum refs_wrec_field f, u64 value)
  *
  * Return: as refs_wrec_patch_si().
  */
-int refs_wrec_get_si(const u8 *rec, u32 len, enum refs_wrec_field f,
+int refs_wrec_get_si(u8 vkey, const u8 *rec, u32 len, enum refs_wrec_field f,
 		     u64 *value)
 {
-	u32 off;
-	int ret = si_at(rec, len, f, &off);
+	int ret = si_check(rec, len, f);
 
 	if (ret)
 		return ret;
-	*value = wr_fields[f].width == 4 ? refs_le32(rec + off) :
-					   refs_le64(rec + off);
+	if (!wr_field(vkey, f))
+		return -EOPNOTSUPP;
+	*value = refs_wrec_peek_si(vkey, rec, f);
 	return 0;
 }
 
 /* The version's policy for a 3.4, 3.7 or 3.14 volume with default checksums */
 static int wr_policy(const struct refs_vbr *v, const struct refs_wns_policy **p)
 {
-	if (!v || v->v1x || v->major != 3)
+	if (!v)
 		return -EOPNOTSUPP;
-	return refs_wns_policy_get(v->minor, p);
+	return refs_wns_policy_get(refs_wver_key(v), p);
 }
 
 /**
@@ -492,7 +577,7 @@ int refs_wrec_new_file(const struct refs_vbr *v, const struct refs_wrec_new *in,
 	ret = refs_wdata_empty_rows(v, s.attr & REFS_WREC_ATTR_INTEGRITY, rows,
 				    ARRAY_SIZE(rows), &n, buf, WR_DATA_BUF);
 	/* 3.1/3.2: the rows go to the record's leaf page (the caller's) */
-	if (refs_wver_rf31(v->minor))
+	if (refs_wver_rf31(refs_wver_key(v)))
 		n = 0;
 	/*
 	 * 3.1/3.2: the record root's +0x16 is the file's own integrity
@@ -501,7 +586,7 @@ int refs_wrec_new_file(const struct refs_vbr *v, const struct refs_wrec_new *in,
 	 */
 	if (!ret)
 		ret = refs_wrec_build(v, in->holder, pol->file_schema,
-				      refs_wver_rf31(v->minor) &&
+				      refs_wver_rf31(refs_wver_key(v)) &&
 				      (s.attr & REFS_WREC_ATTR_INTEGRITY) ?
 				      (v->cluster_size == 4096 ?
 				       REFS_CSUM_CRC32C : REFS_CSUM_CRC64) : 0,
@@ -526,7 +611,7 @@ static int dir_si(const struct refs_vbr *v, const struct refs_wns_policy *pol,
 		s.times[i] = in->time;
 	s.attr = refs_wrec_inherit(in->parent_attr, true);
 	/* F-WR-043 (corrected 2026-12-06): 0x10000000 at mkdir on 3.4/3.7 */
-	if (v->minor != 14)
+	if (refs_wver_key(v) != 14)
 		s.attr |= REFS_WREC_ATTR_DIR_FORM;
 	if (pol->case_sensitive)
 		s.flags = in->parent_flags & REFS_WREC_FLAG_CASE;
@@ -576,11 +661,11 @@ int refs_wrec_dir_rows(const struct refs_vbr *v, const struct refs_wrec_new *in,
 	n38.attr = attr | REFS_WREC_ATTR_DIR_FORM;
 	n38.val_len = refs_wrec_n38_len(in->name_units);
 	n38.word3 = refs_wrec_n38_word3(v);
-	ret = refs_wrec_name_row(v->minor, in->parent, in->name,
+	ret = refs_wrec_name_row(refs_wver_key(v), in->parent, in->name,
 				 in->name_units, &n38, &rows[0], buf,
 				 REFS_WREC_ROWBUF);
 	if (!ret)
-		ret = refs_wrec_i30_row(v->minor, &rows[1],
+		ret = refs_wrec_i30_row(refs_wver_key(v), &rows[1],
 					buf + REFS_WREC_ROWBUF,
 					REFS_WREC_ROWBUF);
 	return ret;
@@ -628,7 +713,7 @@ int refs_wrec_new_dir(const struct refs_vbr *v, const struct refs_wrec_new *in,
 	buf = refs_alloc(2 * REFS_WREC_ROWBUF);
 	if (!buf)
 		return -ENOMEM;
-	if (refs_wver_rf31(v->minor))
+	if (refs_wver_rf31(refs_wver_key(v)))
 		n = 0;
 	else
 		ret = refs_wrec_dir_rows(v, in, rows, buf);

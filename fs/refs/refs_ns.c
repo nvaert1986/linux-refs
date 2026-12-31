@@ -13,6 +13,7 @@
 #include "refs_stream.h"
 #include "refs_upcase.h"
 #include "refs_util.h"
+#include "refs_wver.h"
 
 #define KEY_OWN		0x10	/* F-NS-002 */
 #define KEY_FILENO	0x20	/* F-NS-004 */
@@ -300,6 +301,26 @@ int refs_ns_key_cmp_nocase(const void *ctx, const u8 *a, u16 alen,
 	return dirkey_cmp(ctx, a, alen, b, blen, false, res);
 }
 
+/**
+ * refs_ns_cmp_of() - the key order of a version's directory tables
+ * @vkey: version key (refs_wver_key())
+ * @nocase: names equal after upcasing compare equal (a search)
+ *
+ * 1.x has its own order (F-V1X-043): the 0x20 rows compare as u32 words,
+ * not as numbers. The reader and the writer take their comparator from
+ * here, so that a table is edited in the order it is checked (spec 057
+ * FR-015). The context is the volume's upcase table for all.
+ *
+ * Return: the comparator.
+ */
+refs_key_cmp refs_ns_cmp_of(u8 vkey, bool nocase)
+{
+	/* the key alone: the writer's tables are not in a read-only build */
+	if (vkey & REFS_WVER_1X)
+		return nocase ? key_cmp_v1x_nocase : key_cmp_v1x;
+	return nocase ? refs_ns_key_cmp_nocase : refs_ns_key_cmp;
+}
+
 /* The directory's table, checked to be a directory (FR-010) */
 static int dir_tree(struct refs_ns *ns, u64 dir_id, struct refs_object *o,
 		    struct refs_tree *t)
@@ -322,8 +343,8 @@ static int dir_tree(struct refs_ns *ns, u64 dir_id, struct refs_object *o,
 	t->cmap = &ns->vol->cmap;
 	t->root = &o->root;
 	t->table_id = dir_id;
-	t->cmp = ns->vol->vbr.v1x ? key_cmp_v1x :
-				    refs_ns_key_cmp;	/* order checks always */
+	/* order checks always */
+	t->cmp = refs_ns_cmp_of(refs_wver_key(&ns->vol->vbr), false);
 	t->cmp_ctx = ns->upcase;
 	/* 1.x: real block numbers, no containers (F-V1X-004) */
 	if (ns->vol->vbr.v1x)
@@ -456,9 +477,24 @@ int refs_ns_row_entry_ex(const struct refs_row *row, u64 dir_id, bool v1x,
  * file (F-NS-042's rule): the two are equal on every volume Windows made
  * or wrote except for moved files, which take the first branch (F-NS-042),
  * and +0x58 needs no scan of the directory's 0x20 rows.
+ *
+ * A 1.x file: the folder it was created in and its number there, which its
+ * record holds and a move changes neither of (F-V1X-046, F-V1X-053). Its
+ * location is no identity: the new folder can have a file of its own with
+ * that number, and a mount then served one file's data for both. A record
+ * that names no folder is not Windows'. Only its location is left to tell
+ * it from other files; it is taken as moved, so that it cannot equal the
+ * file whose real ID that location is.
  */
 void refs_entry_id(const struct refs_entry *e, struct refs_file_id *id)
 {
+	if (!e->is_dir && e->subtype == NAME_FILE && !e->rec_err &&
+	    e->rec.v1x) {
+		id->dir = e->rec.home_dir ? e->rec.home_dir : e->dir_id;
+		id->number = e->rec.file_number;
+		id->moved = !e->rec.home_dir;
+		return;
+	}
 	if (!e->is_dir && e->subtype == NAME_FILE && !e->rec_err &&
 	    e->rec.orig_number && e->rec.orig_dir) {
 		id->dir = e->rec.orig_dir;
@@ -469,6 +505,25 @@ void refs_entry_id(const struct refs_entry *e, struct refs_file_id *id)
 	id->dir = e->dir_id;
 	id->number = e->is_dir ? 0 : e->file_number;
 	id->moved = false;
+}
+
+/**
+ * refs_entry_key() - what the writer calls an open or hidden file by
+ * @e: the entry
+ * @dir: set to a folder's object ID
+ * @number: set to a file number
+ *
+ * Its location, the folder and the number its rows there have; on 1.x, where
+ * a moved file keeps its number and the new folder can have a file with that
+ * number too, its identity (refs_entry_id()).
+ */
+void refs_entry_key(const struct refs_entry *e, u64 *dir, u64 *number)
+{
+	bool id = !e->is_dir && e->subtype == NAME_FILE && !e->rec_err &&
+		  e->rec.v1x && e->rec.home_dir;
+
+	*dir = id ? e->rec.home_dir : e->dir_id;
+	*number = id ? e->rec.file_number : e->file_number;
 }
 
 struct own_ctx {
@@ -803,6 +858,17 @@ static int find_row(void *ctx, const struct refs_entry *e)
 	return 0;
 }
 
+/*
+ * Asking for a name in a case the directory has several times in is up to
+ * any user, so the log is limited
+ */
+static void ambiguous(u64 dir_id, u32 n)
+{
+	refs_log_ratelimited(REFS_LOG_WARN,
+			     "directory 0x%llx: %u names differ only in case",
+			     (unsigned long long)dir_id, n);
+}
+
 /* A reference's record: the subdirectory's own or the hard link's */
 static void resolve_ref(struct refs_ns *ns, struct refs_entry *e)
 {
@@ -843,8 +909,7 @@ int refs_ns_lookup_scan(struct refs_ns *ns, u64 dir_id, const u8 *name,
 		return ret;
 	if (!f.exact && f.nocase != 1) {
 		if (f.nocase > 1)
-			refs_warn("directory 0x%llx: %u names differ only in case",
-				  (unsigned long long)dir_id, f.nocase);
+			ambiguous(dir_id, f.nocase);
 		return -ENOENT;
 	}
 	resolve_ref(ns, out);
@@ -872,6 +937,14 @@ static int search_row(void *ctx, const struct refs_row *row)
 	return 0;
 }
 
+/* A row whose name equals the wanted one without case: the first is kept */
+static int nocase_row(void *ctx, const struct refs_row *row)
+{
+	struct search_ctx *sc = ctx;
+
+	return sc->f->nocase++ ? 0 : search_row(ctx, row);
+}
+
 /**
  * refs_ns_lookup() - find a name in a directory
  * @ns: the namespace
@@ -887,6 +960,9 @@ static int search_row(void *ctx, const struct refs_row *row)
  * directory. Without an exact match, a directory with the case-sensitive
  * flag (F-NS-024) has no answer; any other directory is searched again
  * ignoring case (FR-031), and the one such name is returned as stored.
+ * Several such names (ReFS 1.x can hold them, F-V1X-057, and a directory
+ * that was case-sensitive before) are ambiguous and give -ENOENT, as in
+ * refs_ns_lookup_scan().
  *
  * Return: 0, -ENOENT, -ENOTDIR, or a negative errno.
  */
@@ -899,6 +975,7 @@ int refs_ns_lookup(struct refs_ns *ns, u64 dir_id, const u8 *name,
 	struct refs_record dr;
 	struct refs_object o;
 	struct refs_tree t = {};
+	refs_key_cmp nocase;
 	int ret;
 
 	if (!name_len || name_len > REFS_NS_NAME_MAX)
@@ -916,10 +993,13 @@ int refs_ns_lookup(struct refs_ns *ns, u64 dir_id, const u8 *name,
 			return ret;
 		if (dr.flags_raw & CASE_SENSITIVE)
 			return -ENOENT;
-		t.cmp = ns->vol->vbr.v1x ? key_cmp_v1x_nocase :
-					   refs_ns_key_cmp_nocase;
-		ret = refs_tree_lookup(&t, key, 4 + 2 * name_len, search_row,
-				       &sc, NULL);
+		nocase = refs_ns_cmp_of(refs_wver_key(&ns->vol->vbr), true);
+		ret = refs_tree_lookup_range(&t, nocase, key, 4 + 2 * name_len,
+					     nocase_row, &sc, NULL);
+		if (!ret && f.nocase > 1) {
+			ambiguous(dir_id, f.nocase);
+			ret = -ENOENT;
+		}
 	}
 	if (ret)
 		return ret;
@@ -979,10 +1059,10 @@ static int id_one(void *ctx, const struct refs_entry *e)
  * (F-NS-008, F-NS-019); the name may even belong to another file now.
  * The file's identity does not change by a rename in its directory or a
  * second name (F-NS-020); a move to another directory changes it on 3.7
- * and 3.14 and sets the moved flag on 3.4 (F-REC-023). @hint is looked up
- * first; when it names another file or none, every name of @dir_id is
- * read. Directories are never answered: a directory is found by its
- * object ID (refs_ns_stat_dir()).
+ * and 3.14, sets the moved flag on 3.4 (F-REC-023) and changes nothing on
+ * 1.x (F-V1X-053). @hint is looked up first; when it names another file or
+ * none, every name of @dir_id is read. Directories are never answered: a
+ * directory is found by its object ID (refs_ns_stat_dir()).
  *
  * Return: 0, -ENOENT when no name of @dir_id has the identity, or a
  * negative errno.

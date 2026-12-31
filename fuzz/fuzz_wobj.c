@@ -18,6 +18,7 @@
 #include "fuzz_common.h"
 #include "refs_wgate.h"
 #include "refs_wobj.h"
+#include "refs_wver.h"
 #include "tests/refs_overlay.h"
 
 static struct refs_dev *base[RB_NLAYOUTS];
@@ -115,7 +116,7 @@ static void check(struct refs_volume *vol)
 	u64 id;
 	int ret, ret0, ret5;
 
-	if (refs_wobj_policy_get(vol->vbr.minor, &pol))
+	if (refs_wobj_policy_get(refs_wver_key(&vol->vbr), &pol))
 		return;
 	rc.pol = pol;
 	rc.cpp = vol->vbr.clusters_per_page;

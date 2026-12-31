@@ -20,13 +20,14 @@
  *    facts name a separate share for 3.14 only);
  *  - the grow share of 3.14 is stored here but only used when the caller
  *    asks for it; the shipped writer does not (spec 032 Open items);
- *  - versions other than 3.1 to 3.4, 3.7 and 3.14 are refused, as the
- *    page builder refuses them (3.1 and 3.2 only for the system tables
+ *  - versions other than 1.1, 1.2, 3.1 to 3.4, 3.7 and 3.14 are refused, as
+ *    the page builder refuses them (3.1 and 3.2 only for the system tables
  *    refs-upgrade rewrites, spec 048).
  */
 #include "refs_util.h"
 #include "refs_wpage.h"
 #include "refs_wpolicy.h"
+#include "refs_wver.h"
 
 static const struct refs_wpolicy policies[] = {
 	{
@@ -83,24 +84,46 @@ static const struct refs_wpolicy policies[] = {
 		.prop2 = true,			/* D, V */
 		.empty = REFS_WPOL_EMPTY_KEEP_ROOT,	/* V, Q-095 */
 	},
+	{
+		.minor = REFS_WVER_11,
+		.insert_split_pct = 90,		/* V, F-WR-092 */
+		.grow_split_pct = 90,		/* ours: no rule of its own */
+		.merge = false,			/* C, as 3.4: 057 FR-016 */
+		.merge_free_pct = 24,		/* unused while merge is off */
+		.prop2 = false,			/* node flags as found */
+		.empty = REFS_WPOL_EMPTY_KEEP_ROOT,	/* C, as 3.4 */
+		.whole_names = true,		/* V, F-V1X-057 */
+	},
+	{
+		.minor = REFS_WVER_12,		/* as 1.1 */
+		.insert_split_pct = 90,		/* V, F-WR-092 */
+		.grow_split_pct = 90,		/* ours: no rule of its own */
+		.merge = false,			/* C, as 3.4: 057 FR-016 */
+		.merge_free_pct = 24,		/* unused while merge is off */
+		.prop2 = false,			/* node flags as found */
+		.empty = REFS_WPOL_EMPTY_KEEP_ROOT,	/* C, as 3.4 */
+		.whole_names = true,		/* V, F-V1X-057 */
+	},
 };
 
 /**
  * refs_wpolicy_get() - the writer's rules for a version
- * @minor: minor version of the volume
- * @out: set to the policy entry, which lives as long as the module
+ * @vkey: version key (refs_wver_key())
+ * @out: set to the policy entry, which lives as long as the module; NULL on
+ *	an error
  *
  * Return: 0, or -EOPNOTSUPP for a version the writer does not write (only
- * 3.1 to 3.4, 3.7 and 3.14 are known).
+ * 1.1, 1.2, 3.1 to 3.4, 3.7 and 3.14 are known).
  */
-int refs_wpolicy_get(u8 minor, const struct refs_wpolicy **out)
+int refs_wpolicy_get(u8 vkey, const struct refs_wpolicy **out)
 {
 	unsigned int i;
 
 	if (!out)
 		return -EINVAL;
+	*out = NULL;
 	for (i = 0; i < ARRAY_SIZE(policies); i++) {
-		if (policies[i].minor == minor) {
+		if (policies[i].minor == vkey) {
 			*out = &policies[i];
 			return 0;
 		}

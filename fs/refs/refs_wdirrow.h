@@ -56,6 +56,7 @@ struct refs_wdir_ref {
 
 void refs_wdir_own_key(u8 *k);
 void refs_wdir_id_key(u64 number, u8 *k);
+void refs_wdir_id_key_1x(u64 dir, u64 number, u8 *k);
 int refs_wdir_id_named(const u8 *name, u16 units, u8 *val, u32 *len);
 void refs_wdir_id_fwd(u64 form, u64 number, u64 dir, u8 *val);
 int refs_wdir_name_key(u16 subtype, const u8 *name, u16 units, u8 *k,

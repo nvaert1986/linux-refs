@@ -10,6 +10,7 @@ of the image as it was before the run; every result is checked.
 | `../../userspace/refs_wlog.[ch]` | the log writer, used by `logdev` and by the crashlog build (T023, T024) |
 | `replay.py` | `info`, `points`, `cut`: read a log, choose cuts, make the image after a cut with seeded loss (T025) |
 | `opstate.py` | per operation of a step: old or new state in a crash image (T025) |
+| `payload1x.py` | ReFS 1.1 and 1.2: the payload words of both checkpoints in a crash image (spec 057 CR-2) |
 | `crash-run.sh` | the loop: cuts, `refs-info --check --strict`, the reader, operation states (T025); `--members`/`--logs`: a Storage Spaces space, one log per member disk, cut together by the host clock, resynced by linux-storage-spaces before the checks (spec 056 T016) |
 | `synth.py` | logs made by hand, for tests |
 | `test-crash.sh`, `test_crash.py`, `test_logdev.py` | the tests; no VM (part of `make test`) |
@@ -100,6 +101,15 @@ then `tests/lab/w20/scan.py`), and with `--step`/`--ops` the state of every
 operation (`opstate.py`). It prints one line per cut, writes
 `results/report.txt`, `results.tsv` and, per cut, `cut-N/*.txt` (the cut
 image and its extraction only with `--keep`), and exits 1 when a cut fails.
+
+On ReFS 1.1 and 1.2 every cut also gets `payload1x.py` (`payload=ok` in its
+line): the newest valid checkpoint has payload 0/0 from the first commit of
+the run to the end of its last operation, and with `--unmounted` (the log
+ends with a clean unmount) the whole log leaves 0x128/0x20 in both. 1.x has
+no log, so these words are all that tells an unclean volume. The seeds are
+volumes Windows wrote (`tests/lab/w21/roundtrip-set.sh --v1x`); a log comes
+from `refs-wstep --log`, from `tests/lab/w21/fuse-crash.sh` (refs-fuse built
+with `-DREFS_TEST_WRITE_LOG -DREFS_TEST_HOOKS`) or from `kernel-crash.sh`.
 
 `opstate.py` compares the observed tree with the model's tree after every
 prefix of the step. If the image is exactly one of them, the prefix decides

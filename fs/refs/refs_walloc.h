@@ -21,6 +21,7 @@
 
 #include "refs_env.h"
 
+struct refs_w1x_own;
 struct refs_wtx;
 
 /**
@@ -43,11 +44,12 @@ enum refs_walloc_kind {
 
 /**
  * struct refs_walloc_place - a run of consecutive clusters
- * @lcn: real start cluster
+ * @lcn: real start cluster; on 1.x a cluster for file data and a 16 KiB block
+ *	for a page (F-V1X-004)
  * @vlcn: virtual start; equal to @lcn for the real-addressed kinds
  *	(REFS_WA_PAGE_CONT); the page builder fills the page's own LCNs with
  *	it (F-BTREE-007) without a second lookup
- * @n: clusters
+ * @n: clusters; on 1.x 1 for a page
  */
 struct refs_walloc_place {
 	u64 lcn;
@@ -59,8 +61,12 @@ struct refs_walloc_place {
  * struct refs_walloc_ops - the allocator as the transaction sees it
  * @take: find @n consecutive clusters for a place of kind @k and mark them
  *	allocated; -ENOSPC when none are left, -EROFS while the allocator
- *	cannot protect the fallback checkpoint (031 hold)
- * @free_at: give a place back (the old place of a copy-on-write step); the
+ *	cannot protect the fallback checkpoint (031 hold). @own names the
+ *	table the page belongs to on 1.x, where a page lies in a cluster of
+ *	its own table (F-V1X-051); there it is needed for every REFS_WA_PAGE
+ *	place and NULL for every other kind. 3.x ignores it
+ * @free_at: give a place back (the old place of a copy-on-write step), @own
+ *	as for @take; the
  *	kind must equal the kind the place was taken with (the allocator keeps
  *	+0x16 of its row by it and cannot detect a mismatch); the bits clear
  *	at once, the clusters are held until the checkpoint after the one
@@ -96,6 +102,9 @@ struct refs_walloc_place {
  *	table pages are sealed: the allocator may change rows of dirty
  *	container table leaves in place (no new place) from the bytes now on
  *	the device (the 3.1 checksum slots, F-CONT-010)
+ * @own_check: 1.x; called once when a table is opened for a change, before
+ *	the change: the clusters it owns are in use as the allocator sees it
+ *	(spec 057 FR-051)
  *
  * Every call but @can_reuse, @durable, @checkpointed and @poison may fail
  * without having changed anything. @ctx is the allocator's own context
@@ -103,8 +112,9 @@ struct refs_walloc_place {
  */
 struct refs_walloc_ops {
 	int (*take)(void *ctx, enum refs_walloc_kind k, u32 n,
-		    struct refs_walloc_place *out);
-	int (*free_at)(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n);
+		    struct refs_w1x_own *own, struct refs_walloc_place *out);
+	int (*free_at)(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n,
+		       struct refs_w1x_own *own);
 	bool (*can_reuse)(void *ctx, u64 lcn);
 	int (*settle)(void *ctx, struct refs_wtx *tx);
 	void (*durable)(void *ctx, u64 clock_flushed);
@@ -113,6 +123,7 @@ struct refs_walloc_ops {
 	void (*poison)(void *ctx);
 	int (*status)(void *ctx);
 	int (*sealed)(void *ctx, struct refs_wtx *tx);
+	int (*own_check)(void *ctx, const struct refs_w1x_own *own);
 };
 
 /**

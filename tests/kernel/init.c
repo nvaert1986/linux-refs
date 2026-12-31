@@ -37,6 +37,12 @@
  * "rwgate" and "rwgatero" must be refused read-write, "rwgatereplay"
  * refused at the remount and replayed by the mount, "rwgatepass" written
  * through the remount and mounted read-write again (gate_checks());
+ * "rwcase" and "rwv1case" (on ReFS 1.1 and 1.2) make, rename and delete
+ * names that differ only in case
+ * (case_checks());
+ * "rwsmall" takes small pieces of data while nearly full (small_checks());
+ * "rwlong" has folders with long names, and folders from before an upgrade
+ * (long_checks());
  * "rwsoak" disks run the soak commands, all at once (soak_disk());
  * "rwreplay" is mounted read-write with the log replay of spec 041 and
  * walked (replay_rw()). A read-only disk whose serial holds "replay" is
@@ -75,6 +81,10 @@
 #include <sys/fanotify.h>
 
 #include "refs_sha256.h"
+#include "case-cached.h"
+#include "dead-names.h"
+#include "small-rw.h"
+#include "v1x-rw.h"
 
 #define REFS_MAGIC	0x52654653
 #define CHUNK		(1 << 20)
@@ -657,7 +667,7 @@ static void plainrw_checks(const char *dev, const char *serial)
 		kmsg_since(km);
 		notice = kmsg_count("experimental_write is no longer needed");
 		legacy = kmsg_count("mount(2) cannot pass rw");
-		rwline = kmsg_count("mounted read-write (ReFS 3.");
+		rwline = kmsg_count("mounted read-write (ReFS ");
 		l = r ? strerror(errno) : mount_line(mnt);
 		snprintf(det, sizeof(det), "%s", l);
 		snprintf(name, sizeof(name), "%s: 042 %s: %s", serial, t[i].what,
@@ -722,7 +732,7 @@ static void plainrw_checks(const char *dev, const char *serial)
 	snprintf(name, sizeof(name), "%s: 042 fsconfig rw makes the super block read-write",
 		 serial);
 	check(name, !r && super_rw(mnt) &&
-	      kmsg_count("mounted read-write (ReFS 3.") == 1,
+	      kmsg_count("mounted read-write (ReFS ") == 1,
 	      r ? strerror(errno) : super_opts(mnt));
 	r = r ? r : mnt_clear_ro(mnt);
 	snprintf(name, sizeof(name), "%s: 042 fsconfig rw remounts read-write", serial);
@@ -1486,9 +1496,40 @@ static int step_one_v2(char **f, int nf, const char *a, const char *b,
 		return errno = k, r;
 	}
 	if (!strcmp(f[0], "attrib") && nf == 3) {
-		unsigned char v = (unsigned char)atoi(f[2]);
+		unsigned int bits = (unsigned int)atoi(f[2]);
+		unsigned char v = (unsigned char)bits;
+		unsigned char le[4] = { v, bits >> 8, bits >> 16, bits >> 24 };
 
+		/* the pinned bits are not in the low byte (057 FR-043) */
+		if (bits > 0xFF)
+			return setxattr(a, "system.ntfs_attrib", le, 4, 0);
 		return setxattr(a, "system.dos_attrib", &v, 1, 0);
+	}
+	/*
+	 * easet P NAME SIZE SEED 0 and rpset P SIZE SEED: only in steps for
+	 * 1.x, which has neither and must refuse both (057 FR-044), so the
+	 * content is zeros; a Microsoft tag (its top bit) has no GUID, with
+	 * one the buffer is malformed: EINVAL before the version is asked
+	 */
+	if (!strcmp(f[0], "easet") && nf == 6) {
+		static unsigned char ea[65536];
+		char name[128];
+
+		snprintf(name, sizeof(name), "system.refs_ea.%.64s", f[2]);
+		k = atoi(f[3]);
+		if (k < 0 || k > (int)sizeof(ea))
+			return errno = EINVAL, -1;
+		return setxattr(a, name, ea, k, 0);
+	}
+	if (!strcmp(f[0], "rpset") && nf == 4) {
+		static unsigned char rp[8 + 16376] = { 0x34, 0x12, 0, 0x80 };
+
+		k = atoi(f[2]);
+		if (k < 0 || k > 16376)
+			return errno = EINVAL, -1;
+		rp[4] = k;
+		rp[5] = k >> 8;
+		return setxattr(a, "system.refs_reparse", rp, 8 + k, 0);
 	}
 	/*
 	 * an explicit commit point (spec 044): every operation before it
@@ -1549,6 +1590,15 @@ static int step_one_v2(char **f, int nf, const char *a, const char *b,
 		return fallocate(fd, 0, 0, strtoll(f[3], NULL, 10));
 	return errno = EINVAL, -1;
 }
+
+/*
+ * A sparse refused after its data or size were there: the zero ranges done
+ * and the bytes of the next one, as run-step.py's "partial"; -1: not so;
+ * @step_new: the operation made the file
+ */
+static int step_ranges = -1;
+static bool step_new;
+static unsigned long long step_bytes;
 
 static int step_one(char **f, int nf, const char *mnt)
 {
@@ -1632,18 +1682,26 @@ static int step_one(char **f, int nf, const char *mnt)
 		if (fd < 0)
 			return -1;
 		r = exists ? ftruncate(fd, size) : lab_write(fd, f[3], f[1], 0, size, 0);
+		step_new = !exists;
+		if (!r)
+			step_ranges = 0;
 		/* no punch hole in 2.1: zeros written, as run-step.py's fallback */
 		while (!r && strcmp(z, "-") && *z) {
 			unsigned long long off = strtoull(z, &z, 10), len;
 
 			len = *z == ',' ? strtoull(z + 1, &z, 10) : 0;
+			step_bytes = 0;
 			while (!r && len) {
 				size_t n = len < sizeof(zero) ? len : sizeof(zero);
 
 				r = pwrite(fd, zero, n, off) == (ssize_t)n ? 0 : -1;
+				if (r)
+					break;
+				step_bytes += n;
 				off += n;
 				len -= n;
 			}
+			step_ranges += !r;
 			if (*z == ';')
 				z++;
 		}
@@ -1896,6 +1954,7 @@ static void step_disk(const char *dev, const char *serial)
 			if (p)
 				*p++ = 0;
 		}
+		step_ranges = -1;
 		errno = 0;
 		r = step_one(f, nf, mnt);
 		e = errno;
@@ -1914,8 +1973,11 @@ static void step_disk(const char *dev, const char *serial)
 		 * line with the host's clock as it arrives (never earlier
 		 * than the operation returned; kernel-crash.sh)
 		 */
-		printf("REFS-OP: %s %d %s%d\n", serial, index,
+		printf("REFS-OP: %s %d %s%d", serial, index,
 		       r > 0 ? "u" : r == 0 ? "ok" : "e", r < 0 ? e : 0);
+		if (r < 0 && step_ranges >= 0)
+			printf("+%d,%llu,%d", step_ranges, step_bytes, step_new);
+		printf("\n");
 		fflush(stdout);
 		index++;
 		if (progress)
@@ -2434,6 +2496,32 @@ static void fan_report(int fd)
 		events);
 }
 
+/* Every path walked, for other_case() */
+static struct {
+	char *path;
+	unsigned long long ino;
+} *oc_list;
+static size_t oc_n, oc_max;
+
+static void other_case_keep(const char *path, unsigned long long ino)
+{
+	if (!strncmp(path + walk_root, "/.refs-streams", 14))
+		return;
+	if (oc_n == oc_max) {
+		void *l;
+
+		oc_max = oc_max ? 2 * oc_max : 1024;
+		l = realloc(oc_list, oc_max * sizeof(*oc_list));
+		if (!l) {
+			check(walk_disk, 0, "no memory for the names");
+			_exit(1);
+		}
+		oc_list = l;
+	}
+	oc_list[oc_n].path = strdup(path);
+	oc_list[oc_n++].ino = ino;
+}
+
 static int walk_one(const char *path, const struct stat *st, int flag,
 		    struct FTW *ftw)
 {
@@ -2468,6 +2556,7 @@ static int walk_one(const char *path, const struct stat *st, int flag,
 	ts(listing, "btime", sx.stx_btime);
 	xattrs(path);
 	handle(path, sx.stx_ino, type);
+	other_case_keep(path, sx.stx_ino);
 	if (type == 'f') {
 		markers(path);
 		file_content(path, sx.stx_size);
@@ -2834,6 +2923,71 @@ static void bench_disk(const char *d, const char *serial)
 
 /* Walk disk @d (serial @serial) in a child; its listing in /walk-<d> */
 /*
+ * Every entry by its name in upper case, in lower case and with its last
+ * letter in the other case (ASCII letters): each must give the same inode.
+ * A mount of its own per spelling: a name the dentry cache holds in one case
+ * answers for every other, and the driver would not search the directory.
+ * One JSON line per failure ("oc": -errno, or -1 for another inode), and
+ * one with the number of lookups. Mounts disk @d, or device @pdev when set
+ * (a space).
+ */
+static void other_case(const char *d, const char *pdev, const char *mnt)
+{
+	unsigned long long asked = 0;
+	char dev[32];
+	size_t i;
+	int m;
+
+	for (m = 0; m < 3; m++) {
+		if (pdev ? mount(pdev, mnt, "refs", MS_RDONLY, "driveletter=D") :
+			   mount_disk(d, dev, sizeof(dev), mnt)) {
+			check(walk_disk, 0, "no mount for the other case");
+			return;
+		}
+		for (i = 0; i < oc_n; i++) {
+			const char *path = oc_list[i].path;
+			char *v = strdup(path), *last = NULL, *p;
+			struct stat st;
+			int res = 0;
+
+			if (!v)
+				_exit(1);
+			(*progress)++;
+			for (p = strrchr(v, '/') + 1; *p; p++) {
+				int low = *p >= 'a' && *p <= 'z';
+				int up = *p >= 'A' && *p <= 'Z';
+
+				if (low || up)
+					last = p;
+				if ((m == 0 && low) || (m == 1 && up))
+					*p ^= 0x20;
+			}
+			if (m == 2 && last)
+				*last ^= 0x20;
+			if (strcmp(v, path)) {
+				asked++;
+				if (lstat(v, &st))
+					res = -errno;
+				else if (st.st_ino != oc_list[i].ino)
+					res = -1;
+			}
+			if (res) {
+				fprintf(listing, "{\"disk\":\"%s\",\"oc_path\":",
+					walk_disk);
+				json_str(listing, path + walk_root + 1);
+				fputs(",\"oc_name\":", listing);
+				json_str(listing, strrchr(v, '/') + 1);
+				fprintf(listing, ",\"oc\":%d}\n", res);
+			}
+			free(v);
+		}
+		umount(mnt);
+	}
+	fprintf(listing, "{\"disk\":\"%s\",\"oc_asked\":%llu}\n", walk_disk,
+		asked);
+}
+
+/*
  * Spec 041 T027: a volume whose replay the tools refuse; the R1 mount
  * (replay, unverified=replay) must be refused too, with EROFS; the host
  * compares the kernel's reason line with the tools'
@@ -2896,6 +3050,7 @@ static pid_t walk_child(const char *d, const char *serial)
 			close(walk_mfd);
 			walk_mfd = -1;
 			umount(mnt);
+			other_case(d, NULL, mnt);
 		}
 	}
 	fclose(listing);
@@ -3227,6 +3382,7 @@ static pid_t space_child(char *line, int idx)
 		close(walk_mfd);
 		walk_mfd = -1;
 		check(name, umount(mnt) == 0, strerror(errno));
+		other_case(NULL, pdev, mnt);
 		/*
 		 * spec 034 FR-034, 039 FR-005: writing to a space is
 		 * refused, also with the opt-in (the members are attached
@@ -4980,13 +5136,518 @@ out:
 }
 
 /*
- * A read-write mount of @serial at @mnt: walked into the listing as disk
- * @serial, then unmounted (the clean dismount; the host checks the image)
+ * rwcase<N>: names that differ only in case (F-NS-028) on a new volume.
+ * /d gets n000B to n299B and then n000c to n299c: the splits of the first
+ * set leave page separators such as n045C, which equal a name of the second
+ * set but for the case (F-BTREE-061). A new name that exists in another case
+ * is refused with EEXIST by create, mkdir, link and a rename that may not
+ * replace: with the names still in the open transaction, and after a new
+ * mount. Then names are renamed and deleted by another case. The host checks
+ * the volume and the names it ends with (write-itest.sh).
  */
-static void rw_walk(const char *mnt, const char *serial)
+#define CASE_NUM	300
+
+/*
+ * The dentries go without a sync: the names stay in the open transaction,
+ * and the next lookup of each asks the driver, not the dentry cache, which
+ * compares without case itself. Twice: one pass may only age them.
+ */
+static void drop_dentries(void)
+{
+	int i, fd;
+
+	for (i = 0; i < 2; i++) {
+		fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
+		if (fd < 0 || write(fd, "2", 1) != 1)
+			printf("REFS-INFO: drop_caches failed\n");
+		if (fd >= 0)
+			close(fd);
+	}
+}
+
+/* One check for a whole set of names: @bad of them went wrong, first @why */
+static void case_result(const char *serial, const char *when, const char *what,
+			int bad, const char *why)
+{
+	char name[160], detail[200];
+
+	snprintf(name, sizeof(name), "%s: %s%s%s", serial, when,
+		 *when ? ": " : "", what);
+	snprintf(detail, sizeof(detail), "%d wrong, first %s", bad, why);
+	check(name, !bad, detail);
+}
+
+/* Counts a wrong answer; @err: the errno, or 0 when the call succeeded */
+static void case_bad(int *bad, char *why, size_t len, const char *path, int err)
+{
+	if (!(*bad)++)
+		snprintf(why, len, "%s: %s", path, err ? strerror(err) : "done");
+}
+
+/* Every way to make a name, for names that exist in another case */
+static void case_refused(const char *serial, const char *when, bool links)
+{
+	static const char *const what[] = {
+		"create", "mkdir", "rename without replacing", "link" };
+	int op, i, r, bad;
+	char p[32], why[96] = "";
+
+	for (op = 0; op < (links ? 4 : 3); op++) {
+		drop_dentries();
+		bad = 0;
+		for (i = 0; i < CASE_NUM; i++) {
+			snprintf(p, sizeof(p), "/wmnt/d/%c%03u%c",
+				 op & 1 ? 'n' : 'N', i, (i ^ op) & 1 ? 'C' : 'b');
+			if (op == 0) {
+				r = open(p, O_CREAT | O_EXCL | O_WRONLY, 0644);
+				if (r >= 0)
+					r = close(r);
+			} else if (op == 1) {
+				r = mkdir(p, 0755);
+			} else if (op == 2) {
+				r = renameat2(AT_FDCWD, "/wmnt/src", AT_FDCWD, p,
+					      RENAME_NOREPLACE);
+				/* the source back, for the next name */
+				if (!r && rename(p, "/wmnt/src"))
+					errno = 0;
+			} else {
+				r = link("/wmnt/src", p);
+			}
+			if (!r || errno != EEXIST)
+				case_bad(&bad, why, sizeof(why), p, r ? errno : 0);
+		}
+		snprintf(p, sizeof(p), "%s refused", what[op]);
+		case_result(serial, when, p, bad, why);
+	}
+}
+
+/* Every name of the two sets by three other spellings */
+static void case_found(const char *serial, const char *when)
+{
+	int m, i, bad = 0;
+	char p[32], why[96] = "";
+	struct stat st;
+
+	for (m = 0; m < 6; m++) {
+		if (!(m & 1))
+			drop_dentries();	/* one spelling of a name each */
+		for (i = 0; i < CASE_NUM; i++) {
+			snprintf(p, sizeof(p), "/wmnt/d/%c%03u%c",
+				 m < 4 ? 'N' : 'n', i, "BcbCbC"[m]);
+			if (stat(p, &st))
+				case_bad(&bad, why, sizeof(why), p, errno);
+		}
+	}
+	case_result(serial, when, "found in another case", bad, why);
+}
+
+static const char *cached_serial;
+
+static void cached_result(const char *step, bool ok, const char *why)
 {
 	char name[96];
 
+	snprintf(name, sizeof(name), "%s: cached names: %s", cached_serial, step);
+	check(name, ok, why);
+}
+
+static void dead_result(const char *step, bool ok, const char *why)
+{
+	char name[96];
+
+	snprintf(name, sizeof(name), "%s: %s", cached_serial, step);
+	check(name, ok, why);
+}
+
+static void v1x_result(const char *step, bool ok, const char *why)
+{
+	char name[96];
+
+	snprintf(name, sizeof(name), "%s: %s", cached_serial, step);
+	check(name, ok, why);
+	if (progress)
+		(*progress)++;	/* the watchdog */
+}
+
+static void case_checks(const char *dev, const char *serial)
+{
+	const char *mnt = "/wmnt";
+	int k, i, r, fd, bad = 0;
+	char p[32], q[32], why[96] = "", name[96];
+	struct stat st;
+	bool links;
+
+	mkdir(mnt, 0755);
+	/* 60 s is the most: the names are asked for before the timer commits */
+	r = mount(dev, mnt, "refs", 0, "rw,commit=60");
+	snprintf(name, sizeof(name), "%s: mount read-write", serial);
+	check(name, r == 0, strerror(errno));
+	if (r)
+		return;
+	fd = open("/wmnt/src", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	if (fd < 0 || close(fd) || mkdir("/wmnt/d", 0755))
+		case_bad(&bad, why, sizeof(why), "/src or /d", errno);
+	for (k = 0; k < 2; k++) {
+		for (i = 0; i < CASE_NUM; i++) {
+			snprintf(p, sizeof(p), "/wmnt/d/n%03u%c", i, "Bc"[k]);
+			fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0644);
+			if (fd < 0)
+				case_bad(&bad, why, sizeof(why), p, errno);
+			else
+				close(fd);
+		}
+	}
+	case_result(serial, "", "names made", bad, why);
+	/* 3.1 and 3.4 have no hard links */
+	links = !link("/wmnt/src", "/wmnt/src2") && !unlink("/wmnt/src2");
+	printf("REFS-INFO: %s: hard links %s\n", serial, links ? "yes" : "no");
+	case_found(serial, "open transaction");
+	case_refused(serial, "open transaction", links);
+	snprintf(name, sizeof(name), "%s: new mount", serial);
+	r = umount(mnt) || mount(dev, mnt, "refs", 0, "rw,commit=60");
+	check(name, r == 0, strerror(errno));
+	if (r)
+		return;
+	case_found(serial, "new mount");
+	case_refused(serial, "new mount", links);
+	/*
+	 * by another case: n<i>c renamed to x<i> (i % 3 == 0) or deleted
+	 * (1), n<i>B renamed to y<i> (2); the old name is gone in its own
+	 * case as well
+	 */
+	drop_dentries();
+	for (bad = 0, i = 0; i < CASE_NUM; i++) {
+		snprintf(p, sizeof(p), "/wmnt/d/N%03u%c", i, i % 3 == 2 ? 'b' : 'C');
+		snprintf(q, sizeof(q), "/wmnt/d/%c%03u", i % 3 ? 'y' : 'x', i);
+		if (i % 3 == 1 ? unlink(p) : rename(p, q))
+			case_bad(&bad, why, sizeof(why), p, errno);
+		snprintf(p, sizeof(p), "/wmnt/d/n%03u%c", i, i % 3 == 2 ? 'B' : 'c');
+		if (!stat(p, &st) || errno != ENOENT)
+			case_bad(&bad, why, sizeof(why), p, 0);
+	}
+	case_result(serial, "", "renames and deletes by another case", bad, why);
+	/* the freed names in another case: new files, no old entry found */
+	drop_dentries();
+	for (bad = 0, i = 1; i < CASE_NUM; i += 3) {
+		snprintf(p, sizeof(p), "/wmnt/d/N%03uC", i);
+		fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0644);
+		if (fd < 0)
+			case_bad(&bad, why, sizeof(why), p, errno);
+		else
+			close(fd);
+	}
+	case_result(serial, "", "deleted names made again in another case", bad,
+		    why);
+	cached_serial = serial;
+	case_cached(mnt, links, drop_dentries, cached_result);
+	/* only 1.x replaces an empty folder */
+	dead_names(mnt, !strncmp(serial, "rwv1", 4), dead_result);
+	snprintf(name, sizeof(name), "%s: umount", serial);
+	check(name, umount(mnt) == 0, strerror(errno));
+}
+
+/*
+ * rwsmall<N>: a nearly full volume of 64 KiB clusters: accepted data are
+ * never lost, what does not fit is refused at the call (small-rw.h)
+ */
+static void small_result(const char *step, bool ok, const char *why)
+{
+	char name[96];
+
+	snprintf(name, sizeof(name), "%s: %s", cached_serial, step);
+	check(name, ok, why);
+	if (progress)
+		(*progress)++;	/* the watchdog */
+}
+
+static void small_checks(const char *dev, const char *serial)
+{
+	const char *mnt = "/wmnt";
+	char name[96];
+	int r;
+
+	mkdir(mnt, 0755);
+	/* the timer must not write the data back before there is no room */
+	r = mount(dev, mnt, "refs", 0, "rw,commit=60");
+	snprintf(name, sizeof(name), "%s: mount read-write", serial);
+	check(name, r == 0, strerror(errno));
+	if (r)
+		return;
+	cached_serial = serial;
+	small_rw(mnt, drop_caches, small_result);
+	snprintf(name, sizeof(name), "%s: umount", serial);
+	check(name, umount(mnt) == 0, strerror(errno));
+}
+
+/*
+ * rwlong<N>: folder names from 97 to 255 characters. 3.7 keeps such a name
+ * in a page of the folder (F-WR-138), so a rename to a short name and back
+ * changes where it is. On a volume upgraded from 3.4 the host has left /old
+ * and a folder of 200 "o", both not changed since: each is removed as the
+ * first change of a mount, when only its converted record is in the
+ * transaction. The host checks the volume afterwards (write-itest.sh).
+ */
+static const int long_len[] = { 97, 255, 0 };
+
+/* /wmnt/ and @len times @c, then @tail */
+static const char *long_path(char c, int len, const char *tail)
+{
+	static char buf[4][320];
+	static int k;
+	char *p;
+
+	k = (k + 1) % 4;
+	p = stpcpy(buf[k], "/wmnt/");
+	memset(p, c, len);
+	memcpy(p + len, tail, strlen(tail) + 1);
+	return buf[k];
+}
+
+/* A folder's listing has the name of @len times @c, in full */
+static bool long_listed(char c, int len)
+{
+	const char *want = long_path(c, len, "") + strlen("/wmnt/");
+	DIR *dir = opendir("/wmnt");
+	struct dirent *de;
+	bool found = false;
+
+	while (dir && !found && (de = readdir(dir)))
+		found = !strcmp(de->d_name, want);
+	if (dir)
+		closedir(dir);
+	return found;
+}
+
+static bool long_remount(const char *dev)
+{
+	return !umount("/wmnt") &&
+	       !mount(dev, "/wmnt", "refs", 0, "rw,commit=60");
+}
+
+static void long_checks(const char *dev, const char *serial)
+{
+	char name[160], to[32];
+	struct stat st;
+	int i, len;
+	bool ok;
+
+#define LCHECK(what, n, cond) do { \
+		errno = 0; \
+		ok = cond; \
+		snprintf(name, sizeof(name), "%s: %s (%d)", serial, what, n); \
+		check(name, ok, errno ? strerror(errno) : "wrong"); \
+	} while (0)
+	mkdir("/wmnt", 0755);
+	LCHECK("mount read-write", 0,
+	       !mount(dev, "/wmnt", "refs", 0, "rw,commit=60"));
+	if (!ok)
+		return;
+	if (!stat("/wmnt/old", &st)) {
+		LCHECK("upgraded: rmdir as the first change", 3,
+		       !rmdir("/wmnt/old") && stat("/wmnt/old", &st) == -1);
+		LCHECK("upgraded: new mount", 3, long_remount(dev));
+		LCHECK("upgraded: rmdir as the first change", 200,
+		       !rmdir(long_path('o', 200, "")) &&
+		       stat(long_path('o', 200, ""), &st) == -1);
+		LCHECK("upgraded: new mount", 200, long_remount(dev));
+		LCHECK("upgraded: both are gone", 0,
+		       stat("/wmnt/old", &st) == -1 &&
+		       stat(long_path('o', 200, ""), &st) == -1);
+	}
+	for (i = 0; (len = long_len[i]); i++) {
+		LCHECK("mkdir", len, !mkdir(long_path('l', len, ""), 0755));
+		LCHECK("a file in it", len,
+		       wpattern(long_path('l', len, "/f"), O_CREAT, 0, 50000, 31));
+		drop_dentries();
+		LCHECK("listed", len, long_listed('l', len));
+		LCHECK("renamed to a short name", len,
+		       !rename(long_path('l', len, ""), "/wmnt/s"));
+		drop_dentries();
+		LCHECK("the file under the short name", len,
+		       wcheck("/wmnt/s/f", 0, 50000, 31) &&
+		       stat(long_path('l', len, ""), &st) == -1);
+		LCHECK("new mount, short", len, long_remount(dev));
+		LCHECK("renamed back", len,
+		       !rename("/wmnt/s", long_path('l', len, "")));
+		LCHECK("new mount, long", len, long_remount(dev));
+		LCHECK("the file under the long name", len,
+		       wcheck(long_path('l', len, "/f"), 0, 50000, 31) &&
+		       stat("/wmnt/s", &st) == -1 && long_listed('l', len));
+		/* one that goes again, over a commit */
+		LCHECK("mkdir and rmdir", len,
+		       !mkdir(long_path('g', len, ""), 0755) &&
+		       long_remount(dev) && !rmdir(long_path('g', len, "")));
+		/* one that ends with a short name */
+		snprintf(to, sizeof(to), "/wmnt/k%d", len);
+		LCHECK("ends with a short name", len,
+		       !mkdir(long_path('k', len, ""), 0755) &&
+		       long_remount(dev) &&
+		       !rename(long_path('k', len, ""), to));
+		if (progress)
+			(*progress)++;	/* the watchdog */
+	}
+	LCHECK("umount", 0, umount("/wmnt") == 0);
+#undef LCHECK
+}
+
+/* Every file of folder @path can be read to its end, and there are some */
+static bool v1x_reads(const char *path)
+{
+	DIR *dir = opendir(path);
+	static char buf[65536];
+	struct dirent *de;
+	int fd, files = 0;
+	bool ok = true;
+	ssize_t n;
+
+	while (dir && ok && (de = readdir(dir))) {
+		if (de->d_type != DT_REG)
+			continue;
+		fd = openat(dirfd(dir), de->d_name, O_RDONLY);
+		while ((n = read(fd, buf, sizeof(buf))) > 0)
+			;
+		ok = !n;
+		close(fd);
+		files++;
+	}
+	if (dir)
+		closedir(dir);
+	return ok && files;
+}
+
+/*
+ * Spec 057 T083, ReFS 1.1 and 1.2 (write-itest.sh; the host checks each
+ * image afterwards):
+ * rwv1x<N>: the steps of v1x-rw.h, the cached names of case-cached.h, and
+ *	dirty data through a remount to read-only and back;
+ * rwv1full<N>: a volume with no cluster left for data;
+ * rwv1err<N>: every write to the disk fails (run.sh: blkdebug): the commit
+ *	timer finds out, the mount takes no more changes and goes on reading;
+ * rwv1cut<N>, rwv1torn<N>: volumes not shut down cleanly (T097,
+ *	tests/crash/unclean1x.py): the first one mounted read-only and
+ *	remounted read-write, then the steps of rwv1x<N> on both;
+ * rwv1bad<N>: such a volume whose last checkpoint is not whole: refused.
+ */
+static void v1x_checks(const char *dev, const char *serial)
+{
+	const char *mnt = "/wmnt", *opts = "rw,commit=60";
+	char name[160], detail[160];
+	int r, fd, km = kmsg_mark();
+
+#define XCHECK(what, cond, d) do { \
+		snprintf(name, sizeof(name), "%s: %s", serial, what); \
+		check(name, cond, d); \
+	} while (0)
+	mkdir(mnt, 0755);
+	cached_serial = serial;
+	if (!strncmp(serial, "rwv1err", 7))
+		opts = "rw,commit=1";
+	if (!strncmp(serial, "rwv1cut", 7)) {
+		r = mount(dev, mnt, "refs", MS_RDONLY, NULL);
+		XCHECK("mounted read-only", r == 0, strerror(errno));
+		if (!r)
+			XCHECK("reads", v1x_reads("/wmnt/sizes"),
+			       strerror(errno));
+		if (!r)
+			r = mount(NULL, mnt, NULL, MS_REMOUNT, opts);
+	} else {
+		r = mount(dev, mnt, "refs", 0, opts);
+	}
+	if (!strncmp(serial, "rwv1bad", 7)) {
+		int e = errno;
+
+		kmsg_since(km);
+		XCHECK("writing refused", r == -1 && e == EROFS &&
+		       kmsg_count("whose last checkpoint is not whole") >= 1,
+		       r ? strerror(e) : "mounted");
+		if (!r)
+			umount(mnt);
+		r = mount(dev, mnt, "refs", MS_RDONLY, NULL);
+		XCHECK("mounted read-only", r == 0, strerror(errno));
+		if (r)
+			return;
+		r = mount(NULL, mnt, NULL, MS_REMOUNT, "rw");
+		XCHECK("remount read-write refused", r == -1 && errno == EROFS,
+		       r ? strerror(errno) : "remounted");
+		XCHECK("reads", v1x_reads("/wmnt/sizes"), strerror(errno));
+		XCHECK("umount", umount(mnt) == 0, strerror(errno));
+		return;
+	}
+	XCHECK("mount read-write", r == 0, strerror(errno));
+	if (r) {
+		close(km);
+		return;
+	}
+	if (!strncmp(serial, "rwv1full", 8)) {
+		v1x_full(mnt, drop_caches, v1x_result);
+	} else if (!strncmp(serial, "rwv1err", 7)) {
+		XCHECK("a file in the open transaction",
+		       wpattern("/wmnt/k1", O_CREAT, 0, 5000, 31), strerror(errno));
+		sleep(4);
+		/* no fsync was asked for: the timer committed and failed */
+		r = mkdir("/wmnt/k2", 0755);
+		XCHECK("no change after the write error", r == -1 && errno == EROFS,
+		       r ? strerror(errno) : "made");
+		fd = open("/wmnt/k1", O_RDONLY);
+		if (fd < 0)
+			fd = open(mnt, O_RDONLY);
+		r = fsync(fd);
+		XCHECK("fsync after the write error", r == -1 && errno == EIO,
+		       r ? strerror(errno) : "succeeded");
+		close(fd);
+		drop_caches();
+		XCHECK("reading goes on", v1x_reads("/wmnt/sizes"),
+		       strerror(errno));
+		kmsg_since(km);
+		km = -1;
+		snprintf(detail, sizeof(detail), "%d lines",
+			 kmsg_count("writing stopped, the"));
+		XCHECK("one log line for it", kmsg_count("writing stopped, the") == 1,
+		       detail);
+	} else {
+		v1x_steps(mnt, false, drop_caches, v1x_result);
+		case_cached(mnt, false, drop_dentries, cached_result);
+		dead_names(mnt, true, dead_result);
+		XCHECK("dirty data before a remount",
+		       wpattern("/wmnt/rm1", O_CREAT, 0, 100000, 31), strerror(errno));
+		r = mount(NULL, mnt, NULL, MS_REMOUNT | MS_RDONLY, NULL);
+		XCHECK("remount read-only", r == 0, strerror(errno));
+		drop_caches();
+		XCHECK("the data are there", wcheck("/wmnt/rm1", 0, 100000, 31),
+		       "content");
+		XCHECK("no writing read-only", mkdir("/wmnt/rm2", 0755) == -1 &&
+		       errno == EROFS, strerror(errno));
+		r = mount(NULL, mnt, NULL, MS_REMOUNT, "rw,commit=1");
+		XCHECK("remount read-write", r == 0 &&
+		       strstr(mount_line(mnt), "commit=1"),
+		       r ? strerror(errno) : mount_line(mnt));
+		XCHECK("written after the remount",
+		       wpattern("/wmnt/rm1", 0, 50000, 100, 37) &&
+		       wcheck("/wmnt/rm1", 50000, 100, 37), strerror(errno));
+	}
+	if (km >= 0) {
+		kmsg_since(km);
+		snprintf(detail, sizeof(detail), "%d lines",
+			 kmsg_count("not shut down cleanly"));
+		/* rwv1cut: the first mount says so once, of what it found */
+		XCHECK("not called unclean while it is written",
+		       kmsg_count("not shut down cleanly") ==
+		       !strncmp(serial, "rwv1cut", 7), detail);
+	}
+	XCHECK("umount", umount(mnt) == 0, strerror(errno));
+#undef XCHECK
+}
+
+/*
+ * A read-write mount of @serial at @mnt: walked into the listing as disk
+ * @serial, then unmounted (the clean dismount; the host checks the image)
+ * and @dev mounted read-only for the names in another case
+ */
+static void rw_walk(const char *dev, const char *mnt, const char *serial)
+{
+	char name[96];
+
+	oc_n = 0;	/* this process walks several volumes */
 	walk_disk = serial;
 	walk_root = strlen(mnt);
 	walk_mfd = open(mnt, O_RDONLY | O_DIRECTORY);
@@ -4996,6 +5657,7 @@ static void rw_walk(const char *mnt, const char *serial)
 	walk_mfd = -1;
 	snprintf(name, sizeof(name), "%s: clean unmount", serial);
 	check(name, umount(mnt) == 0, strerror(errno));
+	other_case(NULL, dev, mnt);
 }
 
 /*
@@ -5107,7 +5769,7 @@ static void gate_checks(const char *dev, const char *serial)
 		snprintf(name, sizeof(name), "%s: read-write mount replays", serial);
 		check(name, r == 0, r ? strerror(e) : "mounted");
 		if (!r)
-			rw_walk(mnt, serial);
+			rw_walk(cand, mnt, serial);
 		return;
 	}
 	if (!r)
@@ -5158,7 +5820,7 @@ static void replay_rw(const char *dev, const char *serial)
 	snprintf(name, sizeof(name), "%s: read-write replay mounts", serial);
 	check(name, r == 0, strerror(e));
 	if (!r)
-		rw_walk(mnt, serial);
+		rw_walk(cand, mnt, serial);
 }
 
 /*
@@ -5423,6 +6085,15 @@ static void walk_disks(void)
 			usn_checks(dev, serial);
 		else if (!strncmp(serial, "rwgate", 6))
 			gate_checks(dev, serial);
+		else if (!strncmp(serial, "rwcase", 6) ||
+			 !strncmp(serial, "rwv1case", 8))
+			case_checks(dev, serial);
+		else if (!strncmp(serial, "rwsmall", 7))
+			small_checks(dev, serial);
+		else if (!strncmp(serial, "rwlong", 6))
+			long_checks(dev, serial);
+		else if (!strncmp(serial, "rwv1", 4))
+			v1x_checks(dev, serial);
 		else if (!strncmp(serial, "rwp16", 5))
 			p16_checks(dev, serial);
 		else if (!strncmp(serial, "rwwsl", 5))

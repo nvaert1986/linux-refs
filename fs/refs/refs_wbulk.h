@@ -9,6 +9,8 @@
 
 #include "refs_wtree.h"
 
+struct refs_w1x_own;
+
 /* Share of a page a bulk build fills (owner's choice of 2026-12-02: 90 %) */
 #define REFS_WBULK_FILL_DEFAULT		90
 /* Largest embedded root this writer builds: a bound of ours (F-WR-095) */
@@ -35,7 +37,8 @@
  *	refs_wbulk_tsa_len())
  * @vol_value: index root +0x14 (F-BTREE-022), 0 for the usual 2
  * @root16: index root +0x16 of the root, embedded or a page (F-BTREE-065):
- *	0 except on the format-time roots of object 0x520 F-WR-037 names
+ *	0 except on the format-time roots of object 0x520 F-WR-037 names, and 2
+ *	on 1.x for a table of a file with checksums (F-V1X-052 (a))
  * @fill_pct: share of a page a leaf or inner node is filled to, 1 to 100;
  *	0 is REFS_WBULK_FILL_DEFAULT
  * @emb_size: an embedded root of exactly this size, a multiple of 8, in
@@ -44,6 +47,8 @@
  * @plain_keys: an embedded root keeps the plain key index even where a
  *	3.14 stream table would get delta keys (a converted stream table keeps
  *	its index header, F-WR-129)
+ * @own: an embedded root on 1.x: the clusters of a file's record, written as
+ *	its second index root (F-V1X-051), or NULL
  */
 struct refs_wbulk {
 	const struct refs_vbr *v;
@@ -61,10 +66,12 @@ struct refs_wbulk {
 	u8 fill_pct;
 	u32 emb_size;
 	bool plain_keys;
+	const struct refs_w1x_own *own;
 };
 
 int refs_wbulk_tsa_len(u32 schema, u32 *len);
-int refs_wbulk_emb_size(u8 minor, u32 schema, u32 used, u32 *size);
+u32 refs_wbulk_emb_size_v1x(u32 schema);
+int refs_wbulk_emb_size(u8 vkey, u32 schema, u32 used, u32 *size);
 int refs_wtree_bulk(const struct refs_wbulk *a, const struct refs_row *rows,
 		    u32 n, struct refs_pageref *root, u64 *pages_below,
 		    u64 *tree_rows);

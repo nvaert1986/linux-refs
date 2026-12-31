@@ -42,6 +42,7 @@
 #include "refs_wobj.h"
 #include "refs_wpend.h"
 #include "refs_wtx.h"
+#include "refs_wver.h"
 #include "tests/refs_overlay.h"
 
 #define NVER	3	/* 3.4, 3.7, 3.14 */
@@ -165,8 +166,8 @@ static void overlay_put(struct refs_dev *dev)
 /* The roots the checkpoint wants rewritten at every commit (F-WR-022) */
 static int touch_required(struct refs_volume *vol, struct refs_wtx *tx)
 {
-	const struct refs_ver_rules *vr = refs_ver_rules(vol->vbr.minor);
-	u32 need = refs_wckpt_required(vol->vbr.minor), i;
+	const struct refs_ver_rules *vr = refs_ver_rules(refs_wver_key(&vol->vbr));
+	u32 need = refs_wckpt_required(refs_wver_key(&vol->vbr)), i;
 	int ret = 0;
 
 	for (i = 0; !ret && i < REFS_CKPT_ROOT_COUNT; i++) {

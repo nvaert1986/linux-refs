@@ -36,7 +36,7 @@
 # fusermount3 or sha256sum.
 set -u
 B=${1:-userspace/build/test}
-src=${REFS_Q106U:-/mnt/vm/linux-refs-w21/q106u}
+src=${REFS_Q106U:-/mnt/vm/linux-refs-work/b6-seeds/q106u}
 u4=${REFS_Q107U4:-/mnt/vm/linux-refs/w20run/q107/u4-srv2025/after.raw}
 u4b=${REFS_Q107U4B:-/mnt/vm/linux-refs/w20run/q107/u4-srv2022/after.raw}
 srcs=("$src/q106u-3.4-upgraded-srv2022-3.7.raw"

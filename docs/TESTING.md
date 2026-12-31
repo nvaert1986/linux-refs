@@ -100,7 +100,10 @@ with KVM, 4 CPUs and 2 GiB, a static test program as init and the lab
 images attached read-only, up to four volumes mounted and walked at once.
 For every volume: the listing compared with the manifest (paths, types,
 sizes, the four times, link targets, inode numbers: never 0, shared only by
-hard links), the SHA-256 of every file and stream, holes read as zeros,
+hard links), every entry found by its name in upper case, in lower case
+and with its last letter in the other case (each spelling on a mount of its
+own, or the dentry cache would answer), the SHA-256 of every file and
+stream, holes read as zeros,
 the streams folder, xattrs and Windows attributes, the expected refusals,
 the `nocsum` reads of damaged copies, and module load and unload for the
 module variant. Mount refusals: `rw`, remount to `rw`, a volume that is
@@ -211,6 +214,11 @@ commit; any code change means running them all again.
 | segment 2 | `fuzz_dev`, `fuzz_ns`, `fuzz_open`; the second quarter | passed: 2.4 G, 1.6 G and 0.2 M runs |
 | segment 3 | `fuzz_page`, `fuzz_part`; the third quarter | passed: 551 M and 557 M runs |
 | segment 4 | `fuzz_supb`, `fuzz_vbr`; the fourth quarter | kernel campaign quarter 4 and `fuzz_supb` (327 M runs) passed; `fuzz_vbr` stopped after about a minute by an out-of-date check in its own harness, not a driver error (fixed; not rerun, the owner's decision; section 10) |
+
+For a fix release the part `short` can replace the four segments (owner's
+decision per release): the harnesses that reach the changed code, the
+writer fuzzer, and a quarter of the corpus volumes and a quarter of the
+mutated volumes on each of the two kernels.
 
 The kernel campaign of the gate: the 1,090 corpus volumes and 40,000
 mutated volumes on each of the two kernels, with three VMs per kernel.
@@ -658,7 +666,13 @@ segments 1 to 4, and `status` lists `write`. It is never carried over with `--fu
   VMs take the lab VM lock (`run.sh`); the three write itests boot with
   every KUnit suite and default to `VM_TIMEOUT=900` (KASAN alone needs
   more than run.sh's 300 s on a busy machine); `checks` runs
-  `write-itest.sh` on every other kernel it builds too; long kernel
+  `write-itest.sh` on every other kernel it builds too (it ends with new
+  3.1, 3.4, 3.7 and 3.14 volumes on which names that differ only in case
+  are made, renamed and deleted, as `refs-fuse-rw-test.sh` does with
+  `refs-fuse`: the second name is refused with `EEXIST`; then with copies
+  of the lab's 1.1 and 1.2 images: the steps of `tests/kernel/v1x-rw.h`,
+  which `refs-fuse-rw-test.sh` runs on `refs-fuse`, a full volume, a freeze
+  and a disk whose writes fail); long kernel
   sequences: the 3000-operation steps of `--kseq` (default
   `/mnt/vm/linux-refs-w21/kseq-1208n`, 038 T025) through
   `write-step-itest.sh` on KASAN (not with `--quick`);
@@ -717,6 +731,27 @@ RE lab; the report names them. The writer fuzz harnesses `fuzz_wns`,
 write-path time (`--wtime`). `--dry-run` prints every step's command
 without running it (reports under the gate folder's `dry-run/`, no part
 marked passed).
+
+### Windows runs of ReFS 1.x writing (spec 057)
+
+`tests/lab/w21/v1x-windows.sh` holds the runs on Server 2012 and 2012 R2 (and
+2025 as the second reader of 1.2), one command each. All of it lies in one
+folder, with a copy of the scripts and tools, so the source may
+change meanwhile. `--rehearse` runs any of them without a Windows, with
+`rehearse-wincheck.py` in its place; `test_v1x_windows.py` does that in
+`make test` when the test build and the seed set are there.
+
+| What | Command | Starts of Windows |
+|---|---|---|
+| Cut images of every operation class, both states, and the tools (no VM) | `v1x-windows.sh prepare DIR` | 0 |
+| T087: each cut image on its own Windows | `v1x-windows.sh cuts DIR` | 25 |
+| T091: Linux and Windows in turn on 1.2, six seeds, three turns | `v1x-windows.sh roundtrip 1.2 DIR` | 18 |
+| T092: the same on 1.1 | `v1x-windows.sh roundtrip 1.1 DIR` | 18 |
+| T091, T092 with the kernel driver | the same with `--linux kernel:BZIMAGE` | 18 each |
+| T093: Server 2025 on copies of the 1.2 results | `v1x-windows.sh second DIR` | 6 per driver |
+
+Volumes of 2 GB stay sparse all the way (a few MB each); a run stops when
+the file system is used to 88 %.
 
 ### Writer fuzzing (spec 044, release 2.2, in development)
 

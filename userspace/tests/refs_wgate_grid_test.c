@@ -8,6 +8,8 @@
  * supported yet" message, never with another error; images of other
  * versions are refused naming the version; and every image still opens
  * read-only after a refusal. Userspace only; skipped without the list.
+ * Spec 057 T015 to T018: the same for the lab's 1.1 and 1.2 images, with the
+ * test switch on.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,10 +17,15 @@
 
 #include <kunit/test.h>
 
+#include "refs_btree.h"
 #include "refs_format.h"
+#include "refs_le.h"
+#include "refs_obj.h"
 #include "refs_user.h"
 #include "refs_wgate.h"
 #include "refs_wns.h"
+#include "refs_wver.h"
+#include "../../fs/refs/tests/refs_build.h"
 
 #define MAX_IMAGES	128
 
@@ -195,9 +202,193 @@ static void wgate_upgraded(struct kunit *test)
 	       refused);
 }
 
+/* Lines of the log that name the backup boot sector */
+static unsigned int backup_lines;
+
+static void count_backup(enum refs_log_level level, const char *line)
+{
+	(void)level;
+	backup_lines += !!strstr(line, "backup boot sector");
+}
+
+/*
+ * Spec 057 FR-054: a volume without its backup boot sector is accepted, one
+ * line in the log says so. 1.1 has it at the end of the device: with 32 MiB
+ * behind the volume the copy inside it does not count.
+ */
+static void wgate_v1x_backup(struct kunit *test)
+{
+	const u64 tail = 32ULL << 20;
+	char msg[REFS_WGATE_MSG_LEN];
+	const bool was = refs_wver_test_old;
+	struct refs_volume *vol;
+	struct refs_dev *dev;
+	u8 minor, *img, *big;
+	unsigned int how;
+	u64 bytes;
+
+	refs_wver_test_old = true;
+	for (minor = 1; minor <= 2; minor++) {
+		img = rb_v1x_volume(minor, RB_V1X_OK, &bytes);
+		big = calloc(1, bytes + tail);
+		KUNIT_ASSERT_NOT_NULL(test, img);
+		KUNIT_ASSERT_NOT_NULL(test, big);
+		memcpy(big, img, bytes);
+		/* 0: as built; 1: gone; 2: damaged; 3: at the device's end */
+		for (how = 0; how < 4; how++) {
+			u64 len = how == 3 ? bytes + tail : bytes;
+
+			memcpy(big + bytes - 512, how == 1 ? big + 512 : img, 512);
+			if (how == 2)
+				big[bytes - 512 + 0x38] ^= 1;
+			if (how == 3) {
+				memcpy(big + len - 512, img, 512);
+				if (minor == 1)
+					memset(big + bytes - 512, 0, 512);
+			}
+			KUNIT_ASSERT_EQ(test, refs_memdev_create(big, len, &dev),
+					0);
+			KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol),
+					0);
+			backup_lines = 0;
+			refs_user_set_log_quiet(false);
+			refs_user_set_log_fn(count_backup);
+			KUNIT_EXPECT_EQ_MSG(test,
+					    refs_wgate_mount(vol, REFS_WGATE_RW,
+							     msg, sizeof(msg)),
+					    0, "1.%u, %u: %s", minor, how, msg);
+			refs_user_set_log_fn(NULL);
+			refs_user_set_log_quiet(!getenv("REFS_TEST_LOG"));
+			KUNIT_EXPECT_EQ_MSG(test, backup_lines,
+					    how == 1 || how == 2, "1.%u, %u",
+					    minor, how);
+			refs_volume_close(vol);
+			refs_dev_put(dev);
+		}
+		free(big);
+		refs_free(img);
+	}
+	refs_wver_test_old = was;
+}
+
+/* The gate of one entry over every record of a volume */
+struct v1x_recs {
+	struct refs_volume *vol;
+	u64 dir;
+	unsigned int seen, other;
+	char what[64];
+};
+
+static int v1x_rec(void *ctx, const struct refs_row *row)
+{
+	struct v1x_recs *r = ctx;
+	u16 type = refs_le16(row->key);
+	const char *feat = NULL;
+	int ret;
+
+	if (type != 0x10 && (type != 0x30 || refs_le16(row->key + 2) != 1))
+		return 0;
+	ret = refs_wgate_entry(&r->vol->pc, &r->vol->cmap, r->dir, row->val,
+			       row->val_len, type == 0x10,
+			       REFS_WGATE_F_REPARSE | REFS_WGATE_F_NOENFORCE,
+			       &feat);
+	r->seen++;
+	if (ret) {
+		r->other++;
+		snprintf(r->what, sizeof(r->what), "%d %s", ret,
+			 feat ? feat : "");
+	}
+	return 0;
+}
+
+static int v1x_dir(void *ctx, const struct refs_object *o)
+{
+	struct v1x_recs *r = ctx;
+	struct refs_tree t = { .pc = &r->vol->pc, .cmap = &r->vol->cmap,
+			       .root = &o->root, .table_id = o->id };
+
+	if (o->id != 0x520 && o->id < 0x600)
+		return 0;
+	r->dir = o->id;
+	return refs_tree_iter(&t, v1x_rec, r, NULL);
+}
+
+#define MIXED	"a mixed ReFS 1.1/1.2 volume"
+
+/*
+ * T015 to T018 on Windows' own volumes, below $HOME, opened read-only: the
+ * native ones pass and so does every record of theirs, but for reparse
+ * points and files with enforcement off; so do those Windows did not shut
+ * down (T097), whose last checkpoint is whole. What a newer Windows wrote is
+ * refused with its message
+ */
+static void wgate_v1x_lab(struct kunit *test)
+{
+	static const struct {
+		const char *path;
+		unsigned long long off;
+		const char *says;
+	} im[] = {
+		{ "refs-1.1/base_c64k_6.2.9200.16384.vhd", 33619968, NULL },
+		{ "refs-1.1/features_c64k_6.2.9200.16384.vhd", 33619968, NULL },
+		{ "refs-1.2/base_c64k_6.3.9600.17415.vhd", 33619968, NULL },
+		{ "refs-1.2/features_c64k_6.3.9600.17415.vhd", 33619968, NULL },
+		{ "unclean/exp066_cut.raw", 0, NULL },
+		{ "unclean/exp066_live.raw", 0, NULL },
+		{ "unclean/exp110_cut.raw", 0, NULL },
+		{ "unclean/exp110_live.raw", 0, NULL },
+		{ "move1x/exp111_mid.raw", 0, MIXED },
+		{ "move1x/exp111_after.raw", 0, MIXED },
+	};
+	const char *home = getenv("HOME");
+	const bool was = refs_wver_test_old;
+	char path[4096], msg[REFS_WGATE_MSG_LEN];
+	unsigned int i, done = 0;
+
+	refs_wver_test_old = true;
+	for (i = 0; home && i < ARRAY_SIZE(im); i++) {
+		struct refs_dev *file = NULL, *dev = NULL;
+		struct refs_volume *vol = NULL;
+		struct v1x_recs r = { 0 };
+		int ret;
+
+		snprintf(path, sizeof(path),
+			 "%s/Projects/linux-refs-images/cache/%s", home,
+			 im[i].path);
+		if (refs_filedev_open(path, &file))
+			continue;
+		KUNIT_ASSERT_EQ(test, refs_slicedev_create(file, im[i].off, &dev),
+				0);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+		ret = refs_wgate_mount(vol, REFS_WGATE_RW, msg, sizeof(msg));
+		KUNIT_EXPECT_EQ_MSG(test, ret, im[i].says ? -EROFS : 0, "%s: %s",
+				    im[i].path, msg);
+		if (im[i].says) {
+			KUNIT_EXPECT_EQ_MSG(test, !!strstr(msg, im[i].says), 1,
+					    "%s: %s", im[i].path, msg);
+		} else {
+			r.vol = vol;
+			KUNIT_EXPECT_EQ(test, refs_obj_iter(vol, v1x_dir, &r), 0);
+			KUNIT_EXPECT_EQ_MSG(test, r.other, 0U, "%s: %s",
+					    im[i].path, r.what);
+			KUNIT_EXPECT_NE(test, r.seen, 0U);
+		}
+		printf("        # %s: %s, %u records\n", im[i].path,
+		       ret ? msg : "passes", r.seen);
+		done++;
+		refs_volume_close(vol);
+		refs_dev_put(dev);
+	}
+	refs_wver_test_old = was;
+	if (!done)
+		kunit_skip(test, "no 1.1 or 1.2 image");
+}
+
 static struct kunit_case refs_wgate_grid_test_cases[] = {
 	KUNIT_CASE(wgate_grid),
 	KUNIT_CASE(wgate_upgraded),
+	KUNIT_CASE(wgate_v1x_backup),
+	KUNIT_CASE(wgate_v1x_lab),
 	{}
 };
 

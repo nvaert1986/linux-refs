@@ -15,8 +15,9 @@ struct refs_page;
 
 /*
  * Called for every page refs_page_read() delivers (checked), with the
- * page's real LCNs (one per cluster of the page); userspace only (the
- * strict checker, spec 029), the kernel never sets it
+ * page's real LCNs (one per cluster of the page); set by the strict checker
+ * (spec 029) and while the writer of 1.x loads its allocator
+ * (refs_w1x_alloc_load())
  */
 typedef void (*refs_page_seen_fn)(void *ctx, const u64 *lcns, u32 nlcns,
 				  const struct refs_page *pg);
@@ -141,8 +142,9 @@ struct refs_page {
 #define REFS_PAGE_COMPACT	0x2	/* compact rows allowed in a leaf */
 #define REFS_PAGE_V1X		0x4	/* a ReFS 1.x page (spec 016) */
 /*
- * a page below a record on a volume with boot sector flag 0x20 clear: any
- * directory's table ID is accepted (F-REC-008 exception, F-WR-125)
+ * a page below a record on a volume with boot sector flag 0x20 clear or on
+ * ReFS 1.x: any directory's table ID is accepted (F-REC-008 exception,
+ * F-WR-125, F-V1X-045 (a))
  */
 #define REFS_PAGE_ANY_DIR	0x8
 /* directory object IDs: the root and the others (F-OBJ-022, F-OBJ-023) */

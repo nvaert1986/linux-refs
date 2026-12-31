@@ -5,6 +5,7 @@ Never touches VirtualBox. Run: cd tests/lab/w20 && python3 -I -m unittest discov
 """
 import json
 import os
+import pathlib
 import re
 import shutil
 import struct
@@ -19,10 +20,18 @@ import importlib.util
 _spec = importlib.util.spec_from_file_location("wrapdisk", os.path.join(HERE, "wrapdisk.py"))
 wrapdisk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wrapdisk)
+_spec = importlib.util.spec_from_file_location("usn_check", os.path.join(HERE, "..", "usn-check.py"))
+usn_check = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(usn_check)
 
 WINCHECK = os.path.join(HERE, "wincheck.sh")
 PS1 = os.path.join(HERE, "..", "generator", "Test-RefsWrittenVolume.ps1")
+USN_PS1 = os.path.join(HERE, "..", "generator", "guest-usn.ps1")
 REFSLAB_CS = os.path.join(HERE, "..", "generator", "RefsLab.cs")
+DISK4K_CS = os.path.join(HERE, "..", "generator", "Disk4k.cs")
+# what the guest runs, on Server 2012 (PowerShell 3.0) and 2012 R2 (4.0) too
+GUEST = (PS1, USN_PS1, os.path.join(HERE, "..", "generator", "Invoke-RefsStep.ps1"),
+         os.path.join(HERE, "..", "generator", "RefsLab.psm1"))
 
 
 def make_volume(path, mib=3):
@@ -112,6 +121,37 @@ class WrapDiskTest(unittest.TestCase):
         make_volume(plain, 1)
         self.assertFalse(wrapdisk.is_fixed_vhd(plain))
 
+    def test_sectors_of_4096_bytes(self):
+        """The GPT and the partition of a volume with such sectors, and the
+        carrier that brings the disk into a VM with 512-byte ones."""
+        part, disk, carried, disk2, back = (os.path.join(self.tmp, n + ".raw")
+                                            for n in ("part", "disk", "carried", "disk2", "back"))
+        make_1x(part, version=(1, 2), sector=4096)
+        self.assertEqual(wrapdisk.volume_sector(part), 4096)
+        total = wrapdisk.wrap(part, disk)
+        self.assertEqual(total % 4096, 0)
+        with open(disk, "rb") as f:
+            hdr, parts = wrapdisk.parse_gpt(f)
+            self.assertEqual((hdr["sector"], hdr["my_lba"], hdr["alt_lba"], hdr["first_usable"]),
+                             (4096, 1, total // 4096 - 1, 6))
+            self.assertEqual(parts[0]["first"] * 4096, 1024 * 1024)
+            f.seek(hdr["alt_lba"] * 4096)
+            self.assertEqual(f.read(8), b"EFI PART")
+            f.seek(512)
+            self.assertNotEqual(f.read(8), b"EFI PART")
+        size = wrapdisk.carrier(disk, carried)
+        self.assertEqual(size, total + (1 << 20))
+        with open(carried, "rb") as f:
+            self.assertEqual(f.read(16), b"LINUX-REFS-4KN1\0")
+            f.seek(1 << 20)
+            self.assertEqual(f.read(4096)[510:512], b"\x55\xaa")
+        wrapdisk.uncarrier(carried, disk2)
+        wrapdisk.unwrap(disk2, back)
+        with open(part, "rb") as a, open(back, "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        with self.assertRaises(ValueError):
+            wrapdisk.uncarrier(disk, back)
+
     def test_cli(self):
         part = os.path.join(self.tmp, "part.raw")
         disk = os.path.join(self.tmp, "disk.raw")
@@ -122,6 +162,81 @@ class WrapDiskTest(unittest.TestCase):
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(open(part, "rb").read(), open(back, "rb").read())
+
+
+def make_1x(path, version=(1, 1), ckpt_version=None, clock=7, backup=None, sector=512, tail=0):
+    """The few fields of an invented 1.x volume that native1x.py reads; with
+    @tail bytes of the partition behind it, where the backup then lies."""
+    block, blocks = 16384, 64
+    v = bytearray(blocks * block + tail)
+    v[3:7] = b"ReFS"
+    struct.pack_into("<QII", v, 0x18, blocks * block // sector, sector, 65536 // sector)
+    v[0x28:0x2A] = bytes(version)
+    v[len(v) - sector:len(v) - sector + 512] = backup or v[:512]
+    struct.pack_into("<II", v, 30 * block + 0x50, 0xC0, 2)
+    for i, b in enumerate((32, 33)):
+        struct.pack_into("<Q", v, 30 * block + 0xC0 + 8 * i, b)
+        struct.pack_into("<Q", v, b * block, b)
+        struct.pack_into("<IHHIIQII", v, b * block + 0x30, 0x10000,
+                         *(ckpt_version or version), 0x80, 24, clock + i, 0x128, 0x20)
+    with open(path, "wb") as f:
+        f.write(v)
+
+
+class Native1xTest(unittest.TestCase):
+    """Is a 1.x volume still native after Windows wrote to it (057 RT-3)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="native1x-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.seed = os.path.join(self.tmp, "seed.raw")
+        self.after = os.path.join(self.tmp, "after.raw")
+        make_1x(self.seed)
+
+    def run_it(self, after=None):
+        return subprocess.run(["python3", "-I", os.path.join(HERE, "native1x.py"), self.seed,
+                               after or self.after], capture_output=True, text=True)
+
+    def test_new_clocks_are_native(self):
+        make_1x(self.after, clock=90)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("0 findings, clocks [90, 91] (were [7, 8])", r.stdout)
+
+    def test_a_whole_disk_is_read_through_its_gpt(self):
+        disk = os.path.join(self.tmp, "disk.raw")
+        wrapdisk.wrap(self.seed, disk)
+        self.assertEqual(self.run_it(disk).returncode, 0)
+
+    def test_changes_are_found(self):
+        for kw, text in (({"version": (1, 2)}, "the boot sector changed (version 1.2, was 1.1)"),
+                         ({"ckpt_version": (1, 2)}, "checkpoint 1: version 1.2 on a volume of 1.1"),
+                         ({"backup": bytes(512)}, "the backup boot sector changed")):
+            make_1x(self.after, **kw)
+            r = self.run_it()
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn(text, r.stdout)
+
+    def test_the_backup_at_the_end_of_the_partition(self):
+        """Server 2012 (F-V1X-040), and sectors of 4096 bytes"""
+        for kw in ({"tail": 65536}, {"tail": 65536, "sector": 4096}, {"sector": 4096}):
+            make_1x(self.seed, **kw)
+            make_1x(self.after, clock=90, **kw)
+            self.assertEqual(self.run_it().returncode, 0)
+            disk = os.path.join(self.tmp, "disk.raw")
+            wrapdisk.wrap(self.after, disk)
+            self.assertEqual(self.run_it(disk).returncode, 0)
+            make_1x(self.after, backup=bytes(512), **kw)
+            r = self.run_it()
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("the backup boot sector changed", r.stdout)
+
+    def test_other_volumes_are_refused(self):
+        make_1x(self.after, version=(3, 4))
+        self.assertEqual(self.run_it().returncode, 2)
+        with open(self.after, "wb") as f:
+            f.write(bytes(65536))
+        self.assertEqual(self.run_it().returncode, 2)
 
 
 @unittest.skipUnless(os.path.isfile(os.path.join(HERE, "..", "common.sh")),
@@ -247,7 +362,7 @@ class ScriptTest(unittest.TestCase):
         self.assertIn("[switch] $MountOnly", src)
         # the stages that open files are skipped in this mode
         self.assertIn("if (-not $MountOnly) { Invoke-Stage 'mount-ro'", src)
-        self.assertIn("if (-not $MountOnly) { Invoke-Stage 'refsutil'", src)
+        self.assertIn("if (-not $MountOnly -and -not $V1x) { Invoke-Stage 'refsutil'", src)
 
     def test_bash_syntax(self):
         r = subprocess.run(["bash", "-n", WINCHECK], capture_output=True, text=True)
@@ -343,13 +458,310 @@ class ScriptTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertRegex(r.stderr, r"cannot read the ReFS version|refs-info not built")
 
+    # --- ReFS 1.x (spec 057 T013) ------------------------------------------------
+
+    def show_vm(self, version, *args):
+        """--show-vm stops before the marker's successors: no VM, no lock."""
+        with tempfile.TemporaryDirectory() as d:
+            info = os.path.join(d, "refs-info")
+            with open(info, "w") as f:
+                f.write("#!/bin/sh\necho '{\"version\": \"%s\"}'\n" % version)
+            os.chmod(info, 0o755)
+            img = os.path.join(d, "x.raw")
+            with open(img, "wb") as f:
+                f.write(bytes(4096))
+            return subprocess.run(["bash", WINCHECK, img, "--show-vm"] + list(args),
+                                  capture_output=True, text=True, timeout=60,
+                                  env=dict(os.environ, REFS_INFO=info))
+
+    @unittest.skipUnless(shutil.which("jq") and shutil.which("VBoxManage"),
+                         "jq or VBoxManage not installed")
+    def test_version_to_vm(self):
+        for version, vm in (("1.1", "srv2012"), ("1.2", "srv2012r2"), ("3.4", "srv2019"),
+                            ("3.14", "srv2025")):
+            r = self.show_vm(version)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, vm), r.stderr)
+        # the second oracle of 1.2 (057 RT-4); 1.1 never meets a newer Windows
+        r = self.show_vm("1.2", "--vm", "srv2025")
+        self.assertEqual(r.stdout.strip(), "srv2025")
+        self.assertEqual(self.show_vm("1.1", "--vm", "srv2012").stdout.strip(), "srv2012")
+        for version, vm in (("1.1", "srv2012r2"), ("1.1", "srv2025"), ("1.2", "srv2012"),
+                            ("1.2", "srv2019"), ("1.2", "srv2022")):
+            r = self.show_vm(version, "--vm", vm)
+            self.assertNotEqual(r.returncode, 0, (version, vm))
+            self.assertIn("refused", r.stderr)
+        self.assertNotEqual(self.show_vm("2.0").returncode, 0)
+
+    def test_guest_script_has_the_1x_checks(self):
+        with open(PS1) as f:
+            src = f.read()
+        self.assertIn("[switch] $V1x", src)
+        self.assertIn("if (-not $MountOnly -and -not $V1x) { Invoke-Stage 'refsutil'", src)
+        for needle in ("'scan'", "'health'", "'write'", "'remount'", "'scan-after'",
+                       "dirty query", "is NOT Dirty", "manifest-rw.json",
+                       "133, 135, 138, 140, 515, 521"):
+            self.assertIn(needle, src)
+        with open(WINCHECK) as f:
+            self.assertIn("args+=(-V1x)", f.read())
+
+    # --- an upgraded volume nobody has read since (--unread) ------------------------
+
+    def test_unread_with_mount_only_refused(self):
+        r = self.run_wincheck("--mount-only", "--unread")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--mount-only cannot be combined with --unread", r.stderr)
+
+    def test_unread_stages_of_the_guest_script(self):
+        """The read-only scan that may fail comes first, then every file is read
+        on the volume mounted for writing, then the read-only scan again."""
+        with open(WINCHECK) as f:
+            self.assertIn("args+=(-Unread)", f.read())
+        with open(PS1) as f:
+            src = f.read()
+        self.assertIn("[switch] $Unread", src)
+        order = ["Invoke-Stage 'unread-ro'", "Invoke-Stage 'mount-rw'", "Invoke-Stage 'unread-rw'",
+                 "Invoke-Stage 'mount-ro'", "Invoke-Stage 'mount-rw-again'", "Invoke-Stage 'event4'",
+                 "Invoke-Stage 'step'"]
+        at = [src.rindex(x) for x in order]
+        self.assertEqual(at, sorted(at))
+
+    # --- the change journal (--usn, spec 057 T081) ---------------------------------
+
+    def test_usn_with_mount_only_refused(self):
+        r = self.run_wincheck("--mount-only", "--usn")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--mount-only cannot be combined with --usn", r.stderr)
+
+    def test_usn_stages_of_the_guest_script(self):
+        """The first list comes before the first scan of the mounted volume,
+        the last one after the step and before the dismount."""
+        with open(PS1) as f:
+            src = f.read()
+        order = ["Invoke-Stage 'mount-rw'", "Invoke-Stage 'usn-before'", "Invoke-Stage 'scan'",
+                 "Invoke-Stage 'step'", "Invoke-Stage 'usn-after'", "Invoke-Stage 'dismount'"]
+        at = [src.index(x) for x in order]
+        self.assertEqual(at, sorted(at))
+        self.assertIn("[switch] $Usn", src)
+
+    def fake_lab(self, tmp, guest):
+        """wincheck.sh with a VBoxManage that is a shell script: no VM and not
+        the lab's lock. The guest's result files are those of @guest."""
+        lab = os.path.join(tmp, "lab")
+        for d in ("w20", "vm", "generator", "bin", "guest"):
+            os.makedirs(os.path.join(lab, d))
+        top = os.path.join(HERE, "..")
+        for f in ("common.sh", "lab.conf", "vm/vbox.sh", "w20/native1x.py", "w20/wrapdisk.py"):
+            shutil.copy(os.path.join(top, f), os.path.join(lab, f))
+        for f in os.listdir(os.path.join(top, "generator")):
+            if f.endswith((".cs", ".psm1", ".ps1")):
+                shutil.copy(os.path.join(top, "generator", f), os.path.join(lab, "generator"))
+        with open(WINCHECK) as f:
+            src, n = re.subn(r"^LOCK_FILE=.*$", "LOCK_FILE=%s/lock" % lab, f.read(), flags=re.M)
+        self.assertEqual(n, 1)
+        self.assertNotIn("linux-refs-vm.lock", src)
+        with open(os.path.join(lab, "w20", "wincheck.sh"), "w") as f:
+            f.write(src)
+        for name, text in guest.items():
+            with open(os.path.join(lab, "guest", name), "w") as f:
+                f.write(text)
+        tools = {
+            "findmnt": "echo f2fs",
+            "refs-info": "echo '{\"version\": \"1.2\"}'",
+            "VBoxManage": """L=%s; echo "$*" >>"$L/calls"
+case "$1" in
+showvminfo) echo "VMState=\\"$(cat "$L/state" 2>/dev/null || echo poweroff)\\"" ;;
+startvm) echo running >"$L/state" ;;
+controlvm) echo poweroff >"$L/state" ;;
+guestcontrol)
+	case "$*" in
+	*reg.exe*) echo "SystemSetupInProgress REG_DWORD 0x0" ;;
+	*shutdown.exe*) echo poweroff >"$L/state" ;;
+	*" copyfrom "*)
+		for a; do [ "$p" = --target-directory ] && d=$a; p=$a; done
+		cp -- "$L/guest/${a##*\\\\}" "$d" ;;
+	esac ;;
+esac""" % lab,
+        }
+        for name, text in tools.items():
+            t = os.path.join(lab, "bin", name)
+            with open(t, "w") as f:
+                f.write("#!/bin/bash\n" + text + "\n")
+            os.chmod(t, 0o755)
+        return lab
+
+    def run_fake(self, args, guest, without=None, **volume):
+        tmp = tempfile.mkdtemp(prefix="wincheck-fake-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        lab = self.fake_lab(tmp, guest)
+        if without:
+            os.unlink(os.path.join(lab, "generator", without))
+        img, out = os.path.join(tmp, "vol.raw"), os.path.join(tmp, "out")
+        make_1x(img, version=(1, 2), **volume)
+        r = subprocess.run(
+            ["bash", os.path.join(lab, "w20", "wincheck.sh"), img, "--out", out] + args,
+            capture_output=True, text=True, timeout=60,
+            env=dict(os.environ, PATH=os.path.join(lab, "bin") + ":" + os.environ["PATH"],
+                     REFS_INFO=os.path.join(lab, "bin", "refs-info")))
+        calls = os.path.join(lab, "calls")
+        if not os.path.exists(calls):
+            return r, out, ""
+        with open(calls) as f:
+            return r, out, f.read()
+
+    GOOD = {"result.json": '{"complete": true, "errors": [], "stages": {"scan": {"ok": true}}}',
+            "before.usn-query.txt": "q1", "before.usn.csv": "c1",
+            "after.usn-query.txt": "q2", "after.usn.csv": "c2"}
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_usn_lists_come_back(self):
+        with tempfile.NamedTemporaryFile(suffix=".step") as st:
+            r, out, calls = self.run_fake(["--usn", "--step", st.name], self.GOOD)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name, text in self.GOOD.items():
+            with open(os.path.join(out, name)) as f:
+                self.assertEqual(f.read(), text)
+        run = [c for c in calls.splitlines() if "Test-RefsWrittenVolume.ps1 -OutDir" in c]
+        self.assertEqual(len(run), 1)
+        self.assertIn(" -V1x -Usn -Step ", run[0])
+        self.assertIn("guest-usn.ps1", calls)       # copied to the guest
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_an_incomplete_copy_of_the_scripts_starts_no_vm(self):
+        """Every script and C# file the guest loads has to be there: one that
+        lacked Disk4k.cs failed in Add-Type, once per row (2026-12-26)"""
+        for name in ("Disk4k.cs", "RefsLab.cs", "RefsLab.psm1", "guest-usn.ps1",
+                     "Invoke-RefsStep.ps1"):
+            with self.subTest(name=name):
+                r, _, calls = self.run_fake([], self.GOOD, without=name)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(name + " is missing", r.stderr)
+                self.assertNotIn("startvm", calls)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_without_usn_no_list_is_asked_for(self):
+        r, out, calls = self.run_fake([], self.GOOD)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("-Usn", calls)
+        self.assertFalse(os.path.exists(os.path.join(out, "before.usn.csv")))
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_4096_byte_sectors_go_in_a_carrier(self):
+        """spec 057 T091: the attached disk is a carrier, and what comes back
+        is the volume again"""
+        r, out, calls = self.run_fake(["--keep"], self.GOOD, sector=4096, tail=1 << 21)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(" -V1x -Disk4k", calls)
+        self.assertIn("Disk4k.cs", calls)           # copied to the guest
+        with open(os.path.join(out, "disk.vhd"), "rb") as f:
+            self.assertEqual(f.read(16), wrapdisk.CARRIER_MAGIC)
+        self.assertTrue(wrapdisk.is_fixed_vhd(os.path.join(out, "disk.vhd")))
+        with open(os.path.join(out, "after.raw"), "rb") as f, \
+                open(os.path.join(os.path.dirname(out), "vol.raw"), "rb") as g:
+            self.assertEqual(f.read(), g.read())
+        self.assertFalse(os.path.exists(os.path.join(out, "disk.raw")))
+        r, out, calls = self.run_fake([], self.GOOD)
+        self.assertNotIn("-Disk4k", calls)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_a_relative_step_path_is_made_absolute(self):
+        with tempfile.NamedTemporaryFile(suffix=".step") as st:
+            r, _, calls = self.run_fake(["--step", os.path.relpath(st.name)], self.GOOD)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(" " + os.path.realpath(st.name), calls)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_a_missing_list_fails_the_run(self):
+        r, _, _ = self.run_fake(["--usn"], {k: v for k, v in self.GOOD.items()
+                                            if k != "after.usn.csv"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("after.usn.csv did not come back", r.stderr)
+
     @unittest.skipUnless(shutil.which("pwsh"), "pwsh not installed")
-    def test_powershell_parses(self):
-        cmd = ("$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseFile("
-               "'%s',[ref]$t,[ref]$e); if($e.Count){$e|%%{$_.Message};exit 1}" % os.path.abspath(PS1))
+    def test_guest_usn_script(self):
+        """guest-usn.ps1 itself, with a cmd and an fsutil that are shell scripts"""
+        for bad, code in (("none", 0), ("queryjournal", 1), ("readjournal", 1)):
+            with tempfile.TemporaryDirectory() as d:
+                for name, text in (("cmd", 'exec sh -c "$2"'),
+                                   ("fsutil", 'echo "$*"; [ "$2" != %s ]' % bad)):
+                    with open(os.path.join(d, name), "w") as f:
+                        f.write("#!/bin/sh\n" + text + "\n")
+                    os.chmod(os.path.join(d, name), 0o755)
+                r = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", USN_PS1,
+                                    "-Drive", "D", "-Out", d, "-Stage", "before"],
+                                   capture_output=True, text=True,
+                                   env=dict(os.environ, PATH=d + ":" + os.environ["PATH"]))
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                # here is no volume to ask: the list stays, and the reason is told
+                self.assertEqual("; FSCTL_READ_USN_JOURNAL: " in r.stdout, bad == "readjournal")
+                with open(os.path.join(d, "before.usn.csv")) as f:
+                    self.assertEqual(f.read(), "usn readjournal D: csv\n")
+                with open(os.path.join(d, "before.usn-query.txt")) as f:
+                    self.assertEqual(f.read().splitlines(), [
+                        "usn queryjournal D:", "exit code %d" % (bad == "queryjournal")])
+
+    @unittest.skipUnless(shutil.which("pwsh"), "pwsh not installed")
+    def test_guest_script_is_powershell_3(self):
+        """Server 2012 has PowerShell 3.0: no newer syntax, no newer cmdlet.
+        The parser says which commands and parameters the script names."""
+        for script in GUEST:
+            with self.subTest(script=os.path.basename(script)):
+                self.check_powershell_3(script)
+
+    def check_powershell_3(self, script):
+        cmd = ("$t=$null;$e=$null;$a=[System.Management.Automation.Language.Parser]::ParseFile("
+               "'%s',[ref]$t,[ref]$e);"
+               "$a.FindAll({param($n) $n -is [System.Management.Automation.Language.CommandAst]},$true)"
+               "|%%{$_.GetCommandName()};'--';$t|%%{$_.Kind}" % os.path.abspath(script))
         r = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd],
                            capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        names, kinds = r.stdout.split("--\n")
+        newer = {"Expand-Archive", "Compress-Archive", "Get-FileHash", "New-TemporaryFile",
+                 "ConvertFrom-String", "Format-Hex", "Get-Clipboard", "Set-Clipboard",
+                 "Write-Information", "New-Guid", "Clear-RecycleBin", "Get-ComputerInfo"}
+        self.assertEqual(set(names.split()) & newer, set())
+        self.assertEqual(set(kinds.split()) & {"Class", "Enum", "Using", "QuestionMark",
+                                               "QuestionDot", "QuestionQuestion", "AndAnd",
+                                               "OrOr"}, set())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "pwsh not installed")
+    def test_syntax_of_powershell_3_and_4(self):
+        """PSScriptAnalyzer knows the syntax of old versions; a line that needs
+        7.0 shows that it looks"""
+        files = ",".join("'%s'" % os.path.abspath(f) for f in GUEST)
+        cmd = ("if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { 'none'; exit }; "
+               "$s = @{IncludeRules = @('PSUseCompatibleSyntax'); Rules = @{PSUseCompatibleSyntax = "
+               "@{Enable = $true; TargetVersions = @('3.0', '4.0')}}}; "
+               "%s | %% { Invoke-ScriptAnalyzer -Path $_ -Settings $s } | "
+               "%% { \"$($_.ScriptName):$($_.Line) $($_.Message)\" }; '--'; "
+               "@(Invoke-ScriptAnalyzer -ScriptDefinition '$true ? 1 : 2' -Settings $s).Count" % files)
+        r = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        if r.stdout.strip() == "none":
+            self.skipTest("PSScriptAnalyzer not installed")
+        found, control = r.stdout.split("--\n")
+        self.assertEqual(found, "")
+        self.assertGreater(int(control), 0)
+
+    @unittest.skipUnless(shutil.which("mcs"), "mcs not installed")
+    def test_the_guest_classes_are_csharp_5(self):
+        """Add-Type of Server 2012 has the compiler of .NET 4.x: C# 5"""
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run(["mcs", "-langversion:5", "-target:library",
+                                "-out:" + os.path.join(d, "x.dll"), REFSLAB_CS, DISK4K_CS],
+                               capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "pwsh not installed")
+    def test_powershell_parses(self):
+        for script in GUEST:
+            cmd = ("$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseFile("
+                   "'%s',[ref]$t,[ref]$e); if($e.Count){$e|%%{$_.Message};exit 1}"
+                   % os.path.abspath(script))
+            r = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
     @unittest.skipUnless(shutil.which("jq"), "jq not installed")
@@ -371,6 +783,15 @@ class ScriptTest(unittest.TestCase):
         self.assertFalse(passes(dict(good, stages={"mount-ro": {"ok": False}})))
         self.assertFalse(passes({"errors": [], "stages": {}}))
 
+    def test_guest_script_opens_the_carrier_first(self):
+        """-Disk4k: before every mount, and back only after the dismount"""
+        with open(PS1) as f:
+            src = f.read()
+        order = ["Invoke-Stage 'disk-4kn'", "Invoke-Stage 'mount-ro'", "Invoke-Stage 'mount-rw'",
+                 "Invoke-Stage 'dismount'", "Invoke-Stage 'disk-4kn-back'"]
+        at = [src.index(x) for x in order]
+        self.assertEqual(at, sorted(at))
+
     def test_guest_script_reports_failures(self):
         """The guest script counts errors and failed stages and logs to stdout."""
         with open(PS1) as f:
@@ -388,12 +809,106 @@ class ScriptTest(unittest.TestCase):
 class ScannerHelpersTest(unittest.TestCase):
     """Pure helpers of RefsLab.cs (compiled by Add-Type under pwsh on Linux)."""
 
-    def ps(self, expr):
-        cmd = "Add-Type -Path '%s'; %s" % (os.path.abspath(REFSLAB_CS), expr)
+    def ps(self, expr, *more):
+        cmd = "Add-Type -Path %s; %s" % (
+            ", ".join("'%s'" % os.path.abspath(p) for p in (REFSLAB_CS,) + more), expr)
         r = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout.strip().splitlines()
+
+    def test_disk4k_moves_only_what_changed(self):
+        """Disk4k.cs on plain files: the carrier onto a new disk and back"""
+        with tempfile.TemporaryDirectory() as d:
+            part, disk, carried, guest, back = (os.path.join(d, n) for n in
+                                                ("part", "disk", "carried", "guest", "back"))
+            make_1x(part, version=(1, 2), sector=4096, tail=(5 << 20) + 4096)
+            size = wrapdisk.wrap(part, disk)
+            wrapdisk.carrier(disk, carried)
+            with open(guest, "wb") as f:
+                f.truncate(size)
+            code = """
+$c = [IO.File]::Open('%s', 'Open', 'ReadWrite'); $g = [IO.File]::Open('%s', 'Open', 'ReadWrite')
+[LinuxRefsLab.Disk4k]::Unpack($c, $g)
+[LinuxRefsLab.Disk4k]::Pack($g, $c)
+$g.Position = 3145728 + 8192; $g.WriteByte(90)
+[LinuxRefsLab.Disk4k]::Pack($g, $c)
+$c.Dispose()
+try { [LinuxRefsLab.Disk4k]::ReadHeader($g) } catch { $_.Exception.InnerException.Message }
+$g.Dispose()
+[LinuxRefsLab.Disk4k]::DiskNumber('\\\\.\\PhysicalDrive12')
+foreach ($n in 'UniqueId', 'MaximumSize', 'BlockSizeInBytes', 'SectorSizeInBytes', 'PhysicalSectorSizeInBytes',
+    'ParentPath', 'SourcePath', 'OpenFlags', 'ParentType', 'SourceType', 'ResiliencyGuid') {
+    [LinuxRefsLab.Disk4k]::CreateOffset($n) }
+""" % (carried, guest)
+            out = self.ps(code.replace("\n", " ;").replace("{ ;", "{").replace(", ;", ",")
+                          .strip(" ;"), DISK4K_CS)
+            # the first block of the disk (MBR, GPT, start of the volume after
+            # it) and the last one hold data, the rest is a hole
+            self.assertLess(int(out[0]), size)
+            self.assertEqual(out[1:3], ["0", str(1 << 20)])
+            self.assertIn("no carrier", out[3])
+            self.assertEqual(out[4], "12")
+            self.assertEqual([int(x) for x in out[5:]],
+                             [8, 24, 32, 36, 40, 48, 56, 64, 68, 88, 108])
+            wrapdisk.uncarrier(carried, back)
+            with open(back, "rb") as f, open(guest, "rb") as g, open(disk, "rb") as h:
+                now, was = f.read(), h.read()
+                self.assertEqual(now, g.read())
+                self.assertEqual([i for i in range(size) if now[i] != was[i]],
+                                 [3145728 + 8192])
+
+    @staticmethod
+    def record(major, usn, name, reason=0x80000102, file=(0x701, 5), parent=(0x600, 0)):
+        """USN_RECORD_V2 or V3; the IDs as (folder, number)"""
+        text = name.encode("utf-16-le")
+        ids = b"".join(struct.pack("<QQ", *i)[:16 if major == 3 else 8] for i in (file, parent))
+        head = 8 + len(ids) + 36
+        size = (head + len(text) + 7) & ~7
+        ft = 116444736000000000 + 1700000000 * 10000000
+        rec = struct.pack("<IHH", size, major, 0) + ids + struct.pack(
+            "<qqIIIIHH", usn, ft, reason, 2, 3, 0x20, len(text), head) + text
+        return rec.ljust(size, b"\0")
+
+    def test_journal_records_as_csv(self):
+        """LinuxRefsLab.Usn (Server 2012: no fsutil usn readjournal) writes what
+        usn-check.py reads"""
+        recs = (self.record(3, 0, "caf\u00e9, 1.txt"), self.record(2, 88, "two"),
+                self.record(3, 160, "late"))
+        with tempfile.TemporaryDirectory() as d:
+            raw, out = os.path.join(d, "raw"), os.path.join(d, "x.usn.csv")
+            with open(raw, "wb") as f:
+                f.write(b"\xff" * 8 + b"".join(recs))
+            got = self.ps("$s = New-Object Text.StringBuilder ([LinuxRefsLab.Usn]::Head(7, 0, 160)); "
+                          "[LinuxRefsLab.Usn]::Rows([IO.File]::ReadAllBytes('%s'), 8, 160, $s); "
+                          "[IO.File]::WriteAllText('%s', $s.ToString(), [Text.Encoding]::UTF8); "
+                          "-join ([LinuxRefsLab.Usn]::ReadInput(80, 7, 3) | %% { $_.ToString('x2') })"
+                          % (raw, out))
+            self.assertEqual(got, ["2", (struct.pack("<qIIQQQHH", 80, 0xFFFFFFFF, 0, 0, 0, 7, 2, 3)
+                                         + b"\0" * 4).hex()])
+            head, rows = usn_check.read_csv(pathlib.Path(out))
+        self.assertEqual((head["First USN"], head["Next USN"]), ("0", "160"))
+        self.assertEqual(sorted(rows), [0, 88])
+        for usn, major, name, fid, pid in (
+                (0, 3, "caf\u00e9, 1.txt", "%016x%016x" % (5, 0x701), "%032x" % 0x600),
+                (88, 2, "two", "%032x" % 0x701, "%032x" % 0x600)):
+            self.assertEqual(usn_check.compare(
+                {"name": name, "reason": 0x80000102, "attributes": 0x20, "file_id": fid,
+                 "parent_id": pid, "source": 2, "version": major, "minor": 0,
+                 "length": len(self.record(major, usn, name)),
+                 "filetime": 116444736000000000 + 1700000000 * 10000000}, rows[usn]), [])
+
+    def test_a_broken_journal_record_is_an_error(self):
+        good = self.record(3, 0, "a")
+        for bad in (good[:-8], struct.pack("<I", 0) + good[4:], good[:4] + b"\4" + good[5:],
+                    good[:72] + struct.pack("<H", 200) + good[74:]):
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(bad)
+                f.flush()
+                out = self.ps("try { [LinuxRefsLab.Usn]::Rows([IO.File]::ReadAllBytes('%s'), 0, 99, "
+                              "(New-Object Text.StringBuilder)) } catch "
+                              "{ $_.Exception.InnerException.GetType().Name }" % f.name)
+            self.assertEqual(out, ["InvalidDataException"])
 
     def test_list_pattern_of_a_drive_root(self):
         out = self.ps("foreach ($d in 'D:', 'D:\\', 'D:\\sub', 'D:\\sub\\') "
@@ -412,6 +927,12 @@ class ScannerHelpersTest(unittest.TestCase):
     def test_error_text_keeps_the_native_code(self):
         out = self.ps("[LinuxRefsLab.Fs]::NativeError(5)")
         self.assertTrue(out[0].startswith("5, "), out)
+
+    def test_a_failed_read_names_the_file(self):
+        """a stream's own exception has neither the path nor the code (names3x, 2026-12-26)"""
+        out = self.ps("$e = New-Object System.IO.IOException('volume repair', 0x80070319); "
+                      "[LinuxRefsLab.Fs]::ReadFailure($e, 'D:\\A\\f100')")
+        self.assertRegex(out[0], r"^read failed \(793, .*\): D:\\A\\f100$")
 
 
 if __name__ == "__main__":

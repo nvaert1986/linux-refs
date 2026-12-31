@@ -64,13 +64,15 @@ static void older_backup(u8 *vol, bool pending, int delta)
 }
 
 /* 1.x modes: v11, v12, v12-badsupb, -badckpt, -badobj, -badcsum, -baddir,
- * v11-unclean (the layout argument is not used)
+ * v11-unclean, v12-more, v12-rare, v12-oldfolder, v12-journal, -journalvdl,
+ * -journalmax (the layout argument is not used)
  */
 static int write_v1x(const char *mode, const char *file, unsigned long prefix)
 {
 	static const char *const faults[RB_V1X_NFAULTS] = {
 		"", "-badsupb", "-badckpt", "-badobj", "-badcsum", "-baddir",
-		"-unclean" };
+		"-unclean", "-more", "-rare", "-oldfolder", "-journal",
+		"-journalvdl", "-journalmax" };
 	u8 minor = mode[2] == '1' ? 1 : mode[2] == '2' ? 2 : 0;
 	u64 bytes;
 	u8 *vol, *zeros;

@@ -32,7 +32,7 @@ enum refs_wpol_empty {
 
 /**
  * struct refs_wpolicy - the writer's rules of one version
- * @minor: minor version of the volume (4, 7 or 14)
+ * @minor: version key (refs_wver_key())
  * @insert_split_pct: share of a page that stays left when a row that does
  *	not fit is inserted (D, F-WR-050: the driver's insert split)
  * @grow_split_pct: share that stays left when an update makes a row
@@ -49,6 +49,11 @@ enum refs_wpol_empty {
  *	refs_wpage_schema_flags()
  * @empty: the shape of an emptied table (V, F-WR-050 and Q-095: every
  *	version keeps a root node over one leaf)
+ * @range_sep: separators as in table 0x0D of ReFS 1.x (REFS_WSEP_RANGE);
+ *	set by its own policy only
+ * @whole_names: a separator of names is the whole last name of the left
+ *	page, and a new name that equals one but for case takes its place
+ *	(1.x: F-V1X-057, V and H); else the cut name of F-WR-050
  */
 struct refs_wpolicy {
 	u8 minor;
@@ -58,9 +63,11 @@ struct refs_wpolicy {
 	u8 merge_free_pct;
 	bool prop2;
 	enum refs_wpol_empty empty;
+	bool range_sep;
+	bool whole_names;
 };
 
-int refs_wpolicy_get(u8 minor, const struct refs_wpolicy **out);
+int refs_wpolicy_get(u8 vkey, const struct refs_wpolicy **out);
 u8 refs_wpolicy_grow_pct(const struct refs_wpolicy *pol, bool update_split);
 u8 refs_wpolicy_node_flags(const struct refs_wpolicy *pol, u32 schema);
 

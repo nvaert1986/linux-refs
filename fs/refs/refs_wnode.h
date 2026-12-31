@@ -11,7 +11,10 @@
 
 #include "refs_wpage.h"
 
-/* Bytes of the index header in front of the rows (F-BTREE-026) */
+/*
+ * Bytes of the index header in front of the rows on 3.x (F-BTREE-026); 1.x
+ * has fewer: refs_wpage_ihdr_size()
+ */
 #define REFS_WNODE_IHDR		REFS_IHDR_SIZE
 /* Key index slot of one row (F-BTREE-038) */
 #define REFS_WNODE_SLOT		REFS_KIDX_ENTRY_SIZE
@@ -27,7 +30,8 @@
  *	F-BTREE-066)
  * @val_len: value length
  * @flags: row flags (F-BTREE-042); 0x2 only on the last row of an inner
- *	node, 0x1 only in a leaf
+ *	node, 0x1 only in a leaf; on 1.x 0x8 in place of 0x1, a hint that
+ *	stays as found (F-V1X-053)
  * @size: row size in the page, a multiple of 8 (F-BTREE-039), as the page
  *	builder lays the row out
  * @inkey: the row is the name row of a record in its own form: the value is
@@ -53,7 +57,8 @@ struct refs_wrow {
  * @page_size: 16 KiB or 64 KiB
  * @space: bytes from the index header to the end of the page: the key
  *	index ends at its end (F-BTREE-035); less on a root, which carries the
- *	index root in front
+ *	index root in front, and on a 1.x root, where the key index ends at a
+ *	fixed place before the end (struct refs_wpage_form_v1x)
  * @used: the sum of (@size + 4) over the rows (F-BTREE-062); it may exceed
  *	the page while a split is being worked out
  * @level: 0 for a leaf (F-BTREE-029)
@@ -71,8 +76,15 @@ struct refs_wrow {
  * @root16: index root +0x16 (F-BTREE-065), root only: 0 on a new table's
  *	root, set by the bulk builder from refs_wbulk; on a loaded root kept as
  *	read, through clones, edits and a root split or shrink
+ * @root_flags: 1.x root: index root +0x08 as found (F-V1X-049); 0 on 3.x
+ * @own: 1.x root: the clusters the table owns, its second index root
+ *	(F-V1X-051), owned by the node and copied with it; NULL for a table
+ *	without one, and on every other node. Whoever moves a page of the
+ *	table changes it before the root is written
  * @pages_below: index root +0x18 as loaded (F-BTREE-023), root only
- * @tree_rows: index root +0x20 as loaded (F-BTREE-024), root only
+ * @tree_rows: index root +0x20 as loaded (F-BTREE-024), root only; a 1.x
+ *	root in a row value is written with 0 at level 0 whatever this holds
+ *	(F-V1X-045 (b))
  * @ref: reference of the page the node was loaded from
  * @has_ref: @ref is set
  * @dead_rows: dead rows (flag 0x4) seen at load, not copied (F-WR-073)
@@ -103,6 +115,8 @@ struct refs_wnode {
 	u32 tsa_len;
 	u16 vol_value;
 	u16 root16;
+	u32 root_flags;
+	struct refs_w1x_own *own;
 	u64 pages_below;
 	u64 tree_rows;
 	struct refs_pageref ref;
@@ -123,10 +137,12 @@ int refs_wnode_load(struct refs_wnode *n, const struct refs_vbr *v,
 		    const struct refs_page *pg, u32 schema, refs_key_cmp cmp,
 		    const void *cmp_ctx);
 void refs_wnode_keep_form(struct refs_wnode *n, const struct refs_page *pg);
+void refs_wnode_keep_root(struct refs_wnode *n, struct refs_wnode *old);
+void refs_wnode_no_own(struct refs_wnode *n);
 void refs_wnode_release(struct refs_wnode *n);
 int refs_wnode_clone(struct refs_wnode *dst, const struct refs_wnode *src);
 u32 refs_wnode_row_size(const struct refs_wnode *n, u16 key_len, u32 val_len);
-bool refs_wnode_inkey_schema(u8 minor, u32 schema);
+bool refs_wnode_inkey_schema(u8 vkey, u32 schema);
 bool refs_wnode_inkey_row(const u8 *key, u16 klen, const u8 *val, u32 vlen,
 			  u16 flags);
 u32 refs_wnode_cap(const struct refs_wnode *n);
@@ -135,6 +151,8 @@ u32 refs_wnode_room(const struct refs_wnode *n);
 bool refs_wnode_fits(const struct refs_wnode *n, u16 key_len, u32 val_len);
 bool refs_wnode_row_fits(const struct refs_wnode *n, const u8 *key, u16 klen,
 			 const u8 *val, u32 vlen);
+int refs_wnode_search_by(const struct refs_wnode *n, refs_key_cmp cmp,
+			 const u8 *key, u16 klen, u32 *pos, bool *found);
 int refs_wnode_search(const struct refs_wnode *n, const u8 *key, u16 klen,
 		      u32 *pos, bool *found);
 int refs_wnode_add(struct refs_wnode *n, const u8 *key, u16 klen,

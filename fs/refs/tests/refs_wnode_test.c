@@ -12,6 +12,7 @@
 #include "../refs_btree.h"
 #include "../refs_le.h"
 #include "../refs_util.h"
+#include "../refs_wbulk.h"
 #include "../refs_wnode.h"
 #include "refs_build.h"
 #include "refs_overlay.h"
@@ -82,10 +83,11 @@ static void wnode_geometry(struct kunit *test)
 		w.v.clusters_per_page = 2;
 		KUNIT_EXPECT_EQ(test, refs_wnode_geometry(&w.v, false, 0, NULL, NULL),
 				-EINVAL);
+		/* a 1.x root has no space of its own: wnode_v1x() */
 		w.v.clusters_per_page = big ? 4 : 1;
 		w.v.v1x = true;
-		KUNIT_EXPECT_EQ(test, refs_wnode_geometry(&w.v, false, 0, NULL, NULL),
-				-EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, refs_wnode_geometry(&w.v, true, 0x40, NULL,
+							  NULL), -EOPNOTSUPP);
 		wvol_close(&w);
 	}
 }
@@ -1476,6 +1478,177 @@ static void wnode_replace_stored_key(struct kunit *test)
 	}
 }
 
+/* Loads the 1.x bytes @b (a root page, or a value when @emb) */
+static int v1x_load(struct refs_wnode *n, const struct refs_vbr *v, u8 *b,
+		    u32 len, u32 schema, bool emb)
+{
+	u64 lcn[REFS_REF_LCNS] = { refs_le64(b) };
+	struct refs_page pg = { .data = b, .size = len };
+	int ret;
+
+	if (emb)
+		ret = refs_node_embedded(&pg, b, len, 0x701, REFS_PAGE_V1X);
+	else
+		ret = refs_page_parse(&pg, lcn, 0, refs_le64(b + 0x18),
+				      REFS_PAGE_V1X | REFS_PAGE_ROOT);
+	if (ret)
+		return ret == -REFS_EFSCORRUPTED ? -EIO : ret;
+	return refs_wnode_load(n, v, &pg, schema, NULL, NULL);
+}
+
+/*
+ * ReFS 1.x roots (spec 057 T022 (b), (c)): what a node keeps of them, the
+ * room up to the fixed key index end, and a root of another form refused
+ * before anything is changed. The damage is planted behind the checksum,
+ * which refs_page_read() has checked before.
+ */
+static void wnode_v1x(struct kunit *test)
+{
+	static const struct {
+		u32 schema, tsa, cap;
+		bool emb;
+	} k[] = {
+		{ 0x110, 0x80, 0x258, true }, { 0x120, 0x60, 0xB8, true },
+		{ 0x130, 0xC0, 0x3560, false }, { 0xE010, 0x10, 0x3F78, false },
+		{ 0xE030, 0xC8, 0x3550, false },
+	};
+	u64 lcn[REFS_REF_LCNS] = { 0x123 };
+	struct refs_vbr v;
+	u32 i, ps, sp;
+
+	rb_v1x_geom(&v, 2, 4096);
+	KUNIT_EXPECT_EQ(test, refs_wnode_geometry(&v, false, 0, &ps, &sp), 0);
+	KUNIT_EXPECT_EQ(test, ps, 0x4000);
+	KUNIT_EXPECT_EQ(test, sp, 0x4000 - 0x38);
+	for (i = 0; i < ARRAY_SIZE(k); i++) {
+		u32 len = k[i].schema == 0x110 ? 0x410 : 0x160;
+		u32 root = 0x28 + k[i].tsa, end = root + k[i].cap + 0x20, j;
+		struct refs_wnode n = {}, c = {}, m = {};
+		struct refs_wpage pg = {};
+		struct refs_wpage_args a;
+		u8 key[16] = { 4 }, val[64] = { 4 }, *b, *b2;
+		u8 *ir;
+
+		KUNIT_EXPECT_EQ(test, refs_wnode_init(&n, &v, 0x701, k[i].schema,
+						      0, true, NULL, 0x40, NULL,
+						      NULL), -EINVAL);
+		KUNIT_ASSERT_EQ(test, refs_wnode_init(&n, &v, 0x701, k[i].schema,
+						      0, true, NULL, k[i].tsa,
+						      refs_cmp_extent_key, NULL), 0);
+		KUNIT_EXPECT_EQ(test, refs_wnode_cap(&n), k[i].cap);
+		KUNIT_EXPECT_EQ(test, !n.own, k[i].schema == 0x120 ||
+				k[i].schema == 0xE010);
+		KUNIT_EXPECT_EQ(test, n.root_flags, !n.own);
+		/* flag 0x8 stays with the row, 3.x's 0x1 is not one of 1.x */
+		KUNIT_EXPECT_EQ(test, refs_wnode_add(&n, key, 16, val, 64, 1),
+				-EINVAL);
+		KUNIT_ASSERT_EQ(test, refs_wnode_add(&n, key, 16, val, 64, 8), 0);
+		n.tree_rows = 1;
+		if (n.own) {
+			n.own->n = 1;
+			n.own->rows[0].start = 0xE4;
+			n.own->rows[0].set = 5;
+		} else {
+			n.root_flags = 3;	/* seen on stream tables */
+		}
+		b = refs_zalloc(0x4000);
+		b2 = refs_zalloc(0x4000);
+		KUNIT_ASSERT_TRUE(test, b && b2);
+		if (k[i].emb) {
+			KUNIT_EXPECT_EQ(test, refs_wnode_emit_emb(&n, b, len - 8,
+								  &ps), -ENOSPC);
+			KUNIT_ASSERT_EQ(test, refs_wnode_emit_emb(&n, b, 0x4000,
+								  &ps), 0);
+			KUNIT_ASSERT_EQ(test, ps, len);
+		} else {
+			KUNIT_EXPECT_EQ(test, refs_wnode_emit_emb(&n, b, 0x4000,
+								  &ps), -EINVAL);
+			len = 0x4000;
+			refs_wnode_args(&n, &a);
+			a.lcns = lcn;
+			KUNIT_ASSERT_EQ(test, refs_wpage_init(&pg, &a), 0);
+			KUNIT_ASSERT_EQ(test, refs_wnode_emit(&n, &pg), 0);
+			KUNIT_ASSERT_EQ(test, refs_wpage_seal(&pg), 0);
+			memcpy(b, pg.data, len);
+			refs_wpage_free(&pg);
+		}
+		ir = b2 + (k[i].emb ? 0 : 0x30);
+
+		/* loaded, copied, given to a new root: all of it is kept */
+		memcpy(b2, b, len);
+		KUNIT_ASSERT_EQ(test, v1x_load(&m, &v, b2, len, k[i].schema,
+					       k[i].emb), 0);
+		KUNIT_EXPECT_EQ(test, m.root_flags, n.root_flags);
+		KUNIT_EXPECT_EQ(test, refs_wnode_cap(&m), k[i].cap);
+		KUNIT_EXPECT_EQ(test, m.rows[0].flags, 8);
+		KUNIT_ASSERT_EQ(test, refs_wnode_clone(&c, &m), 0);
+		KUNIT_EXPECT_EQ(test, c.root_flags, n.root_flags);
+		KUNIT_ASSERT_EQ(test, !c.own, !n.own);
+		if (c.own) {
+			KUNIT_EXPECT_TRUE(test, c.own != m.own);
+			KUNIT_EXPECT_EQ(test, c.own->rows[0].start, 0xE4);
+			KUNIT_EXPECT_EQ(test, c.own->rows[0].set, 5);
+		}
+		refs_wnode_release(&c);
+		KUNIT_ASSERT_EQ(test, refs_wnode_init(&c, &v, 0x701, k[i].schema,
+						      1, true, NULL, k[i].tsa,
+						      NULL, NULL), 0);
+		refs_wnode_keep_root(&c, &m);
+		KUNIT_EXPECT_EQ(test, c.root_flags, n.root_flags);
+		KUNIT_EXPECT_EQ(test, !c.own, !n.own);
+		KUNIT_EXPECT_NULL(test, m.own);
+		if (c.own)
+			KUNIT_EXPECT_EQ(test, c.own->rows[0].start, 0xE4);
+		refs_wnode_release(&c);
+		refs_wnode_release(&m);
+
+		/* the key index ends 8 bytes earlier: another form */
+		memcpy(b2, b, len);
+		for (j = 0; j < 4; j++)
+			ir[end - 12 + j] = ir[end - 4 + j];
+		refs_put_le32(ir + root + 0x18, k[i].cap + 0x18);
+		refs_put_le32(ir + root + 0x10, k[i].cap + 0x14);
+		KUNIT_EXPECT_NE(test, v1x_load(&m, &v, b2, len, k[i].schema,
+					       k[i].emb), 0);
+		KUNIT_EXPECT_NULL(test, m.rows);
+
+		/* a second root said to be there or not, against the kind */
+		memcpy(b2, b, len);
+		refs_put_le32(ir + 8, refs_le32(ir + 8) ^ 1);
+		KUNIT_EXPECT_EQ(test, v1x_load(&m, &v, b2, len, k[i].schema,
+					       k[i].emb), -EOPNOTSUPP);
+		KUNIT_EXPECT_NULL(test, m.rows);
+		/* damage in it */
+		if (n.own) {
+			memcpy(b2, b, len);
+			ir[end + 0x30]++;	/* the clear bits of all rows */
+			KUNIT_EXPECT_EQ(test, v1x_load(&m, &v, b2, len,
+						       k[i].schema, k[i].emb),
+					-REFS_EFSCORRUPTED);
+			KUNIT_EXPECT_NULL(test, m.own);
+		}
+		/* a directory's record: no second root, zeros */
+		if (k[i].schema == 0x110) {
+			refs_wnode_no_own(&n);
+			KUNIT_ASSERT_EQ(test, refs_wnode_emit_emb(&n, b, 0x4000,
+								  &ps), 0);
+			for (j = end, sp = 0; j < len; j++)
+				sp |= b[j];
+			KUNIT_EXPECT_EQ(test, sp, 0);
+			KUNIT_ASSERT_EQ(test, v1x_load(&m, &v, b, len, 0x110,
+						       true), 0);
+			KUNIT_EXPECT_NULL(test, m.own);
+			refs_wnode_release(&m);
+			b[len - 1] = 1;
+			KUNIT_EXPECT_EQ(test, v1x_load(&m, &v, b, len, 0x110,
+						       true), -EOPNOTSUPP);
+		}
+		refs_free(b);
+		refs_free(b2);
+		refs_wnode_release(&n);
+	}
+}
+
 static struct kunit_case refs_wnode_test_cases[] = {
 	KUNIT_CASE(wnode_geometry),
 	KUNIT_CASE(wnode_load_builder),
@@ -1490,6 +1663,7 @@ static struct kunit_case refs_wnode_test_cases[] = {
 	KUNIT_CASE(wnode_embedded_load),
 	KUNIT_CASE(wnode_row_rules),
 	KUNIT_CASE(wnode_replace_stored_key),
+	KUNIT_CASE(wnode_v1x),
 	{}
 };
 

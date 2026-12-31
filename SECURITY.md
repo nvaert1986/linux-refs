@@ -13,19 +13,20 @@ first, then the problem is described in the release notes.
 
 ## Supported releases
 
-The 1.5 series is the long-term-support series: it receives security
-fixes (1.5.x). 1.5 is the completed read-only version: it reads everything
-1.4 and 1.3 read, with the same kernel driver read path, so users of
-older releases move to 1.5.x for fixes. Write support is developed in
+The 1.6 series is the long-term-support series: it receives security
+fixes (1.6.x). It is read-only and reads everything 1.5 and older
+releases read, so users of those move to 1.6.x for fixes. Until December
+2026 this was the 1.5 series. Write support is developed in
 the 2.x line. Older releases get no separate fix releases: a security
 problem found in them is fixed in the supported series, so please use
 it.
 
 | Release | Security fixes |
 |---|---|
-| 1.5.x | yes, from 1.5.0 (long-term support) |
-| 1.4.x | no: fixed in 1.5.x |
-| 1.3.x | no: fixed in 1.5.x |
+| 1.6.x | yes, from 1.6.0 (long-term support) |
+| 1.5.x | no: fixed in 1.6.x |
+| 1.4.x | no: fixed in 1.6.x |
+| 1.3.x | no: fixed in 1.6.x |
 | 1.2.x | no |
 | 1.1.x | no |
 | 1.0.x | no |

@@ -203,7 +203,7 @@ class RefusalTests(unittest.TestCase):
                 self.check(rule, op)
         self.check("link34", {"op": "link", "path": "/g", "dst": "/x/l"},
                    "3.4")
-        covered = set(self.CASES) | {"link34"}
+        covered = set(self.CASES) | {"link34"} | set(steplib.REFUSALS_1X)
         self.assertEqual(covered, set(steplib.REFUSALS))
 
     def test_rename_of_one_file_onto_itself(self):
@@ -363,6 +363,309 @@ class HeldTests(unittest.TestCase):
             {"op": "mkdir", "path": "/a"}, {"op": "commit"}]}
         dur = opstate.durable_ops(step, {0: "ok", 1: "ok"}, [True, True])
         self.assertEqual(dur, {0})
+
+
+V1X = ("1.1", "1.2")
+# (version, profile, start of the SHA-256 of the step lines) of seed 42 with
+# 300 operations, by generator version 3
+STEPS_GEN3 = (
+    ("3.14", "mixed", "62700a88587aba3b"),
+    ("3.4", "namespace", "20f98d87c8782893"),
+    ("3.1", "held", "f0ff03d425a73ff8"),
+    ("3.7", "streams", "2be7076f3ab44b35"),
+    ("3.3", "fullvol", "9207933ce0ac0f62"),
+    ("3.2", "data", "c18701abec748512"),
+)
+
+
+class V1xTests(unittest.TestCase):
+    """Spec 057 T012: 1.1 and 1.2, what they refuse and what is left out."""
+
+    START = RefusalTests.START
+
+    CASES = {
+        "link34": ({"op": "link", "path": "/g", "dst": "/x/l"}, V1X),
+        "special": ({"op": "symlink", "path": "/x/s"}, V1X),
+        "stream11": ({"op": "stream", "path": "/g", "stream": "s", "size": 1,
+                      "seed": 1}, ("1.1",)),
+        "stream_big": ({"op": "stream", "path": "/g", "stream": "s",
+                        "size": 131073, "seed": 1}, ("1.2",)),
+        "name12": ({"op": "mkdir", "path": "/x/a\u01bf"}, ("1.2",)),
+        "attr_pin": ({"op": "attrib", "path": "/g", "bits": 0x80000}, V1X),
+        "ea1x": ({"op": "easet", "path": "/g", "name": "N", "size": 4,
+                  "seed": 1}, V1X),
+        "reparse1x": ({"op": "rpset", "path": "/g", "size": 4, "seed": 1},
+                      V1X),
+    }
+
+    def test_every_refusal(self):
+        for rule, (op, versions) in self.CASES.items():
+            for version in versions:
+                with self.subTest(rule=rule, version=version):
+                    RefusalTests.check(self, rule, op, version)
+        self.assertEqual(set(self.CASES) - {"link34", "special"},
+                         set(steplib.REFUSALS_1X))
+        for op in ({"op": "rename", "path": "/g", "dst": "/x/\u01bf"},
+                   {"op": "rename", "path": "/g", "dst": "/h\u1f00"}):
+            RefusalTests.check(self, "name12", op, "1.2")
+        # the other member of a pair is an ordinary name (057 Open 8)
+        m = model_of(RefusalTests.START, "1.2")
+        for op in ({"op": "mkdir", "path": "/x/a\u01f7"},
+                   {"op": "rename", "path": "/g", "dst": "/h\u1f08"}):
+            self.assertIsNone(m.refusal(op))
+            m.apply(op)
+
+    def test_the_pairs_on_1_2(self):
+        """All 113 pairs: a new name with the lower-case member is refused,
+        by create, mkdir, rename and move; the upper-case one is not, and
+        1.1 and 3.x take both (057 FR-034)"""
+        self.assertEqual(len(steplib.CASE_PAIRS), 113)
+        for lo, up in steplib.CASE_PAIRS.items():
+            for version in V1X + ("3.4", "3.14"):
+                for c in (lo, up):
+                    m = model_of(self.START, version)
+                    want = "EINVAL" if (version, c) == ("1.2", lo) else None
+                    for op in ({"op": "create", "path": "/x/a" + c,
+                                "size": 0, "pattern": "lab", "seed": 1},
+                               {"op": "mkdir", "path": "/x/" + c + "b"},
+                               {"op": "rename", "path": "/g",
+                                "dst": "/g" + c},
+                               {"op": "move", "path": "/g",
+                                "dst": "/x/" + c}):
+                        self.assertEqual(m.refusal(op), want,
+                                         (version, hex(ord(c)), op["op"]))
+
+    def test_link_onto_a_hidden_name(self):
+        """/p is deleted while held: a folder is refused first (the VFS), a
+        file by the version that has no links, else by the name (wfuzz seeds
+        57010008, 57020053)"""
+        for src, version, rule in (("/d", "3.14", "link_dir"),
+                                   ("/d", "1.2", "link_dir"),
+                                   ("/g", "3.14", "busy_hidden"),
+                                   ("/g", "1.1", "link34"),
+                                   ("/g", "1.2", "link34")):
+            RefusalTests.check(self, rule, {"op": "link", "path": src,
+                                            "dst": "/p"}, version)
+
+    def test_every_other_rule_holds_too(self):
+        for version in V1X:
+            for rule, op in RefusalTests.CASES.items():
+                if rule == "special":       # another case above
+                    continue
+                with self.subTest(rule=rule, version=version):
+                    RefusalTests.check(self, rule, op, version)
+
+    def test_what_the_other_version_allows(self):
+        m = model_of(self.START, "1.2")
+        m.apply({"op": "stream", "path": "/g", "stream": "s",
+                 "size": 131072, "seed": 1})
+        m = model_of(self.START, "1.1")
+        m.apply({"op": "mkdir", "path": "/x/a\u01f7"})
+        m = model_of(self.START, "3.4")
+        with self.assertRaises(steplib.ModelError) as cm:
+            m.apply(self.CASES["ea1x"][0])
+        self.assertNotIsInstance(cm.exception, steplib.Refused)
+
+    def test_the_new_lines_round_trip(self):
+        for op in ("easet /g name=N size=4 seed=2 expect=EOPNOTSUPP",
+                   "rpset /g size=4 seed=2 expect=EOPNOTSUPP",
+                   "attrib /g bits=524288 expect=EINVAL",
+                   "attrib /g bits=1048576 expect=EINVAL"):
+            text = "step v2 seed=1 gen=1\n%s\n" % op
+            text2 = steplib.format_step(steplib.parse_text(text))
+            self.assertEqual(text2.split(), text.split())
+        with self.assertRaises(steplib.StepError):
+            steplib.parse_text("step v2 seed=1 gen=1\nattrib /g bits=16 "
+                               "expect=EINVAL\n")
+
+    def test_left_out_is_named(self):
+        for version in V1X:
+            left = steplib.RULES[version].left_out
+            for k in ("link", "reflink", "snapshot", "dedup",
+                      "case-sensitive folder"):
+                self.assertIn(k, left, version)
+                self.assertRegex(left[k], r"FR-0\d\d|F-", k)
+        self.assertIn("stream", steplib.RULES["1.1"].left_out)
+        self.assertNotIn("stream", steplib.RULES["1.2"].left_out)
+        self.assertEqual(steplib.RULES["3.14"].left_out, {})
+
+    def test_steps_are_valid_and_leave_that_out(self):
+        for version in V1X:
+            seen = set()
+            for seed, profile in enumerate(steplib.PROFILES):
+                step = steplib.gen_step(100 + seed, 400, version, fmt="v2",
+                                        profile=profile, prefix="wf")
+                text = steplib.format_step(step)
+                again = steplib.parse_text(text)
+                self.assertEqual(steplib.format_step(again), text)
+                m = steplib.Model(steplib.RULES[version]())
+                m.apply_step(again)
+                self.assertEqual(m.handles, {})
+                for op in step["ops"]:
+                    k = steplib.op_kind(op)
+                    if "expect" in op:
+                        seen.add("refuse:" + k)
+                        continue
+                    seen.add(k)
+                    self.assertNotIn(k, steplib.RULES[version].left_out)
+            for k in ("create", "mkdir", "rename", "move", "delete", "rmdir",
+                      "write", "append", "trunc", "sparse", "hold",
+                      "refuse:link", "refuse:attrib", "refuse:easet",
+                      "refuse:rpset", "refuse:symlink"):
+                self.assertIn(k, seen, version)
+            self.assertEqual("stream" in seen, version == "1.2")
+            self.assertIn("refuse:stream", seen)
+
+    def test_v1_generator(self):
+        for version in V1X:
+            step = steplib.gen_step(5, 300, version)
+            kinds = {op["op"] for op in step["ops"]}
+            self.assertNotIn("link", kinds)
+            self.assertEqual("stream" in kinds, version == "1.2")
+
+    def test_other_versions_keep_their_steps(self):
+        """A seed names one step (044 FR-016): the choices of 3.x are those
+        of generator version 3."""
+        import hashlib
+        for version, profile, want in STEPS_GEN3:
+            step = steplib.gen_step(42, 300, version, fmt="v2",
+                                    profile=profile, prefix="wf42")
+            text = steplib.format_step(step).split("\n", 1)[1]
+            self.assertEqual(hashlib.sha256(text.encode()).hexdigest()[:16],
+                             want, (version, profile))
+
+
+class NameTests(unittest.TestCase):
+    """Names are kept as given and found without case (F-NS-007; the case
+    pairs of F-V1X-042 are one name on every version, F-V1X-057 (a))."""
+
+    def test_fold(self):
+        same = (("Readme", "rEADME"), ("a\u00ff", "A\u0178"),
+                ("\u01bf", "\u01f7"), ("\u1f41x", "\u1f49X"),
+                ("\u00e9", "\u00c9"), ("\u0436", "\u0416"))
+        for a, b in same:
+            self.assertEqual(steplib.fold_name(a), steplib.fold_name(b))
+        for a, b in (("a", "b"), ("\u00f7", "\u00d7"), ("\u00df", "SS"),
+                     ("\u00b5", "\u039c")):
+            self.assertNotEqual(steplib.fold_name(a), steplib.fold_name(b))
+        self.assertEqual(len(steplib.CASE_PAIRS), 113)
+
+    def test_fold_is_the_volumes_table(self):
+        """fold_name() against the table of a Windows-made 1.2 volume
+        (object 0x500 row 0x530, block 196: F-V1X-042)"""
+        import struct
+        path = os.path.expanduser(os.environ.get(
+            "REFS_V1X_IMAGE", "~/Projects/linux-refs-images/cache/refs-1.2/"
+            "base_c64k_6.3.9600.17415.vhd"))
+        if not os.path.exists(path):
+            self.skipTest("no 1.2 image at %s" % path)
+        with open(path, "rb") as f:
+            base = 0
+            if f.read(8)[3:7] != b"ReFS":
+                import native1x
+                base = native1x.volume_offset(f)
+            f.seek(base + 196 * 16384)
+            table = struct.unpack("<65536H", f.read(0x20000))
+        self.assertEqual(table[0x61], 0x41)
+        for lo, up in steplib.CASE_PAIRS.items():
+            self.assertEqual((table[ord(lo)], table[ord(up)]),
+                             (ord(up), ord(up)))
+        for c in range(0x20, 0xD800):
+            f = steplib.fold_name(chr(c))
+            if f != chr(c):
+                self.assertEqual(ord(f), table[c], hex(c))
+
+    def test_found_without_case_and_kept(self):
+        m = model_of([
+            {"op": "mkdir", "path": "/Dir"},
+            {"op": "create", "path": "/dIR/File", "size": 3, "seed": 1},
+            {"op": "write", "path": "/DIR/fILE", "off": 0, "len": 2,
+             "seed": 1}])
+        self.assertEqual([e["path"] for e in m.manifest()["entries"]],
+                         ["Dir", "Dir/File"])
+        self.assertEqual(m.refusal({"op": "mkdir", "path": "/dir"}),
+                         "EEXIST")
+        self.assertEqual(m.stored("/dir/FILE"), "/Dir/File")
+        # one name to the VFS: a rename to it changes nothing
+        m.apply({"op": "rename", "path": "/Dir/File", "dst": "/Dir/FILE"})
+        self.assertEqual(m.stored("/dir/file"), "/Dir/File")
+        self.assertEqual(m.refusal({"op": "rename", "path": "/dir",
+                                    "dst": "/DIR/x"}), "EINVAL")
+        self.assertEqual(m.refusal({"op": "rename", "path": "/dir/file",
+                                    "dst": "/DIR"}), "ENOTEMPTY")
+        # a replaced file: the new name is the one given
+        m.apply({"op": "create", "path": "/other", "size": 1, "seed": 1})
+        m.apply({"op": "rename", "path": "/OTHER", "dst": "/dir/fiLE"})
+        self.assertEqual([e["path"] for e in m.manifest()["entries"]],
+                         ["Dir", "Dir/fiLE"])
+        m.apply({"op": "delete", "path": "/DIR/FILE"})
+        m.apply({"op": "rmdir", "path": "/DIR"})
+        self.assertEqual(m.manifest()["entries"], [])
+
+    def test_equal_names_of_a_volume_load(self):
+        """Server 2012 R2 made two such names (F-V1X-057 (d)): each is
+        found by its exact name"""
+        man = steplib.build_manifest([
+            steplib.make_entry("a\u01bf", "file", 1, "x" * 64, [], False, 1,
+                               None),
+            steplib.make_entry("a\u01f7", "file", 2, "y" * 64, [], False, 1,
+                               None)], "t")
+        m = steplib.load_manifest(man, steplib.RULES["1.2"]())
+        self.assertEqual(m.lookup("/a\u01bf").blob.size, 1)
+        self.assertEqual(m.lookup("/a\u01f7").blob.size, 2)
+
+    def test_the_pool(self):
+        """mixed case, a removed name again in other case, paths by another
+        case, both members of the pairs"""
+        for version in V1X + ("3.4", "3.14"):
+            step = steplib.gen_step(7, 1500, version, fmt="v2",
+                                    profile="names", prefix="wf")
+            m = steplib.Model(steplib.RULES[version]())
+            mixed = turned = other = pairs = low = refused = 0
+            gone = {}
+            for op in step["ops"]:
+                new = op.get("dst") or (op["path"] if op["op"] in
+                                        ("create", "mkdir") else None)
+                name = (new or "").rpartition("/")[2]
+                odd = any(steplib.is_pair(c) for c in name)
+                if "expect" in op:
+                    self.assertEqual(m.refusal(op), op["expect"])
+                    if odd and m.last_rule == "name12":
+                        refused += 1
+                    continue
+                if new and name.lower() != name != name.upper():
+                    mixed += 1
+                pairs += odd
+                low += bool(set(name) & set(steplib.CASE_PAIRS))
+                src = op.get("path")
+                if src and not (new == src) and "via" not in op and \
+                        m._exists(src) and m.stored(src) != src:
+                    other += 1
+                if new:
+                    f = steplib.fold_name(new)
+                    if gone.get(f, new) != new:
+                        turned += 1
+                if op["op"] in ("delete", "rmdir", "rename", "move") and \
+                        "stream" not in op:
+                    old = m.stored(op["path"])
+                    gone[steplib.fold_name(old)] = old
+                m.apply(op)
+            self.assertGreater(mixed, 50, version)
+            self.assertGreater(turned, 10, version)
+            self.assertGreater(other, 50, version)
+            self.assertGreater(pairs, 20, version)
+            if version == "1.2":
+                self.assertEqual(low, 0)
+                self.assertGreater(refused, 2)
+            else:
+                self.assertGreater(low, 5, version)
+
+    def test_the_pool_is_used_on_1x_only_by_default(self):
+        for version, want in (("1.1", True), ("1.2", True), ("3.4", False)):
+            step = steplib.gen_step(3, 300, version, fmt="v2")
+            got = any(c.isupper() for op in step["ops"] if "expect" not in op
+                      for c in op.get("path", ""))
+            self.assertEqual(got, want, version)
 
 
 if __name__ == "__main__":

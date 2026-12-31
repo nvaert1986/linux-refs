@@ -21,6 +21,9 @@
  * wrote is rebuilt byte for byte from its older copy, and a commit of
  * ours followed by our clean dismount gives Windows 11's newer checkpoint
  * again, but for the clocks and the self checksum.
+ *
+ * Spec 057 T027: the same for ReFS 1.1 and 1.2 on the lab's four images, or
+ * those in REFS_V1X_IMAGES ("FILE@OFFSET:...").
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -356,6 +359,112 @@ static void lab_ckpt_w11(struct kunit *test)
 		kunit_skip(test, "no Windows 11 after-image (REFS_Q119_IMAGES)");
 }
 
+/* The lab's 1.1 and 1.2 images, below $HOME: NAME@OFFSET */
+static const char * const v1x_default[] = {
+	"refs-1.1/base_c64k_6.2.9200.16384.vhd@33619968",
+	"refs-1.1/features_c64k_6.2.9200.16384.vhd@33619968",
+	"refs-1.2/base_c64k_6.3.9600.17415.vhd@33619968",
+	"refs-1.2/features_c64k_6.3.9600.17415.vhd@33619968",
+};
+
+/*
+ * Spec 057 T027: the newer 1.x checkpoint of a Windows volume, rebuilt from
+ * the older slot with its own clock, roots and payload: every byte equal.
+ * Returns 1 when done, 0 for a missing or mixed volume.
+ */
+static unsigned int v1x_image(struct kunit *test, char *spec)
+{
+	struct refs_dev *file = NULL, *dev = NULL;
+	struct refs_volume *vol = NULL;
+	struct refs_wckpt_in in = {};
+	struct refs_ckpt ck[2];
+	unsigned int j, older, done = 0;
+	u8 *b[2], *out;
+	char *at = strrchr(spec, '@');
+	u32 i;
+
+	if (at)
+		*at++ = 0;
+	if (access(spec, R_OK))
+		return 0;
+	KUNIT_ASSERT_EQ(test, refs_filedev_open(spec, &file), 0);
+	KUNIT_ASSERT_EQ(test, refs_slicedev_create(file, at ? strtoull(at, NULL, 0) :
+						   0, &dev), 0);
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+	KUNIT_ASSERT_TRUE(test, vol->vbr.v1x);
+	out = malloc(REFS_V1X_BLOCK_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, out);
+	for (j = 0; j < 2; j++) {
+		b[j] = malloc(REFS_V1X_BLOCK_SIZE);
+		KUNIT_ASSERT_NOT_NULL(test, b[j]);
+		in.slots[j] = vol->sb.ckpt_lcn[j];
+		KUNIT_ASSERT_EQ(test, refs_read_v1x_block(dev, &vol->vbr,
+							  in.slots[j], b[j]), 0);
+		KUNIT_ASSERT_EQ(test, refs_ckpt_parse(b[j], &vol->vbr,
+						      in.slots[j], &ck[j]), 0);
+		KUNIT_EXPECT_TRUE(test, refs_w1x_ckpt_layout(b[j]));
+		KUNIT_EXPECT_TRUE(test, refs_w1x_ckpt_payload_known(b[j]));
+	}
+	older = ck[0].clock > ck[1].clock;
+	/* 1.2 checkpoints on 1.1: ours never writes one */
+	if (ck[0].minor == vol->vbr.minor && ck[1].minor == vol->vbr.minor) {
+		in.base = b[older];
+		in.base_lcn = in.slots[older];
+		in.target_lcn = in.slots[1 - older];
+		in.clock = ck[1 - older].clock;
+		in.roots = ck[1 - older].roots;
+		in.payload = REFS_WCKPT_PL_NONE;
+		for (i = 0; i < REFS_V1X_ROOT_COUNT; i++)
+			if (memcmp(&ck[0].roots[i], &ck[1].roots[i],
+				   sizeof(ck[0].roots[i])))
+				in.changed |= REFS_WCKPT_ROOT(i);
+		if (!ck[1 - older].unclean) {
+			in.payload = REFS_WCKPT_PL_CLEAN;
+			in.flags = REFS_WCKPT_F_DISMOUNT;
+			in.usn = (const u64 *)(b[1 - older] + 0x128);
+		}
+		KUNIT_EXPECT_EQ(test, refs_wckpt_build(&vol->vbr, &in, out), 0);
+		KUNIT_EXPECT_MEMEQ(test, out, b[1 - older], REFS_V1X_BLOCK_SIZE);
+		printf("        # %s: 1.%u, clock %llu, roots 0x%x, rebuilt byte for byte\n",
+		       spec, vol->vbr.minor, (unsigned long long)in.clock,
+		       in.changed);
+		done = 1;
+	}
+	free(out);
+	free(b[0]);
+	free(b[1]);
+	refs_volume_close(vol);
+	refs_dev_put(dev);
+	return done;
+}
+
+static void lab_ckpt_v1x(struct kunit *test)
+{
+	const char *env = getenv("REFS_V1X_IMAGES");
+	const char *home = getenv("HOME");
+	unsigned int done = 0, i;
+	char path[4096];
+
+	if (env) {
+		char *list = strdup(env), *save = NULL, *p;
+
+		KUNIT_ASSERT_NOT_NULL(test, list);
+		for (p = strtok_r(list, ":", &save); p;
+		     p = strtok_r(NULL, ":", &save))
+			done += v1x_image(test, p);
+		free(list);
+	} else {
+		for (i = 0; home && i < ARRAY_SIZE(v1x_default); i++) {
+			snprintf(path, sizeof(path),
+				 "%s/Projects/linux-refs-images/cache/%s", home,
+				 v1x_default[i]);
+			done += v1x_image(test, path);
+		}
+	}
+	if (!done)
+		kunit_skip(test, "no 1.1 or 1.2 image (REFS_V1X_IMAGES)");
+}
+
 /* A read-only lab device that lets the transaction look, never write */
 static void lab_begin(struct kunit *test)
 {
@@ -412,6 +521,7 @@ static void lab_begin(struct kunit *test)
 static struct kunit_case refs_wckpt_lab_test_cases[] = {
 	KUNIT_CASE(lab_ckpt_rebuild),
 	KUNIT_CASE(lab_ckpt_w11),
+	KUNIT_CASE(lab_ckpt_v1x),
 	KUNIT_CASE(lab_begin),
 	{}
 };

@@ -2515,7 +2515,8 @@ struct rb_lastkey {
 
 /*
  * A B+ tree from caller-built leaf rows in key order (any key layout),
- * bottom up as rb_tree_build(): separators are the child's last key, the
+ * bottom up as rb_tree_build(): separators are the child's last key or
+ * those of @a->seps, the
  * last row of an inner node has flag 0x0002 and an empty key, or with
  * @a->keyed_last the parent's separator for non-rightmost nodes
  * (F-BTREE-046, F-BTREE-061). Pages go to consecutive real LCNs from
@@ -2590,7 +2591,10 @@ int rb_tree_rows(u8 *vol, const struct rb_tree_args *a,
 				last[i] = (struct rb_lastkey){
 					k ? pr[k - 1].key : NULL,
 					k ? pr[k - 1].klen : 0 };
-			else
+			if (leaf && a->seps && i < up - 1 && a->seps[i].klen)
+				last[i] = (struct rb_lastkey){
+					a->seps[i].key, a->seps[i].klen };
+			if (!leaf)
 				last[i] = last[i * pi + k - 1];
 			rb_page_ref(refs[i], REFS_REF_SIZE_SMALL, bp, page, lcns);
 			total++;
@@ -2630,6 +2634,51 @@ void rb_upcase_map(u16 *map)
 	for (c = 0x3B1; c <= 0x3C9; c++)
 		if (c != 0x3C2)
 			map[c] = c - 0x20;
+}
+
+/*
+ * The 113 case pairs of F-V1X-042: runs of lower-case members, and the distance
+ * to the upper-case ones
+ */
+static const struct { u16 first, last, up; } case_pairs[] = {
+	{ 0x00FF, 0x00FF, 121 }, { 0x0180, 0x0180, 195 }, { 0x0195, 0x0195, 97 },
+	{ 0x019A, 0x019A, 163 }, { 0x019E, 0x019E, 130 }, { 0x01BF, 0x01BF, 56 },
+	{ 0x0250, 0x0250, 10783 }, { 0x0251, 0x0251, 10780 },
+	{ 0x026B, 0x026B, 10743 }, { 0x0271, 0x0271, 10749 },
+	{ 0x027D, 0x027D, 10727 }, { 0x037B, 0x037D, 130 }, { 0x03F2, 0x03F2, 7 },
+	{ 0x1D79, 0x1D79, 35332 }, { 0x1D7D, 0x1D7D, 3814 }, { 0x1F00, 0x1F07, 8 },
+	{ 0x1F10, 0x1F15, 8 }, { 0x1F20, 0x1F27, 8 }, { 0x1F30, 0x1F37, 8 },
+	{ 0x1F40, 0x1F45, 8 }, { 0x1F51, 0x1F51, 8 }, { 0x1F53, 0x1F53, 8 },
+	{ 0x1F55, 0x1F55, 8 }, { 0x1F57, 0x1F57, 8 }, { 0x1F60, 0x1F67, 8 },
+	{ 0x1F70, 0x1F71, 74 }, { 0x1F72, 0x1F75, 86 }, { 0x1F76, 0x1F77, 100 },
+	{ 0x1F78, 0x1F79, 128 }, { 0x1F7A, 0x1F7B, 112 }, { 0x1F7C, 0x1F7D, 126 },
+	{ 0x1F80, 0x1F87, 8 }, { 0x1F90, 0x1F97, 8 }, { 0x1FA0, 0x1FA7, 8 },
+	{ 0x1FB0, 0x1FB1, 8 }, { 0x1FB3, 0x1FB3, 9 }, { 0x1FC3, 0x1FC3, 9 },
+	{ 0x1FD0, 0x1FD1, 8 }, { 0x1FE0, 0x1FE1, 8 }, { 0x1FE5, 0x1FE5, 7 },
+	{ 0x1FF3, 0x1FF3, 9 },
+};
+
+/**
+ * rb_case_pair() - the case pairs that 1.x and 3.x map each to another member
+ * @n: the pair, from 0
+ * @low: its lower-case member
+ * @up: its upper-case (or titlecase) member
+ *
+ * Return: false when there is no pair @n.
+ */
+bool rb_case_pair(u32 n, u16 *low, u16 *up)
+{
+	u32 i, len;
+
+	for (i = 0; i < ARRAY_SIZE(case_pairs); i++, n -= len) {
+		len = case_pairs[i].last - case_pairs[i].first + 1;
+		if (n < len) {
+			*low = case_pairs[i].first + n;
+			*up = *low + case_pairs[i].up;
+			return true;
+		}
+	}
+	return false;
 }
 
 /*
@@ -2762,6 +2811,8 @@ u32 rb_ns_entries(struct rb_nsent *out, const struct refs_bparams *bp,
 			m->orig_number = 0;
 		}
 	}
+	if (fault == RB_NS_CASE_ROOT)
+		nsent_ascii(&out[n++], 0x600, "README.TXT", 1, 0, 0x20);
 	/* names no Windows volume holds: they imitate " -> " and a folder level */
 	if (fault == RB_NS_SPOOF) {
 		nsent_ascii(&out[0], 0x600, "x -> /etc/passwd", 2, 0, 0x20);
@@ -2996,6 +3047,30 @@ static u32 rb_ns_dir_rows(const struct refs_bparams *bp, const u16 *map,
 	return n;
 }
 
+#define RB_NS_MAX_SEPS	8
+
+/* RB_NS_SEP_CASE: the separators of a directory's leaves, short names only */
+static const struct rb_row *ns_case_seps(const u16 *map,
+					 const struct rb_row *rows, u32 n,
+					 u32 per_leaf, struct rb_row *seps,
+					 u8 (*keys)[16])
+{
+	u32 i, j;
+
+	for (i = 0; i < RB_NS_MAX_SEPS && (i + 1) * per_leaf < n; i++) {
+		const struct rb_row *l = &rows[(i + 1) * per_leaf - 1];
+
+		if (refs_le16(l->key) != 0x30 || l[1].klen > 16)
+			continue;
+		memcpy(keys[i], l[1].key, l[1].klen);
+		for (j = 4; j < l[1].klen; j += 2)
+			rb_put16(keys[i] + j, map[refs_le16(keys[i] + j)]);
+		seps[i].key = keys[i];
+		seps[i].klen = l[1].klen;
+	}
+	return seps;
+}
+
 /* The directory trees of a namespace volume, largest first (Many) */
 static int rb_ns_directories(u8 *vol, const struct refs_bparams *bp,
 			     struct rb_region *rg, int nrg, const u64 *ids,
@@ -3007,6 +3082,8 @@ static int rb_ns_directories(u8 *vol, const struct refs_bparams *bp,
 	u8 *keys = refs_zalloc(2 * RB_NS_MAX * RB_NS_KEY_MAX);
 	u8 *vals = refs_zalloc(2 * RB_NS_MAX * RB_NS_VAL_MAX);
 	u16 *map = refs_zalloc(RB_UC_BYTES);
+	struct rb_row seps[RB_NS_MAX_SEPS] = {};
+	u8 sepkeys[RB_NS_MAX_SEPS][16];
 	struct rb_tree_args a = { .bp = bp, .schema = REFS_SCHEMA_DIRECTORY,
 				  .per_leaf = 60, .per_inner = 16,
 				  .keyed_last = true };
@@ -3030,6 +3107,9 @@ static int rb_ns_directories(u8 *vol, const struct refs_bparams *bp,
 			goto out;
 		}
 		a.table_id = rb_ns_dirs[d];
+		a.seps = fault == RB_NS_SEP_CASE && rb_ns_dirs[d] == 0x702 ?
+			 ns_case_seps(map, rows, n, a.per_leaf, seps, sepkeys) :
+			 NULL;
 		ret = rb_place(vol, rg, nrg, &a, rows, n, refs[k]);
 		if (ret)
 			goto out;

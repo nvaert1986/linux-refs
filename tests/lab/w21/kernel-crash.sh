@@ -42,6 +42,10 @@
 # step (a corpus step of tests/lab/wfuzz/corpus) instead of a generated
 # one.
 #
+# ReFS 1.1 and 1.2 (spec 057 T085): V is 1.1 or 1.2 and SEED a volume that
+# Windows wrote (roundtrip-set.sh --v1x); crash-run.sh also checks the payload
+# words of every cut.
+#
 # Usage: kernel-crash.sh BZIMAGE --image SEED --version V --out DIR
 #                        [--seed N] [--ops M] [--cuts K] [--loss L]
 #                        [--prefix P] [--kill | --pending | --poison N]
@@ -85,6 +89,12 @@ for d in sorted(glob.glob(os.path.join(sys.argv[1], "cut-*"))):
     try:
         lines = open(d + "/ops.txt").read().splitlines()
     except OSError:
+        continue
+    # no summary: the judge stopped with an error and said nothing about
+    # this cut, which is no pass
+    if not any(l.startswith("summary (") for l in lines):
+        tot["other"] += 1
+        print(os.path.basename(d), "other (not judged)")
         continue
     v = [l for l in lines if l.startswith("VIOLATION")]
     if not v:
@@ -153,7 +163,7 @@ while (($#)); do
 	--format) format=${2:?}; shift ;;
 	--profile) profile=${2:?}; shift ;;
 	--step) given=${2:?}; shift ;;
-	-h | --help) sed -n '3,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h | --help) sed -n '3,58p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) die "unknown argument: $1" ;;
 	esac
 	shift
@@ -370,7 +380,8 @@ import step as steplib
 st = steplib.read_step(sys.argv[1])
 try:
     with open(sys.argv[2]) as f:
-        ends = conslines.stamped_results(f)
+        lines = f.readlines()
+    ends = conslines.stamped_results(lines)
 except ValueError as e:
     sys.exit("kernel-crash: %s" % e)
 if sys.argv[5]:
@@ -381,14 +392,22 @@ recs = [{"index": i, "op": op["op"],
          "args": {k: v for k, v in op.items() if k != "op"},
          "end_ns": ends[i][0], "return": ends[i][1]}
         for i, op in enumerate(st["ops"]) if i in ends]
+part = conslines.stamped_partial(lines, st)
+for r in recs:
+    if r["index"] in part:
+        r["partial"] = [steplib.format_op(part[r["index"]])]
 json.dump(recs, open(sys.argv[3], "w"), indent=1)
 sys.exit(not recs)
 PY
 	die "no operation results"
+# only a run of all steps ends with the unmount
+ended=()
+((kill)) || [[ -n $poison ]] || ended=(--unmounted)
 "$repo/tests/crash/crash-run.sh" --image "$base" --log "$out/run.wlog" \
 	--out "$out/cuts" --cuts "$cuts" --seed "$seed" --loss "$loss" \
 	--step "$out/step.txt" --ops "$out/ops.json" --version "$version" \
-	--tools "$tools" --data-in-place --no-readonly >"$out/crash.txt" 2>&1
+	--tools "$tools" --data-in-place --no-readonly "${ended[@]}" \
+	>"$out/crash.txt" 2>&1
 rc=$?
 classify "$out"
 # step v2: every refusal as its expect= says (spec 044 FR-003); the
@@ -402,10 +421,11 @@ import json, sys
 sys.path.insert(0, sys.argv[6])
 import wfuzz
 st = wfuzz.steplib.read_step(sys.argv[1])
-res = {r["index"]: r["return"] for r in json.load(open(sys.argv[2]))}
+recs = json.load(open(sys.argv[2]))
+res = {r["index"]: r["return"] for r in recs}
 unfollowed = []
 bad = wfuzz.errno_check(st, sys.argv[4], sys.argv[3], res, sys.argv[5],
-                        unfollowed)
+                        unfollowed, wfuzz.opstate.partials(recs))
 print("\n".join(bad + ["checked up to " + u for u in unfollowed]))
 print("refusals: %s" % ("FAIL, %d operation(s)" % len(bad) if bad else "ok"))
 sys.exit(1 if bad else 0)

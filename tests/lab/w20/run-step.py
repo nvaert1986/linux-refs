@@ -14,7 +14,8 @@ ReFS FUSE driver will map them later through ``STREAM_BACKEND``).
 
 Step format v2 (spec 044): move is renameat2() with RENAME_NOREPLACE or
 RENAME_EXCHANGE, extend a truncate, falloc fallocate() (mode 0, or punch
-hole with keep size), attrib the system.dos_attrib xattr, hold and close a
+hole with keep size), attrib the system.dos_attrib xattr (bits
+above its byte: system.ntfs_attrib), hold and close a
 file opened for writing (write, append, trunc, extend and falloc with
 via= act through it), commit an fsync of the mount's root, symlink and
 mknod (a FIFO) their calls.  The verdict on expect= is the caller's
@@ -26,6 +27,7 @@ import ctypes
 import errno
 import json
 import os
+import struct
 import sys
 import time
 
@@ -89,7 +91,17 @@ def do_v2(op, full, dst, mount):
         finally:
             os.close(fd)
     elif name == "attrib":
-        os.setxattr(full, "system.dos_attrib", bytes([op["bits"]]))
+        if op["bits"] > 0xFF:   # the pinned bits (057 FR-043)
+            os.setxattr(full, "system.ntfs_attrib",
+                        op["bits"].to_bytes(4, "little"))
+        else:
+            os.setxattr(full, "system.dos_attrib", bytes([op["bits"]]))
+    elif name == "easet":       # only for 1.x, to be refused (057 FR-044)
+        os.setxattr(full, "system.refs_ea." + op["name"], bytes(op["size"]))
+    elif name == "rpset":       # as easet; a Microsoft tag: no GUID
+        os.setxattr(full, "system.refs_reparse",
+                    struct.pack("<IHH", 0x80001234, op["size"], 0) +
+                    bytes(op["size"]))
     elif name == "hold":
         if op["h"] in HANDLES:
             raise OSError(errno.EBADF, "handle %d is open" % op["h"])

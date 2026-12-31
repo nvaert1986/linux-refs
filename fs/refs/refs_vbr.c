@@ -47,12 +47,13 @@ u16 refs_vbr_checksum(const u8 *vbr, size_t len)
  * ReFS 1.1 and 1.2 (spec 016 T001; 1.1 like 1.2, T014: Q-017, F-V1X-024,
  * F-V1X-027): the version from +0x28/+0x29
  * (F-V1X-029, F-V1X-040: the flags, FSRS, +0x2A and +0x40 change nothing);
- * 512-byte sectors and 64 KiB clusters, the only size Windows formats
- * (F-V1X-003; the driver would take others, F-V1X-029, but nothing about
- * them is verified, so they are refused); the volume no longer than the
- * partition rounded down to 64 MiB (F-V1X-029); metadata in 16 KiB
- * blocks, the block count rounded down to 4,096 (F-V1X-004, F-V1X-030); no
- * containers. 1.x has no verified 4096-byte-sector form.
+ * 64 KiB clusters, the only size Windows formats (F-V1X-003; the driver
+ * would take others, F-V1X-029, but nothing about them is verified, so
+ * they are refused), on 512- and 4096-byte sectors (F-WR-092 "4096-byte
+ * sectors", V: 128 and 16 sectors per cluster, the layout is the same);
+ * the volume no longer than the partition rounded down to 64 MiB
+ * (F-V1X-029); metadata in 16 KiB blocks, the block count rounded down to
+ * 4,096 (F-V1X-004, F-V1X-030); no containers.
  */
 static int parse_v1x(struct refs_vbr *v, u32 spc, u64 dev_size)
 {
@@ -62,7 +63,8 @@ static int parse_v1x(struct refs_vbr *v, u32 spc, u64 dev_size)
 		refs_err("ReFS version %u.%u not supported", v->major, v->minor);
 		return -EOPNOTSUPP;
 	}
-	if (v->sector_size != REFS_VBR_SECTOR_SIZE || spc != REFS_VBR_SPC_64K) {
+	if (spc != (v->sector_size == REFS_VBR_SECTOR_4KN ?
+		    REFS_VBR_SPC_4KN_64K : REFS_VBR_SPC_64K)) {
 		refs_err("ReFS 1.x with %u-byte sectors and %u sectors per cluster not supported",
 			 v->sector_size, spc);
 		return -EOPNOTSUPP;
@@ -177,11 +179,13 @@ int refs_vbr_parse(const u8 *sector, size_t len, u64 dev_size,
 	 * sectors with 8 or 128 sectors per cluster; 4096-byte sectors with 1
 	 * or 16 sectors per cluster (4 KiB, 64 KiB clusters) on the native
 	 * versions seen: 3.1 (F-V31-015), 3.2, 3.3, 3.4, 3.7 and 3.14
-	 * (F-VBR-035, spec 024). The intermediate versions on 4096-byte
-	 * sectors are D only (F-V3X-004): refused.
+	 * (F-VBR-035, spec 024), and on 1.1 and 1.2 (F-WR-092), whose
+	 * cluster size parse_v1x() checks. The intermediate versions on
+	 * 4096-byte sectors are D only (F-V3X-004): refused.
 	 */
 	if (v->sector_size == REFS_VBR_SECTOR_4KN) {
-		if (!sector_4kn_seen(v->major, v->minor)) {
+		if (v->major != REFS_MAJOR_V1X &&
+		    !sector_4kn_seen(v->major, v->minor)) {
 			refs_err("4096-byte sectors on ReFS %u.%u not supported",
 				 v->major, v->minor);
 			return -EOPNOTSUPP;

@@ -27,8 +27,10 @@
 #include <kunit/test.h>
 
 #include "refs_le.h"
+#include "refs_ns.h"
 #include "refs_util.h"
 #include "refs_wdev.h"
+#include "refs_wdirrow.h"
 #include "refs_wtree.h"
 #include "refs_wtx_int.h"
 #include "tests/refs_wchk.h"
@@ -770,9 +772,381 @@ static void wtree_model_fail_tx(struct kunit *test)
 	}
 }
 
+/* --- spec 057 T067: a folder of ReFS 1.x --------------------------------------- */
+
+#define V1X_N		10000	/* names; as many file-ID rows */
+#define V1X_BLOCKS	8192
+#define V1X_BLOCK	0x4000
+#define V1X_DIR		0x701
+#define V1X_REC		0x410	/* a file's record */
+#define V1X_ROW_FLAG	8
+
+/* The words of a folder's root behind the fixed ones */
+static const u8 v1xm_area[0xC0];
+
+/* A page store; places of the last commit are not taken again before the next */
+struct v1xm {
+	struct kunit *test;
+	struct refs_vbr v;
+	struct refs_dev *dev;
+	struct refs_pctx pc;
+	struct refs_tree t;
+	struct refs_wtree wt;
+	refs_key_cmp cmp;
+	u16 *up;
+	u8 used[V1X_BLOCKS];
+	u32 hint;
+	u32 ops;
+	bool in[2 * V1X_N];
+	u32 n;
+	/* what walk() finds */
+	u8 last[64];
+	u16 lastlen;
+	u32 seen;
+	u32 names;
+	u32 leaves;
+	u32 full;	/* leaves of 13 names and nothing else */
+	u32 pages;
+	u8 rec[V1X_REC];
+};
+
+static int v1xm_free(void *ctx, const struct refs_pageref *ref)
+{
+	struct v1xm *m = ctx;
+
+	if (ref->lcn[0] >= V1X_BLOCKS || m->used[ref->lcn[0]] != 1)
+		return -EINVAL;
+	m->used[ref->lcn[0]] = 2;
+	return 0;
+}
+
+static int v1xm_put(void *ctx, const struct refs_wnode *n,
+		    const struct refs_pageref *old, struct refs_pageref *out)
+{
+	u64 lcn[REFS_REF_LCNS] = { 0 };
+	struct refs_wpage_args a;
+	struct v1xm *m = ctx;
+	struct refs_wpage pg;
+	u32 i;
+	int ret;
+
+	for (i = 0; i < V1X_BLOCKS && m->used[m->hint]; i++)
+		m->hint = (m->hint + 1) % V1X_BLOCKS;
+	if (i == V1X_BLOCKS)
+		return -ENOSPC;
+	lcn[0] = m->hint;
+	refs_wnode_args(n, &a);
+	a.lcns = lcn;
+	ret = refs_wpage_init(&pg, &a);
+	if (ret)
+		return ret;
+	ret = refs_wnode_emit(n, &pg);
+	if (!ret)
+		ret = refs_wpage_seal(&pg);
+	if (!ret)
+		ret = refs_dev_write_block(m->dev, &m->v, lcn[0], pg.data);
+	*out = pg.ref;
+	refs_wpage_free(&pg);
+	m->used[lcn[0]] = 1;
+	return ret || !old ? ret : v1xm_free(ctx, old);
+}
+
+static const struct refs_wtree_ops v1xm_ops = {
+	.put = v1xm_put,
+	.free = v1xm_free,
+};
+
+/* After every edit; a commit every 16 */
+static void v1xm_done(struct v1xm *m)
+{
+	u32 i;
+
+	if (++m->ops % 16)
+		return;
+	for (i = 0; i < V1X_BLOCKS; i++)
+		if (m->used[i] == 2)
+			m->used[i] = 0;
+}
+
+/*
+ * Row @i: the names in an order of their own, letters in mixed case, 8.3
+ * long; from V1X_N on the file-ID rows
+ */
+static u16 v1xm_key(u32 i, u8 *k)
+{
+	char name[16];
+	u32 j;
+
+	if (i >= V1X_N) {
+		refs_wdir_id_key_1x(V1X_DIR, i - V1X_N + 1, k);
+		return REFS_WDIR_ID_KEY_LEN;
+	}
+	snprintf(name, sizeof(name), "%c%c%05u%c.%c%c%c", i & 1 ? 'f' : 'F',
+		 i & 2 ? 'n' : 'N', i, i & 4 ? 'q' : 'Q', i & 8 ? 'd' : 'D',
+		 i & 16 ? 'a' : 'A', i & 32 ? 't' : 'T');
+	refs_put_le16(k, 0x30);
+	refs_put_le16(k + 2, 1);
+	for (j = 0; name[j]; j++)
+		refs_put_le16(k + 4 + 2 * j, (u8)name[j]);
+	return 4 + 2 * j;
+}
+
+static int v1xm_add(struct v1xm *m, u32 i)
+{
+	u8 k[64], id[40];
+	u16 kl = v1xm_key(i, k);
+	int ret;
+
+	if (i >= V1X_N) {
+		/* the row of a file that was not moved: its name */
+		u32 l = v1xm_key(i - V1X_N, id);
+
+		ret = refs_wtree_insert(&m->wt, k, kl, id, l, 0);
+	} else {
+		refs_put_le32(m->rec + 0x100, i);
+		ret = refs_wtree_insert(&m->wt, k, kl, m->rec, V1X_REC,
+					V1X_ROW_FLAG);
+	}
+	if (!ret) {
+		m->in[i] = true;
+		m->n++;
+	}
+	v1xm_done(m);
+	return ret;
+}
+
+static int v1xm_del(struct v1xm *m, u32 i)
+{
+	u8 k[64];
+	u16 kl = v1xm_key(i, k);
+	int ret = refs_wtree_delete(&m->wt, k, kl);
+
+	if (!ret) {
+		m->in[i] = false;
+		m->n--;
+	}
+	v1xm_done(m);
+	return ret;
+}
+
+/*
+ * The pages below @ref in key order. A separator is at or above the last key
+ * on its left; a name in it has the whole length of a name; with @exact, a
+ * table nothing was deleted from, it is that last key.
+ */
+static void v1xm_walk(struct v1xm *m, const struct refs_pageref *ref, bool root,
+		      bool exact)
+{
+	struct kunit *test = m->test;
+	struct refs_page *pg;
+	u32 i, ids = 0, was = m->seen;
+	int c;
+
+	KUNIT_ASSERT_EQ(test, refs_page_read(&m->pc, NULL, ref, V1X_DIR,
+					     root ? REFS_PAGE_ROOT : 0, &pg), 0);
+	m->pages++;
+	KUNIT_ASSERT_TRUE(test, pg->nrows || root || !m->n);
+	for (i = 0; i < pg->nrows; i++) {
+		struct refs_pageref child;
+		struct refs_row r;
+
+		refs_page_row(pg, i, &r);
+		if (!pg->level) {
+			if (m->seen)
+				KUNIT_ASSERT_TRUE(test, !m->cmp(m->up, m->last, m->lastlen,
+								r.key, r.key_len, &c) && c < 0);
+			KUNIT_ASSERT_TRUE(test, r.key_len <= sizeof(m->last));
+			memcpy(m->last, r.key, r.key_len);
+			m->lastlen = r.key_len;
+			m->seen++;
+			if (refs_le16(r.key) == 0x20)
+				ids++;
+			else
+				m->names++;
+			continue;
+		}
+		KUNIT_ASSERT_EQ(test, refs_pageref_parse(r.val, r.val_len, 0x18, 0,
+							 &child), 0);
+		v1xm_walk(m, &child, false, exact);
+		if (i == pg->nrows - 1) {
+			KUNIT_ASSERT_EQ(test, r.flags, 2);
+			break;
+		}
+		KUNIT_ASSERT_EQ(test, r.flags, 0);
+		KUNIT_ASSERT_TRUE(test, r.key_len == 24 || r.key_len == 28);
+		KUNIT_ASSERT_TRUE(test, !m->seen ||
+				  (!m->cmp(m->up, m->last, m->lastlen, r.key,
+					   r.key_len, &c) && c <= 0));
+		if (exact) {
+			KUNIT_ASSERT_EQ(test, r.key_len, m->lastlen);
+			KUNIT_ASSERT_TRUE(test, !memcmp(r.key, m->last, m->lastlen));
+		}
+		/* and below everything on its right */
+		memcpy(m->last, r.key, r.key_len);
+		m->lastlen = r.key_len;
+	}
+	if (!pg->level) {
+		m->leaves++;
+		m->full += !ids && m->seen - was == 13;
+	}
+	refs_page_put(pg);
+}
+
+static void v1xm_check(struct v1xm *m, bool exact)
+{
+	struct kunit *test = m->test;
+	u32 i, used = 0;
+
+	m->seen = 0;
+	m->names = 0;
+	m->leaves = 0;
+	m->full = 0;
+	m->pages = 0;
+	m->lastlen = 0;
+	KUNIT_ASSERT_FALSE(test, m->wt.failed);
+	KUNIT_ASSERT_EQ(test, refs_wtree_check(&m->wt), 0);
+	v1xm_walk(m, &m->wt.root, true, exact);
+	KUNIT_ASSERT_EQ(test, m->seen, m->n);
+	for (i = 0; i < V1X_BLOCKS; i++)
+		used += m->used[i] == 1;
+	KUNIT_ASSERT_EQ(test, used, m->pages);
+	/* every row is found by its key, those that are not in are not */
+	for (i = 0; i < 2 * V1X_N; i += 7) {
+		struct refs_tree_step st[REFS_MAX_DEPTH];
+		struct refs_tree t = m->t;
+		bool found = false;
+		u8 k[64];
+		u32 depth;
+
+		t.root = &m->wt.root;
+		KUNIT_ASSERT_EQ(test, refs_tree_path(&t, k, v1xm_key(i, k), st,
+						     REFS_MAX_DEPTH, &depth, &found), 0);
+		KUNIT_ASSERT_EQ(test, found, m->in[i]);
+	}
+}
+
+/*
+ * A folder of 10,000 files (FR-015, FR-016): inserted in order, in reverse and
+ * out of order, names and file-ID rows; emptied again. 13 names a leaf when
+ * they come in order, as on Windows (F-WR-092), and whole names as
+ * separators (F-V1X-057)
+ */
+static void wtree_model_v1x(struct kunit *test)
+{
+	static struct v1xm m;
+	u32 *v = kunit_kzalloc(test, 2 * V1X_N * sizeof(*v), GFP_KERNEL);
+	u16 *up = kunit_kzalloc(test, 65536 * sizeof(*up), GFP_KERNEL);
+	const struct refs_wpolicy *pol;
+	u32 round, i, k;
+
+	KUNIT_ASSERT_TRUE(test, v && up);
+	rb_upcase_map(up);
+	for (round = 0; round < 6; round++) {
+		struct refs_pageref ref;
+		struct refs_wnode root;
+		struct run r = { .rng = 0x9e3779b97f4a7c15ULL + round };
+		u8 *zero = refs_zalloc((size_t)V1X_BLOCKS * V1X_BLOCK);
+		u32 order = round / 2;
+
+		KUNIT_ASSERT_NOT_NULL(test, zero);
+		memset(&m, 0, sizeof(m));
+		m.test = test;
+		m.up = up;
+		rb_v1x_geom(&m.v, 1 + round % 2, V1X_BLOCKS);
+		KUNIT_ASSERT_EQ(test, refs_memdev_create_rw(zero, (u64)V1X_BLOCKS * V1X_BLOCK,
+							    &m.dev), 0);
+		refs_free(zero);
+		m.pc.dev = m.dev;
+		m.pc.v = &m.v;
+		m.cmp = refs_ns_cmp_of(refs_wver_key(&m.v), false);
+		KUNIT_ASSERT_EQ(test, refs_wnode_init(&root, &m.v, V1X_DIR, 0x130, 0, true,
+						      v1xm_area, sizeof(v1xm_area),
+						      m.cmp, up), 0);
+		KUNIT_ASSERT_EQ(test, v1xm_put(&m, &root, NULL, &ref), 0);
+		refs_wnode_release(&root);
+		m.t.pc = &m.pc;
+		m.t.root = &ref;
+		m.t.table_id = V1X_DIR;
+		m.t.cmp = m.cmp;
+		m.t.cmp_ctx = up;
+		KUNIT_ASSERT_EQ(test, refs_wpolicy_get(refs_wver_key(&m.v), &pol), 0);
+		KUNIT_ASSERT_EQ(test, refs_wtree_open(&m.wt, &m.t, pol), 0);
+		m.wt.ops = &v1xm_ops;
+		m.wt.ops_ctx = &m;
+		m.wt.upcase = up;
+
+		for (i = 0; i < V1X_N; i++) {
+			v[2 * i] = V1X_N + i;
+			v[2 * i + 1] = i;
+		}
+		if (order == 1)
+			for (i = 0; i < V1X_N; i++) {
+				u32 t = v[i];
+
+				v[i] = v[2 * V1X_N - 1 - i];
+				v[2 * V1X_N - 1 - i] = t;
+			}
+		for (i = 2 * V1X_N; order == 2 && i > 1; i--) {
+			u32 j = rnd(&r) % i, t = v[i - 1];
+
+			v[i - 1] = v[j];
+			v[j] = t;
+		}
+		for (i = 0; i < 2 * V1X_N; i++) {
+			KUNIT_ASSERT_EQ(test, v1xm_add(&m, v[i]), 0);
+			if (i % 2500 == 2499)
+				v1xm_check(&m, true);
+		}
+		KUNIT_EXPECT_EQ(test, m.names, V1X_N);
+		/* all but the last leaf, and the one the ID rows share */
+		if (!order)
+			KUNIT_EXPECT_GE(test, m.full + 3, V1X_N / 13);
+		printf("        # 1.%u order %u: %u leaves, %u of 13 names, %u pages\n",
+		       1 + round % 2, order, m.leaves, m.full, m.pages);
+		/* a name that is in, and one that is not */
+		KUNIT_EXPECT_EQ(test, v1xm_add(&m, 17), -EEXIST);
+
+		/* every second name, a run, then what is left, out of order */
+		for (i = 0; i < V1X_N; i += 2)
+			KUNIT_ASSERT_EQ(test, v1xm_del(&m, i), 0);
+		v1xm_check(&m, false);
+		KUNIT_EXPECT_EQ(test, v1xm_del(&m, 0), -ENOENT);
+		for (i = 3001; i < 6000; i += 2)
+			KUNIT_ASSERT_EQ(test, v1xm_del(&m, i), 0);
+		v1xm_check(&m, false);
+		for (i = 0; i < V1X_N; i += 2)
+			if (i % 3)
+				KUNIT_ASSERT_EQ(test, v1xm_add(&m, i), 0);
+		v1xm_check(&m, false);
+		for (i = 0, k = 0; i < 2 * V1X_N; i++)
+			if (m.in[i])
+				v[k++] = i;
+		for (i = k; order && i > 1; i--) {
+			u32 j = rnd(&r) % i, t = v[i - 1];
+
+			v[i - 1] = v[j];
+			v[j] = t;
+		}
+		for (i = 0; i < k; i++) {
+			KUNIT_ASSERT_EQ(test, v1xm_del(&m, v[i]), 0);
+			if (i % 2500 == 2499)
+				v1xm_check(&m, false);
+		}
+		KUNIT_EXPECT_EQ(test, m.n, 0);
+		v1xm_check(&m, false);
+		/* the empty table takes rows again */
+		for (i = 0; i < 40; i++)
+			KUNIT_ASSERT_EQ(test, v1xm_add(&m, 40 - i), 0);
+		v1xm_check(&m, false);
+		refs_wtree_close(&m.wt);
+		refs_dev_put(m.dev);
+	}
+}
+
 static struct kunit_case refs_wtree_model_test_cases[] = {
 	KUNIT_CASE(wtree_model_streams),
 	KUNIT_CASE(wtree_model_schemas),
+	KUNIT_CASE(wtree_model_v1x),
 	KUNIT_CASE(wtree_model_fail_store),
 	KUNIT_CASE(wtree_model_fail_tx),
 	{}

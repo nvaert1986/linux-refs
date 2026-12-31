@@ -11,6 +11,8 @@
 #include "../refs_upcase.h"
 #include "../refs_util.h"
 #include "../refs_wname.h"
+#include "../refs_wns.h"
+#include "../refs_wver.h"
 #include "refs_build.h"
 
 static int u8name(const char *s, u8 *out, u16 *n)
@@ -90,6 +92,36 @@ static void wname_rules(struct kunit *test)
 		KUNIT_EXPECT_EQ_MSG(test, check8(ok[i]), 0, "%s", ok[i]);
 }
 
+/* The lower members of the pairs that 1.x upcases otherwise (F-V1X-042) */
+static void wname_lower_pair(struct kunit *test)
+{
+	static const struct { u16 unit; bool lower; } u[] = {
+		{ 0x0061, false }, { 0x00FE, false }, { 0x00FF, true },
+		{ 0x0100, false }, { 0x0178, false }, { 0x01BF, true },
+		{ 0x01F7, false }, { 0x03FF, false }, { 0x1EFF, false },
+		{ 0x1F00, true }, { 0x1F07, true }, { 0x1F08, false },
+		{ 0x1FF3, true }, { 0x1FFC, false }, { 0x2C62, false },
+		{ 0xA77D, false }, { 0xFFFF, false },
+	};
+	u32 i, n = 0;
+	u8 name[6];
+
+	refs_put_le16(name, 'a');
+	refs_put_le16(name + 4, 'B');
+	for (i = 0; i < ARRAY_SIZE(u); i++) {
+		refs_put_le16(name + 2, u[i].unit);
+		KUNIT_EXPECT_EQ_MSG(test, refs_wname_lower_pair(name, 3),
+				    u[i].lower, "%#x", u[i].unit);
+		/* only the units of the name count */
+		KUNIT_EXPECT_FALSE(test, refs_wname_lower_pair(name, 1));
+	}
+	for (i = 0; i <= 0xFFFF; i++) {
+		refs_put_le16(name, (u16)i);
+		n += refs_wname_lower_pair(name, 1);
+	}
+	KUNIT_EXPECT_EQ(test, n, 113);
+}
+
 /* T008: case pairs, case-sensitive directories, non-ASCII */
 static void wname_equal(struct kunit *test)
 {
@@ -122,9 +154,40 @@ static void wname_equal(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, refs_wname_equal(map, a, na, a, na, true));
 }
 
+/* "a", the unit, "A": is such a new name made by version @key */
+static bool made(u8 key, u32 c)
+{
+	u8 n[6] = { 'a', 0, (u8)c, (u8)(c >> 8), 'A', 0 };
+
+	return refs_wns_new_name_1x(key) ||
+	       !(refs_wname_lower_pair(n, 3) || refs_wname_lower_pair(n + 2, 1));
+}
+
+/* 057 FR-034: of all pairs on 1.2 only the lower-case member is refused */
+static void wname_pairs(struct kunit *test)
+{
+		u32 n, c, no = 0;
+	u16 low, up;
+
+	for (n = 0; rb_case_pair(n, &low, &up); n++) {
+		KUNIT_EXPECT_EQ_MSG(test, made(REFS_WVER_12, low), false,
+				    "lower U+%04X", low);
+		KUNIT_EXPECT_EQ_MSG(test, made(REFS_WVER_12, up), true,
+				    "upper U+%04X", up);
+	}
+	KUNIT_EXPECT_EQ(test, n, 113);
+	for (c = 1; c < 0x10000; c++) {
+		no += !made(REFS_WVER_12, c);
+		KUNIT_ASSERT_TRUE(test, made(REFS_WVER_11, c));
+	}
+	KUNIT_EXPECT_EQ(test, no, 113);
+}
+
 static struct kunit_case refs_wname_test_cases[] = {
 	KUNIT_CASE(wname_utf8),
 	KUNIT_CASE(wname_rules),
+	KUNIT_CASE(wname_lower_pair),
+	KUNIT_CASE(wname_pairs),
 	KUNIT_CASE(wname_equal),
 	{}
 };

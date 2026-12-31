@@ -32,9 +32,9 @@
  * @unclean: the volume was not shut down cleanly: no checkpoint payload
  *	(F-V1X-028 on 1.x, F-CKPT-048 on 3.x; with the older checkpoint
  *	chosen, the newest one's state); reported only
- * @usn: 3.x: the change journal state of the payload (F-CKPT-048,
- *	F-USN-004, F-USN-005): first USN, next USN, W, E; all zero without
- *	a journal
+ * @usn: the change journal state of the payload (F-CKPT-048, F-USN-004,
+ *	F-USN-005; 1.x: F-V1X-048 (c)): first USN, next USN, W, E; all
+ *	zero without a journal
  * @have_usn: the payload was there (a clean dismount, F-CKPT-048)
  * @pl_off: 3.x: payload offset as stored (F-CKPT-013)
  * @pl_len: 3.x: payload length as stored (F-CKPT-014); the strict checker

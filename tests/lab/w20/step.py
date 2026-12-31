@@ -5,9 +5,11 @@
 Subcommands:
 
     step.py parse STEPFILE
-    step.py gen --seed N --ops M --version {3.1,...,3.14} [--max-size BYTES]
+    step.py gen --seed N --ops M --version {1.1,1.2,3.1,...,3.14}
+                [--max-size BYTES]
                 [--format v1|v2] [--profile P] [--refuse SHARE]
-    step.py model MANIFEST_BEFORE|- STEPFILE [--version V]
+                [--prefix DIR [--after STEPFILE]...]
+    step.py model MANIFEST_BEFORE|- STEPFILE... [--version V]
 
 Format v1 is defined in specs/029-write-test-lab/plan.md ("Part B"); v2 (spec
 044 FR-001 to FR-004, Linux only) is a superset: the header ``step v2
@@ -40,6 +42,9 @@ VERSIONS = ("3.4", "3.7", "3.14")
 # 3.2 and 3.3 take 3.4's rules); not in the default sets, which mkfs.refs
 # makes
 EXTRA_VERSIONS = ("3.1", "3.2", "3.3")
+# ReFS 1.x (spec 057 T012): rules of their own, volumes only Windows makes
+V1X_VERSIONS = ("1.1", "1.2")
+ALL_VERSIONS = VERSIONS + EXTRA_VERSIONS + V1X_VERSIONS
 CHUNK = 1 << 20
 
 
@@ -73,7 +78,8 @@ REFUSALS = {
                           "attribute is not changed"),
     "ro_delete": ("EPERM", "F-WR-120: the delete of a read-only file"),
     "ro_target": ("EPERM", "F-WR-120: a rename over a read-only file"),
-    "link34": ("EPERM", "F-WR-125: ReFS 3.4 has no hard links"),
+    "link34": ("EPERM", "F-WR-125: ReFS 3.4 has no hard links, nor have 1.1 "
+                        "and 1.2 (057 FR-033, F-V1X-022)"),
     "link_dir": ("EPERM", "POSIX: a hard link to a folder"),
     "busy_hidden": ("EBUSY", "034 FR-027, F-WR-082: the hidden name of an "
                              "open unlinked file"),
@@ -84,6 +90,22 @@ REFUSALS = {
     "nodata": ("ENODATA", "POSIX removexattr: the delete of a named stream "
                           "the file does not have (037 FR-012)"),
 }
+# and those of ReFS 1.1 and 1.2 only (spec 057)
+REFUSALS_1X = {
+    "stream11": ("EOPNOTSUPP", "057 FR-042, F-V1X-025 (e): 1.1 has no named "
+                               "streams"),
+    "stream_big": ("EFBIG", "057 FR-042, F-V1X-022: a named stream of 1.2 "
+                            "holds at most 128 KiB"),
+    "name12": ("EINVAL", "057 FR-034, F-V1X-057 (d): Server 2012 R2 may not "
+                         "open a new name with the lower member of one of "
+                         "the 113 pairs"),
+    "attr_pin": ("EINVAL", "057 FR-043, F-WR-091: the attribute bits 0x80000 "
+                           "and 0x100000"),
+    "ea1x": ("EOPNOTSUPP", "057 FR-044: no extended attributes on 1.x"),
+    "reparse1x": ("EOPNOTSUPP", "057 FR-044: no new or changed reparse "
+                                "point on 1.x"),
+}
+REFUSALS.update(REFUSALS_1X)
 
 
 class Refused(ModelError):
@@ -98,8 +120,12 @@ class Refused(ModelError):
 
 # Generator version of format v2 (the gen= of its header): raised on every
 # change of the v2 generator's choices, so a seed names one step (FR-016)
-GEN_VERSION = 3     # 2: the nodata refusals (2026-12-10); 3: symlink,
-#                     mknod and punch valid on 3.4, 3.7 and 3.14 (2026-12-17)
+# (1.1, 1.2 and the profile "names", new on 2026-12-25, change no step an
+# older seed names)
+GEN_VERSION = 4     # 2: the nodata refusals (2026-12-10); 3: symlink,
+#                     mknod and punch valid on 3.4, 3.7 and 3.14 (2026-12-17);
+#                     4: the pairs of F-V1X-042 on 1.2 too, the steps of all
+#                     other versions are those of 3 (2026-12-27)
 # the errno names expect= takes (EOPNOTSUPP and ENOTSUP are one number)
 EXPECT_NAMES = sorted({e for e, _ in REFUSALS.values()} | {"ENOSPC"})
 
@@ -145,6 +171,10 @@ OPS_V2 = {
     "commit": ((), {}),
     "symlink": (("path",), {}),
     "mknod": (("path",), {}),
+    # only to be refused, on 1.x (spec 057 FR-044)
+    "easet": (("path",), {"name": ("word", True), "size": ("int", True),
+                          "seed": ("int", False)}),
+    "rpset": (("path",), {"size": ("int", True), "seed": ("int", False)}),
 }
 # v2: the operations that may act through a held handle
 VIA_OPS = {"write", "append", "trunc", "extend", "falloc"}
@@ -152,12 +182,95 @@ VIA_OPS = {"write", "append", "trunc", "extend", "falloc"}
 STREAM_REQUIRED = {"stream"}
 STREAM_ALLOWED = {"stream", "delete"}
 # canonical key order on a step line
-KEY_ORDER = ("size", "off", "len", "pattern", "zero", "readonly", "atime",
+KEY_ORDER = ("name", "size", "off", "len", "pattern", "zero", "readonly", "atime",
              "mtime", "bits", "noreplace", "exchange", "punch", "h", "via",
              "seed", "expect")
 # the bits attrib may set (034 FR-029, F-WR-063): read-only, hidden,
 # system, archive
 ATTRIB_BITS = 0x27
+# the pinned and unpinned bits, only to be refused (057 FR-043)
+ATTRIB_PIN = 0x180000
+
+
+# ---------------------------------------------------------------------------
+# Names without case
+# ---------------------------------------------------------------------------
+
+# The 113 case pairs whose entry in the upcase table of 1.x differs from
+# 3.x (F-V1X-042): runs of lower members and the distance to the other one.
+# Both tables make the two members one name, they only sort them differently.
+_PAIR_RUNS = (
+    (0x00FF, 0x00FF, 121), (0x0180, 0x0180, 195), (0x0195, 0x0195, 97),
+    (0x019A, 0x019A, 163), (0x019E, 0x019E, 130), (0x01BF, 0x01BF, 56),
+    (0x0250, 0x0250, 10783), (0x0251, 0x0251, 10780),
+    (0x026B, 0x026B, 10743), (0x0271, 0x0271, 10749),
+    (0x027D, 0x027D, 10727), (0x037B, 0x037D, 130), (0x03F2, 0x03F2, 7),
+    (0x1D79, 0x1D79, 35332), (0x1D7D, 0x1D7D, 3814), (0x1F00, 0x1F07, 8),
+    (0x1F10, 0x1F15, 8), (0x1F20, 0x1F27, 8), (0x1F30, 0x1F37, 8),
+    (0x1F40, 0x1F45, 8), (0x1F51, 0x1F51, 8), (0x1F53, 0x1F53, 8),
+    (0x1F55, 0x1F55, 8), (0x1F57, 0x1F57, 8), (0x1F60, 0x1F67, 8),
+    (0x1F70, 0x1F71, 74), (0x1F72, 0x1F75, 86), (0x1F76, 0x1F77, 100),
+    (0x1F78, 0x1F79, 128), (0x1F7A, 0x1F7B, 112), (0x1F7C, 0x1F7D, 126),
+    (0x1F80, 0x1F87, 8), (0x1F90, 0x1F97, 8), (0x1FA0, 0x1FA7, 8),
+    (0x1FB0, 0x1FB1, 8), (0x1FB3, 0x1FB3, 9), (0x1FC3, 0x1FC3, 9),
+    (0x1FD0, 0x1FD1, 8), (0x1FE0, 0x1FE1, 8), (0x1FE5, 0x1FE5, 7),
+    (0x1FF3, 0x1FF3, 9))
+
+
+def _case_pairs():
+    out = {}
+    for first, last, delta in _PAIR_RUNS:
+        for c in range(first, last + 1):
+            out[chr(c)] = chr(c + delta)
+    return out
+
+
+CASE_PAIRS = _case_pairs()
+_PAIR_UPPER = {up: lo for lo, up in CASE_PAIRS.items()}
+# further letters with a case that every version's table knows
+_PLAIN_RUNS = ((0x61, 0x7A, -32), (0xE0, 0xF6, -32), (0xF8, 0xFE, -32),
+               (0x3B1, 0x3C1, -32), (0x3C3, 0x3CB, -32),
+               (0x430, 0x44F, -32), (0x450, 0x45F, -80))
+_UPPER = {c: c + d for a, b, d in _PLAIN_RUNS for c in range(a, b + 1)}
+_UPPER.update({ord(lo): ord(up) for lo, up in CASE_PAIRS.items()})
+
+
+def fold_name(name):
+    """The name as it is compared: two names of a folder with the same
+    result are one name (F-NS-007).  Letters outside the tables above
+    compare exactly: the generator makes none of them."""
+    return name.translate(_UPPER)
+
+
+def is_pair(c):
+    """One of the 226 code units of F-V1X-042."""
+    return c in CASE_PAIRS or c in _PAIR_UPPER
+
+
+class Children(dict):
+    """The names of a folder: kept as given, found without case.  An exact
+    name goes first, so two equal names of one folder (F-V1X-057 (d), and a
+    case-sensitive folder of 3.14) are both found."""
+
+    def __init__(self):
+        super().__init__()
+        self._folded = {}
+
+    def __setitem__(self, name, node):
+        if name not in self:
+            self._folded.setdefault(fold_name(name), []).append(name)
+        super().__setitem__(name, node)
+
+    def __delitem__(self, name):
+        super().__delitem__(name)
+        self._folded[fold_name(name)].remove(name)
+
+    def stored(self, name):
+        """The name the folder has for @name, or None."""
+        if name in self:
+            return name
+        names = self._folded.get(fold_name(name))
+        return names[0] if names else None
 
 
 def split_path(token, op, allow_stream):
@@ -268,6 +381,10 @@ def parse_line(tokens, default_seed, v2=False):
                 raise StepError("expect must be one of %s: %r"
                                 % (", ".join(EXPECT_NAMES), value))
             op[key] = value
+        elif kind == "word":
+            if not re.fullmatch(r"[A-Za-z0-9_.$]+", value):
+                raise StepError("%s must be a plain word: %r" % (key, value))
+            op[key] = value
     for key, (kind, required) in keys.items():
         if key not in op:
             if required:
@@ -278,8 +395,9 @@ def parse_line(tokens, default_seed, v2=False):
                 op[key] = "lab"
     if name == "settime" and "atime" not in op and "mtime" not in op:
         raise StepError("settime needs atime= or mtime=")
-    if name == "attrib" and op["bits"] & ~ATTRIB_BITS:
-        raise StepError("attrib bits= takes only 0x%x" % ATTRIB_BITS)
+    if name == "attrib" and op["bits"] & ~(ATTRIB_BITS | ATTRIB_PIN):
+        raise StepError("attrib bits= takes only 0x%x, and 0x%x to be refused"
+                        % (ATTRIB_BITS, ATTRIB_PIN))
     return op
 
 
@@ -424,6 +542,17 @@ class Rules:
     # the writer refuses mkdir and rmdir on the version: the v2 generator
     # does not make them (3.1 and 3.2 until F-WR-131 W-2b, W-4b; none now)
     no_mkdir = False
+    # the largest named stream the version takes (None: no limit of the
+    # version; 0: it has no named streams)
+    stream_max = None
+    # ReFS 1.x (057): EA and reparse changes are refused
+    v1x = False
+    # False: new names with the lower member of one of the 113 pairs are
+    # refused (057 FR-034)
+    pair_names = True
+    # what the version does not have: operation kind or feature -> why. The
+    # generator makes none of these but to be refused; the fuzzer names them
+    left_out = {}
 
     def before(self, model, op):
         """Called before an op is applied; raise ModelError to refuse it."""
@@ -626,7 +755,41 @@ class Rules314u(Rules314):
     hard_links = False
 
 
-RULES = {"3.1": Rules31, "3.2": Rules32, "3.3": Rules33, "3.4": Rules34,
+class Rules12(Rules34):
+    """1.2 (Server 2012 R2), spec 057: the rows and times of 3.4 for the
+    namespace (F-WR-091 "Equal to 3.4"), and its refusals; the rest of what
+    1.x cannot do by FR-033, FR-034 and FR-042 to FR-044."""
+    version = "1.2"
+    specials = False
+    v1x = True
+    stream_max = 131072
+    pair_names = False
+    left_out = {
+        "link": "057 FR-033, F-V1X-022: no hard links",
+        "case-sensitive folder": "057 FR-033, F-V1X-022",
+        "symlink": "057 FR-044: no new reparse point",
+        "mknod": "057 FR-044: no new reparse point",
+        "easet": "057 FR-044: no extended attributes",
+        "rpset": "057 FR-044: no new or changed reparse point",
+        "reflink": "057 FR-044, F-V1X-022: no block cloning",
+        "snapshot": "057 FR-044, F-V1X-022: no stream snapshots",
+        "dedup": "057 FR-044, F-V1X-022: no deduplication",
+        "compression": "057 FR-044, F-V1X-022: no compressed files",
+    }
+
+
+class Rules11(Rules12):
+    """1.1 (Server 2012): as 1.2, without named streams (F-V1X-025 (e)); a
+    name with either member of the 113 pairs is an ordinary one (FR-034)."""
+    version = "1.1"
+    stream_max = 0
+    pair_names = True
+    left_out = dict(Rules12.left_out,
+                    stream="057 FR-042, F-V1X-025 (e): no named streams",
+                    sdelete="057 FR-042, F-V1X-025 (e): no named streams")
+
+
+RULES = {"1.1": Rules11, "1.2": Rules12, "3.1": Rules31, "3.2": Rules32, "3.3": Rules33, "3.4": Rules34,
          "3.7": Rules37, "3.14": Rules314, "3.7u": Rules37u,
          "3.14u": Rules314u}
 # the rule sets of upgraded volumes and the version they report
@@ -640,7 +803,7 @@ UPGRADED = {"3.7u": "3.7", "3.14u": "3.14"}
 class Node:
     def __init__(self, kind):
         self.kind = kind
-        self.children = {} if kind == "dir" else None
+        self.children = Children() if kind == "dir" else None
         self.blob = Blob(bytearray()) if kind == "file" else None
         self.streams = {}
         self.readonly = False
@@ -711,26 +874,55 @@ class Model:
         for comp in path[1:].split("/"):
             if node.kind != "dir":
                 raise Refused("notdir", path)
-            if comp not in node.children or \
-                    node.children[comp].pending is not None:
+            name = node.children.stored(comp)
+            if name is None or node.children[name].pending is not None:
                 raise Refused("noent", path)
-            node = node.children[comp]
+            node = node.children[name]
         return node
 
+    def stored(self, path):
+        """@path with the names as the folders have them; what does not
+        exist stays as given."""
+        node, out = self.root, []
+        for comp in path.strip("/").split("/"):
+            name = None
+            if node is not None and node.kind == "dir":
+                name = node.children.stored(comp)
+            node = node.children[name] if name is not None else None
+            out.append(name if name is not None else comp)
+        return "/" + "/".join(out)
+
+    def above(self, path):
+        """The folders @path lies in, the root first."""
+        node = self.root
+        out = [node]
+        for comp in path.strip("/").split("/")[:-1]:
+            node = node.children[node.children.stored(comp)]
+            out.append(node)
+        return out
+
     def split(self, path):
-        """Return (parent dir node, name) of a path that is not the root."""
+        """Return (parent dir node, name) of a path that is not the root;
+        the name as the folder has it, or as given when it has none."""
         if path == "/":
             raise ModelError("the root is not allowed here")
         parent, _, name = path.rpartition("/")
         node = self.lookup(parent or "/")
         if node.kind != "dir":
             raise Refused("notdir", parent or "/")
-        return node, name
+        return node, node.children.stored(name) or name
 
     def child(self, parent, name):
         """A visible child, or None."""
         node = parent.children.get(name)
         return None if node is None or node.pending is not None else node
+
+    def new_name(self, name, path):
+        """The checks of a name to be stored (034 FR-010, 057 FR-034)."""
+        if bad_name(name):
+            raise Refused("badname", path)
+        if not self.rules.pair_names and any(c in CASE_PAIRS for c in name):
+            raise Refused("name12", path)
 
     def new_entry(self, path, check_name=True):
         parent, name = self.split(path)
@@ -739,8 +931,8 @@ class Model:
             raise Refused("busy_hidden", path)
         if old is not None:
             raise Refused("exists", path)
-        if check_name and bad_name(name):
-            raise Refused("badname", path)
+        if check_name:
+            self.new_name(name, path)
         return parent, name
 
     def writable_file(self, path):
@@ -916,6 +1108,11 @@ class Model:
 
     def op_stream(self, op):
         node = self.writable_file(op["path"])
+        if self.rules.stream_max is not None:
+            if not self.rules.stream_max:
+                raise Refused("stream11", op_path(op))
+            if op["size"] > self.rules.stream_max:
+                raise Refused("stream_big", op_path(op))
         if self.dry:
             return
         name = op["stream"]
@@ -933,6 +1130,7 @@ class Model:
         # both parents first (filename_parentat()), then the source
         sparent, sname = self.split(src)
         dparent, dname = self.split(dst)
+        given = dst.rpartition("/")[2]
         node = self.child(sparent, sname)
         if node is None:
             raise Refused("noent", src)
@@ -945,7 +1143,7 @@ class Model:
             raise Refused("exchange", dst)
         # a read-only file may be renamed and moved, the attribute kept;
         # a read-only target is not replaced (F-WR-120)
-        if node.kind == "dir" and dst.startswith(src + "/"):
+        if node.kind == "dir" and any(d is node for d in self.above(dst)):
             raise Refused("intoself", dst)
         if raw is not None and raw.pending is not None:
             raise Refused("busy_hidden", dst)
@@ -954,7 +1152,7 @@ class Model:
             raise Refused("noreplace", dst)     # the VFS, before the rest
         if old is node:
             return
-        if old is not None and src.startswith(dst + "/"):
+        if old is not None and any(d is old for d in self.above(src)):
             # the VFS: a target that is an ancestor of the source (the
             # trap of lock_rename()), before the kinds
             raise Refused("notempty", dst)
@@ -962,26 +1160,41 @@ class Model:
             if old.kind != node.kind:
                 raise Refused("notdir" if node.kind == "dir" else "isdir",
                               dst)
-            if old.kind == "dir" and old.children:
-                raise Refused("notempty", dst)
             if old.kind == "file" and old.readonly:
                 raise Refused("ro_target", dst)
+            if not self.rules.pair_names and any(c in CASE_PAIRS for c in given):
+                raise Refused("name12", dst)
+            if old.kind == "dir" and old.children:
+                raise Refused("notempty", dst)
             if old.holds:
                 raise Refused("busy_open", dst)
-        elif bad_name(dname):
-            raise Refused("badname", dst)
+        else:
+            self.new_name(given, dst)
         self.last_node = node
         if self.dry:
             return
         del sparent.children[sname]
-        dparent.children[dname] = node
+        if old is not None:
+            del dparent.children[dname]
+        dparent.children[given] = node      # the name as given, its case too
 
     def op_move(self, op):
         self.op_rename(op)
 
     def op_link(self, op):
         node = self.lookup(op["path"])
-        parent, name = self.new_entry(op["dst"])
+        try:
+            parent, name = self.new_entry(op["dst"])
+        except Refused as e:
+            # the VFS does not see a hidden name and refuses a folder; 1.x
+            # has no link at all, which comes before the check of the name
+            if e.rule != "busy_hidden":
+                raise
+            if node.kind != "file":
+                raise Refused("link_dir", op["path"]) from None
+            if not self.rules.v1x:
+                raise
+            raise Refused("link34", op["path"]) from None
         if node.kind != "file":
             raise Refused("link_dir", op["path"])
         if not self.rules.hard_links:
@@ -1003,6 +1216,10 @@ class Model:
 
     def op_attrib(self, op):
         node = self.last_node = self.lookup(op["path"])
+        if op["bits"] & ATTRIB_PIN:
+            if not self.rules.v1x:
+                raise ModelError("the pinned bits are modelled for 1.x only")
+            raise Refused("attr_pin", op["path"])
         if node.kind != "file":
             raise ModelError("attrib is modelled for files only")
         if self.dry:
@@ -1111,6 +1328,20 @@ class Model:
             self.apply(close)
             tail.append(close)
         return tail
+
+    def op_easet(self, op):
+        self._refused_1x("ea1x", op)
+
+    def op_rpset(self, op):
+        self._refused_1x("reparse1x", op)
+
+    def _refused_1x(self, rule, op):
+        """An operation no step makes but to be refused on 1.x (spec 050
+        and 051 have tests of their own)."""
+        self.lookup(op["path"])
+        if not self.rules.v1x:
+            raise ModelError("%s is modelled for 1.x only" % op["op"])
+        raise Refused(rule, op["path"])
 
     def op_symlink(self, op):
         self._special(op)
@@ -1287,7 +1518,10 @@ def load_manifest(path, rules=None, other_ok=False):
         if e["path"].split("/")[0] in excluded:
             continue
         full = "/" + e["path"]
-        parent, name = model.new_entry(full, check_name=False)
+        parent, _ = model.split(full)
+        name = full.rpartition("/")[2]
+        if name in parent.children:
+            raise ModelError("%s is in the manifest twice" % full)
         if e["type"] == "dir":
             parent.children[name] = Node("dir")
             continue
@@ -1344,6 +1578,25 @@ class Generator:
     def name(self, prefix):
         self.counter += 1
         return "%s%d" % (prefix, self.counter)
+
+    def preload(self, steps, top):
+        """Take over what @steps left in the folder @top, the root of this
+        generator's paths. Only names, sizes and attributes matter here: the
+        bytes are made from the paths with @top (gen_step())."""
+        for step in steps:
+            for op in step["ops"]:
+                op = dict(op)
+                if op["op"] == "mkdir" and op["path"] == top:
+                    continue
+                for key in ("path", "dst"):
+                    if key in op:
+                        if op[key] != top and \
+                                not op[key].startswith(top + "/"):
+                            raise StepError("--after: %s lies outside %s"
+                                            % (op[key], top))
+                        op[key] = op[key][len(top):] or "/"
+                self.model.apply(op)
+        self.counter = 1000 * len(steps)    # new names, also after deletes
 
     def content_seed(self):
         return self.rng.randrange(1, 1_000_000)
@@ -1498,6 +1751,7 @@ class Generator:
     def run(self, count):
         kinds = [k for k, w in WEIGHTS for _ in range(w)
                  if (k != "link" or self.model.rules.hard_links) and
+                 k not in self.model.rules.left_out and
                  (k != "overwrite" or self.overwrite)]
         ops = []
         for _ in range(count * 200):
@@ -1556,6 +1810,11 @@ PROFILES = {
     "fullvol": _profile(create=24, append=14, write=8, delete=10, rename=6,
                         trunc=6, mkdir=2),
     "journal": _profile(),
+    # names in mixed case, each used in other cases too, removed ones made
+    # again in another case, the pairs of F-V1X-042 (spec 057 T088)
+    "names": _profile(mkdir=10, create=30, rename=16, move=12, delete=18,
+                      rmdir=5, write=3, append=2, overwrite=1, stream=1,
+                      sparse=1, falloc=1, extend=1, trunc=1, settime=1),
 }
 # the refusal kinds the generator builds, as REFUSALS rules (FR-003);
 # "special" builds a symlink or mknod, refused only on 3.1 to 3.3, and
@@ -1566,9 +1825,25 @@ REFUSE_KINDS = ("noent", "exists", "noreplace", "notempty", "isdir",
                 "notdir", "intoself", "exchange", "badname", "ro_write",
                 "ro_delete", "ro_target", "link34", "link_dir",
                 "busy_hidden", "busy_open", "special", "punch", "nodata")
+REFUSE_KINDS_1X = tuple(REFUSALS_1X)
+
+
+def refuse_kinds(rules):
+    """The refusals of a version's rules (a Rules class or object)."""
+    out = [r for r in REFUSE_KINDS
+           if r != "link34" or not rules.hard_links]
+    if rules.v1x:
+        skip = {"stream_big" if not rules.stream_max else "stream11"}
+        if rules.pair_names:
+            skip.add("name12")
+        out += [r for r in REFUSE_KINDS_1X if r not in skip]
+    return out
+
+
 BAD_NAMES = ("n%d.", "CON", "aux.%d", "lpt%d", "a?b%d", "a*b%d", "a<b%d",
              "a>b%d", "a|b%d", 'a"b%d')
 MAX_HANDLES = 4
+PAIR_LIST = "".join(lo + up for lo, up in sorted(CASE_PAIRS.items()))
 
 
 def op_kind(op):
@@ -1595,6 +1870,70 @@ class GeneratorV2(Generator):
         self.refuse = refuse
         self.version = version
         self.held = {}          # handle -> path it was held by
+        # the pool of names in mixed case (spec 057 T088)
+        self.pool = self.model.rules.v1x or profile == "names"
+        self.gone = []          # paths that were removed or renamed away
+
+    # -- the pool of names
+    def recase(self, name, new=False):
+        """@name with every letter in one of its two cases; a @new name only
+        with those the version takes."""
+        upper = new and not self.model.rules.pair_names
+        out = []
+        for c in name:
+            both = [c]
+            up = _UPPER.get(ord(c))
+            if up is not None:
+                both.append(chr(up))
+            elif c in _PAIR_UPPER:
+                both.append(_PAIR_UPPER[c])
+            elif c.isupper() and ord(c.lower()) in _UPPER:
+                both.append(c.lower())
+            if upper:
+                both = [b for b in both if b not in CASE_PAIRS]
+            out.append(self.rng.choice(both))
+        return "".join(out)
+
+    def name(self, prefix):
+        if not self.pool:
+            return super().name(prefix)
+        rng = self.rng
+        self.counter += 1
+        text = "".join(rng.choice("abknz") for _ in range(rng.randrange(1, 5)))
+        r = rng.random()
+        if r < 0.05:
+            text += rng.choice("\u00e9\u00f8\u03b4\u0436\u045f")
+        elif r < 0.25:
+            text += rng.choice(PAIR_LIST)
+        elif r < 0.30:
+            text += "n" * rng.randrange(20, 90)
+        return self.recase("%s%s%d%s" % (prefix, text, self.counter,
+                                         rng.choice(("", "a", "zk"))), True)
+
+    def new_path(self, prefix):
+        """A name that was here before, in another case, or a new one."""
+        if self.pool and self.gone and self.rng.random() < 0.3:
+            parent, _, name = self.rng.choice(
+                self.gone[-40:]).rpartition("/")
+            if not parent or parent in self.dirs():
+                return parent + "/" + self.recase(name, True)
+        return super().new_path(prefix)
+
+    def vary(self, op):
+        """The operation with its paths in another case: they name the same
+        files (the name an operation gives is left alone)."""
+        if not self.pool or "via" in op or self.rng.random() >= 0.3:
+            return op
+        op = dict(op)
+        for key in ("path", "dst"):
+            path = op.get(key)
+            if path is None or path == "/":
+                continue
+            parent, _, name = path.rpartition("/")
+            if key == "path" and self.model._exists(path):
+                name = self.recase(name)
+            op[key] = self.recase(parent) + "/" + name
+        return op
 
     def files(self, writable=False):
         return [p for p, n in self.walk(hidden=False)
@@ -1708,6 +2047,9 @@ class GeneratorV2(Generator):
             return {"op": "link", "path": src, "dst": self.new_path("l")}
         if kind == "stream":
             op = self.build("stream")
+            most = m.rules.stream_max
+            if op and most and rng.random() < 0.15:
+                op["size"] = rng.randrange(65537, most + 1)
             return op
         return self.build(kind)
 
@@ -1892,11 +2234,51 @@ class GeneratorV2(Generator):
             f = self.pick(self.files(writable=True))
             return {"op": "delete", "path": f, "stream": "n%d" % self.counter} \
                 if f else None
+        return self.build_refusal_1x(rule, files, dirs)
+
+    def build_refusal_1x(self, rule, files, dirs):
+        """The refusals of 1.x only (REFUSALS_1X)."""
+        rng = self.rng
+        if rule == "name12":
+            pair = rng.choice(PAIR_LIST)
+            pair = _PAIR_UPPER.get(pair, pair)
+            name = self.name("f") + pair + rng.choice(("", "x"))
+            path = rng.choice(self.dirs()).rstrip("/") + "/" + name
+            ops = [{"op": "create", "path": path, "size": 0,
+                    "pattern": "lab", "seed": self.content_seed()},
+                   {"op": "mkdir", "path": path}]
+            if files:
+                ops.append({"op": "rename", "path": rng.choice(files),
+                            "dst": path})
+            return rng.choice(ops)
+        path = self.pick(self.files(writable=True))
+        if path is None:
+            return None
+        if rule in ("stream11", "stream_big"):
+            return {"op": "stream", "path": path, "stream": "s1",
+                    "size": rng.randrange(1, 4096) if rule == "stream11" else
+                    rng.randrange(131073, 262145),
+                    "seed": self.content_seed()}
+        path = rng.choice([path] + dirs)
+        if rule == "attr_pin":
+            return {"op": "attrib", "path": path,
+                    "bits": rng.choice((0x80000, 0x100000, 0x100020))}
+        if rule == "ea1x":
+            return {"op": "easet", "path": path, "name": "LAB",
+                    "size": rng.randrange(1, 200),
+                    "seed": self.content_seed()}
+        if rule == "reparse1x":
+            return {"op": "rpset", "path": path,
+                    "size": rng.randrange(1, 200),
+                    "seed": self.content_seed()}
         raise StepError("unknown refusal %r" % rule)
 
     def track(self, op):
         """Keep the generator's handle paths after an applied operation."""
         k = op["op"]
+        if self.pool and k in ("delete", "rmdir", "rename", "move") and \
+                "stream" not in op:
+            self.gone.append(op["path"])
         if k == "hold":
             self.held[op["h"]] = op["path"]
         elif k == "close":
@@ -1910,10 +2292,10 @@ class GeneratorV2(Generator):
         weights = PROFILES[self.profile]
         kinds = [k for k in KINDS_V2 for _ in range(weights.get(k, 0))
                  if (k != "link" or self.model.rules.hard_links) and
+                 k not in self.model.rules.left_out and
                  (k not in ("mkdir", "rmdir") or
                   not self.model.rules.no_mkdir)]
-        rules = [r for r in REFUSE_KINDS
-                 if r != "link34" or not self.model.rules.hard_links]
+        rules = refuse_kinds(self.model.rules)
         ops = []
         for _ in range(count * 200):
             # the last operations close what is still held
@@ -1932,6 +2314,8 @@ class GeneratorV2(Generator):
                     op = None
             if op is None:
                 continue
+            plain = op      # the names as the folders have them
+            op = self.vary(op)
             try:
                 errno_name = self.model.refusal(op)
             except ModelError:
@@ -1943,7 +2327,7 @@ class GeneratorV2(Generator):
                     self.model.apply(op)
                 except ModelError:
                     continue
-                self.track(op)
+                self.track(plain)
             ops.append(op)
         if len(ops) != count:
             raise StepError("could not generate %d valid operations" % count)
@@ -1953,15 +2337,24 @@ class GeneratorV2(Generator):
 
 def gen_step(seed, count, version, max_size=1 << 20, prefix=None,
              overwrite=True, fmt="v1", profile="mixed", refuse=0.10,
-             dirs=()):
+             dirs=(), after=()):
     """A random valid step. With @prefix (a folder name) every path lies
     below "/<prefix>", which the step creates first: steps of a sequence
     then never meet each other's names, and the model of a volume whose
     older files it cannot regenerate still holds (they are not touched).
     Without @overwrite a seed gives the step it gave before the overwrite
     operation was added (the fuzz corpus replays those). Format v2 (@fmt):
-    GeneratorV2 with @profile and the @refuse share of refusals."""
-    if fmt == "v2":
+    GeneratorV2 with @profile and the @refuse share of refusals.
+    @after: the steps that ran below "/<prefix>" before, oldest first (v1,
+    spec 057 T091): this one goes on with the files and folders they left,
+    whoever wrote them, and does not create the folder."""
+    if after:
+        if fmt != "v1" or not prefix:
+            raise StepError("--after needs --prefix and format v1")
+        gen = Generator(seed, version, max_size, overwrite)
+        gen.preload(after, "/" + prefix)
+        step = gen.run(count)
+    elif fmt == "v2":
         gen = GeneratorV2(seed, version, max_size, profile, refuse)
         # folders the seed image already has (v2, @dirs): used as parents
         for d in dirs:
@@ -1979,7 +2372,7 @@ def gen_step(seed, count, version, max_size=1 << 20, prefix=None,
     def moved(path):
         return top if path == "/" else top + path
 
-    ops = [{"op": "mkdir", "path": top}]
+    ops = [] if after else [{"op": "mkdir", "path": top}]
     for op in step["ops"]:
         op = dict(op)
         for key in ("path", "dst"):
@@ -2002,7 +2395,7 @@ def main(argv=None):
     g = sub.add_parser("gen", help="generate a random valid step")
     g.add_argument("--seed", type=int, required=True)
     g.add_argument("--ops", type=int, required=True)
-    g.add_argument("--version", choices=VERSIONS + EXTRA_VERSIONS,
+    g.add_argument("--version", choices=ALL_VERSIONS,
                    required=True)
     g.add_argument("--max-size", type=int, default=1 << 20)
     g.add_argument("--prefix", help="every path below this new top folder")
@@ -2019,10 +2412,14 @@ def main(argv=None):
     g.add_argument("--dirs", default="",
                    help="v2: comma-separated folders the seed image has "
                         "(3.1 and 3.2, where the writer makes none)")
+    g.add_argument("--after", action="append", default=[], metavar="STEPFILE",
+                   help="v1, with --prefix: go on with the files this step "
+                        "left in the folder (repeat, oldest first)")
     m = sub.add_parser("model", help="expected manifest after a step")
     m.add_argument("manifest_before")
-    m.add_argument("stepfile")
-    m.add_argument("--version", choices=VERSIONS + EXTRA_VERSIONS,
+    m.add_argument("stepfile", nargs="+",
+                   help="the steps that ran, oldest first")
+    m.add_argument("--version", choices=ALL_VERSIONS,
                    default="3.14")
     m.add_argument("--usn", metavar="OUT",
                    help="write the expected change journal records per op "
@@ -2037,11 +2434,12 @@ def main(argv=None):
                 gen_step(args.seed, args.ops, args.version, args.max_size,
                          args.prefix, not args.no_overwrite, args.format,
                          args.profile, args.refuse,
-                         [d for d in args.dirs.split(",") if d])))
+                         [d for d in args.dirs.split(",") if d],
+                         [read_step(a) for a in args.after])))
         else:
-            step = read_step(args.stepfile)
             model = load_manifest(args.manifest_before, RULES[args.version]())
-            model.apply_step(step)
+            for path in args.stepfile:
+                model.apply_step(read_step(path))
             man = model.manifest()
             if isinstance(model.rules, WindowsRules):
                 man["root_times_expected"] = model.root_times()

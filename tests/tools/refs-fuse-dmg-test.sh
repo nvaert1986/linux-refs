@@ -153,7 +153,7 @@ run() {
 	lsbefore=$("$B/refs-ls" -R "$img" /d 2>&1)
 	# what the damage alone makes the strict checker report
 	"$B/refs-info" --check --strict "$img" 2>&1 |
-		grep -iE "error|bad|fail" | grep -vE "Result:|Object trees:" >"$tmp/strict0"
+		grep -iE "error|bad|fail" | grep -vE "Result:|Object trees:|Serial number:|GUID:" >"$tmp/strict0"
 	[[ -s $tmp/strict0 ]] || fail "2: the damage is not reported"
 	grep -vqE "0x701|0x702:0x3|rows, 1 failed\$" "$tmp/strict0" &&
 		fail "2: damage reported elsewhere: $(cat "$tmp/strict0")"
@@ -191,7 +191,7 @@ run() {
 		# the strict checker reports what the damage alone made it
 		# report (/d, and the linked file whose second name it hides)
 		"$B/refs-info" --check --strict "$img" 2>&1 |
-			grep -iE "error|bad|fail" | grep -vE "Result:|Object trees:" >"$tmp/strict"
+			grep -iE "error|bad|fail" | grep -vE "Result:|Object trees:|Serial number:|GUID:" >"$tmp/strict"
 		diff "$tmp/strict0" "$tmp/strict" >"$tmp/sdiff" ||
 			fail "2: strict checker: $(head -5 "$tmp/sdiff")"
 	else

@@ -39,6 +39,7 @@
 #include "refs_wobj.h"
 #include "refs_wpage.h"
 #include "refs_wrec.h"
+#include "refs_wver.h"
 
 #define ARENA_SIZE	32768
 #define STD_LEN		128
@@ -388,7 +389,7 @@ static int i30_row(struct arena *a, const struct refs_vbr *v,
 
 	if (!buf)
 		return -ENOMEM;
-	return refs_wrec_i30_row(v->minor, r, buf, REFS_WREC_ROWBUF);
+	return refs_wrec_i30_row(refs_wver_key(v), r, buf, REFS_WREC_ROWBUF);
 }
 
 /*
@@ -408,7 +409,7 @@ static int name_attr_row(struct arena *a, const struct refs_vbr *v, u32 idx,
 	if (!buf || !u)
 		return -ENOMEM;
 	put_utf16(u, name);
-	return refs_wrec_name_row(v->minor, NAME_PARENT, u, strlen(name),
+	return refs_wrec_name_row(refs_wver_key(v), NAME_PARENT, u, strlen(name),
 				  &n38, r, buf, REFS_WREC_ROWBUF);
 }
 
@@ -424,7 +425,7 @@ static int dir_record(struct arena *a, const struct refs_mkfs_rec_in *in,
 	u32 schema;
 	int ret;
 
-	ret = refs_wobj_policy_get(v->minor, &pol);
+	ret = refs_wobj_policy_get(refs_wver_key(v), &pol);
 	if (ret)
 		return ret;
 	if (pol->rec_counter) {
@@ -614,7 +615,7 @@ int refs_mkfs_rec_rows(const struct refs_mkfs_rec_in *in, u64 obj,
 	if (!in || !in->v || (obj != REFS_WFMT_ROOTDIR && obj != REFS_WFMT_SYSDIR) ||
 	    (in->v->minor != 4 && in->v->minor != 7 && in->v->minor != 14))
 		return -EINVAL;
-	ret = refs_wobj_policy_get(in->v->minor, &pol);
+	ret = refs_wobj_policy_get(refs_wver_key(in->v), &pol);
 	if (ret)
 		return ret;
 	a.p = refs_alloc(ARENA_SIZE);

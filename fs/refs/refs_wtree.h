@@ -20,6 +20,7 @@
 
 struct refs_vbr;
 struct refs_wtx;
+struct refs_wtx_own;
 
 /* Flag of struct refs_wtree: 3.14 updates that grow a row split at 50 % (D) */
 #define REFS_WTREE_3_14_UPDATE_SPLIT	0x1
@@ -131,8 +132,8 @@ struct refs_wtree_ops {
  * @tree_rows: leaf rows in the whole tree (F-BTREE-024)
  * @emb_cap: for a tree whose root is embedded in a row value (@t->emb,
  *	F-REC-002): the most bytes the value may take, a multiple of 8;
- *	refs_wtree_open() sets the version's rule (the fixed size on 3.4 and
- *	3.7, F-WR-095; REFS_WTREE_EMB_314_MAX on 3.14), refs_wtree_emb_key()
+ *	refs_wtree_open() sets the version's rule (the fixed size on 1.x, 3.4
+ *	and 3.7, F-WR-095; REFS_WTREE_EMB_314_MAX on 3.14), refs_wtree_emb_key()
  *	the 3.14 rule by the key of the root's row (F-WR-114 part 2), the
  *	caller may lower it to the room its record has; 0 when the schema has
  *	no size rule (edits are then refused)
@@ -186,10 +187,13 @@ int refs_wtree_shrink(struct refs_wtree *wt);
  * struct refs_wtree_tx - what the edits of a tree need of a transaction
  * @tx: the write transaction (spec 030)
  * @table_id: the table the tree is (F-BTREE-008); set by refs_wtree_attach()
+ * @own: 1.x: in whose clusters the tree's pages lie; NULL on 3.x and for an
+ *	allocator table
  */
 struct refs_wtree_tx {
 	struct refs_wtx *tx;
 	u64 table_id;
+	struct refs_wtx_own *own;
 };
 
 /*
@@ -231,6 +235,8 @@ extern const struct refs_wtree_ops refs_wtree_dry_ops;
 
 int refs_wtree_attach(struct refs_wtree *wt, struct refs_wtree_tx *ctx,
 		      struct refs_wtx *tx);
+int refs_wtree_attach_own(struct refs_wtree *wt, struct refs_wtree_tx *ctx,
+			  struct refs_wtx *tx, struct refs_wtx_own *own);
 int refs_wtree_attach_dry(struct refs_wtree *wt, struct refs_wtree_dry *ctx,
 			  struct refs_wtx *tx);
 void refs_wtree_dry_release(struct refs_wtree_dry *ctx);

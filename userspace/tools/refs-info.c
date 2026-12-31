@@ -283,11 +283,13 @@ static void run_check(struct refs_volume *vol, struct check *c)
 	c->backup_vbr_same = !c->backup_vbr_err && !memcmp(a, b, sizeof(a));
 	/*
 	 * 1.x: Server 2012 put the backup in the partition's last sector
-	 * instead (F-V1X-025 (b)); look there too (F-V1X-029, F-V1X-040)
+	 * instead (F-V1X-025 (b), F-WR-092: the last 4096-byte one on such a
+	 * disk); look there too (F-V1X-029, F-V1X-040)
 	 */
 	if (vol->vbr.v1x && !c->backup_vbr_err && !c->backup_vbr_same &&
-	    vol->dev->size >= sizeof(b) &&
-	    !refs_dev_read(vol->dev, vol->dev->size - sizeof(b), b, sizeof(b)))
+	    vol->dev->size >= vol->vbr.sector_size &&
+	    !refs_dev_read(vol->dev, vol->dev->size - vol->vbr.sector_size, b,
+			   sizeof(b)))
 		c->backup_vbr_same = !memcmp(a, b, sizeof(a));
 	c->backup_vbr_upgraded = !c->backup_vbr_same && !c->backup_vbr_err &&
 				 backup_of_upgrade(a, b, vol->vbr.vbr_len);
@@ -497,17 +499,21 @@ static const char *const sev_name[] = { "info", "warning", "error" };
 
 #define STRICT_TEXT_MAX	50
 
-static void print_strict_text(const struct refs_strict_report *r)
+static void print_strict_text(const struct refs_volume *vol,
+			      const struct refs_strict_report *r)
 {
 	u32 i;
 
-	printf("\nStrict checks (specs 029, 049; ReFS 3.1 to 3.4, 3.7, 3.14)\n");
+	if (vol->vbr.v1x)
+		printf("\nStrict checks (spec 057; ReFS 1.1 and 1.2)\n");
+	else
+		printf("\nStrict checks (specs 029, 049; ReFS 3.1 to 3.4, 3.7, 3.14)\n");
 	printf("  Clean payload:      %s\n", r->clean ? "yes" : "no");
 	printf("  Read:               %llu directories, %llu files, %llu names, %llu page reads\n",
 	       (unsigned long long)r->dirs, (unsigned long long)r->files,
 	       (unsigned long long)r->names, (unsigned long long)r->pages);
-	printf("  Allocator rows:     %llu (table 0x21: %llu clusters free)\n",
-	       (unsigned long long)r->alloc_rows,
+	printf("  Allocator rows:     %llu (table %s: %llu clusters free)\n",
+	       (unsigned long long)r->alloc_rows, vol->vbr.v1x ? "0xd" : "0x21",
 	       (unsigned long long)r->alloc_free);
 	if (r->have_reserve)
 		printf("  Total Reserved:     %llu clusters (F-WR-096)\n",
@@ -669,8 +675,8 @@ static struct refs_tool tool = {
 		"  --check            walk every table and report damage (exit 1)\n"
 		"  --strict           --check, then what Windows does not check:\n"
 		"                     sizes, link counts, table copies, allocator\n"
-		"                     counts (ReFS 3.1 to 3.4, 3.7, 3.14; exit 1\n"
-		"                     on errors)\n"
+		"                     counts (ReFS 1.1, 1.2, 3.1 to 3.4, 3.7, 3.14;\n"
+		"                     exit 1 on errors)\n"
 		"  --copy VIEW        with --check: a read-only view of one copy of a\n"
 		"                     Storage Spaces mirror, 2 or 3 times in copy\n"
 		"                     order; each page or integrity range that fails\n"
@@ -776,7 +782,7 @@ int main(int argc, char **argv)
 		if (!refs_strict_supported(vol)) {
 			fprintf(stderr, "refs-info: --strict: ReFS %u.%u %s\n",
 				vol->vbr.major, vol->vbr.minor,
-				"is not supported yet (3.1 to 3.4, 3.7, 3.14 are)");
+				"is not supported yet (1.1, 1.2, 3.1 to 3.4, 3.7, 3.14 are)");
 			free(c);
 			refs_volume_close(vol);
 			refs_dev_put(dev);
@@ -798,7 +804,7 @@ int main(int argc, char **argv)
 	} else {
 		print_text(vol, objects, obj_err, c);
 		if (strict)
-			print_strict_text(&sr);
+			print_strict_text(vol, &sr);
 	}
 
 	ret = (c && c->failures) || sr.errors ? 1 : 0;
