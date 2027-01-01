@@ -11,6 +11,7 @@
 #include <kunit/test.h>
 
 #include "refs_mkfs.h"
+#include "refs_wver.h"
 
 static int parse(struct refs_mkfs_opts *o, char *err, size_t errlen, int n,
 		 const char *const *args)
@@ -47,8 +48,11 @@ static void ver_table(struct kunit *test)
 	size_t n;
 	const struct refs_mkfs_ver *t = refs_mkfs_ver_table(&n);
 
-	/* 3.1, 3.2, 3.3 since spec 047 (FR-001), then 040's three */
-	KUNIT_ASSERT_EQ(test, n, 6);
+	/* 1.x since spec 059, 3.1 to 3.3 since spec 047, then 040's three */
+	KUNIT_ASSERT_EQ(test, n, 8);
+	KUNIT_EXPECT_EQ(test, t[0].minor, REFS_WVER_11);
+	KUNIT_EXPECT_EQ(test, t[1].minor, REFS_WVER_12);
+	t += 2;
 	KUNIT_EXPECT_EQ(test, t[0].minor, 1);
 	KUNIT_EXPECT_EQ(test, t[1].minor, 2);
 	KUNIT_EXPECT_EQ(test, t[2].minor, 3);
@@ -83,6 +87,86 @@ static void basic_and_defaults(struct kunit *test)
 			   o.quiet || o.no_check || o.dev_drive);
 	KUNIT_EXPECT_EQ(test, o.sector_size, 0);
 	KUNIT_EXPECT_EQ(test, o.min_containers, 0);
+}
+
+/* Spec 059 FR-001, FR-002, FR-010: what 1.1 and 1.2 take */
+static void v1x_options(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		u32 minor;
+		const char *says;
+	} c[] = {
+		{ "1.1", REFS_WVER_11, "Windows Server 2012;" },
+		{ "1.2", REFS_WVER_12, "Windows Server 2012 R2 and Windows 8.1;" },
+	};
+	struct refs_mkfs_opts o;
+	char err[512];
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		const char *v = c[i].name;
+
+		/* 64 KiB without -c, wherever -V stands, and with it */
+		KUNIT_ASSERT_EQ(test, PARSE(o, err, "-V", v, "img"), 0);
+		KUNIT_EXPECT_EQ(test, o.minor, c[i].minor);
+		KUNIT_EXPECT_EQ(test, o.cluster_size, 65536);
+		KUNIT_ASSERT_EQ(test, PARSE(o, err, "img", "--fs-version", v), 0);
+		KUNIT_EXPECT_EQ(test, o.cluster_size, 65536);
+		KUNIT_ASSERT_EQ(test, PARSE(o, err, "-c", "65536", "-V", v, "-I",
+					    "-L", "VOL1", "--sector-size", "4096",
+					    "img"), 0);
+		KUNIT_EXPECT_EQ(test, o.cluster_size, 65536);
+		KUNIT_EXPECT_TRUE(test, o.integrity && o.label_len == 4 &&
+				  o.sector_size == 4096);
+		/* 4096 is refused, with the reason */
+		KUNIT_EXPECT_EQ(test, PARSE(o, err, "-V", v, "-c", "4096", "img"),
+				REFS_MKFS_EXIT_USAGE);
+		KUNIT_EXPECT_NOT_NULL(test, strstr(err, "64 KiB clusters only"));
+		KUNIT_EXPECT_EQ(test, PARSE(o, err, "-c4096", "-V", v, "img"),
+				REFS_MKFS_EXIT_USAGE);
+		KUNIT_EXPECT_NE(test, PARSE(o, err, "-V", v, "--dev-drive", "img"),
+				0);
+		KUNIT_EXPECT_NE(test, PARSE(o, err, "-V", v, "--oracle", "2025",
+					    "img"), 0);
+		KUNIT_EXPECT_NOT_NULL(test, strstr(refs_mkfs_note(c[i].minor),
+						   c[i].says));
+		/* 512 MiB, 8 times 64 MiB (F-WR-088) */
+		KUNIT_EXPECT_EQ(test, refs_mkfs_min_cont(c[i].minor), 8);
+		KUNIT_EXPECT_FALSE(test, refs_mkfs_is_old(c[i].minor));
+	}
+	/* 3.x: as before */
+	KUNIT_ASSERT_EQ(test, PARSE(o, err, "-V", "3.1", "img"), 0);
+	KUNIT_EXPECT_EQ(test, o.cluster_size, 4096);
+	KUNIT_EXPECT_NULL(test, refs_mkfs_note(1));
+	KUNIT_EXPECT_NULL(test, refs_mkfs_note(14));
+	KUNIT_EXPECT_NULL(test, refs_mkfs_ver_find("1.0"));
+	KUNIT_EXPECT_NULL(test, refs_mkfs_ver_find("1.3"));
+}
+
+/* A 1.x volume gets the layout of 1.x, and -n shows it */
+static void v1x_layout_made(struct kunit *test)
+{
+	struct refs_mkfs_in in = {
+		.minor = REFS_WVER_12, .target_bytes = 1ULL << 30,
+		.cluster_size = 65536, .sector_size = 512,
+	};
+	struct refs_mkfs_layout l;
+	char text[4096];
+
+	KUNIT_ASSERT_EQ(test, refs_mkfs_layout_compute(&in, &l), 0);
+	KUNIT_EXPECT_NOT_NULL(test, l.v1x);
+	KUNIT_EXPECT_EQ(test, l.volume_bytes, 1ULL << 30);
+	KUNIT_ASSERT_EQ(test, refs_mkfs_layout_text(&l, text, sizeof(text)), 0);
+	KUNIT_EXPECT_NOT_NULL(test, strstr(text, "version 1.2\n"));
+	KUNIT_EXPECT_NOT_NULL(test, strstr(text, "checkpoints 0x2af 0x1ed8\n"));
+	refs_mkfs_layout_free(&l);
+	KUNIT_EXPECT_NULL(test, l.v1x);
+
+	in.target_bytes = 448ULL << 20;
+	KUNIT_EXPECT_NE(test, refs_mkfs_layout_compute(&in, &l), 0);
+	KUNIT_EXPECT_EQ(test, l.why, REFS_MKFS_WHY_MIN);
+	KUNIT_EXPECT_NULL(test, l.v1x);
 }
 
 /* The long form of -V, for mkfs -t refs (the wrapper keeps -V) */
@@ -353,6 +437,8 @@ static void hostile_arguments(struct kunit *test)
 static struct kunit_case refs_mkfs_opts_test_cases[] = {
 	KUNIT_CASE(ver_table),
 	KUNIT_CASE(basic_and_defaults),
+	KUNIT_CASE(v1x_options),
+	KUNIT_CASE(v1x_layout_made),
 	KUNIT_CASE(fs_version_long),
 	KUNIT_CASE(every_flag),
 	KUNIT_CASE(missing_version_lists_all),

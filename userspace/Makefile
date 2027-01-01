@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 2.0.0-beta8
+VERSION ?= 2.0.0-beta9
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -84,7 +84,9 @@ CORE_SRC += $(CORE)/refs_wformat.c
 CORE_SRC += $(CORE)/refs_wupg.c
 LIB_EXTRA_W += refs_mkfs_opt.c refs_mkfs_dev.c refs_mkfs_layout.c \
 	       refs_mkfs_content.c refs_mkfs_rand.c refs_mkfs_build.c \
-	       refs_mkfs_rec.c refs_mkfs_tbl.c refs_mkfs_old.c refs_dev_inuse.c
+	       refs_mkfs_rec.c refs_mkfs_tbl.c refs_mkfs_old.c refs_mkfs_v1x.c \
+	       refs_mkfs_v1x_rows.c refs_mkfs_v1x_build.c \
+	       refs_dev_inuse.c
 # refs-upgrade (spec 043): options, step table, classification, checks, run
 LIB_EXTRA_W += refs_upgrade_opt.c refs_upgrade_step.c refs_upgrade_class.c \
 	       refs_upgrade_check.c refs_upgrade_run.c refs_upgrade_log.c
@@ -167,6 +169,7 @@ TEST_SRC += $(CORE)/tests/refs_alloc_cls_test.c $(CORE)/tests/refs_alloc_hold_te
 TEST_SRC += tests/refs_mkfs_testvals.c tests/refs_mkfs_opts_test.c \
 	    tests/refs_mkfs_dev_test.c tests/refs_mkfs_layout_test.c \
 	    tests/refs_mkfs_layout_old_test.c \
+	    tests/refs_mkfs_v1x_layout_test.c \
 	    tests/refs_mkfs_content_test.c tests/refs_mkfs_rand_test.c \
 	    tests/refs_mkfs_layout_grid_test.c $(CORE)/tests/refs_wformat_test.c \
 	    tests/refs_mkfs_rec_test.c tests/refs_mkfs_rec_lab_test.c \

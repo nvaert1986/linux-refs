@@ -538,6 +538,8 @@ if ((members_mode)); then
 	done
 else
 disks=("$disk")
+big=0
+VHD_MAX=${WINCHECK_VHD_MAX:-$((2040 << 30))}	# another limit only in the tests
 # --- a private copy as a fixed VHD -------------------------------------------
 lab_log "ReFS $ver on $vm, image kind $kind, work dir $out"
 case "$kind" in
@@ -555,10 +557,19 @@ gptraw | partraw)
 		python3 -I "$WRAPDISK" carrier "$out/disk.raw" "$out/carrier.raw" >/dev/null
 		mv -- "$out/carrier.raw" "$out/disk.raw"
 	fi
-	# sparse: convertfromraw writes every byte, 100 GiB for the large volumes
-	python3 -I "$WRAPDISK" fixed-vhd "$out/disk.raw" "$disk" >/dev/null
-	VBoxManage internalcommands sethduuid "$disk" >/dev/null
-	rm -f -- "$out/disk.raw"
+	if (($(stat -c %s "$out/disk.raw") > VHD_MAX)); then
+		# too large for a VHD: a flat VMDK on the raw disk itself, which
+		# stays (spec 059: 5 TiB; OUT-DIR on tmpfs, f2fs stops at 3.94 TiB)
+		big=1
+		disk=$out/disk.vmdk
+		disks=("$disk")
+		python3 -I "$WRAPDISK" flat-vmdk "$out/disk.raw" "$disk" >/dev/null
+	else
+		# sparse: convertfromraw writes every byte, 100 GiB for the large volumes
+		python3 -I "$WRAPDISK" fixed-vhd "$out/disk.raw" "$disk" >/dev/null
+		VBoxManage internalcommands sethduuid "$disk" >/dev/null
+		rm -f -- "$out/disk.raw"
+	fi
 	;;
 esac
 
@@ -648,6 +659,7 @@ if ((members_mode)); then
 	done
 else
 	whole="$disk"
+	((!big)) || whole="$out/disk.raw"
 	if ((disk4k)); then
 		whole="$out/disk.raw"
 		python3 -I "$WRAPDISK" uncarrier "$disk" "$whole" >/dev/null || true
@@ -656,6 +668,7 @@ else
 		lab_log "could not take the volume out of the disk (see above)"
 	((!disk4k)) || rm -f -- "$whole"
 	((keep)) || rm -f -- "$disk"
+	((keep || !big)) || rm -f -- "$whole"
 fi
 
 # --- one-line summary ---------------------------------------------------------

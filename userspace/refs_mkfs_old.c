@@ -49,6 +49,7 @@
 #include "refs_le.h"
 #include "refs_mkfs.h"
 #include "refs_util.h"
+#include "refs_wver.h"
 
 #define OLD_22_FIRST		0x24	/* F-WR-103: 0x22's first row */
 #define OLD_22_TOTAL_4K		10304
@@ -213,11 +214,13 @@ bool refs_mkfs_is_old(u32 minor)
  * refs_mkfs_min_cont() - the smallest volume of a version in containers
  * @minor: the minor version
  *
- * Return: 10 on 3.1 and 3.2, 14 on 3.3 (F-WR-089), 18 on the others
- * (F-WR-066).
+ * Return: 8 on 1.1 and 1.2 (F-WR-088; there a unit of size, no container),
+ * 10 on 3.1 and 3.2, 14 on 3.3 (F-WR-089), 18 on the others (F-WR-066).
  */
 u32 refs_mkfs_min_cont(u32 minor)
 {
+	if (refs_wver_rf1x(minor))
+		return REFS_MKFS_MIN_CONT_1X;
 	if (minor == 1 || minor == 2)
 		return REFS_MKFS_MIN_CONT_31;
 	if (minor == 3)

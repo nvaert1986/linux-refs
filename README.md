@@ -52,8 +52,9 @@ opt-in; 2.0.0-beta3 makes it a plain `rw` mount, replays the redo log of volumes
 that were not shut down cleanly, adds `refs-upgrade` (3.4 to 3.7, 3.4 to
 3.14, 3.7 to 3.14), writes volumes Windows or `refs-upgrade` upgraded, and
 carries the 1.6 features; 2.0.0-beta7 adds writing to ReFS 1.1 and 1.2
-(Windows Server 2012 and 2012 R2) (see
-[RELEASE-NOTES.md](RELEASE-NOTES.md)). The other tools never write.
+(Windows Server 2012 and 2012 R2); 2.0.0-beta9 makes 1.1 and 1.2 volumes
+with `mkfs.refs` (see [RELEASE-NOTES.md](RELEASE-NOTES.md)). The other tools
+never write.
 Release gate: [docs/TESTING.md](docs/TESTING.md).
 
 ## Safe by design
@@ -193,7 +194,8 @@ redo log and the change journal; VHDX, VHD and qcow2 images in the tools;
   explicit opt-in; 2.0.0-beta2); 2.2 plain `rw` and writing volumes that
   were not shut down cleanly (the redo log replayed); later releases
   ReFS 3.1 to 3.3, the remaining features, Storage Spaces simple and
-  mirror (2.0.0-beta6), ReFS 1.1 and 1.2 (2.0.0-beta7), repair with
+  mirror (2.0.0-beta6), ReFS 1.1 and 1.2 (2.0.0-beta7; making them:
+  2.0.0-beta9), repair with
   `fsck.refs` (2.0.0-beta8), then Storage Spaces parity and tiers.
 - Later: WSL's special files (FIFOs, devices, WSL symlinks) as Linux file
   types.

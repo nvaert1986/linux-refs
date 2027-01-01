@@ -22,8 +22,13 @@
 
 #include "refs_mkfs.h"
 #include "refs_name.h"
+#include "refs_wver.h"
 
 static const struct refs_mkfs_ver vers[] = {
+	/* ReFS 1.x (spec 059 FR-001) */
+	{ "1.1", REFS_WVER_11, "Windows Server 2012", "Server 2012" },
+	{ "1.2", REFS_WVER_12, "Windows Server 2012 R2 and Windows 8.1",
+	  "Server 2012 R2" },
 	/* older Windows (spec 047 FR-001, F-V31-003, F-V32-008) */
 	{ "3.1", 1, "Windows Server 2016 and newer (upgraded on mount)",
 	  "Server 2016" },
@@ -52,7 +57,7 @@ const struct refs_mkfs_ver *refs_mkfs_ver_table(size_t *n)
 
 /**
  * refs_mkfs_ver_find() - a version by the spelling of -V
- * @name: "3.1", "3.2", "3.3", "3.4", "3.7" or "3.14", nothing else
+ * @name: "1.1", "1.2", "3.1", "3.2", "3.3", "3.4", "3.7" or "3.14", nothing else
  *
  * Return: the entry or NULL.
  */
@@ -70,7 +75,7 @@ const struct refs_mkfs_ver *refs_mkfs_ver_find(const char *name)
 
 /**
  * refs_mkfs_ver_by_minor() - a version by its minor number
- * @minor: 1, 2, 3, 4, 7 or 14
+ * @minor: 1, 2, 3, 4, 7 or 14, REFS_WVER_11 or REFS_WVER_12
  *
  * Return: the entry or NULL.
  */
@@ -101,9 +106,25 @@ void refs_mkfs_ver_help(char *out, size_t len)
 				 vers[i].name, vers[i].windows);
 }
 
+/**
+ * refs_mkfs_note() - what the user should know about a version (FR-010)
+ * @minor: the version
+ *
+ * Return: one line without a newline, or NULL.
+ */
+const char *refs_mkfs_note(u32 minor)
+{
+	if (minor == REFS_WVER_11)
+		return "ReFS 1.1 is for Windows Server 2012; use 3.4 or later for newer Windows";
+	if (minor == REFS_WVER_12)
+		return "ReFS 1.2 is for Windows Server 2012 R2 and Windows 8.1; "
+		       "use 3.4 or later for newer Windows";
+	return NULL;
+}
+
 const char *refs_mkfs_usage(void)
 {
-	return "mkfs.refs -V 3.1|3.2|3.3|3.4|3.7|3.14 [-L LABEL] [-c 4096|65536] [-I]\n"
+	return "mkfs.refs -V 1.1|1.2|3.1|3.2|3.3|3.4|3.7|3.14 [-L LABEL] [-c 4096|65536] [-I]\n"
 	       "          [--dev-drive] [--oracle 2025|win11] [-f] [-n] [-q] [--size BYTES]\n"
 	       "          [--sector-size 512|4096] [--no-check] TARGET";
 }
@@ -112,9 +133,9 @@ const char *refs_mkfs_help(void)
 {
 	return "Make an empty ReFS volume on TARGET (a block device or an image file)\n"
 	       "as the Windows of the chosen version formats it.\n\n"
-	       "  -V, --fs-version VERSION\n                   3.1, 3.2, 3.3, 3.4, 3.7 or 3.14 (required, no default; mkfs -t refs\n                   swallows -V, so use --fs-version there)\n"
+	       "  -V, --fs-version VERSION\n                   1.1, 1.2, 3.1, 3.2, 3.3, 3.4, 3.7 or 3.14 (required, no default; mkfs -t refs\n                   swallows -V, so use --fs-version there)\n"
 	       "  -L LABEL         volume label, at most 32 UTF-16 code units\n"
-	       "  -c BYTES         cluster size, 4096 (default) or 65536\n"
+	       "  -c BYTES         cluster size, 4096 (default) or 65536; 1.1 and 1.2: 65536 only\n"
 	       "  -I               integrity streams on the root directory\n"
 	       "  --dev-drive      make a Dev Drive (3.14 only)\n"
 	       "  --oracle WHICH   3.14 checkpoint flags: 2025 (default) or win11\n"
@@ -374,6 +395,12 @@ static int check_combination(struct refs_mkfs_opts *o, char *err, size_t errlen)
 	}
 	if (!o->target)
 		return fail(err, errlen, "no TARGET given%s", "");
+	if (refs_wver_rf1x(o->minor) && o->cluster_size == 4096)
+		return fail(err, errlen,
+			    "ReFS 1.1 and 1.2 have 64 KiB clusters only: leave -c out, or use -c 65536%s",
+			    "");
+	if (!o->cluster_size)
+		o->cluster_size = refs_wver_rf1x(o->minor) ? 65536 : 4096;
 	if (o->dev_drive && o->minor != 14)
 		return fail(err, errlen,
 			    "--dev-drive needs -V 3.14: a Dev Drive is a 3.14 mode of Windows 11 24H2%s",
@@ -413,7 +440,6 @@ int refs_mkfs_opts_parse(int argc, char *const *argv, struct refs_mkfs_opts *o,
 	int i, ret;
 
 	memset(o, 0, sizeof(*o));
-	o->cluster_size = 4096;
 	if (err && errlen)
 		err[0] = 0;
 	for (i = 1; i < argc; i++) {

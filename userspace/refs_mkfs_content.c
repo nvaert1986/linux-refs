@@ -39,6 +39,7 @@
 #include "refs_mkfs.h"
 #include "refs_mlog.h"
 #include "refs_wckpt.h"
+#include "refs_wver.h"
 
 /*
  * 3.1 to 3.3 (F-WR-130 "Checkpoint log position at format", M-8): Windows
@@ -245,7 +246,8 @@ int refs_mkfs_ready(const struct refs_mkfs_opts *o, char *err, size_t errlen)
 	 * integrity checksum type at +0x16, which is only stated for 4 KiB
 	 * (1, F-BTREE-065, F-WR-072); at 64 KiB it is H (1 or 2)
 	 */
-	if (o->integrity && o->cluster_size == 65536) {
+	if (o->integrity && o->cluster_size == 65536 &&
+	    !refs_wver_rf1x(o->minor)) {	/* 1.x: F-V1X-067 */
 		if (err && errlen)
 			snprintf(err, errlen, "%s",
 				 "not supported yet: -I with 64 KiB clusters (the root directory's integrity checksum type, F-BTREE-065); nothing was written");

@@ -6,6 +6,8 @@
   wrapdisk.py unwrap DISK.raw PART.raw    copy the first Basic Data partition out
   wrapdisk.py fixed-vhd DISK.raw DISK.vhd the whole disk as a fixed VHD, sparse
                                           (spec 056 T014: Storage Spaces members)
+  wrapdisk.py flat-vmdk DISK.raw DISK.vmdk  a VMDK descriptor on DISK.raw, next to it
+                                          (disks beyond the 2040 GiB of a VHD)
   wrapdisk.py carrier DISK.raw OUT.raw    a disk with 4096-byte sectors as the data
                                           of a disk with 512-byte ones (spec 057 T091):
                                           a header of 1 MiB, then its bytes
@@ -270,6 +272,28 @@ def fixed_vhd(raw_path, vhd_path):
     return size + SECTOR
 
 
+def flat_vmdk(raw_path, vmdk_path):
+    """A VMDK descriptor whose only extent is the raw disk next to it."""
+    size = os.path.getsize(raw_path)
+    if size % SECTOR:
+        raise ValueError("%s: not a multiple of %d bytes" % (raw_path, SECTOR))
+    if os.path.dirname(os.path.abspath(raw_path)) != \
+            os.path.dirname(os.path.abspath(vmdk_path)):
+        raise ValueError("the descriptor must be next to %s" % raw_path)
+    n = size // SECTOR
+    with open(vmdk_path, "x", encoding="ascii") as f:
+        f.write('# Disk DescriptorFile\nversion=1\nCID=%08x\nparentCID=ffffffff\n'
+                'createType="monolithicFlat"\n\n# Extent description\n'
+                'RW %d FLAT "%s" 0\n\n# The disk Data Base\n#DDB\n'
+                'ddb.virtualHWVersion = "4"\nddb.adapterType = "ide"\n'
+                'ddb.geometry.cylinders = "%d"\nddb.geometry.heads = "16"\n'
+                'ddb.geometry.sectors = "63"\nddb.uuid.image = "%s"\n'
+                % (uuid.uuid4().int & 0xfffffffe, n,
+                   os.path.basename(raw_path), min(n // 1008, 16383),
+                   uuid.uuid4()))
+    return size
+
+
 def is_fixed_vhd(path):
     """True for a fixed VHD: the last 512 bytes start with 'conectix', type fixed (2)."""
     size = os.path.getsize(path)
@@ -282,7 +306,8 @@ def is_fixed_vhd(path):
 
 
 COMMANDS = {"wrap": wrap, "unwrap": unwrap, "fixed-vhd": fixed_vhd,
-            "carrier": carrier, "uncarrier": uncarrier}
+            "carrier": carrier, "uncarrier": uncarrier,
+            "flat-vmdk": flat_vmdk}
 
 
 def main(argv):

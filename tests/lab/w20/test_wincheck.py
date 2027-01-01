@@ -12,6 +12,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -730,6 +731,25 @@ esac""" % lab,
         self.assertFalse(os.path.exists(os.path.join(out, "disk.raw")))
         r, out, calls = self.run_fake([], self.GOOD)
         self.assertNotIn("-Disk4k", calls)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_a_disk_too_large_for_a_vhd_is_a_flat_vmdk(self):
+        """spec 059: 5 TiB; the raw disk itself is attached and read back"""
+        for keep in (["--keep"], []):
+            with unittest.mock.patch.dict(os.environ, WINCHECK_VHD_MAX="4096"):
+                r, out, calls = self.run_fake(keep, self.GOOD)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("--medium " + os.path.join(out, "disk.vmdk"), calls)
+            self.assertNotIn("disk.vhd", calls)
+            with open(os.path.join(out, "after.raw"), "rb") as f, \
+                    open(os.path.join(os.path.dirname(out), "vol.raw"), "rb") as g:
+                self.assertEqual(f.read(), g.read())
+            for n in ("disk.raw", "disk.vmdk"):
+                self.assertEqual(os.path.exists(os.path.join(out, n)), bool(keep))
+            if keep:
+                sectors = os.path.getsize(os.path.join(out, "disk.raw")) // 512
+                with open(os.path.join(out, "disk.vmdk")) as f:
+                    self.assertIn('RW %d FLAT "disk.raw" 0' % sectors, f.read())
 
     @unittest.skipUnless(shutil.which("jq"), "jq not installed")
     def test_a_relative_step_path_is_made_absolute(self):

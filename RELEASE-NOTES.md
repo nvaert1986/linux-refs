@@ -1,3 +1,68 @@
+# linux-refs 2.0.0-beta9 release notes (pre-release)
+
+Release date: 2027-01-01. Release gate: passed, in a shorter form, see below.
+
+The ninth pre-release of the 2.x line. New is making ReFS 1.1 and 1.2 volumes.
+**Which version to use:** the 1.6.x series stays the recommended, read-only
+version. 2.0.x is a beta; writing, making and repairing volumes are **beta**
+too. Use them only on disks and images you can afford to lose.
+
+## Changed since 2.0.0-beta8
+
+- **`mkfs.refs` makes ReFS 1.1 and 1.2 volumes** (`-V 1.1`, `-V 1.2`), for
+  Windows Server 2012 and 2012 R2: from 512 MiB to about 230 TiB, with 512 or
+  4096-byte sectors, a label and integrity (`-I`). Up to 40 GiB every block is
+  as Windows' own format writes it, but for the order of the entries in a page;
+  on larger volumes Windows itself varies some places, and ours follow the same
+  rules. Windows Server 2012 and 2012 R2 read, wrote and mounted again 16 of
+  them, from 512 MiB to 5 TiB and with 4096-byte sectors.
+  For newer Windows use 3.4 or later; the tool says so.
+
+## Known limitations
+
+- **The faults named under "Known limitations" of 2.0.0-beta8 (below) are in
+  this version too**, as the drivers did not change. All four are corrected in
+  2.0.0-beta10:
+  - the kernel driver can, in a rare case, write data into the wrong file when
+    names of a hard-linked file are deleted and used again while a program has
+    it open;
+  - a full disk stops the writer on ReFS 3.1 to 3.3;
+  - full parts of 64 MiB are marked as if they held no file data on ReFS 3.7
+    and 3.14;
+  - `refs-fuse` can stop writing when it deletes or shrinks a file in such a
+    part after Windows deleted something there. The volume stays in order; the
+    changes of the last seconds are lost.
+- **`fsck.refs` and `refs-info --check --strict` report an error that is none
+  (S7, "table 0xc holds a reserve of ...") on ReFS 1.1 and 1.2 volumes that
+  Windows made larger than about 4.6 TiB** (seen at 5 TiB; also in
+  2.0.0-beta8). Ignore it: nothing is wrong, `--repair` writes nothing, and
+  reading and writing work. Corrected in 2.0.0-beta10.
+- The other limitations of 2.0.0-beta8 still apply.
+
+## Release gate
+
+Passed, in the shorter form agreed for this version: apart from its version
+number the driver is the one of 2.0.0-beta8, whose full gate is described
+below. It ran on 2026-12-31 and 2027-01-01.
+
+- 42 new volumes: every version `mkfs.refs` makes, 4 KiB and 64 KiB clusters,
+  three sizes up to 2 TiB. 30 were filled with `refs-fuse`, checked and read
+  back. The other 12, of ReFS 3.1 to 3.3, ran into the limit named under
+  "Known limitations" of 2.0.0-beta8; they were refused with a message and
+  stayed without errors.
+- New 1.1 and 1.2 volumes in Windows Server 2012 and 2012 R2: 16 of 16, four of
+  them of 5 TiB, were read, written and mounted again without an error. Two
+  volumes of 5 TiB that Windows formatted itself have the same fixed places and
+  the same form of the tables; a reserved area is 64 KiB larger there than on
+  ours, which Windows accepts.
+- The kernel driver on ten new 1.1 and 1.2 volumes, with 40 power cuts each, on
+  6.18.71 with memory checks (KASAN): passed.
+- The test suite, the lab volumes, log replay, and damage and repair with
+  `fsck.refs`: passed, as did six kernel builds (6.18, 7.0, 7.3 and 7.4).
+- Fuzzing the options of `mkfs.refs` and the places it works out: 93 million
+  runs, no findings. At first the fuzzer itself stopped, because it did not
+  know ReFS 1.1 and 1.2 yet.
+
 # linux-refs 2.0.0-beta8 release notes (pre-release)
 
 Release date: 2027-01-01. Release gate: passed, with the exceptions named below.

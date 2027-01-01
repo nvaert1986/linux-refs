@@ -50,11 +50,18 @@ expect 0 "mkfs.refs (linux-refs)" -- --version
 mkimg ok 1200
 sum_before=$(sha256sum <"$tmp/ok")
 
-# spec 057 FR-050: ReFS 1.x is not formatted, and 1.1 is not taken for 3.1
+# spec 059: 1.1 and 1.2 are made (64 KiB clusters only), and 1.1 is not taken for
+# 3.1; a refused run leaves the image alone
 for v in 1.1 1.2; do
-	expect 2 "unknown version" -- -V "$v" "$tmp/ok"
+	expect 2 "" -- -V "$v" -c 4096 "$tmp/ok"
+	expect 0 "ReFS $v" -- -n -V "$v" "$tmp/ok"
 	[[ $(sha256sum <"$tmp/ok") == "$sum_before" ]] ||
 		fail "-V $v changed the image"
+	mkimg "new$v" 1200
+	expect 0 "" -- -q -V "$v" "$tmp/new$v"
+	got=$(od -An -tu1 -j40 -N2 "$tmp/new$v" | tr -s ' ')
+	[[ $got == " ${v/./ }" ]] || fail "-V $v: the boot sector says$got"
+	rm -f "$tmp/new$v"
 done
 
 # below the minimum: 1; the minimum is in the message

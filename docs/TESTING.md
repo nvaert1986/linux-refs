@@ -596,6 +596,8 @@ How to run the tests for them:
 | The strict checker on the lab image sets: clean images give no error and no warning, every must-find image an error of its check | `tests/lab/strict-check.sh BUILD_DIR [CACHE_DIR]` |
 | Integration tests on the lab images | `make itest` (`tests/lab/itest.sh`) |
 | `fsck.refs`: every kind of damage it repairs, on ten Windows-made volumes from 1.1 to 3.14: found, repaired, files unchanged, undone byte for byte | `tests/lab/fsck-damage.sh DIR [KIND...]` |
+| `mkfs.refs` for 1.1 and 1.2: 11 volumes from 512 MiB to 5 TiB, both sector sizes, a label and integrity; files written with `refs-fuse`, the strict check, `fsck.refs`, the files read back | `tests/lab/mkfs-1x-write.sh [DIR]` |
+| The kernel driver on new 1.1 and 1.2 volumes of `mkfs.refs`: 80 operations on each of ten volumes from 512 MiB to 100 GiB, with power cuts | `tests/lab/mkfs-1x-kernel.sh BZIMAGE DIR [CUTS]` |
 | The Windows check of a volume (the version's own Windows mounts it, writes to it and checks it) | `tests/lab/w20/wincheck.sh IMAGE [--step FILE] [--out DIR]` |
 | The crash harness without a VM: write log, `logdev` (NBD, also against `qemu-io`), the crashlog build (`B=build/crashlog`) recording `mkfs.refs`, cuts with seeded loss, the operation states | `tests/crash/test-crash.sh` (part of `make test`) |
 | Power cuts of a recorded run: cut points, strict checker, reader and per-operation old/new state per cut | `tests/crash/crash-run.sh --image SEED --log LOG --out DIR [--step S --ops OPS.json --version V]` |

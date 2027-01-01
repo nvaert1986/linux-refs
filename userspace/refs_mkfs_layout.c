@@ -60,6 +60,8 @@
 #include <string.h>
 
 #include "refs_mkfs.h"
+#include "refs_mkfs_v1x.h"
+#include "refs_wver.h"
 
 #define GIB	0x40000000ULL
 #define MIB	0x100000ULL
@@ -197,6 +199,9 @@ u64 refs_mkfs_log_bytes(u32 minor, u64 volume_bytes)
 	return 512 * MIB;
 }
 
+#define TOO_LARGE_1X \
+	"too large for ReFS 1.1 and 1.2: the space tables would need a third level, which no known volume has"
+
 /**
  * refs_mkfs_why_text() - what a refusal of the layout means
  * @why: the reason
@@ -225,6 +230,8 @@ const char *refs_mkfs_why_text(enum refs_mkfs_why why)
 		return "internal error: the allocator refuses the layout";
 	case REFS_MKFS_WHY_MAX_OLD:
 		return "not supported yet: 3.1 to 3.3 above 1,597 containers (102,208 MiB, M-6)";
+	case REFS_MKFS_WHY_MAX_1X:
+		return TOO_LARGE_1X;
 	}
 	return "unknown";
 }
@@ -274,6 +281,35 @@ static u32 reserved_count(u32 minor)
 	return minor == 4 ? 2 : minor == 7 ? 1 : 5;
 }
 
+/* 1.1 and 1.2: refs_mkfs_v1x.c; here only what the callers show */
+static int layout_v1x(const struct refs_mkfs_in *in,
+		      struct refs_mkfs_layout *out)
+{
+	enum refs_mkfs_why why = REFS_MKFS_WHY_INTERNAL;
+	struct refs_mkfs_v1x_layout *l;
+	int i, ret;
+
+	l = calloc(1, sizeof(*l));
+	if (!l)
+		return -ENOMEM;
+	ret = refs_mkfs_v1x_layout(in, l, &why);
+	if (ret) {
+		refs_mkfs_v1x_layout_free(l);
+		free(l);
+		out->why = why;
+		return ret;
+	}
+	out->v1x = l;
+	out->al.minor = in->minor;
+	out->al.cluster_size = in->cluster_size;
+	out->volume_bytes = l->nblocks * REFS_V1X_BLOCK_SIZE;
+	out->target_bytes = in->target_bytes;
+	out->sector_size = in->sector_size;
+	for (i = 0; i < 3; i++)
+		out->supb[i] = l->sb[i];
+	return 0;
+}
+
 /**
  * refs_mkfs_layout_compute() - compute the layout of a fresh volume
  * @in: version, target size, cluster and sector size
@@ -313,6 +349,8 @@ int refs_mkfs_layout_compute(const struct refs_mkfs_in *in,
 		}
 		return ret;
 	}
+	if (refs_wver_rf1x(in->minor))
+		return layout_v1x(in, out);
 	if (in->minor != 4 && in->minor != 7 && in->minor != 14) {
 		why = REFS_MKFS_WHY_VERSION;
 		goto refuse_notsup;
@@ -476,6 +514,10 @@ refuse_notsup:
  */
 void refs_mkfs_layout_free(struct refs_mkfs_layout *l)
 {
+	if (l->v1x)
+		refs_mkfs_v1x_layout_free(l->v1x);
+	free(l->v1x);
+	l->v1x = NULL;
 	free(l->mem);
 	l->mem = NULL;
 	l->al.cid = NULL;
@@ -508,6 +550,44 @@ static void tw_put(struct tw *t, const char *fmt, ...)
 		t->used += w;
 }
 
+/* The plan of a 1.x volume, in blocks of 16 KiB */
+static void text_v1x(struct tw *t, const struct refs_mkfs_layout *l)
+{
+	static const char *const name[REFS_MKFS_V1X_PAGES] = {
+		"object-table", "parent-table", "schema-table", "object-0x500",
+		"object-0x600", "object-0x520", "object-0x530",
+	};
+	static const char *const tab[REFS_W1X_TABS] = { "0x0e", "0x0d", "0x0c" };
+	const struct refs_mkfs_v1x_layout *v = l->v1x;
+	int i;
+
+	tw_put(t, "version 1.%u\n", v->vkey == REFS_WVER_11 ? 1 : 2);
+	tw_put(t, "cluster-size %u\n", l->al.cluster_size);
+	tw_put(t, "sector-size %u\n", l->sector_size);
+	tw_put(t, "volume-bytes %llu\n", (unsigned long long)l->volume_bytes);
+	tw_put(t, "blocks 0x%llx\n", (unsigned long long)v->nblocks);
+	tw_put(t, "superblocks 0x%llx 0x%llx 0x%llx\n",
+	       (unsigned long long)v->sb[0], (unsigned long long)v->sb[1],
+	       (unsigned long long)v->sb[2]);
+	tw_put(t, "checkpoints 0x%llx 0x%llx\n", (unsigned long long)v->ck[0],
+	       (unsigned long long)v->ck[1]);
+	tw_put(t, "reserve 0x%llx 0x%llx\n", (unsigned long long)v->reserve,
+	       (unsigned long long)(v->reserve + v->nreserve));
+	for (i = 0; i < REFS_W1X_TABS; i++) {
+		tw_put(t, "table-%s 0x%llx rows %u", tab[i],
+		       (unsigned long long)v->root[i], v->al.tab[i].n);
+		if (v->nleaf[i])
+			tw_put(t, " leaves %u at 0x%llx", v->nleaf[i],
+			       (unsigned long long)v->leaf[i]);
+		tw_put(t, "\n");
+	}
+	for (i = 0; i < REFS_MKFS_V1X_PAGES; i++)
+		tw_put(t, "%s 0x%llx\n", name[i],
+		       (unsigned long long)v->page[i]);
+	tw_put(t, "upcase 0x%llx\n", (unsigned long long)v->upcase);
+	tw_put(t, "stream-0x540 0x%llx\n", (unsigned long long)v->stream);
+}
+
 /**
  * refs_mkfs_layout_text() - the layout as text, for -n
  * @l: the layout
@@ -531,6 +611,10 @@ int refs_mkfs_layout_text(const struct refs_mkfs_layout *l, char *out,
 	if (!len)
 		return -ENOSPC;
 	out[0] = 0;
+	if (l->v1x) {
+		text_v1x(&t, l);
+		return t.err;
+	}
 	tw_put(&t, "version 3.%u\n", al->minor);
 	tw_put(&t, "cluster-size %u\n", al->cluster_size);
 	tw_put(&t, "sector-size %u\n", l->sector_size);

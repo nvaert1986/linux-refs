@@ -691,8 +691,9 @@ on larger 1.2 volumes. `df` does not count it as free, and a write that
 needs it fails with `ENOSPC`. Deleting, truncating and other changes without
 new data still work on a full volume.
 
-`mkfs.refs` does not make ReFS 1.1 and 1.2 volumes, `refs-upgrade` does not
-upgrade them (Windows does not either), and there is no repair tool.
+`mkfs.refs -V 1.1` and `-V 1.2` make new volumes (see below), and `fsck.refs`
+checks and repairs them. `refs-upgrade` does not upgrade them; Windows does not
+either.
 
 ## EFS-encrypted files
 
@@ -1255,7 +1256,7 @@ Windows mounts it and finds it healthy. It is the first linux-refs tool that
 writes. Root is only needed for a block device. See `mkfs.refs(8)`.
 
 ```
-mkfs.refs -V 3.1|3.2|3.3|3.4|3.7|3.14 [-L LABEL] [-c 4096|65536] [-I] [-f] [-n] [-q]
+mkfs.refs -V 1.1|1.2|3.1|3.2|3.3|3.4|3.7|3.14 [-L LABEL] [-c 4096|65536] [-I] [-f] [-n] [-q]
           [--size BYTES] [--sector-size 512|4096] [--no-check] TARGET
 ```
 
@@ -1264,6 +1265,8 @@ refuses (exit status 2) and lists the choices:
 
 | `-V` | Windows that needs it |
 |---|---|
+| 1.1 | Server 2012 |
+| 1.2 | Server 2012 R2, Windows 8.1 |
 | 3.1 | Server 2016 and newer; a newer Windows upgrades the volume when it mounts it |
 | 3.2 | Windows 10 1703 and newer |
 | 3.3 | Windows 10 1709 and newer |
@@ -1273,11 +1276,12 @@ refuses (exit status 2) and lists the choices:
 
 Options:
 
-- `-c 4096` (default) or `-c 65536`: the cluster size.
+- `-c 4096` (default) or `-c 65536`: the cluster size. ReFS 1.1 and 1.2 have
+  64 KiB clusters only: that is their default, and `-c 4096` is refused.
 - `-L LABEL`: the volume label, at most 32 UTF-16 code units.
 - `-I`: integrity streams on the root folder; new files inherit them. Only
   with 4 KiB clusters for now: `-I -c 65536` is refused ("not supported
-  yet").
+  yet"). ReFS 1.1 and 1.2 take `-I`.
 - `-n`: dry run. Prints the layout (version, size after rounding, cluster and
   sector size, label) and writes nothing.
 - `-f`: overwrite a target that holds a recognised file system or partition
@@ -1292,7 +1296,7 @@ Options:
 - `-q`: quiet. `--no-check`: skip the check of the result.
 
 The volume is the target rounded down to whole 64 MiB containers. The
-smallest volume is 18 containers (1,152 MiB) on every version; a larger target
+smallest volume is 18 containers (1,152 MiB) on 3.4, 3.7 and 3.14; a larger target
 than 61,439 containers (just under 3.75 TiB) is refused. Two volumes of the
 same size are never byte for byte equal: the volume GUID, serial number and
 times are chosen at random, as Windows does.
@@ -1313,6 +1317,12 @@ so pass the options after `--` and use the long form:
 mkfs.refs -V 3.7 -L DATA --size 10737418240 volume.img
 mkfs -t refs -- --fs-version 3.7 -L DATA /dev/sdX1
 ```
+
+**1.1 and 1.2 (2.0.0-beta9).** For disks and virtual disks of Windows Server
+2012 and 2012 R2; use 3.4 or later for anything newer, and the tool says so.
+Any size from 512 MiB (8 times 64 MiB) to about 230 TiB; above that the space
+tables would need a level that no known volume has. Linux file systems can have
+a lower limit for an image file: 3.94 TiB on F2FS, 16 TiB on ext4.
 
 **3.1, 3.2 and 3.3 (2.0.0-beta4).** These are made only at the sizes where
 Windows' own formats were captured (the target is rounded down to 64 MiB;

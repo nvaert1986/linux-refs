@@ -44,6 +44,7 @@
 
 #include "refs_le.h"
 #include "refs_mkfs.h"
+#include "refs_mkfs_v1x.h"
 #include "refs_mkfs_fmt.h"
 #include "refs_mkfs_rec.h"
 #include "refs_ns.h"
@@ -170,13 +171,13 @@ static int wipe_range(struct refs_dev *dev, u64 off, u64 len)
  * reader ignores it, so it may be zero), an ext4, F2FS, swap, LVM, md or ZFS
  * label at the start, a backup GPT or an old backup VBR at the end. Only
  * non-zero chunks are written, so an image file stays sparse. The two VBR
- * sectors go first: no VBR from here on.
+ * sectors go first: no VBR from here on. @head is what must be zero at the
+ * start at least.
  */
-static int step_wipe(struct build *b)
+int refs_mkfs_wipe(struct refs_dev *dev, u32 sector_size, u64 bytes, u64 head)
 {
-	u64 head = (u64)REFS_WFORMAT_ZERO_LAST * b->g.cluster_size + b->g.cluster_size;
-	u64 tail = REFS_MKFS_WIPE_LEN, bytes = b->g.target_bytes;
-	u8 *z = calloc(1, b->g.sector_size);
+	u64 tail = REFS_MKFS_WIPE_LEN;
+	u8 *z = calloc(1, sector_size);
 	int ret;
 
 	if (!z)
@@ -184,10 +185,10 @@ static int step_wipe(struct build *b)
 	/* the backup VBR sector first, the primary one next: two writes that
 	 * leave no VBR of an old volume, whatever follows
 	 */
-	ret = refs_dev_write(b->dev, bytes / b->g.sector_size * b->g.sector_size -
-			     b->g.sector_size, z, b->g.sector_size);
+	ret = refs_dev_write(dev, bytes / sector_size * sector_size - sector_size,
+			     z, sector_size);
 	if (!ret)
-		ret = refs_dev_write(b->dev, 0, z, b->g.sector_size);
+		ret = refs_dev_write(dev, 0, z, sector_size);
 	free(z);
 	if (ret)
 		return ret;
@@ -197,10 +198,17 @@ static int step_wipe(struct build *b)
 		head = bytes;
 	if (tail > bytes)
 		tail = bytes;
-	ret = wipe_range(b->dev, 0, head);
+	ret = wipe_range(dev, 0, head);
 	if (!ret)
-		ret = wipe_range(b->dev, bytes - tail, tail);
+		ret = wipe_range(dev, bytes - tail, tail);
 	return ret;
+}
+
+static int step_wipe(struct build *b)
+{
+	return refs_mkfs_wipe(b->dev, b->g.sector_size, b->g.target_bytes,
+			      (u64)REFS_WFORMAT_ZERO_LAST * b->g.cluster_size +
+			      b->g.cluster_size);
 }
 
 /*
@@ -955,9 +963,12 @@ int refs_mkfs_build_dev(const struct refs_mkfs_opts *o,
 			const struct refs_mkfs_layout *l, struct refs_dev *dev,
 			char *err, size_t errlen)
 {
-	struct build *b = calloc(1, sizeof(*b));
+	struct build *b;
 	int ret;
 
+	if (l->v1x)
+		return refs_mkfs_v1x_build_dev(o, t, l->v1x, dev, err, errlen);
+	b = calloc(1, sizeof(*b));
 	if (!b)
 		return REFS_MKFS_EXIT_IO;
 	b->o = o;

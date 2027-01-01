@@ -58,8 +58,9 @@ enum refs_mkfs_oracle {
 
 /**
  * struct refs_mkfs_opts - the parsed command line
- * @minor: 4, 7 or 14; 0 until -V was parsed
- * @cluster_size: 4096 (default) or 65536
+ * @minor: 1, 2, 3, 4, 7 or 14, for 1.x REFS_WVER_11 or REFS_WVER_12; 0 until
+ *	-V was parsed
+ * @cluster_size: 4096 (default) or 65536; 1.x: 65536 only
  * @target: the device or image file (points into argv)
  * @label: the label as UTF-16LE, @label_len code units
  * @label_len: code units in @label
@@ -112,6 +113,7 @@ const struct refs_mkfs_ver *refs_mkfs_ver_find(const char *name);
 const struct refs_mkfs_ver *refs_mkfs_ver_by_minor(u32 minor);
 const struct refs_mkfs_ver *refs_mkfs_ver_table(size_t *n);
 void refs_mkfs_ver_help(char *out, size_t len);
+const char *refs_mkfs_note(u32 minor);
 const char *refs_mkfs_usage(void);
 const char *refs_mkfs_help(void);
 int refs_mkfs_opts_parse(int argc, char *const *argv,
@@ -211,6 +213,7 @@ enum refs_mkfs_why {
 	REFS_MKFS_WHY_ROOM,		/* the special containers do not fit */
 	REFS_MKFS_WHY_INTERNAL,		/* 031's layout check refused ours */
 	REFS_MKFS_WHY_MAX_OLD,		/* 3.1 to 3.3 above 100 GiB (M-6) */
+	REFS_MKFS_WHY_MAX_1X,		/* 1.x: more rows than two levels hold */
 };
 
 /* ---- 3.1, 3.2 and 3.3 (spec 047) ---- */
@@ -218,6 +221,8 @@ enum refs_mkfs_why {
 /* The smallest volume Windows formats: 10 containers on 3.1/3.2, 14 on 3.3 (F-WR-089) */
 #define REFS_MKFS_MIN_CONT_31	10
 #define REFS_MKFS_MIN_CONT_33	14
+/* 1.x: 512 MiB (F-WR-088) */
+#define REFS_MKFS_MIN_CONT_1X	8
 /*
  * The largest 3.1 to 3.3 volume the rules are V for: the 100 GiB captures
  * (1,597 containers, F-WR-103 "Per-size layout": table 0x22's length is
@@ -303,6 +308,7 @@ struct refs_mkfs_in {
  * @is_old: 3.1, 3.2 or 3.3: @old holds the allocator runs, @al.nr20 and
  *	@al.r22 are unused, and 031's layout check does not apply
  * @old: the layout of 3.1 to 3.3
+ * @v1x: the layout of 1.1 and 1.2, NULL for the other versions; owned
  */
 struct refs_mkfs_layout {
 	struct refs_alloc_layout al;
@@ -315,6 +321,7 @@ struct refs_mkfs_layout {
 	void *mem;
 	bool is_old;
 	struct refs_mkfs_old old;
+	struct refs_mkfs_v1x_layout *v1x;	/* 1.1 and 1.2, owned */
 };
 
 int refs_mkfs_layout_compute(const struct refs_mkfs_in *in,
@@ -570,6 +577,7 @@ int refs_mkfs_build_dev(const struct refs_mkfs_opts *o,
 			const struct refs_mkfs_target *t,
 			const struct refs_mkfs_layout *l, struct refs_dev *dev,
 			char *err, size_t errlen);
+int refs_mkfs_wipe(struct refs_dev *dev, u32 sector_size, u64 bytes, u64 head);
 int refs_mkfs_check(const struct refs_mkfs_target *t, char *err, size_t errlen);
 int refs_mkfs_build(const struct refs_mkfs_opts *o,
 		    const struct refs_mkfs_target *t,

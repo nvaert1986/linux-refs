@@ -561,6 +561,10 @@ checks() {
 			tests/lab/fsck-damage.sh "$G/fsck-damage"
 		step "3.14 with the flag of refsutil leak" env CACHE="$C" JOBS="$workers" \
 			tests/lab/flag8-write.sh "$G/leak-flag"
+		# 2.0.0-beta9 (spec 059): new 1.1 and 1.2 volumes, written by us;
+		# sparse images of up to 5 TiB, which f2fs does not take
+		step "mkfs 1.1 and 1.2, then files" env JOBS="$workers" \
+			tests/lab/mkfs-1x-write.sh "${TMPDIR:-/tmp}"
 		((dry)) || step "no test left out" skipped_in "$G"/make_*test*.log
 	) &
 	upid=$!
@@ -1066,6 +1070,9 @@ write() {
 		env REFS_APPEND=panic_on_warn=1 tests/lab/w21/kernel-crash.sh "$bz" \
 		--image "${FLAG8:-/mnt/vm/linux-refs-work/ckpt-0x268a}/exp404-objtab.after.raw" \
 		--version 3.14 --cuts "$cuts" --seed 1 --out "$W/kernel-crash/leak-flag-cuts"
+	# spec 059: the kernel driver on new 1.1 and 1.2 volumes of mkfs.refs
+	step "kernel crash on new 1.x volumes" tests/lab/mkfs-1x-kernel.sh \
+		"$bz" "$W/kernel-crash/mkfs-1x" "$(((cuts + 3) / 4))"
 	# spec 044 FR-008, FR-027: the corpus, then kfuzz sequences of step
 	# format v2 per version on the KASAN kernel (one VM boot each; seeds
 	# 60,000,000 upward, FR-021), judged as the crash runs are, with the

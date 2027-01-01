@@ -131,12 +131,12 @@ static void strict_clean(struct kunit *test, const char *path, const char *cell)
 
 static void build_all(struct kunit *test)
 {
-	static const char *const vers[] = { "3.4", "3.7", "3.14" };
-	static const u32 sizes[] = { 4096, 65536 };
+	static const char *const vers[] = { "3.4", "3.7", "3.14", "1.1", "1.2" };
+	static const u32 sizes[] = { 65536, 4096 };
 	unsigned int v, s;
 
-	for (v = 0; v < 3; v++)
-		for (s = 0; s < 2; s++) {
+	for (v = 0; v < 5; v++)
+		for (s = 0; s < (v < 3 ? 2 : 1); s++) {	/* 1.x: 64 KiB only */
 			struct mk m;
 			char err[512], cell[48];
 			int ret;
@@ -153,10 +153,10 @@ static void build_all(struct kunit *test)
 /* Two builds with one seed and one time are the same bytes (T050, T068) */
 static void build_repeat(struct kunit *test)
 {
-	static const char *const vers[] = { "3.4", "3.7", "3.14" };
+	static const char *const vers[] = { "3.4", "3.7", "3.14", "1.1", "1.2" };
 	unsigned int v;
 
-	for (v = 0; v < 3; v++) {
+	for (v = 0; v < 5; v++) {
 		struct mk a, b;
 		char err[512];
 		FILE *fa, *fb;
@@ -165,10 +165,12 @@ static void build_repeat(struct kunit *test)
 		bool same = true;
 		int ret;
 
-		mk_init(test, &a, vers[v], 4096, SIZE_2G, "18");
+		mk_init(test, &a, vers[v], v < 3 ? 4096 : 65536,
+			SIZE_2G, "18");
 		ret = refs_mkfs_build(&a.o, &a.t, &a.l, err, sizeof(err));
 		KUNIT_ASSERT_EQ(test, ret, 0);
-		mk_init(test, &b, vers[v], 4096, SIZE_2G, "18");
+		mk_init(test, &b, vers[v], v < 3 ? 4096 : 65536,
+			SIZE_2G, "18");
 		ret = refs_mkfs_build(&b.o, &b.t, &b.l, err, sizeof(err));
 		KUNIT_ASSERT_EQ(test, ret, 0);
 		fa = fopen(a.path, "r");
@@ -204,14 +206,14 @@ static int run_dev(struct mk *m, u32 cut, struct refs_wdev **w, struct refs_dev 
 }
 
 /* The write order of a full build, and cuts before the VBR (T057, T064) */
-static void build_order(struct kunit *test)
+static void order_of(struct kunit *test, const char *ver, u32 cs)
 {
 	struct mk m;
 	struct refs_wdev *w;
 	struct refs_dev *base;
 	u32 i, n, flushes[8], nf = 0, step;
 
-	mk_init(test, &m, "3.7", 4096, SIZE_2G, "18");
+	mk_init(test, &m, ver, cs, SIZE_2G, "18");
 	KUNIT_ASSERT_EQ(test, run_dev(&m, REFS_WDEV_NEVER, &w, &base), 0);
 	n = refs_wdev_nevents(w);
 	for (i = 0; i < n; i++)
@@ -245,7 +247,7 @@ static void build_order(struct kunit *test)
 		u8 sec[512];
 		FILE *f;
 
-		mk_init(test, &m, "3.7", 4096, SIZE_2G, "18");
+		mk_init(test, &m, ver, cs, SIZE_2G, "18");
 		KUNIT_ASSERT_NE(test, run_dev(&m, i, &w, &base), 0);
 		f = fopen(m.path, "r");
 		KUNIT_ASSERT_NOT_NULL(test, f);
@@ -257,6 +259,13 @@ static void build_order(struct kunit *test)
 		refs_dev_put(base);
 		mk_free(&m);
 	}
+}
+
+static void build_order(struct kunit *test)
+{
+	order_of(test, "3.7", 4096);
+	order_of(test, "1.1", 65536);
+	order_of(test, "1.2", 65536);
 }
 
 /* Prefill an image file of 2 GiB with the signature of an old volume */

@@ -86,6 +86,8 @@ int main(int argc, char **argv)
 	}
 	if (!o.quiet)
 		plan_line(&o, &t, &l);
+	if (!o.quiet && refs_mkfs_note(o.minor))
+		printf(NAME ": %s\n", refs_mkfs_note(o.minor));
 	/* refusals apply to -n too: the plan shown is one that can be written */
 	if (refs_mkfs_ready(&o, err, sizeof(err))) {
 		fprintf(stderr, NAME ": %s\n", err);
