@@ -28,6 +28,8 @@ want=$( { for t in $tools; do
 		echo "opt/refs/sbin/mkfs.refs"
 		echo "opt/refs/share/man/man8/mkfs.refs.8"
 		echo "opt/refs/share/man/man5/refs.5"
+		echo "opt/refs/sbin/fsck.refs"
+		echo "opt/refs/share/man/man8/fsck.refs.8"
 		echo "opt/refs/sbin/refs-upgrade"
 		echo "opt/refs/share/man/man8/refs-upgrade.8"; } | sort)
 

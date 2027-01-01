@@ -25,9 +25,8 @@
  *    strict_s5_identity (builder faults RB_NS_NUM_KEPT, RB_NS_NUM_KEPT_NOID).
  *  - S8: runs only on a clean payload and needs a complete allocator;
  *    the builders write none (it is reported as not checked).
- *  - S13, last ID below a directory ID and file numbers above a counter:
- *    the builders write no parent-child table (the directory list) and
- *    no directory counters beyond the baseline's.
+ *  - S13, file numbers above a counter: the builders write no directory
+ *    counters beyond the baseline's.
  *  - S9 on 3.1 to 3.3: refs_strict_old_test.c.
  *  - S14: needs a log control area; the builders write no log.
  */
@@ -71,6 +70,10 @@ struct result {
 /* The layouts 3.4, 3.7 and 3.14, each on 4 KiB and 64 KiB clusters */
 static const int sup_layouts[] = { 0, 1, 2, 3, 4, 5 };
 
+static void set_last_id(struct kunit *test, struct sv *s, unsigned int idx,
+			u64 id);
+
+/* The builder leaves the last object ID 0; its folders go up to 0x703 */
 static void build_f(struct kunit *test, struct sv *s, int layout,
 		    u32 nobj2, int ns_fault)
 {
@@ -84,6 +87,10 @@ static void build_f(struct kunit *test, struct sv *s, int layout,
 		s->b.clusters = RB_BIG_CLUSTERS;
 	s->img = rb_volume_ex(&s->b, &o);
 	KUNIT_ASSERT_NOT_NULL(test, s->img);
+	if (s->b.minor > 4) {
+		set_last_id(test, s, REFS_ROOT_OBJECT, 0x704);
+		set_last_id(test, s, REFS_ROOT_OBJECT2, 0x704);
+	}
 }
 
 static void build(struct kunit *test, struct sv *s, int layout,
@@ -496,6 +503,18 @@ static void strict_s13_last_ids_differ(struct kunit *test)
 	corrupt_all(test, dmg_s13_differ, true, "S13", "F-WR-039");
 }
 
+/* S13: the last ID is below a folder's, found without its parent-child row */
+static void dmg_s13_low(struct kunit *test, struct sv *s)
+{
+	set_last_id(test, s, REFS_ROOT_OBJECT, 0x702);
+	set_last_id(test, s, REFS_ROOT_OBJECT2, 0x702);
+}
+
+static void strict_s13_last_id_low(struct kunit *test)
+{
+	corrupt_all(test, dmg_s13_low, true, "S13", "F-WR-039");
+}
+
 /* refs_strict_free() on an empty and on a filled report */
 /*
  * S5 counts names per file identity, the 0x20 row that names a record
@@ -592,6 +611,7 @@ static struct kunit_case refs_strict_test_cases[] = {
 	KUNIT_CASE(strict_s11_log_position),
 	KUNIT_CASE(strict_s12_upgrade_flag),
 	KUNIT_CASE(strict_s13_last_ids_differ),
+	KUNIT_CASE(strict_s13_last_id_low),
 	KUNIT_CASE(strict_s5_identity),
 	KUNIT_CASE(strict_s5_case),
 	KUNIT_CASE(strict_free),

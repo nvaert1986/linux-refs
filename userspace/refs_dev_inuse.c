@@ -260,3 +260,36 @@ int refs_inuse_check(const struct refs_inuse_env *env, const struct stat *st,
 	free(mtab);
 	return busy ? 1 : 0;
 }
+
+/* The disk a block device is on: its own sysfs folder, or its partition's */
+static bool disk_of(dev_t dev, char *out)
+{
+	char path[PATH_MAX], part[PATH_MAX + 16];
+	char *slash;
+
+	snprintf(path, sizeof(path), "/sys/dev/block/%u:%u", major(dev),
+		 minor(dev));
+	if (!realpath(path, out))
+		return false;
+	snprintf(part, sizeof(part), "%s/partition", out);
+	slash = strrchr(out, '/');
+	if (!access(part, F_OK) && slash)
+		*slash = 0;
+	return true;
+}
+
+/**
+ * refs_inuse_same_disk() - are two block devices on the same disk
+ * @a: one, a disk or a partition
+ * @b: the other
+ *
+ * Disks behind a device mapper or RAID device are not looked up.
+ *
+ * Return: true when they are; false when not or when it cannot be told.
+ */
+bool refs_inuse_same_disk(dev_t a, dev_t b)
+{
+	char da[PATH_MAX], db[PATH_MAX];
+
+	return disk_of(a, da) && disk_of(b, db) && !strcmp(da, db);
+}

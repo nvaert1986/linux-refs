@@ -408,6 +408,57 @@ static void wtree_model_schemas(struct kunit *test)
 	}
 }
 
+/*
+ * An allocator table: every separator is (last block of its page or above,
+ * 1) after every edit (F-V1X-061). A last row that grows raises it; the form
+ * of the writer up to 2.0.0-beta6 is gone once a row of the page is written,
+ * whichever row it is, by an update or an insert.
+ */
+static void wtree_model_ranges(struct kunit *test)
+{
+	unsigned int lay;
+
+	for (lay = 0; lay < NLAY; lay++) {
+		static struct run r;
+		u64 ids[64];
+		bool found;
+		u32 i, n, pos;
+
+		stream_kind(test, lay, 240, WM_KIND_RANGE, 0);
+		run_open_kind(test, &r, lay, WM_KIND_RANGE, 0, 7, 0);
+		r.phase = "ranges in order";
+		for (i = 0; i < 240; i++)
+			ins(&r, 4 * (i + 1));
+		r.phase = "the last row of a page grows";
+		KUNIT_ASSERT_EQ(test, wm_old_seps(&r.h, ids, 64, &n), 0);
+		KUNIT_ASSERT_TRUE(test, n >= 2);
+		for (i = 0; i < n; i++) {
+			pos = wm_find(&r.h, ids[i], &found);
+			KUNIT_ASSERT_TRUE(test, found);
+			/* the last row itself, or the one before it */
+			upd(&r, r.h.m[pos - i % 2].id, r.h.m[pos - i % 2].plen);
+		}
+		r.h.old_seps = false;
+		step(&r);
+		for (i = 0; i < n; i++) {
+			r.h.long_id = 0;
+			del(&r, ids[i]);
+			r.h.long_id = ids[i];
+			ins(&r, ids[i]);
+			del(&r, ids[i]);
+			r.h.long_id = 0;
+			ins(&r, ids[i]);
+		}
+		r.phase = "old separators, inserts";
+		KUNIT_ASSERT_EQ(test, wm_old_seps(&r.h, ids, 64, &n), 0);
+		for (i = 0; i < n; i++)
+			ins(&r, ids[i] - 2);
+		r.h.old_seps = false;
+		step(&r);
+		wm_close(&r.h);
+	}
+}
+
 /* --- T041: failure injection in the store ------------------------------------ */
 
 #define FSTREAM	32
@@ -1146,6 +1197,7 @@ static void wtree_model_v1x(struct kunit *test)
 static struct kunit_case refs_wtree_model_test_cases[] = {
 	KUNIT_CASE(wtree_model_streams),
 	KUNIT_CASE(wtree_model_schemas),
+	KUNIT_CASE(wtree_model_ranges),
 	KUNIT_CASE(wtree_model_v1x),
 	KUNIT_CASE(wtree_model_fail_store),
 	KUNIT_CASE(wtree_model_fail_tx),

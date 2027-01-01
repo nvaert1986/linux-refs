@@ -63,7 +63,7 @@ tools=${REFS_TOOLS:-$repo/userspace/build}
 logdev=${REFS_LOGDEV:-$repo/tests/crash/build/logdev}
 bz=${1:-}
 shift || true
-image='' version='' out='' seed=1 ops=40 cuts=50 loss=tear prefix='' kill=0
+image='' version='' out='' seed=1 ops='' cuts=50 loss=tear prefix='' kill=0
 pending=0 poison='' format=v1 profile=mixed given=''
 py=(python3 -I)
 
@@ -169,6 +169,9 @@ while (($#)); do
 	shift
 done
 [[ -f $bz && -f $image && -n $out ]] || die "see --help"
+# a VM is done with 40 operations in 0.1 s, before the kill can come (11 of 12
+# kills of the 2.0.0-beta7 gate landed after the step)
+[[ -n $ops ]] || ops=$( ((kill)) && echo 1000 || echo 40)
 ((pending)) || [[ -n $version ]] || die "--version"
 [[ -x $logdev ]] || die "$logdev missing (make -C tests/crash)"
 mkdir -p "$out" || die "cannot make $out"
@@ -327,9 +330,9 @@ done
 nops=$(wc -l <"$out/steps/rwstep0.ops")
 killat=-1 delay=0
 if ((kill)); then
-	# a seeded operation in the middle 80 %, then 0 to 0.3 s more
+	# a seeded operation in the middle 80 %, then 0 to 0.02 s more
 	read -r killat delay < <(awk -v s="$seed" -v n="$nops" 'BEGIN { srand(s);
-		printf "%d %.3f\n", int(n * 0.1 + rand() * n * 0.8), rand() * 0.3 }')
+		printf "%d %.3f\n", int(n * 0.1 + rand() * n * 0.8), rand() * 0.02 }')
 fi
 stamper "$killat" "$delay"
 REFS_LOG_DIR=$out/vm REFS_NO_KUNIT=1 VM_TIMEOUT=${VM_TIMEOUT:-600} \
@@ -343,6 +346,9 @@ wait "$ldpid" 2>/dev/null
 ldpid=
 if ((kill)); then
 	grep -q '^killed' "$out/stamps.txt" || die "QEMU was not killed (op $killat)"
+	late=$((nops - $(grep -c rwstep0 "$out/stamps.txt")))
+	((late > 0)) || die "the kill came after the last operation"
+	echo "killed before the last $late of $nops operations"
 	cuts=0
 elif [[ -n $poison ]]; then
 	cuts=0

@@ -818,6 +818,17 @@ static void alloc_cls_free_kinds(struct kunit *test)
 				-EINVAL);
 		KUNIT_EXPECT_EQ(test, refs_alloc_free_at(alp, REFS_WA_DATA, pl.lcn, 4), 0);
 		refs_alloc_abort(alp);
+		/* the last container: data and pages Windows put there, not the fixed set */
+		pl.lcn = cv_start(CV_TAIL) + 0x100;
+		KUNIT_ASSERT_EQ(test, refs_atable_set(alp, REFS_AT_MEDIUM, pl.lcn, 4, false), 0);
+		KUNIT_ASSERT_EQ(test, refs_atable_set(alp, REFS_AT_MEDIUM, pl.lcn + 4, 4, true), 0);
+		refs_alloc_durable(alp);
+		KUNIT_EXPECT_EQ(test, refs_alloc_free_at(alp, REFS_WA_DATA, pl.lcn, 4), 0);
+		KUNIT_EXPECT_EQ(test, refs_alloc_free_at(alp, REFS_WA_PAGE, pl.lcn + 4, 4), 0);
+		KUNIT_EXPECT_TRUE(test, refs_alloc_is_free(alp, pl.lcn));
+		KUNIT_EXPECT_EQ(test, refs_alloc_free_at(alp, REFS_WA_DATA, CV_CLUSTERS - 1, 1),
+				-EINVAL);
+		refs_alloc_abort(alp);
 		/* the live container table pages at 0x24 (3.7): table 0x22 only */
 		r22 = &alp->t[REFS_AT_SMALL].rows[0];
 		for (i = 0; i < 2; i++)
@@ -872,6 +883,22 @@ static void alloc_cls_data_empty(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, refs_alloc_data_state(alp, CV_DATA, &st));
 		KUNIT_EXPECT_EQ(test, st, (u32)REFS_CF_DATA);
 		KUNIT_EXPECT_FALSE(test, refs_alloc_data_state(alp, CV_META0, &st));
+		/* 0x4001 goes when there is room again, and is never set */
+		if (minors[m] != 4) {
+			static const int full[] = { CV_META1, CV_TAIL };
+			u32 j;
+
+			for (j = 0; j < ARRAY_SIZE(full); j++) {
+				u32 was = alp->cont[full[j]].flags;
+
+				KUNIT_EXPECT_EQ(test, was, REFS_CF_META);
+				alp->cont[full[j]].flags |= REFS_CF_FULL;
+				st = 0xFF;
+				KUNIT_EXPECT_TRUE(test, refs_alloc_data_state(alp, full[j], &st));
+				KUNIT_EXPECT_EQ(test, st, REFS_CF_META);
+				alp->cont[full[j]].flags = was;
+			}
+		}
 		refs_alloc_abort(alp);
 		KUNIT_EXPECT_EQ(test, refs_alloc_take_at(alp, REFS_WA_DATA,
 							 cv_start(CV_DATA), 4, &pl),

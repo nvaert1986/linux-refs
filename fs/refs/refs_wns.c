@@ -10208,10 +10208,39 @@ static int efs_shape_ok(const struct refs_vbr *v, const u8 *val, u32 len)
 }
 
 /*
+ * A new stream table past one embedded level (F-WR-118): the general tree
+ * writer from the empty one-level root (refs_wres_table() of no runs, with
+ * the checksum type of an @integ file) with the runs of @m in VCN order
+ * (refs_wext_store()), the tree a file gets that grows past one level.
+ * @dry: a trial (table_tree_ex()). Into @out (@max bytes).
+ */
+static int new_tree(struct refs_wtx *tx, u64 holder,
+		    const struct refs_wext_map *m, u64 size, bool integ,
+		    bool sparse, bool dry, u8 *out, u32 max, u32 *len)
+{
+	struct refs_wext_map empty;
+	u8 *root = refs_alloc(REFS_WREC_MAX);
+	u32 rlen = 0;
+	int ret;
+
+	if (!root)
+		return -ENOMEM;
+	refs_wext_init(&empty, &m->g);
+	ret = refs_wres_table(tx->pc->v, &empty, size, integ, sparse, root,
+			      REFS_WREC_MAX, &rlen);
+	/* the key of the table's row: the 3.14 element key (F-FEAT-077 (a)) */
+	if (!ret)
+		ret = table_tree_ex(tx, holder, root, rlen, WN_PREFIX + 32,
+				    &empty, m, size, sparse, dry, out, max,
+				    len);
+	refs_wext_free(&empty);
+	refs_free(root);
+	return ret;
+}
+
+/*
  * An encrypted file's stream table past one embedded level, built like a
- * plain one (F-FEAT-076 writer rule, F-WR-118): the general tree writer
- * from the empty one-level root (refs_wres_table() of no runs) with the
- * runs of @m in VCN order (refs_wext_store()); the root keeps the summary
+ * plain one (F-FEAT-076 writer rule, new_tree()); the root keeps the summary
  * at +0x28 (F-FEAT-075 (a)), the caller puts its marks
  * (refs_efsraw_sum_marks()); the leaves carry only the rows (F-FEAT-075
  * (b)). @dry: a trial (table_tree_ex()), bounded as the integrity
@@ -10223,26 +10252,11 @@ static int efs_tree(struct refs_wtx *tx, u64 holder,
 		    const struct refs_wext_map *m, u64 size, bool sparse,
 		    bool dry, u8 *out, u32 max, u32 *len)
 {
-	const struct refs_vbr *v = tx->pc->v;
-	struct refs_wext_map empty;
-	u8 *root = refs_alloc(REFS_WREC_MAX);
-	u32 rlen = 0;
-	int ret;
+	int ret = new_tree(tx, holder, m, size, false, sparse, dry, out, max,
+			   len);
 
-	if (!root)
-		return -ENOMEM;
-	refs_wext_init(&empty, &m->g);
-	ret = refs_wres_table(v, &empty, size, false, sparse, root,
-			      REFS_WREC_MAX, &rlen);
-	/* the key of the table's row: the 3.14 element key (F-FEAT-077 (a)) */
 	if (!ret)
-		ret = table_tree_ex(tx, holder, root, rlen, WN_PREFIX + 32,
-				    &empty, m, size, sparse, dry, out, max,
-				    len);
-	if (!ret)
-		ret = efs_shape_ok(v, out, *len);
-	refs_wext_free(&empty);
-	refs_free(root);
+		ret = efs_shape_ok(tx->pc->v, out, *len);
 	return ret == -E2BIG ? -EOPNOTSUPP : ret;
 }
 
@@ -12924,6 +12938,9 @@ static int data_op_i(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		else if (!ret && !data && nsize)
 			ret = refs_wdata_extend(&c, nsize);
 		refs_free(buf);
+		/* the clusters are there, only the table is past one level */
+		if (ret == -E2BIG)
+			ret = 0;
 		if (!ret && data && off > have)
 			ret = refs_wdata_write(&c, off, data, len);
 		if (!ret && c.size != nsize)
@@ -12947,6 +12964,15 @@ static int data_op_i(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 				ret = efs_tree(tx, holder, &o->m, c.size,
 					       c.sparse, false, o->tbl,
 					       sizeof(o->tbl), &tlen);
+		} else if (ret == -E2BIG) {
+			/*
+			 * more runs than one level holds (138 at 4 KiB,
+			 * F-WR-118) in the first change of the file: a large
+			 * SetLength, or a write into fragmented free space
+			 */
+			ret = new_tree(tx, holder, &o->m, c.size, integ,
+				       c.sparse, false, o->tbl, sizeof(o->tbl),
+				       &tlen);
 		}
 		/* table_slots() registers the root's pages for the commit */
 		o->tlen = tlen;
@@ -12966,8 +12992,7 @@ static int data_op_i(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		 * table_slots() finds the table by the key of o->rows[0]: the
 		 * data row (rows[1] here, the edits hold their own copies)
 		 */
-		if (efs)
-			o->rows[0] = o->rows[1];
+		o->rows[0] = o->rows[1];
 	} else {
 		/* the switch cloned the map before its runs flipped */
 		if (!iop) {

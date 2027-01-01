@@ -758,6 +758,7 @@ static void wsep_dispatch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, refs_wsep_table_of(0x130), REFS_WSEP_DIR);
 	KUNIT_EXPECT_EQ(test, refs_wsep_table_of(0x1A0), REFS_WSEP_VCN);
 	KUNIT_EXPECT_EQ(test, refs_wsep_table_of(0x200), REFS_WSEP_VCN);
+	KUNIT_EXPECT_EQ(test, refs_wsep_table_of(0xE010), REFS_WSEP_RANGE);
 	KUNIT_EXPECT_EQ(test, refs_wsep_table_of(0xE030), REFS_WSEP_LAST);
 	KUNIT_EXPECT_EQ(test, refs_wsep_table_of(0x1C0), REFS_WSEP_LAST);
 	KUNIT_EXPECT_EQ(test, refs_wsep_table_of(0x150), REFS_WSEP_LAST);

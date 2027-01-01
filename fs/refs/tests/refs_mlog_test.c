@@ -314,6 +314,10 @@ static void rplan_native_forms(struct kunit *test)
 {
 	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(14, 0x66, 0x2682));
 	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(14, 0x66, 0x2680));
+	/* after a repair by refsutil leak /a (F-CKPT-051), only there */
+	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(14, 0x66, 0x268A));
+	KUNIT_EXPECT_FALSE(test, refs_rplan_native_form(14, 0x06, 0x268A));
+	KUNIT_EXPECT_FALSE(test, refs_rplan_native_form(7, 0x26, 0xA));
 	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(7, 0x26, 0x0));
 	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(4, 0x06, 0x0));
 	KUNIT_EXPECT_TRUE(test, refs_rplan_native_form(7, 0x26, 0x2));

@@ -90,8 +90,8 @@ against the manifest).
 ## 5. The kernel driver
 
 **Test kernels.** Minimal kernels (tinyconfig plus `tests/kernel/config/`)
-built from signature-checked kernel.org sources: Linux 6.18.64, 7.0.14 and
-7.3.5, each with the driver built in and as a module; 6.18.0, the first
+built from signature-checked kernel.org sources: Linux 6.18.x, 7.0.14 and
+7.3.x, each with the driver built in and as a module; 6.18.0, the first
 release of the minimum version, built with `-Werror` (compatibility code
 is chosen from the kernel's headers, not its version).
 
@@ -218,7 +218,8 @@ commit; any code change means running them all again.
 For a fix release the part `short` can replace the four segments (owner's
 decision per release): the harnesses that reach the changed code, the
 writer fuzzer, and a quarter of the corpus volumes and a quarter of the
-mutated volumes on each of the two kernels.
+mutated volumes on each of the two kernels. `--write-harnesses` takes the
+harnesses that write, `fuzz_fsck` among them, in place of the usual ones.
 
 The kernel campaign of the gate: the 1,090 corpus volumes and 40,000
 mutated volumes on each of the two kernels, with three VMs per kernel.
@@ -594,6 +595,7 @@ How to run the tests for them:
 | Forced format over ext4, F2FS, swap, GPT and ReFS images leaves no old signature (`blkid -p`, `wipefs`); without `-f` the old signature is refused | `tests/mkfs/overwrite.sh [build dir]` |
 | The strict checker on the lab image sets: clean images give no error and no warning, every must-find image an error of its check | `tests/lab/strict-check.sh BUILD_DIR [CACHE_DIR]` |
 | Integration tests on the lab images | `make itest` (`tests/lab/itest.sh`) |
+| `fsck.refs`: every kind of damage it repairs, on ten Windows-made volumes from 1.1 to 3.14: found, repaired, files unchanged, undone byte for byte | `tests/lab/fsck-damage.sh DIR [KIND...]` |
 | The Windows check of a volume (the version's own Windows mounts it, writes to it and checks it) | `tests/lab/w20/wincheck.sh IMAGE [--step FILE] [--out DIR]` |
 | The crash harness without a VM: write log, `logdev` (NBD, also against `qemu-io`), the crashlog build (`B=build/crashlog`) recording `mkfs.refs`, cuts with seeded loss, the operation states | `tests/crash/test-crash.sh` (part of `make test`) |
 | Power cuts of a recorded run: cut points, strict checker, reader and per-operation old/new state per cut | `tests/crash/crash-run.sh --image SEED --log LOG --out DIR [--step S --ops OPS.json --version V]` |
@@ -628,7 +630,7 @@ part J); since Q-100 the shipped tool makes 3.4, 3.7 and 3.14 volumes.
 ### The writer in the release gate (spec 039, release 2.1, in development)
 
 `scripts/release-gate.sh write` runs first (from 2.3, before `checks`:
-it builds the kernels it uses, 6.18.64 module, KASAN, lockdep and
+it builds the kernels it uses, 6.18.x module, KASAN, lockdep and
 nowrite, itself; `checks` then only brings them up to date) and before
 the fuzzing segments; `all` runs write, checks, spaces, upgrade,
 segments 1 to 4, and `status` lists `write`. It is never carried over with `--fuzz-from`. Its steps:
@@ -660,7 +662,7 @@ segments 1 to 4, and `status` lists `write`. It is never carried over with `--fu
   that must find it (fuse step, fuse crash cuts, journal wrap, fuse
   step); each must fail (about 1 minute after the builds);
 - the kernel: `write-itest.sh`, `write-gate-itest.sh` and
-  `write-step-itest.sh` on the 6.18.64 module and on the KASAN and lockdep
+  `write-step-itest.sh` on the 6.18.x module and on the KASAN and lockdep
   kernels (`panic_on_warn`), `tests/lab/w21/kernel-crash.sh` (cuts and a
   QEMU kill per version) and `tests/soak/kernel-soak.sh` on KASAN; the test
   VMs take the lab VM lock (`run.sh`); the three write itests boot with
@@ -678,7 +680,7 @@ segments 1 to 4, and `status` lists `write`. It is never carried over with `--fu
   `write-step-itest.sh` on KASAN (not with `--quick`);
 - the write speed: `tests/perf/wbench.sh` (sequential write, small files,
   a rename and unlink storm, an fsync loop; refs-fuse, then with
-  `--kernel` the same benchmarks in one test VM per image on the 6.18.64
+  `--kernel` the same benchmarks in one test VM per image on the 6.18.x
   module kernel, `tests/perf/wbench-vm.c` run as a `::rw=soak` command)
   stores
   `tests/perf/baseline/2.1-write.json` with its records and machine file on
@@ -753,6 +755,20 @@ change meanwhile. `--rehearse` runs any of them without a Windows, with
 Volumes of 2 GB stay sparse all the way (a few MB each); a run stops when
 the file system is used to 88 %.
 
+### Linux and Windows in turn on one volume (release 2.0, in development)
+
+`tests/lab/w21/pingpong.sh` lets refs-fuse and Windows change the same ReFS
+3.4, 3.7 or 3.14 volume in turn with random operations, for as many rounds as
+asked. Windows fills the volume first; later turns delete and make large
+files, so that whole 64 MiB areas become full and empty again. After every
+turn every file and stream is compared with one model of both sides, and
+Windows has to mount again, without an error event, what it has just written.
+A round needs one start of Windows. A failing round keeps its volumes and
+steps, and a run goes on after a power off with `--resume`. The short version,
+the three versions with ten rounds each, is `pingpong.sh --short --out DIR`.
+`make test` runs the script without a Windows, planted faults included
+(`tests/tools/pingpong-test.sh`).
+
 ### Writer fuzzing (spec 044, release 2.2, in development)
 
 Random operation sequences against the model of the write test lab,
@@ -797,7 +813,7 @@ on `/mnt/vm` scratch, never the lab cache originals.
 
 The release gate's part `spaces-rw` (`scripts/release-gate.sh spaces-rw`,
 after `spaces`) runs the verdicts (`--host`) and the kernel writer on
-every writable space on the 6.18.64 module and KASAN kernels; the Windows
+every writable space on the 6.18.x module and KASAN kernels; the Windows
 round trips, the crash cuts on mirrors and the error paths are manual
 steps its report names. It is never carried, also not across a change of
 linux-storage-spaces, and gets a trial run (`trial spaces-rw`) before its

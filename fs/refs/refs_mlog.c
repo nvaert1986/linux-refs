@@ -759,6 +759,42 @@ out:
 }
 
 /**
+ * refs_mlog_pending() - are there entries after the checkpoint's position
+ * @vol: the open volume (3.x)
+ * @n: set to their number
+ *
+ * Whatever the checkpoint's payload says: Windows replays by the position
+ * (F-WR-003, F-WR-142). A log the open refuses counts as one without entries, as a
+ * clean volume's log is not looked at otherwise; an entry of a form the scan
+ * does not know counts as an entry.
+ *
+ * Return: 0, -ENOMEM, or an I/O error.
+ */
+int refs_mlog_pending(struct refs_volume *vol, u32 *n)
+{
+	struct refs_mlog_win win;
+	struct refs_mlog log;
+	enum refs_rwhy why;
+	u64 detail;
+	int ret;
+
+	*n = 0;
+	ret = refs_mlog_open(vol, &log, &why, &detail);
+	if (ret) {
+		refs_mlog_close(&log);
+		return ret == -EROFS ? 0 : ret;
+	}
+	ret = refs_mlog_scan(vol, &log, log.ckpt_lsn, &win, &why, &detail);
+	if (!ret || ret == -EROFS) {
+		*n = win.n + (ret && why == REFS_RWHY_LOG_FORM);
+		ret = 0;
+	}
+	refs_mlog_win_free(&win);
+	refs_mlog_close(&log);
+	return ret;
+}
+
+/**
  * refs_mlog_win_free() - free a window
  * @win: from refs_mlog_scan(); may be zeroed
  */

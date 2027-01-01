@@ -234,6 +234,7 @@ bool refs_wallow_vbr_flags(u8 vkey, u32 flags)
  * Spaces (mirror, parity) the integrity state stays on and bit 0x2 is
  * clear (F-CKPT-056, V): 0x2680 on 3.14 (Server 2025), 0x0 on 3.4 and
  * 3.7; the writer keeps the word as found and never sets or clears 0x2.
+ * 0x268A on 3.14 after a repair by refsutil leak /a (F-CKPT-051, V).
  * Which flags go with which boot sector flags: refs_wgate_path(). 1.x has
  * no such word (F-V1X-009), the reader gives 0.
  *
@@ -253,7 +254,8 @@ bool refs_wallow_ckpt_flags(u8 vkey, u32 flags)
 		return flags == 0x2682 || flags == (0x2682 | 0x40) ||
 		       flags == 0x2680 ||	/* F-CKPT-056 */
 		       flags == 0x2602 || flags == REFS_WCKPT_DEDUP_314 ||
-		       flags == REFS_WCKPT_DEDUP_314_CLEARED;
+		       flags == REFS_WCKPT_DEDUP_314_CLEARED ||
+		       flags == REFS_WCKPT_LEAK_FIXED_314;
 	return false;
 }
 

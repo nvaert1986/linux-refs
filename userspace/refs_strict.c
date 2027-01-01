@@ -11,10 +11,8 @@
  * S18 and the per-file leaf pages S19). Each finding names the check of the
  * plan (S1 to S19) and the fact it rests on.
  *
- * Not yet: the exact allocation (S8) and the 3.4 container counters (S9)
- * wait for the fixed set and the other cluster holders (RE track,
- * 2026-11-27); file numbers against the directory counters (S13) wait
- * for the object row payload offsets. They are reported as not checked.
+ * Not yet: the counters of a container row from 3.7 on, where nothing keeps
+ * them (F-WR-078).
  */
 #include <errno.h>
 #include <stdarg.h>
@@ -86,6 +84,7 @@ struct file_ent {
 	u64 num;
 	u32 names;
 	u32 links;
+	u32 fix;	/* 1 + its entry in refs_strict_report.fix, or 0 */
 	bool used;
 	bool unnamed;	/* its sub-type 1 name has no named 0x20 row */
 };
@@ -120,6 +119,8 @@ struct strict {
 	struct refs_strict_report *r;
 	u8 *owned;		/* one bit per cluster: a page, extent or fixed part */
 	u8 *data;		/* one bit per cluster: file data (S9, +0x28) */
+	u8 *meta;		/* one bit per cluster: a page or fixed part */
+	bool area;		/* table 0x22 has the row of the area at 0x24 */
 	u64 nclusters;
 	bool s8_off;		/* something S8 cannot account for: skipped */
 	bool upg_half;		/* a half-done refs-upgrade (S-UPG) */
@@ -242,6 +243,18 @@ static bool bit(const u8 *b, u64 i)
 	return b[i / 8] & (1 << (i % 8));
 }
 
+/* Mark a page or a fixed part: what file data must not name as well */
+static void own_meta(struct strict *st, u64 lcn, u64 n)
+{
+	u64 i;
+
+	own(st, lcn, n);
+	if (!st->meta || lcn >= st->nclusters || n > st->nclusters - lcn)
+		return;
+	for (i = lcn; i < lcn + n; i++)
+		st->meta[i / 8] |= 1 << (i % 8);
+}
+
 /* Mark file data clusters; own() has checked the range already */
 static void own_data(struct strict *st, u64 lcn, u64 n)
 {
@@ -282,6 +295,16 @@ bool refs_strict_supported(const struct refs_volume *vol)
 }
 
 /* S3: every page read, its clock against the checkpoint's (F-BTREE-005) */
+static bool skipped(const struct strict *st, u64 table_id)
+{
+	u32 i;
+
+	for (i = 0; i < st->r->skip.n; i++)
+		if (st->r->skip.id[i] == table_id)
+			return true;
+	return false;
+}
+
 static void page_seen(void *ctx, const u64 *lcns, u32 nlcns,
 		      const struct refs_page *pg)
 {
@@ -290,8 +313,10 @@ static void page_seen(void *ctx, const u64 *lcns, u32 nlcns,
 	u32 i;
 
 	st->r->pages++;
+	if (skipped(st, pg->table_id))
+		return;
 	for (i = 0; i < nlcns; i++)
-		own(st, lcns[i], 1);
+		own_meta(st, lcns[i], 1);
 	if (pg->borrowed || pg->size < PAGE_CLOCK + 8)
 		return;
 	clock = refs_le64(pg->data + PAGE_CLOCK);
@@ -873,18 +898,26 @@ static void check_obj_copies(struct strict *st)
 
 	for (i = 0; i < 2; i++) {
 		global_tree(st->vol, roots[i], &t);
+		if (skipped(st, t.table_id))
+			return;
 		ret = refs_tree_iter(&t, hash_row, &w[i], NULL);
 		if (ret) {
 			add(st->r, REFS_STRICT_ERR, "S1", "F-CKPT-029",
 			    "object table copy %d unreadable (%d)", roots[i], ret);
+			refs_strict_at(st->r, &(struct refs_strict_place){
+				.cls = REFS_CLS_OBJTAB, .obj = roots[i] });
 			return;
 		}
 	}
-	if (w[0].rows != w[1].rows || w[0].hash != w[1].hash)
+	if (w[0].rows != w[1].rows || w[0].hash != w[1].hash) {
 		add(st->r, REFS_STRICT_ERR, "S2", "F-WR-015",
 		    "the object table copies differ (%llu and %llu rows)",
 		    (unsigned long long)w[0].rows,
 		    (unsigned long long)w[1].rows);
+		refs_strict_at(st->r, &(struct refs_strict_place){
+			.cls = REFS_CLS_OBJTAB, .obj = REFS_ROOT_OBJECT2,
+			.have = w[1].rows, .want = w[0].rows });
+	}
 }
 
 /* S6, S7: the allocator rows and the tables' own summary (F-WR-016/018) */
@@ -897,7 +930,53 @@ struct alloc_walk {
 	u64 next;		/* first cluster after the previous row */
 	bool gap;
 	bool bad;
+	u32 seps;		/* separators seen */
+	u32 bad_seps;		/* of these with a wrong form or below their row */
+	u64 first_bad;
+	/* the separators whose pages are being walked, the root's first */
+	u64 sep[REFS_MAX_DEPTH];
+	u32 nsep;
 };
+
+/*
+ * The pages left of the separators below @next are done: none of them may lie
+ * below the last block of the rows so far
+ */
+static void sep_close(struct alloc_walk *a, u64 next)
+{
+	while (a->nsep && a->sep[a->nsep - 1] < next) {
+		u64 sep = a->sep[--a->nsep];
+
+		if (a->next && a->next - 1 > sep && !a->bad_seps++)
+			a->first_bad = sep;
+	}
+}
+
+/*
+ * A separator of an allocator table is (last block, 1) with the last block of
+ * the page left of it or a later one, below the next row. Windows takes the
+ * first word as the page's limit: Server 2025 did not mount volumes again
+ * that had a copy of the last row's key there (the writer up to
+ * 2.0.0-beta6). The rows below the separator come after this call; the next
+ * row at or above it ends its page (alloc_row()).
+ */
+static int sep_row(void *ctx, const struct refs_row *row)
+{
+	struct alloc_walk *a = ctx;
+
+	a->seps++;
+	if (row->key_len < 16)
+		return 0;
+	if (refs_le64(row->key + 8) != 1) {
+		if (!a->bad_seps++)
+			a->first_bad = refs_le64(row->key);
+		return 0;
+	}
+	sep_close(a, refs_le64(row->key));
+	if (a->nsep < REFS_MAX_DEPTH)
+		a->sep[a->nsep++] = refs_le64(row->key);
+	return 0;
+}
 
 static u64 popcount_bits(const u8 *p, u64 nbits)
 {
@@ -998,6 +1077,7 @@ static int alloc_row(void *ctx, const struct refs_row *row)
 		add(r, REFS_STRICT_ERR, "S6", "F-WR-016",
 		    "table 0x%llx: row 0x%llx: value does not repeat the key",
 		    (unsigned long long)a->table, (unsigned long long)start);
+	sep_close(a, start);
 	if (start < a->next)
 		add(r, REFS_STRICT_ERR, "S6", "F-WR-016",
 		    "table 0x%llx: rows overlap at cluster 0x%llx",
@@ -1020,12 +1100,16 @@ static int alloc_row(void *ctx, const struct refs_row *row)
 		}
 		set = popcount_bits(row->val + ALLOC_BITMAP, len);
 		free = len - set;
-		if (cnt != free)
+		if (cnt != free) {
 			add(r, REFS_STRICT_ERR, "S6", "F-WR-016",
 			    "table 0x%llx: row 0x%llx: free count %u, bitmap %llu",
 			    (unsigned long long)a->table,
 			    (unsigned long long)start, cnt,
 			    (unsigned long long)free);
+			refs_strict_at(r, &(struct refs_strict_place){
+				.cls = REFS_CLS_COUNT, .obj = a->table, .lcn = start,
+				.len = len, .have = cnt, .want = free });
+		}
 		if (kind != ALLOC_KIND_BITMAP && set)
 			add(r, REFS_STRICT_WARN, "S6", "F-WR-016",
 			    "table 0x%llx: row 0x%llx: kind %u with clusters marked",
@@ -1044,11 +1128,16 @@ static int alloc_row(void *ctx, const struct refs_row *row)
 		 */
 		if (a->st->ov)
 			a->st->resv6++;
-		if (cnt != len && !(len > ALLOC_FREE_MAX && cnt == ALLOC_FREE_MAX))
+		if (cnt != len && !(len > ALLOC_FREE_MAX && cnt == ALLOC_FREE_MAX)) {
 			add(r, REFS_STRICT_ERR, "S6", "F-WR-125",
 			    "table 0x21: row 0x%llx of flags 0x6: free count %u of 0x%llx (all free)",
 			    (unsigned long long)start, cnt,
 			    (unsigned long long)len);
+			refs_strict_at(r, &(struct refs_strict_place){
+				.cls = REFS_CLS_COUNT, .obj = a->table, .lcn = start,
+				.len = len, .have = cnt,
+				.want = len > ALLOC_FREE_MAX ? ALLOC_FREE_MAX : len });
+		}
 		free = len;
 	} else if (kind == ALLOC_KIND_WHOLE && !row->val[ALLOC_BMOFF]) {
 		if (cnt == 0) {
@@ -1148,8 +1237,19 @@ static void check_alloc_table(struct strict *st, int root)
 
 	global_tree(vol, root, &t);
 	a.table = t.table_id;
+	t.sep = sep_row;
+	t.sep_ctx = &a;
 	ret = refs_tree_iter(&t, alloc_row, &a, NULL);
 	st->r->alloc_rows += a.rows;
+	if (a.bad_seps) {
+		add(st->r, REFS_STRICT_ERR, "S6", "F-WR-141",
+		    "table 0x%llx: %u of %u separators do not name the last cluster of their page, the first at 0x%llx (written by 2.0.0-beta2 to beta7; Server 2025 can fail to mount the volume after a change; corrected when Linux writes to the volume)",
+		    (unsigned long long)a.table, a.bad_seps, a.seps,
+		    (unsigned long long)a.first_bad);
+		refs_strict_at(st->r, &(struct refs_strict_place){
+			.cls = REFS_CLS_SEP, .obj = a.table,
+			.lcn = a.first_bad });
+	}
 	if (ret) {
 		add(st->r, REFS_STRICT_ERR, "S1", "F-WR-016",
 		    "allocator table 0x%llx unreadable (%d)",
@@ -1166,18 +1266,26 @@ static void check_alloc_table(struct strict *st, int root)
 		    (unsigned long long)a.table, ret);
 		return;
 	}
-	if (free != a.free)
+	if (free != a.free) {
 		add(st->r, REFS_STRICT_ERR, "S7", "F-WR-018",
 		    "table 0x%llx: root says %llu free clusters, its rows %llu",
 		    (unsigned long long)a.table, (unsigned long long)free,
 		    (unsigned long long)a.free);
+		refs_strict_at(st->r, &(struct refs_strict_place){
+			.cls = REFS_CLS_COUNT, .obj = a.table, .num = SUM_FREE,
+			.have = free, .want = a.free });
+	}
 	if (root == REFS_ROOT_ALLOC_MEDIUM) {
 		st->r->alloc_free = a.free;
-		if (total != vol->vbr.clusters)
+		if (total != vol->vbr.clusters) {
 			add(st->r, REFS_STRICT_ERR, "S7", "F-WR-018",
 			    "table 0x21: root says %llu clusters, the volume has %llu",
 			    (unsigned long long)total,
 			    (unsigned long long)vol->vbr.clusters);
+			refs_strict_at(st->r, &(struct refs_strict_place){
+				.cls = REFS_CLS_COUNT, .obj = a.table, .num = SUM_TOTAL,
+				.have = total, .want = vol->vbr.clusters });
+		}
 		/*
 		 * 3.7, 3.14: rows for the whole volume (F-WR-017); the tables
 		 * are of the checkpoint's version (a half-done refs-upgrade
@@ -1195,6 +1303,9 @@ static void check_alloc_table(struct strict *st, int root)
 		    "table 0x%llx: root says it covers %llu clusters, its rows %llu",
 		    (unsigned long long)a.table, (unsigned long long)total,
 		    (unsigned long long)a.covered);
+		refs_strict_at(st->r, &(struct refs_strict_place){
+			.cls = REFS_CLS_COUNT, .obj = a.table, .num = SUM_TOTAL,
+			.have = total, .want = a.covered });
 	}
 }
 
@@ -1359,6 +1470,87 @@ static void own_named(struct strict *st, const struct refs_recval *rv,
 	}
 }
 
+/**
+ * refs_strict_new_fix() - note a wrong field for a repair
+ * @r: the report, @r->keep set
+ * @in: the field, without a key
+ * @klen: bytes of the key, zeroed, for the caller to fill
+ *
+ * Return: the entry, valid until the next one; NULL without memory.
+ */
+struct refs_strict_fix *refs_strict_new_fix(struct refs_strict_report *r,
+					    const struct refs_strict_fix *in,
+					    u16 klen)
+{
+	struct refs_strict_fix *f;
+
+	if (r->nfix == r->cfix) {
+		u32 cap = r->cfix ? 2 * r->cfix : 64;
+		void *n = realloc(r->fix, cap * sizeof(*r->fix));
+
+		if (!n)
+			return NULL;
+		r->fix = n;
+		r->cfix = cap;
+	}
+	f = &r->fix[r->nfix];
+	*f = *in;
+	f->klen = klen;
+	f->key = klen ? calloc(klen, 1) : NULL;
+	if (klen && !f->key)
+		return NULL;
+	r->nfix++;
+	return f;
+}
+
+/**
+ * refs_strict_new_run() - note clusters the allocator is wrong about
+ * @r: the report, @r->keep set
+ * @run: the run
+ *
+ * Return: 0 or -ENOMEM.
+ */
+int refs_strict_new_run(struct refs_strict_report *r,
+			const struct refs_strict_run *run)
+{
+	if (r->nruns == r->cruns) {
+		u32 cap = r->cruns ? 2 * r->cruns : 64;
+		void *n = realloc(r->runs, cap * sizeof(*r->runs));
+
+		if (!n)
+			return -ENOMEM;
+		r->runs = n;
+		r->cruns = cap;
+	}
+	r->runs[r->nruns++] = *run;
+	return 0;
+}
+
+/* As refs_strict_new_fix() with @keep; without memory the check is not exact */
+static struct refs_strict_fix *new_fix(struct strict *st,
+				       const struct refs_strict_fix *in,
+				       u16 klen)
+{
+	struct refs_strict_fix *f;
+
+	if (!st->r->keep)
+		return NULL;
+	f = refs_strict_new_fix(st->r, in, klen);
+	if (!f)
+		s8_skip(st, "out of memory");
+	return f;
+}
+
+/* The row count of a table: @id an object, or 0 and the root @i */
+static void keep_rows(struct strict *st, u64 id, u32 i, u64 have, u64 want)
+{
+	refs_strict_at(st->r, &(struct refs_strict_place){
+		.cls = REFS_CLS_ROWS, .obj = id, .num = i, .have = have,
+		.want = want });
+	new_fix(st, &(struct refs_strict_fix){ .cls = REFS_CLS_ROWS, .dir = id,
+		.at = i, .want = want }, 0);
+}
+
 /* Every global table and every object's table, pages marked as read */
 static int row_none(void *ctx, const struct refs_row *row)
 {
@@ -1370,15 +1562,22 @@ static int own_object(void *ctx, const struct refs_object *o)
 	struct strict *st = ctx;
 	struct refs_tree t = { .pc = &st->vol->pc, .cmap = &st->vol->cmap,
 			       .root = &o->root, .table_id = o->id };
-
+	struct refs_strict_place at = { .obj = o->id };
 	struct refs_tree_info ti;
 
+	if (skipped(st, o->id))
+		return 0;
 	if (st->ov)
 		s18_object(st, o->id);
 	if (refs_tree_iter(&t, row_none, NULL, &ti)) {
 		add(st->r, REFS_STRICT_ERR, "S1", "F-OBJ-005",
 		    "table of object 0x%llx unreadable",
 		    (unsigned long long)o->id);
+		if (o->id == 0x500 || o->id == 0x501)
+			at.cls = REFS_CLS_SYSTWIN;
+		else if (o->id == 0x7 || o->id == 0x8)
+			at.cls = REFS_CLS_UPCASE;
+		refs_strict_at(st->r, &at);
 		s8_skip(st, "a table is unreadable");
 	} else if (ti.rows > ti.root_rows ||
 		   (ti.rows < ti.root_rows &&
@@ -1396,6 +1595,7 @@ static int own_object(void *ctx, const struct refs_object *o)
 		    (unsigned long long)o->id,
 		    (unsigned long long)ti.root_rows,
 		    (unsigned long long)ti.rows);
+		keep_rows(st, o->id, 0, ti.root_rows, ti.rows);
 	}
 	return 0;
 }
@@ -1409,9 +1609,17 @@ static void own_tables(struct strict *st)
 
 	for (i = 0; i < (int)vol->ck.nroots; i++) {
 		global_tree(vol, i, &t);
+		if (skipped(st, t.table_id))
+			continue;
 		if (refs_tree_iter(&t, row_none, NULL, &ti)) {
 			add(st->r, REFS_STRICT_ERR, "S1", "F-CKPT-029",
 			    "global table %d unreadable", i);
+			if (i == REFS_ROOT_OBJECT || i == REFS_ROOT_OBJECT2)
+				refs_strict_at(st->r, &(struct refs_strict_place){
+					.cls = REFS_CLS_OBJTAB, .obj = i });
+			if (i == REFS_ROOT_INTEGRITY)
+				refs_strict_at(st->r, &(struct refs_strict_place){
+					.cls = REFS_CLS_INTEG, .obj = i });
 			s8_skip(st, "a table is unreadable");
 		} else if (st->ov && i == REFS_ROOT_INTEGRITY) {
 			/*
@@ -1419,19 +1627,22 @@ static void own_tables(struct strict *st)
 			 * 3.2 and 3.3 (F-V32-006)
 			 */
 			if (ti.root_rows < ti.rows ||
-			    (!st->ov->root11_upper && ti.root_rows != ti.rows))
+			    (!st->ov->root11_upper && ti.root_rows != ti.rows)) {
 				add(st->r, REFS_STRICT_ERR, "S18",
 				    st->ov->root11_upper ? "F-V31-014" :
 				    "F-V32-006",
 				    "global table 11: row count %llu for %llu rows",
 				    (unsigned long long)ti.root_rows,
 				    (unsigned long long)ti.rows);
+				keep_rows(st, 0, i, ti.root_rows, ti.rows);
+			}
 		} else if (ti.rows > ti.root_rows) {
 			/* above them is Windows' own (F-BTREE-024, F-V31-014) */
 			add(st->r, REFS_STRICT_WARN, "S1", "F-BTREE-024",
 			    "global table %d: row count %llu for %llu rows", i,
 			    (unsigned long long)ti.root_rows,
 			    (unsigned long long)ti.rows);
+			keep_rows(st, 0, i, ti.root_rows, ti.rows);
 		}
 	}
 	if (refs_obj_iter(vol, own_object, st))
@@ -1448,20 +1659,22 @@ static void own_fixed(struct strict *st)
 	struct refs_log_info li;
 	u64 run;
 
-	own(st, 0, FIXED_LOW);
+	own_meta(st, 0, FIXED_LOW);
 	for (i = 0; i < st->nrows; i++)
-		if (st->rows[i].table == 0x22 && st->rows[i].start == FIXED_LOW)
-			own(st, FIXED_LOW, st->rows[i].len);
+		if (st->rows[i].table == 0x22 && st->rows[i].start == FIXED_LOW) {
+			own_meta(st, FIXED_LOW, st->rows[i].len);
+			st->area = true;
+		}
 	for (i = 0; i < REFS_SUPB_CKPT_COUNT; i++)
-		own(st, vol->sb.ckpt_lcn[i], vol->vbr.clusters_per_page);
+		own_meta(st, vol->sb.ckpt_lcn[i], vol->vbr.clusters_per_page);
 	if (refs_log_find(vol, &li)) {
 		s8_skip(st, "the log is not found");
 		return;
 	}
 	run = CTL_RUN_BYTES / cs ? CTL_RUN_BYTES / cs : 1;
-	own(st, li.control[0], run);
-	own(st, li.control[1], 1);
-	own(st, st->nclusters - 4, 4);
+	own_meta(st, li.control[0], run);
+	own_meta(st, li.control[1], 1);
+	own_meta(st, st->nclusters - 4, 4);
 }
 
 /*
@@ -1499,10 +1712,30 @@ static bool upgrade_slot(const struct strict *st, const struct mismatch *m)
 	       m->len * v->cluster_size == UPGRADE_SLOT_BYTES;
 }
 
+/* Keep a run for a repair; without memory the check is not exact */
+static void keep_one(struct strict *st, u64 lcn, u64 len,
+		     enum refs_strict_cls cls)
+{
+	const struct refs_strict_run run = {
+		.lcn = lcn, .len = len, .cls = cls,
+	};
+
+	if (refs_strict_new_run(st->r, &run))
+		st->r->exact = false;
+}
+
+static void keep_run(struct strict *st, const struct mismatch *m)
+{
+	keep_one(st, m->start, m->len, m->owned ? REFS_CLS_INUSE :
+		 upgrade_slot(st, m) ? REFS_CLS_NONE : REFS_CLS_LEAK);
+}
+
 static void flush_run(struct strict *st, struct mismatch *m, u64 *runs)
 {
 	if (!m->len)
 		return;
+	if (st->r->keep)
+		keep_run(st, m);
 	/*
 	 * In use but free is damage; allocated but unowned is a leak, which
 	 * Windows itself leaves after a power cut and refsutil leak reports
@@ -1510,22 +1743,28 @@ static void flush_run(struct strict *st, struct mismatch *m, u64 *runs)
 	 * still counts against a Linux-written volume
 	 */
 	if (m->owned) {
-		if (runs[0]++ < S8_LIST_MAX)
+		if (runs[0]++ < S8_LIST_MAX) {
 			add(st->r, REFS_STRICT_ERR, "S8", "F-WR-034",
 			    "clusters 0x%llx+0x%llx are in use but free in the allocator",
 			    (unsigned long long)m->start,
 			    (unsigned long long)m->len);
+			refs_strict_at(st->r, &(struct refs_strict_place){
+				.cls = REFS_CLS_INUSE, .lcn = m->start, .len = m->len });
+		}
 	} else if (runs[1]++ < S8_LIST_MAX) {
-		if (upgrade_slot(st, m))
+		if (upgrade_slot(st, m)) {
 			add(st->r, REFS_STRICT_WARN, "S8", "F-WR-125",
 			    "clusters 0x%llx+0x%llx are allocated but nothing owns them (the page slot a Server 2025 upgrade of 3.4 leaves)",
 			    (unsigned long long)m->start,
 			    (unsigned long long)m->len);
-		else
+		} else {
 			add(st->r, REFS_STRICT_WARN, "S8", "F-WR-038",
 			    "clusters 0x%llx+0x%llx are allocated but nothing owns them (leaked, as refsutil leak reports)",
 			    (unsigned long long)m->start,
 			    (unsigned long long)m->len);
+			refs_strict_at(st->r, &(struct refs_strict_place){
+				.cls = REFS_CLS_LEAK, .lcn = m->start, .len = m->len });
+		}
 	}
 	m->len = 0;
 }
@@ -1540,6 +1779,31 @@ static void note(struct strict *st, struct mismatch *m, u64 *runs, u64 c,
 		m->owned = owned;
 	}
 	m->len++;
+}
+
+/*
+ * A cluster of file data that is also a page, a fixed part or the log: two
+ * owners, one of them wrong. Which one is not known, so the owners say
+ * nothing certain about the allocator (spec 058 FR-024). Data shared by
+ * files is no such case (F-FEAT-020).
+ */
+static void check_twice(struct strict *st, const struct refs_log_info *li)
+{
+	u64 c, first = 0, n = 0;
+
+	for (c = 0; c < st->nclusters; c++) {
+		if (!bit(st->data, c) ||
+		    (!bit(st->meta, c) && (c < li->start || c >= li->end)))
+			continue;
+		if (!n++)
+			first = c;
+	}
+	if (!n)
+		return;
+	add(st->r, REFS_STRICT_ERR, "S8", "F-WR-034",
+	    "%llu clusters are file data and metadata at once (the first 0x%llx)",
+	    (unsigned long long)n, (unsigned long long)first);
+	st->r->exact = false;
 }
 
 static void check_exact(struct strict *st)
@@ -1591,6 +1855,8 @@ static void check_exact(struct strict *st)
 				(small ? subset : set)[x / 8] |= 1 << (x % 8);
 		}
 	}
+	/* without its row the area at 0x24 only looks lost */
+	st->r->exact = st->area;
 	/* the 0x21 rows in key order: used, all free, or (3.4) no row */
 	k = 0;
 	for (c = 0; c < n; c++) {
@@ -1633,6 +1899,11 @@ static void check_exact(struct strict *st)
 		    "%llu clusters in %llu runs differ in all (the first %u of each kind listed)",
 		    (unsigned long long)bad,
 		    (unsigned long long)(runs[0] + runs[1]), S8_LIST_MAX);
+	if (runs[0] > S8_LIST_MAX || runs[1] > S8_LIST_MAX)
+		refs_strict_at(st->r, &(struct refs_strict_place){
+			.cls = runs[0] ? REFS_CLS_INUSE : REFS_CLS_LEAK,
+			.total = true });
+	check_twice(st, &li);
 out:
 	free(cover);
 	free(set);
@@ -1732,6 +2003,32 @@ static void check_ea(struct strict *st, const struct refs_entry *e,
 	refs_ea_free(&set);
 }
 
+/* A field of the record @e names. Return: 1 + the entry, 0 without one */
+static u32 keep_fix(struct strict *st, const struct refs_entry *e,
+		    enum refs_strict_cls cls, enum refs_wrec_field field,
+		    u64 want)
+{
+	struct refs_strict_fix in = { .cls = cls, .field = field,
+				      .dir = e->dir_id, .want = want };
+	struct refs_strict_fix *f;
+
+	f = new_fix(st, &in, e->subtype == 1 ? 4 + 2 * e->name_len : 24);
+	if (!f)
+		return 0;
+	if (e->subtype == 1) {
+		/* the record is the name's own row (F-NS-003) */
+		refs_put_le16(f->key, 0x30);
+		refs_put_le16(f->key + 2, 1);
+		memcpy(f->key + 4, e->name, 2 * (size_t)e->name_len);
+	} else {
+		/* the row of a file with more names (F-NS-005, F-NS-019) */
+		refs_put_le32(f->key, 0x80000040);
+		refs_put_le64(f->key + 8, e->file_number);
+		refs_put_le64(f->key + 16, e->dir_id);
+	}
+	return st->r->nfix;
+}
+
 static void check_file(struct strict *st, const struct refs_entry *e)
 {
 	struct refs_strict_report *r = st->r;
@@ -1800,13 +2097,20 @@ static void check_file(struct strict *st, const struct refs_entry *e)
 				    (unsigned long long)si.size);
 			goto extents;
 		}
-		if (rv.rec.size != si.size)
+		if (rv.rec.size != si.size) {
 			add(r, REFS_STRICT_ERR, "S4", "F-REC-017",
 			    "file 0x%llx:0x%llx: record size %llu, data %llu",
 			    (unsigned long long)e->dir_id,
 			    (unsigned long long)e->file_number,
 			    (unsigned long long)rv.rec.size,
 			    (unsigned long long)si.size);
+			refs_strict_at(r, &(struct refs_strict_place){
+				.cls = REFS_CLS_SIZE, .obj = e->dir_id,
+				.num = e->file_number, .have = rv.rec.size,
+				.want = si.size });
+			keep_fix(st, e, REFS_CLS_SIZE, REFS_WREC_F_SIZE,
+				 si.size);
+		}
 		/*
 		 * The allocated size: the data attribute's, or on sparse files
 		 * the bytes allocated (F-REC-018); with stream snapshots the
@@ -1822,7 +2126,7 @@ static void check_file(struct strict *st, const struct refs_entry *e)
 		    (rv.rec.attributes_raw & S4_ATTR_SPARSE) &&
 		    rv.rec.alloc_size == alloc + st->vol->vbr.cluster_size)
 			goto extents;
-		if (si.layers <= 1 && rv.rec.alloc_size != alloc)
+		if (si.layers <= 1 && rv.rec.alloc_size != alloc) {
 			add(r, REFS_STRICT_ERR, "S4", "F-REC-018",
 			    "file 0x%llx:0x%llx: record allocated size %llu, data %llu%s",
 			    (unsigned long long)e->dir_id,
@@ -1830,6 +2134,13 @@ static void check_file(struct strict *st, const struct refs_entry *e)
 			    (unsigned long long)rv.rec.alloc_size,
 			    (unsigned long long)alloc,
 			    si.sparse ? " (sparse: bytes allocated)" : "");
+			refs_strict_at(r, &(struct refs_strict_place){
+				.cls = REFS_CLS_SIZE, .obj = e->dir_id,
+				.num = e->file_number, .have = rv.rec.alloc_size,
+				.want = alloc });
+			keep_fix(st, e, REFS_CLS_SIZE, REFS_WREC_F_ALLOC,
+				 alloc);
+		}
 extents:
 		own_extents(st, s, e);
 		refs_stream_close(s);
@@ -1926,8 +2237,14 @@ static void check_file_number(struct strict *st, u64 dir, u64 num)
 
 	if (!d || st->upg_pending)
 		return;
-	/* 3.1 to 3.4: the next number (F-WR-097); 3.7, 3.14: the last one */
-	ok = st->vol->vbr.minor <= 4 ? num < d->counter : num <= d->counter;
+	/*
+	 * 3.1 to 3.4: the next number (F-WR-097); 3.7, 3.14: the last one.
+	 * So have the 3.4 volumes a newer Windows holds under an upgrade cap
+	 * (VBR flag 0x80): EXP-070 to EXP-077, all eight
+	 */
+	ok = st->vol->vbr.minor <= 4 &&
+	     !(st->vol->vbr.flags & VBR_FLAG_UPGRADE) ?
+	     num < d->counter : num <= d->counter;
 	if (!ok)
 		add(st->r, REFS_STRICT_ERR, "S13", "F-WR-026",
 		    "file 0x%llx:0x%llx: number above the directory's counter 0x%llx",
@@ -1941,6 +2258,8 @@ static void load_counters(struct strict *st)
 	int ret;
 
 	global_tree(st->vol, REFS_ROOT_OBJECT, &t);
+	if (skipped(st, t.table_id))
+		global_tree(st->vol, REFS_ROOT_OBJECT2, &t);
 	ret = refs_tree_iter(&t, dcount_row, st, NULL);
 	st->r->counters = st->ndc;
 	if (ret)
@@ -1964,6 +2283,8 @@ static void check_object_ids(struct strict *st)
 		const struct refs_global_root *g = &vol->ck.groots[roots[k]];
 		struct refs_page *pg;
 
+		if (skipped(st, g->table_id))
+			return;
 		ret = refs_page_read(&vol->pc, g->real ? NULL : &vol->cmap,
 				     &vol->ck.roots[roots[k]], g->table_id,
 				     REFS_PAGE_ROOT, &pg);
@@ -2212,6 +2533,9 @@ static int on_entry(void *ctx, const struct refs_entry *e)
 		check_file_number(st, e->dir_id, num);
 		check_file(st, e);
 	}
+	/* where the record is, while a name tells it: the count comes later */
+	if (!f->fix && (f->links != 1 || f->names > 1))
+		f->fix = keep_fix(st, e, REFS_CLS_NONE, REFS_WREC_F_LINKS, 0);
 	return 0;
 }
 
@@ -2251,6 +2575,22 @@ static int pc_row(void *ctx, const struct refs_row *row)
 	return add_dir(st, refs_le64(row->key + 24));
 }
 
+/*
+ * A folder the parent-child table misses still owns what is in it, and
+ * Windows keeps one that nothing names any more (F-WR-085)
+ */
+static int obj_dir(void *ctx, const struct refs_object *o)
+{
+	struct strict *st = ctx;
+	u32 schema;
+
+	/* one that cannot be read: own_object() tells */
+	if (skipped(st, o->id) || refs_obj_schema(st->vol, o, &schema) ||
+	    schema != REFS_SCHEMA_DIRECTORY)
+		return 0;
+	return add_dir(st, o->id);
+}
+
 static void check_names(struct strict *st)
 {
 	struct refs_strict_report *r = st->r;
@@ -2265,13 +2605,17 @@ static void check_names(struct strict *st)
 	}
 	ret = add_dir(st, REFS_NS_ROOT);
 	global_tree(st->vol, REFS_ROOT_PARENT_CHILD, &t);
-	if (!ret)
+	if (!ret && !skipped(st, t.table_id))
 		ret = refs_tree_iter(&t, pc_row, st, NULL);
 	if (ret) {
 		add(r, REFS_STRICT_ERR, "S1", "F-WR-025",
 		    "parent-child table unreadable (%d)", ret);
+		refs_strict_at(r, &(struct refs_strict_place){
+			.cls = REFS_CLS_PARENT });
 		return;
 	}
+	if (refs_obj_iter(st->vol, obj_dir, st))
+		s8_skip(st, "the folders could not all be found");
 	if (st->ndirs > 1)
 		qsort(st->dirs, st->ndirs, sizeof(*st->dirs), cmp_u64);
 	for (i = 0, n = 0; i < st->ndirs; i++)
@@ -2302,11 +2646,19 @@ static void check_names(struct strict *st)
 	for (i = 0; i < st->cap; i++) {
 		const struct file_ent *f = &st->files[i];
 
-		if (f->used && f->names != f->links)
+		if (f->used && f->names != f->links) {
 			add(r, REFS_STRICT_ERR, "S5", "F-REC-024",
 			    "file 0x%llx:0x%llx: link count %u, %u names",
 			    (unsigned long long)f->dir,
 			    (unsigned long long)f->num, f->links, f->names);
+			refs_strict_at(r, &(struct refs_strict_place){
+				.cls = REFS_CLS_LINKS, .obj = f->dir, .num = f->num,
+				.have = f->links, .want = f->names });
+			if (f->fix) {
+				r->fix[f->fix - 1].cls = REFS_CLS_LINKS;
+				r->fix[f->fix - 1].want = f->names;
+			}
+		}
 	}
 }
 
@@ -2886,99 +3238,125 @@ static void check_dir_own(struct strict *st, u64 dir)
 	refs_recval_free(&rv);
 }
 
-/* Allocated clusters of [s, s + n) by table 0x21: no row counts as used */
-static u64 alloc21(const struct strict *st, u64 s, u64 n)
-{
-	u64 used = 0, covered = 0;
-	u32 i;
-
-	for (i = 0; i < st->nrows; i++) {
-		const struct arow *a = &st->rows[i];
-		u64 lo = a->start > s ? a->start : s;
-		u64 hi = a->start + a->len < s + n ? a->start + a->len : s + n;
-		u64 c;
-
-		if (a->table != 0x21 || lo >= hi)
-			continue;
-		covered += hi - lo;
-		if (a->bitmap) {
-			for (c = lo; c < hi; c++)
-				used += bit(a->bm, c - a->start);
-		} else if (a->used) {
-			used += hi - lo;
-		}
-	}
-	return used + (n - covered);
-}
-
 /*
- * S9 on 3.1 to 3.3 (F-WR-130, C-1): +0x20 of every container row is C minus
- * the free clusters table 0x21 has in its range (a range without a row is
- * used); +0x28 is fixed on 3.1 (4 clusters, 1 at 64 KiB, on the container of
- * the log control blocks, else 0). On 3.2 and 3.3 +0x28 is live, "the
- * container's metadata page clusters", but whether the allocator runs and
+ * S9 on 3.1 to 3.4 (F-WR-130, C-1; F-WR-078): +0x20 of every container row
+ * is C minus the free clusters table 0x21 has in its range (a range without a
+ * row is used); +0x28 is fixed on 3.1 (4 clusters, 1 at 64 KiB, on the
+ * container of the log control blocks, else 0). From 3.2 on +0x28 is live,
+ * "the container's metadata page clusters", but whether the allocator runs and
  * the log control blocks count: the clusters table 0x21 marks used, minus
  * clusters 0 to 0x23, the checkpoint clusters, the last 4 clusters, the first
- * row of table 0x22 and file data (F-WR-130, C-6 = M-9)
+ * row of table 0x22 and file data (F-WR-130, C-6 = M-9). From 3.7 on the
+ * counters are not kept there.
  */
 struct s9_walk {
 	struct strict *st;
 	struct refs_log_info li;
+	const char *fact;
+	bool live28;
 	u64 bad20;
 	u64 bad28;
-	u8 *buf;
+	u64 unsure;		/* 3.4: rows not judged, see s9_unsure() */
+	bool from31;		/* 3.4: the volume was once 3.1 */
+	u32 next;		/* the container after the last one found */
+	u8 *used;		/* one bit per cluster: used by table 0x21 */
+	u64 area;		/* the length of table 0x22's row at 0x24 */
 };
 
-/* +0x28 on 3.2 and 3.3: the metadata clusters of the container [s, s + c) */
-static u64 meta28(const struct s9_walk *w, u64 s, u64 c)
+/* The clusters table 0x21 marks used; no row counts as used */
+static int s9_used(struct s9_walk *w)
 {
 	const struct strict *st = w->st;
-	u64 i, n = 0, lo, hi;
+	u64 n = st->nclusters, c, end;
+	u32 i;
+
+	w->used = malloc(n / 8 + 1);
+	if (!w->used)
+		return -ENOMEM;
+	memset(w->used, 0xFF, n / 8 + 1);
+	for (i = 0; i < st->nrows; i++) {
+		const struct arow *a = &st->rows[i];
+
+		if (a->table == 0x22 && a->start == FIXED_LOW)
+			w->area = a->len;
+		if (a->table != 0x21 || a->start >= n)
+			continue;
+		end = a->len < n - a->start ? a->start + a->len : n;
+		for (c = a->start; c < end; c++)
+			if (!(a->bitmap ? bit(a->bm, c - a->start) : a->used))
+				w->used[c / 8] &= ~(1 << (c % 8));
+	}
+	return 0;
+}
+
+/* Allocated clusters of the container [s, s + c) */
+static u64 alloc21(const struct s9_walk *w, u64 s, u64 c)
+{
+	u64 i, used = 0;
+
+	for (i = s; i < s + c; i++)
+		used += bit(w->used, i);
+	return used;
+}
+
+/* Cluster @l counts in +0x28 from 3.2 on */
+static bool is_meta28(const struct s9_walk *w, u64 l)
+{
+	const struct strict *st = w->st;
 	u32 k;
 
-	memset(w->buf, 0, (c + 7) / 8);
-	for (k = 0; k < st->nrows; k++) {
-		const struct arow *a = &st->rows[k];
+	if (!bit(w->used, l) || bit(st->data, l) || l < FIXED_LOW + w->area ||
+	    l >= st->nclusters - 4)
+		return false;
+	for (k = 0; k < REFS_SUPB_CKPT_COUNT; k++)
+		if (l >= st->vol->sb.ckpt_lcn[k] &&
+		    l < st->vol->sb.ckpt_lcn[k] + st->vol->vbr.clusters_per_page)
+			return false;
+	return true;
+}
 
-		if (a->table != 0x21)
-			continue;
-		lo = a->start > s ? a->start : s;
-		hi = a->start + a->len < s + c ? a->start + a->len : s + c;
-		for (i = lo; i < hi; i++)
-			if (a->bitmap ? bit(a->bm, i - a->start) : a->used)
-				w->buf[(i - s) / 8] |= 1 << ((i - s) % 8);
-	}
-	/* no row: used */
-	for (i = 0; i < c; i++) {
-		bool row = false;
+/* +0x28 from 3.2 on: the metadata clusters of the container [s, s + c) */
+static u64 meta28(const struct s9_walk *w, u64 s, u64 c)
+{
+	u64 i, n = 0;
 
-		if (bit(w->buf, i))
-			continue;
-		for (k = 0; k < st->nrows && !row; k++)
-			row = st->rows[k].table == 0x21 &&
-			      s + i >= st->rows[k].start &&
-			      s + i < st->rows[k].start + st->rows[k].len;
-		if (!row)
-			w->buf[i / 8] |= 1 << (i % 8);
-	}
-	for (i = 0; i < c; i++) {
-		u64 l = s + i;
-		bool excl = l < FIXED_LOW || l >= st->nclusters - 4 ||
-			    bit(st->data, l);
-
-		for (k = 0; k < REFS_SUPB_CKPT_COUNT; k++)
-			excl |= l >= st->vol->sb.ckpt_lcn[k] &&
-				l < st->vol->sb.ckpt_lcn[k] +
-				    st->vol->vbr.clusters_per_page;
-		for (k = 0; k < st->nrows; k++)
-			excl |= st->rows[k].table == 0x22 &&
-				st->rows[k].start == FIXED_LOW &&
-				l >= FIXED_LOW &&
-				l < FIXED_LOW + st->rows[k].len;
-		if (bit(w->buf, i) && !excl)
-			n++;
-	}
+	for (i = s; i < s + c; i++)
+		n += is_meta28(w, i);
 	return n;
+}
+
+/*
+ * No verdict on +0x28 of 3.4: file data and metadata pages in one container,
+ * outside the runs of tables 0x20 and 0x22 (F-WR-078: not verified); or a
+ * volume that was once 3.1: Windows goes on counting there from what 3.1 kept
+ * (F-WR-078)
+ */
+static bool s9_unsure(const struct s9_walk *w, u64 s, u64 c)
+{
+	const struct strict *st = w->st;
+	bool data = false, meta = false;
+	u64 i;
+	u32 k;
+
+	if (st->vol->vbr.minor != 4)
+		return false;
+	if (w->from31)
+		return true;
+	for (i = s; i < s + c && !(data && meta); i++) {
+		bool d = bit(st->data, i), m = is_meta28(w, i), run = false;
+
+		if (!(d && !data) && !(m && !meta))
+			continue;
+		for (k = 0; k < st->nrows && !run; k++)
+			run = st->rows[k].table != 0x21 &&
+			      i >= st->rows[k].start &&
+			      i < st->rows[k].start + st->rows[k].len;
+		if (run)
+			continue;
+		data |= d;
+		meta |= m;
+	}
+	return data && meta;
 }
 
 /*
@@ -3061,75 +3439,150 @@ static void s9_cslot(struct s9_walk *w, const struct refs_row *row,
 		    diff, have[0], p[0]);
 }
 
+/* The container of a row, if it is one the check can judge */
+static const struct refs_cont *s9_cont(struct s9_walk *w,
+				       const struct refs_row *row)
+{
+	const struct strict *st = w->st;
+	u64 c = st->vol->vbr.clusters_per_container;
+	const struct refs_cont *k = NULL;
+	u32 i, n = st->vol->cmap.count;
+
+	if (row->key_len < 8 || row->val_len < 0x30)
+		return NULL;
+	/* both in order, as a rule: the next one is the one */
+	for (i = 0; i < n && !k; i++) {
+		const struct refs_cont *e = &st->vol->cmap.e[(w->next + i) % n];
+
+		if (e->id == refs_le64(row->key))
+			k = e;
+	}
+	if (k)
+		w->next = k - st->vol->cmap.e + 1;
+	if (!k || k->start >= st->nclusters || k->len != c ||
+	    k->start + c > st->nclusters)
+		return NULL;
+	return k;
+}
+
+/*
+ * A container wholly inside the log with +0x28 = 0: 3.1 kept nothing there, a
+ * volume made by 3.2 or later has all its clusters (F-WR-078)
+ */
+static int s9_from31(void *ctx, const struct refs_row *row)
+{
+	struct s9_walk *w = ctx;
+	const struct refs_cont *k = s9_cont(w, row);
+
+	if (k && k->start >= w->li.start && k->start + k->len <= w->li.end &&
+	    !refs_le64(row->val + 0x28))
+		w->from31 = true;
+	return 0;
+}
+
 static int s9_row(void *ctx, const struct refs_row *row)
 {
 	struct s9_walk *w = ctx;
 	struct strict *st = w->st;
 	u64 c = st->vol->vbr.clusters_per_container, s, a20, m28, want;
 	bool ctl;
-	const struct refs_cont *k = NULL;
-	u32 i;
+	const struct refs_cont *k = s9_cont(w, row);
 
-	if (row->key_len < 8 || row->val_len < 0x30)
-		return 0;
-	for (i = 0; i < st->vol->cmap.count; i++)
-		if (st->vol->cmap.e[i].id == refs_le64(row->key))
-			k = &st->vol->cmap.e[i];
-	if (!k || k->start >= st->nclusters || k->len != c ||
-	    k->start + c > st->nclusters)
+	if (!k)
 		return 0;
 	s = k->start;
 	s9_cslot(w, row, k);
 	a20 = refs_le64(row->val + 0x20);
 	m28 = refs_le64(row->val + 0x28);
-	want = alloc21(st, s, c);
-	if (a20 != want && w->bad20++ < S8_LIST_MAX)
-		add(st->r, REFS_STRICT_ERR, "S9", "F-WR-130",
+	want = alloc21(w, s, c);
+	if (a20 != want)
+		new_fix(st, &(struct refs_strict_fix){ .cls = REFS_CLS_CONT,
+			.dir = k->id, .at = 0x20, .want = want }, 0);
+	if (a20 != want && w->bad20++ < S8_LIST_MAX) {
+		add(st->r, REFS_STRICT_ERR, "S9", w->fact,
 		    "container 0x%llx (cluster 0x%llx): +0x20 says %llu allocated, table 0x21 %llu",
 		    (unsigned long long)k->id, (unsigned long long)s,
 		    (unsigned long long)a20, (unsigned long long)want);
-	if (st->ov->live28) {
+		refs_strict_at(st->r, &(struct refs_strict_place){
+			.cls = REFS_CLS_CONT, .obj = k->id, .num = 0x20,
+			.lcn = s, .len = c, .have = a20, .want = want });
+	}
+	if (w->live28) {
 		want = meta28(w, s, c);
-		if (m28 != want && w->bad28++ < S8_LIST_MAX)
-			add(st->r, REFS_STRICT_ERR, "S9", "F-WR-130",
+		if (w->from31 && m28 > a20)
+			add(st->r, REFS_STRICT_ERR, "S9", w->fact,
+			    "container 0x%llx (cluster 0x%llx): +0x28 %llu is more than its %llu allocated clusters",
+			    (unsigned long long)k->id, (unsigned long long)s,
+			    (unsigned long long)m28, (unsigned long long)a20);
+		if (m28 != want && s9_unsure(w, s, c)) {
+			w->unsure++;
+			st->r->unsure28 = true;
+			return 0;
+		}
+		if (st->r->keep && m28 < want)
+			keep_one(st, s, want - m28, REFS_CLS_CONT);
+		if (m28 != want)
+			new_fix(st, &(struct refs_strict_fix){ .cls = REFS_CLS_CONT,
+				.dir = k->id, .at = 0x28, .want = want }, 0);
+		if (m28 != want && w->bad28++ < S8_LIST_MAX) {
+			add(st->r, REFS_STRICT_ERR, "S9", w->fact,
 			    "container 0x%llx (cluster 0x%llx): +0x28 %llu, its metadata clusters %llu",
 			    (unsigned long long)k->id, (unsigned long long)s,
 			    (unsigned long long)m28, (unsigned long long)want);
+			refs_strict_at(st->r, &(struct refs_strict_place){
+				.cls = REFS_CLS_CONT, .obj = k->id, .num = 0x28,
+				.lcn = s, .len = c, .have = m28, .want = want });
+		}
 		return 0;
 	}
 	ctl = w->li.control[0] >= s && w->li.control[0] < s + c;
 	want = ctl ? (st->vol->vbr.cluster_size == 4096 ? 4 : 1) : 0;
-	if (m28 != want && w->bad28++ < S8_LIST_MAX)
+	if (m28 != want)
+		new_fix(st, &(struct refs_strict_fix){ .cls = REFS_CLS_CONT,
+			.dir = k->id, .at = 0x28, .want = want }, 0);
+	if (m28 != want && w->bad28++ < S8_LIST_MAX) {
 		add(st->r, REFS_STRICT_ERR, "S9", "F-WR-130",
 		    "container 0x%llx (cluster 0x%llx): +0x28 %llu, 3.1 keeps %llu",
 		    (unsigned long long)k->id, (unsigned long long)s,
 		    (unsigned long long)m28, (unsigned long long)want);
+		refs_strict_at(st->r, &(struct refs_strict_place){
+			.cls = REFS_CLS_CONT, .obj = k->id, .num = 0x28,
+			.lcn = s, .len = c, .have = m28, .want = want });
+	}
 	return 0;
 }
 
 static void s9_check(struct strict *st)
 {
-	struct s9_walk w = { .st = st };
+	struct s9_walk w = {
+		.st = st, .fact = st->ov ? "F-WR-130" : "F-WR-078",
+		.live28 = !st->ov || st->ov->live28,
+	};
 	struct refs_tree t;
 
 	if (st->s8_off || refs_log_find(st->vol, &w.li)) {
-		add(st->r, REFS_STRICT_INFO, "S9", "F-WR-130",
+		add(st->r, REFS_STRICT_INFO, "S9", w.fact,
 		    "container counters not checked: %s",
 		    st->s8_why ? st->s8_why : "the log is not found");
 		return;
 	}
-	if (st->ov->live28) {
-		w.buf = malloc((st->vol->vbr.clusters_per_container + 7) / 8);
-		if (!w.buf)
-			return;
-	}
+	if (s9_used(&w))
+		return;
 	global_tree(st->vol, REFS_ROOT_CONTAINER, &t);
+	/* only a volume with flag 0x08 can have been 3.1; those of 3.2 have it too */
+	if (st->vol->vbr.minor == 4 && st->vol->vbr.flags & VBR_FLAG_OLD_FORM &&
+	    refs_tree_iter(&t, s9_from31, &w, NULL))
+		w.from31 = true;	/* the walk below reports it */
 	if (refs_tree_iter(&t, s9_row, &w, NULL))
 		add(st->r, REFS_STRICT_ERR, "S1", "F-CKPT-036",
 		    "container table unreadable");
-	free(w.buf);
+	free(w.used);
+	if (w.unsure)
+		add(st->r, REFS_STRICT_INFO, "S9", w.fact,
+		    "%llu container rows: +0x28 differs from the rule, which is not verified here",
+		    (unsigned long long)w.unsure);
 	if (w.bad20 > S8_LIST_MAX || w.bad28 > S8_LIST_MAX)
-		add(st->r, REFS_STRICT_INFO, "S9", "F-WR-130",
+		add(st->r, REFS_STRICT_INFO, "S9", w.fact,
 		    "%llu container rows differ in +0x20, %llu in +0x28 (the first %u listed)",
 		    (unsigned long long)w.bad20, (unsigned long long)w.bad28,
 		    S8_LIST_MAX);
@@ -3179,9 +3632,11 @@ int refs_strict_run(struct refs_volume *vol, struct refs_strict_report *r)
 	st.nclusters = vol->vbr.clusters;
 	st.owned = calloc((st.nclusters + 7) / 8, 1);
 	st.data = calloc((st.nclusters + 7) / 8, 1);
-	if (!st.owned || !st.data) {
+	st.meta = calloc((st.nclusters + 7) / 8, 1);
+	if (!st.owned || !st.data || !st.meta) {
 		free(st.owned);
 		free(st.data);
+		free(st.meta);
 		return -ENOMEM;
 	}
 	st.ov = refs_strict_ver_get(vol->vbr.minor);
@@ -3245,10 +3700,11 @@ int refs_strict_run(struct refs_volume *vol, struct refs_strict_report *r)
 	else
 		check_exact(&st);
 	s19_done(&st);
-	if (st.ov) {
+	if (st.ov)
 		s16_reserve(&st);
+	/* 3.4: verified on volumes with a clean payload */
+	if (st.ov || (vol->vbr.minor == 4 && r->clean))
 		s9_check(&st);
-	}
 
 	if (st.clock_over)
 		add(r, REFS_STRICT_WARN, "S3", "F-BTREE-005",
@@ -3274,7 +3730,11 @@ out:
 		free((void *)st.rows[i].bm);
 	free(st.rows);
 	free(st.owned);
-	free(st.data);
+	free(st.meta);
+	if (r->keep)
+		r->data = st.data;
+	else
+		free(st.data);
 	free(st.leaves);
 	return ret;
 }
@@ -3285,6 +3745,13 @@ out:
  */
 void refs_strict_free(struct refs_strict_report *r)
 {
+	u32 i;
+
+	for (i = 0; i < r->nfix; i++)
+		free(r->fix[i].key);
+	free(r->fix);
 	free(r->f);
+	free(r->runs);
+	free(r->data);
 	memset(r, 0, sizeof(*r));
 }

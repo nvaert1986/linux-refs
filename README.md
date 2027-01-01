@@ -35,17 +35,16 @@ accepted).
 you can afford to lose, never on data you need, and keep a copy. Choose
 2.0.x only if you want to try them; for reading, stay on 1.6.x.
 
-> **Warning: do not use a ReFS 3.14 volume (Windows Server 2025, Windows 11)
-> in Windows any more after 2.0.0-beta2 to beta7 wrote to it.** A change in
-> Windows, such as deleting one file, can make Windows refuse the volume from
-> then on. Linux still reads it. Wait with that for 2.0.0-beta8, which
-> corrects such a volume.
+> **Did 2.0.0-beta2 to beta7 write to a ReFS 3.14 volume (Windows Server
+> 2025, Windows 11)?** Let this version change something on it before you use
+> it in Windows again: mount it read-write once and make or delete a file. The
+> older betas left a fault on it that can make Windows refuse the volume.
+> Details are in the [release notes](RELEASE-NOTES.md). The read-only 1.6.x
+> series is not affected.
 >
-> **Do not write to a ReFS 3.x volume that Windows filled for a large part**,
-> also not with 2.0.0-beta7. Deleting a file can fail there; the mount then
-> stops writing and your last changes are lost. This is fixed in 2.0.0-beta8.
-> Details of both are in the [release notes](RELEASE-NOTES.md).
-> The read-only 1.6.x series is not affected.
+> **Known fault in this version:** the kernel driver can, in a rare case, write
+> data into the wrong file when names of a hard-linked file are deleted and used
+> again while a program has the file open. See "Known limitations" there.
 
 **Status:** 2.0 adds `mkfs.refs` and `refs-info --check --strict`;
 2.0.0-beta2 adds writing in refs-fuse and the kernel driver behind an
@@ -134,6 +133,11 @@ makes empty ReFS 3.1 to 3.4, 3.7 and 3.14 volumes (see
 [docs/USAGE.md](docs/USAGE.md)). Windows may upgrade a 3.4 volume when it
 mounts it.
 
+`fsck.refs` (from 2.0.0-beta8, experimental) checks a volume and repairs damage
+that has one right answer, such as a bad copy of a table or lost space. It
+never deletes a file to repair a volume, and an undo file takes a repair back.
+Damaged folders and file records it only reports.
+
 BitLocker volumes are supported through dislocker (or
 `cryptsetup open --type bitlk`): unlock the volume first, then use the
 decrypted device or file like any disk; linux-refs itself does not
@@ -189,8 +193,8 @@ redo log and the change journal; VHDX, VHD and qcow2 images in the tools;
   explicit opt-in; 2.0.0-beta2); 2.2 plain `rw` and writing volumes that
   were not shut down cleanly (the redo log replayed); later releases
   ReFS 3.1 to 3.3, the remaining features, Storage Spaces simple and
-  mirror (2.0.0-beta6), ReFS 1.1 and 1.2 (2.0.0-beta7), repair, then Storage
-  Spaces parity and tiers.
+  mirror (2.0.0-beta6), ReFS 1.1 and 1.2 (2.0.0-beta7), repair with
+  `fsck.refs` (2.0.0-beta8), then Storage Spaces parity and tiers.
 - Later: WSL's special files (FIFOs, devices, WSL symlinks) as Linux file
   types.
 

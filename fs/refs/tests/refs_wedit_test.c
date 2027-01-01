@@ -204,6 +204,12 @@ static u16 mkkey(const struct wh *h, u64 id, u8 *k)
 		refs_put_le64(k + 16, (id % 5) << 32 | (id / 5 + 1));
 		return 24;
 	}
+	if (h->schema == REFS_WSEP_SCHEMA_RANGE) {
+		/* an allocator table: ranges that do not overlap (F-WR-141) */
+		refs_put_le64(k, 16 * id);
+		refs_put_le64(k + 8, 16);
+		return 16;
+	}
 	if (h->kind != WK_NAME && h->kind != WK_V1X) {
 		rb_obj_key(k, id);
 		return 16;
@@ -482,7 +488,8 @@ static void wh_open(struct kunit *test, struct wh *h, unsigned int lay,
 		h->cmp = refs_ns_cmp_of(REFS_WVER_12, false);
 		h->cmp_ctx = h->upcase;
 	} else {
-		h->cmp = refs_cmp_obj_key;
+		h->cmp = schema == REFS_WSEP_SCHEMA_RANGE ? refs_cmp_u64_pair :
+			 refs_cmp_obj_key;
 	}
 	KUNIT_ASSERT_EQ(test, refs_wpolicy_get(bp->minor, &pol), 0);
 	h->pol = *pol;

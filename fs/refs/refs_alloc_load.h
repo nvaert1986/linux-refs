@@ -36,11 +36,23 @@
  * @nc: the wrong +0x16 rows an earlier open of this mount found and no
  *	commit has written yet; the allocator takes the list over
  *	(refs_alloc_release() frees it), or NULL
+ * @row: fsck.refs only: called for every row before it is decoded, may put
+ *	a corrected copy of the value in its place; the summaries are then
+ *	counted from the rows instead of read. NULL: rows and summaries as
+ *	they are on disk
+ * @row_ctx: for @row
+ * @skip: fsck.refs only: IDs of bad tables it builds again; their pages in
+ *	the older checkpoint are not held (as bad there, F-WR-021)
+ * @nskip: their number
  */
 struct refs_aopen_opts {
 	unsigned int flags;
 	u32 max_rows;
 	struct refs_ancfix *nc;
+	int (*row)(void *ctx, enum refs_atab tbl, struct refs_row *row);
+	void *row_ctx;
+	const u64 *skip;
+	u32 nskip;
 };
 
 int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,

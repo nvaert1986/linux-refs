@@ -228,6 +228,10 @@ def build_history(step, before, version, results, unknown=None, partial=None):
             # not tried (a stream too big for an xattr), and to be refused
             pass
         elif res in ("ok", "unsupported", None):
+            if res == "ok" and op["op"] == "extend":
+                # run-step.py truncates; after a refusal the generator did
+                # not expect, the file can be longer than the new size
+                op = dict(op, op="trunc")
             try:
                 model.apply(op)
             except steplib.ModelError as e:

@@ -42,7 +42,7 @@
 #             without --host)
 #   --out     results and the written members (default a new folder in
 #             SSPACES_WORK)
-#   --variant a device-mapper kernel build (default 6.18.64-module; the
+#   --variant a device-mapper kernel build (default 6.18.x-module; the
 #             folder is VERSION-KIND-dm)
 #   --seed, --ops  the generated step (default seed 5601, 200 operations)
 #   SSPACES_DIR (default ~/Projects/linux-storage-spaces), SSPACES_CACHE,
@@ -52,6 +52,8 @@
 # 2 usage or a missing tool.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
+# shellcheck source=tests/kernel/kernels.sh
+. tests/kernel/kernels.sh
 repo=$PWD
 export SSPACES_DIR=${SSPACES_DIR:-$HOME/Projects/linux-storage-spaces}
 ss=$SSPACES_DIR
@@ -59,7 +61,7 @@ cache=${SSPACES_CACHE:-/mnt/vm/linux-storage-spaces/cache}/spaces
 kernels=${REFS_KERNEL_DIR:-/mnt/vm/linux-refs-kernels}/build
 tools=${REFS_TOOLS:-$repo/userspace/build}
 w20=$repo/tests/lab/w20
-host=0 fusenbd=0 kernelnbd=0 mnt='' out='' variant=6.18.64-module seed=5601 ops=200
+host=0 fusenbd=0 kernelnbd=0 mnt='' out='' variant=$REFS_K618-module seed=5601 ops=200
 pools=()
 while (($#)); do
 	case $1 in

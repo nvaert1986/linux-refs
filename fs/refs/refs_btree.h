@@ -53,6 +53,10 @@ typedef int (*refs_row_fn)(void *ctx, const struct refs_row *row);
  * @emb_len: length of @emb
  * @compact: leaves may hold compact rows (stream tables, F-BTREE-049,
  *	F-BTREE-054)
+ * @sep: refs_tree_iter() calls it for every row of an inner page but the
+ *	page's last one, that is for each separator, before the rows below
+ *	it; NULL when not wanted
+ * @sep_ctx: passed to @sep
  */
 struct refs_tree {
 	const struct refs_pctx *pc;
@@ -64,6 +68,8 @@ struct refs_tree {
 	const u8 *emb;
 	u32 emb_len;
 	bool compact;
+	refs_row_fn sep;
+	void *sep_ctx;
 };
 
 /**

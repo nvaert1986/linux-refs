@@ -525,6 +525,56 @@ class ScriptTest(unittest.TestCase):
         at = [src.rindex(x) for x in order]
         self.assertEqual(at, sorted(at))
 
+    # --- a second mount in the same session (--again, w21/pingpong.sh) --------------
+
+    def test_again_combinations_refused(self):
+        for other in ("--mount-only", "--members"):
+            r = self.run_wincheck("--again", other)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("--again cannot be combined", r.stderr)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_again_refused_on_1x(self):
+        r, _, calls = self.run_fake(["--again"], self.GOOD)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--again is not for ReFS 1.2", r.stderr)
+        self.assertNotIn("startvm", calls)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_again_brings_the_second_scan_back(self):
+        good = dict(self.GOOD, **{"manifest-again.json": '{"entries": []}'})
+        with tempfile.NamedTemporaryFile(suffix=".step") as st:
+            args = ["--again", "--step", st.name]
+            r, out, calls = self.run_fake(args, good, reported="3.14")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(" -Again -Step ", calls)
+            self.assertTrue(os.path.exists(os.path.join(out, "manifest-again.json")))
+            r, _, _ = self.run_fake(args, self.GOOD, reported="3.14")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("manifest-again.json did not come back", r.stderr)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_a_vm_cut_off_by_a_power_off_starts_from_its_snapshot(self):
+        r, _, calls = self.run_fake([], self.GOOD, state="aborted")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(calls.index("restore clean"), calls.index("startvm"))
+        r, _, calls = self.run_fake([], self.GOOD, state="running")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("must be powered off", r.stderr)
+        self.assertNotIn("startvm", calls)
+
+    def test_again_stages_of_the_guest_script(self):
+        """The events of the step are looked at after the second mount: the
+        stage systemlog runs before the step."""
+        with open(PS1) as f:
+            src = f.read()
+        order = ["Invoke-Stage 'systemlog' ", "Invoke-Stage 'step'", "Invoke-Stage 'mount-again'",
+                 "Invoke-Stage 'scan-again'", "Invoke-Stage 'systemlog-again'",
+                 "Invoke-Stage 'dismount'"]
+        at = [src.index(x) for x in order]
+        self.assertEqual(at, sorted(at))
+        self.assertIn("[switch] $Again", src)
+
     # --- the change journal (--usn, spec 057 T081) ---------------------------------
 
     def test_usn_with_mount_only_refused(self):
@@ -589,19 +639,28 @@ esac""" % lab,
             os.chmod(t, 0o755)
         return lab
 
-    def run_fake(self, args, guest, without=None, **volume):
+    def run_fake(self, args, guest, without=None, state=None, reported=None, held=None, **volume):
         tmp = tempfile.mkdtemp(prefix="wincheck-fake-")
         self.addCleanup(shutil.rmtree, tmp, True)
         lab = self.fake_lab(tmp, guest)
         if without:
             os.unlink(os.path.join(lab, "generator", without))
+        if state:
+            with open(os.path.join(lab, "state"), "w") as f:
+                f.write(state)
+        if reported:
+            with open(os.path.join(lab, "bin", "refs-info"), "w") as f:
+                f.write("#!/bin/bash\necho '{\"version\": \"%s\"}'\n" % reported)
         img, out = os.path.join(tmp, "vol.raw"), os.path.join(tmp, "out")
         make_1x(img, version=(1, 2), **volume)
-        r = subprocess.run(
-            ["bash", os.path.join(lab, "w20", "wincheck.sh"), img, "--out", out] + args,
-            capture_output=True, text=True, timeout=60,
-            env=dict(os.environ, PATH=os.path.join(lab, "bin") + ":" + os.environ["PATH"],
-                     REFS_INFO=os.path.join(lab, "bin", "refs-info")))
+        cmd = ["bash", os.path.join(lab, "w20", "wincheck.sh"), img, "--out", out] + args
+        env = dict(os.environ, PATH=os.path.join(lab, "bin") + ":" + os.environ["PATH"],
+                   REFS_INFO=os.path.join(lab, "bin", "refs-info"))
+        if held is not None:    # WINCHECK_LOCK_HELD=1, and whether that is true
+            env["WINCHECK_LOCK_HELD"] = "1"
+            if held:
+                cmd = ["flock", "-o", os.path.join(lab, "lock")] + cmd
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
         calls = os.path.join(lab, "calls")
         if not os.path.exists(calls):
             return r, out, ""
@@ -636,6 +695,16 @@ esac""" % lab,
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn(name + " is missing", r.stderr)
                 self.assertNotIn("startvm", calls)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq not installed")
+    def test_the_caller_may_hold_the_vm_lock(self):
+        r, _, calls = self.run_fake([], self.GOOD, held=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("startvm", calls)
+        r, _, calls = self.run_fake([], self.GOOD, held=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("nobody holds", r.stderr)
+        self.assertNotIn("startvm", calls)
 
     @unittest.skipUnless(shutil.which("jq"), "jq not installed")
     def test_without_usn_no_list_is_asked_for(self):

@@ -2,7 +2,7 @@
 #
 # Windows check of a written ReFS volume (spec 029, part C, T017).
 #
-#   Test-RefsWrittenVolume.ps1 -OutDir <guest folder> [-Step <file>] [-OpsJson <file>] [-MountOnly] [-V1x] [-Usn] [-Unread] [-Disk4k]
+#   Test-RefsWrittenVolume.ps1 -OutDir <guest folder> [-Step <file>] [-OpsJson <file>] [-MountOnly] [-V1x] [-Usn] [-Unread] [-Again] [-Disk4k]
 #
 # The test disk (the one attached non-boot, non-system disk, already holding a
 # GPT with a ReFS partition) is taken through these stages, each timed:
@@ -14,6 +14,9 @@
 #   systemlog   System log events of ReFS sources (133, 135, errors, warnings)
 #   refsutil    salvage -D and leak /d /v (F-WR-014), diagnose only
 #   step        with -Step: Invoke-RefsStep.ps1, then manifest-after.json
+#   with -Again: mount-again (offline, then online for writing once more),
+#               scan-again (manifest-again.json), systemlog-again (the events
+#               of the step and of that mount, which systemlog came too early for)
 #   dismount    disk offline (a clean dismount, F-WR-010)
 # With -MountOnly (spec 043 T042) only these stages run: mount-rw, an idle wait of
 # 60 s (stage idle), event4, systemlog and dismount. No read-only scan, no
@@ -83,6 +86,7 @@ param(
     [switch] $V1x,
     [switch] $Usn,
     [switch] $Unread,
+    [switch] $Again,
     [switch] $Disk4k
 )
 
@@ -92,6 +96,7 @@ $ErrorActionPreference = 'Stop'
 if ($MountOnly -and $Step) { throw '-MountOnly cannot be combined with -Step' }
 if ($MountOnly -and $Usn) { throw '-MountOnly cannot be combined with -Usn' }
 if ($Unread -and ($MountOnly -or $V1x)) { throw '-Unread cannot be combined with -MountOnly or -V1x' }
+if ($Again -and ($MountOnly -or $V1x -or $Pool)) { throw '-Again cannot be combined with -MountOnly, -V1x or -Pool' }
 if ($Disk4k -and $Pool) { throw '-Disk4k cannot be combined with -Pool' }
 if ($SpaceName -and -not $Pool) { throw '-SpaceName needs -Pool' }
 
@@ -690,7 +695,7 @@ try {
     # is attached at boot, so Windows may have mounted it before this script
     # started). Event 133/135, or an error/critical event of a ReFS provider,
     # counts as a failure: Add-Error, so "passed" is false.
-    Invoke-Stage 'systemlog' {
+    $systemLog = {
         $since = $startTime
         try {
             $boot = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime
@@ -754,6 +759,7 @@ try {
         [ordered]@{ count = $list.Count; since = $since.ToUniversalTime().ToString('o')
             error_events = $bad; events = $list; operational_errors = $opBad }
     }
+    Invoke-Stage 'systemlog' $systemLog
 
     # e. refsutil, diagnose only (it opens the volume: not with -MountOnly)
     if (-not $MountOnly -and -not $V1x) { Invoke-Stage 'refsutil' {
@@ -814,6 +820,16 @@ try {
             if ($code -ne 0 -and $null -ne $code) { Add-Error 'step' "Invoke-RefsStep.ps1 exit code $code" }
             [ordered]@{ exit_code = $code; ops_json = $ops; entries = $n }
         }
+    }
+
+    # f1. -Again: Windows' next mount of what it just wrote
+    if ($Again) {
+        Invoke-Stage 'mount-again' $writeMount
+        Invoke-Stage 'scan-again' {
+            $n = Write-Manifest (Join-Path $OutDir 'manifest-again.json') $script:letter $diskNumber
+            [ordered]@{ entries = $n }
+        }
+        Invoke-Stage 'systemlog-again' $systemLog
     }
 
     # f2. -Pool: no storage job and no new driver event after the checks

@@ -29,6 +29,11 @@
  */
 #define REFS_WCKPT_DEDUP_314		0x27B2
 #define REFS_WCKPT_DEDUP_314_CLEARED	0x2792
+/*
+ * A 3.14 volume of Server 2025 on which refsutil leak /a repaired something:
+ * 0x2682 with 0x8 (F-CKPT-051, V). Kept as found
+ */
+#define REFS_WCKPT_LEAK_FIXED_314	0x268A
 #define REFS_WCKPT_EXTRA_LEN		0x48
 #define REFS_WCKPT_EXTRA_OFF_OFF	0xA4
 #define REFS_WCKPT_EXTRA_LEN_OFF	0xA8

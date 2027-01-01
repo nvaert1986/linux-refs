@@ -722,10 +722,41 @@ static int set_hi(struct wt_op *op, const u8 *sep, u16 len)
 }
 
 /*
+ * Range tables: the separator above a leaf is (last block of its last row,
+ * 1). It is raised when a row ends behind it, and made anew when it is not
+ * of that form: the writer up to 2.0.0-beta6 left a copy of the last row's
+ * key there, which Windows cannot work with.
+ */
+static int raise_range(struct wt_op *op, const u8 *key, u16 klen)
+{
+	struct wt_level *lv = &op->p->lv[op->leaf];
+	u8 sep[REFS_WSEP_VCN_KEY_LEN];
+	u64 end, last;
+
+	if (!op->leaf || !lv->has_hi || klen != sizeof(sep) ||
+	    lv->hilen != sizeof(sep))
+		return 0;
+	end = refs_wsep_range_last(key, klen);
+	if (lv->n.nrows) {
+		const struct refs_wrow *r = &lv->n.rows[lv->n.nrows - 1];
+
+		last = refs_wsep_range_last(r->key, r->key_len);
+		end = last > end ? last : end;
+	}
+	if (end <= refs_le64(lv->hi) && refs_le64(lv->hi + 8) == 1)
+		return 0;
+	if (end < refs_le64(lv->hi))
+		end = refs_le64(lv->hi);
+	refs_put_le64(sep, end);
+	refs_put_le64(sep + 8, 1);
+	return set_hi(op, sep, sizeof(sep));
+}
+
+/*
  * Stream tables: the separator above a leaf is the last VCN the leaf covers
  * (F-BTREE-063). A run that ends behind the separator above the leaf it
  * goes to (it grew at the end of a page that is not the last) raises the
- * separator to its last VCN.
+ * separator to its last VCN. Range tables: raise_range().
  */
 static int raise_sep(struct wt_op *op, const u8 *key, u16 klen)
 {
@@ -733,6 +764,8 @@ static int raise_sep(struct wt_op *op, const u8 *key, u16 klen)
 	u8 sep[REFS_WSEP_VCN_KEY_LEN];
 	u64 end;
 
+	if (refs_wsep_table_of(op->wt->schema) == REFS_WSEP_RANGE)
+		return raise_range(op, key, klen);
 	if (!stream_table(op->wt->schema) || !op->leaf || !lv->has_hi ||
 	    klen < 8 || lv->hilen < 8)
 		return 0;
@@ -1674,6 +1707,11 @@ static int update(struct refs_wtree *wt, const u8 *key, u16 klen,
 	pos = lv->pos;
 	if (rekey && n->rows[pos].key_len != klen)
 		return op_end(&op, -EINVAL);
+	if (refs_wsep_table_of(wt->schema) == REFS_WSEP_RANGE) {
+		ret = raise_range(&op, key, klen);
+		if (ret)
+			return op_end(&op, ret);
+	}
 	own = take_space(&op, n);
 	/* the row's form and size follow the stored key, not the caller's */
 	ret = refs_wnode_new_size(n, n->rows[pos].key, n->rows[pos].key_len,

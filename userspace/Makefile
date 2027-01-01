@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 2.0.0-beta7
+VERSION ?= 2.0.0-beta8
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -88,6 +88,12 @@ LIB_EXTRA_W += refs_mkfs_opt.c refs_mkfs_dev.c refs_mkfs_layout.c \
 # refs-upgrade (spec 043): options, step table, classification, checks, run
 LIB_EXTRA_W += refs_upgrade_opt.c refs_upgrade_step.c refs_upgrade_class.c \
 	       refs_upgrade_check.c refs_upgrade_run.c refs_upgrade_log.c
+# fsck.refs (spec 058): options, the undo file
+LIB_EXTRA_W += refs_fsck_opt.c refs_fsck_undo.c refs_fsck_list.c \
+	       refs_fsck_eng.c refs_fsck_tx.c refs_fsck_report.c refs_fsck_copy.c \
+	       refs_fsck_alloc.c refs_fsck_table.c \
+	       refs_fsck_parent.c refs_fsck_rec.c refs_fsck_used.c refs_fsck_run.c \
+	       refs_fsck_v1x.c refs_fsck_replay.c
 # the crashlog build (spec 029 T024: B=build/crashlog, CFLAGS with
 # -DREFS_TEST_WRITE_LOG) writes the crash harness' write log; no other build
 # has the writer
@@ -118,7 +124,7 @@ TEST_SRC := kunit_runner.c $(CORE)/tests/refs_dev_test.c $(CORE)/tests/refs_copy
 	    tests/refs_strict_old_test.c \
 	    tests/refs_wdev_test.c tests/refs_wcommit_test.c tests/refs_wckpt_lab_test.c \
 	    tests/refs_alloc_grid_test.c tests/refs_alloc_fmt_grid_test.c \
-	    tests/refs_alloc_settle_lab_test.c \
+	    tests/refs_alloc_settle_lab_test.c tests/refs_alloc_sep_test.c \
 	    $(if $(EFS_OK),tests/refs_efs_key_test.c)
 TEST_SRC += $(CORE)/tests/refs_wchk.c $(CORE)/tests/refs_wnode_test.c \
 	    $(CORE)/tests/refs_wsplit_test.c $(CORE)/tests/refs_wtree_test.c \
@@ -171,6 +177,14 @@ TEST_SRC += $(CORE)/tests/refs_mlog_build.c $(CORE)/tests/refs_mlog_test.c \
 # refs-upgrade tests (spec 043); refs_upgrade_testvals.c is for tests only
 TEST_SRC += tests/refs_upgrade_testvals.c tests/refs_upgrade_opts_test.c \
 	    tests/refs_upgrade_run_test.c tests/refs_upgrade_crash_test.c
+# fsck.refs tests (spec 058)
+TEST_SRC += tests/refs_fsck_opts_test.c tests/refs_fsck_undo_test.c \
+	    tests/refs_fsck_vol.c tests/refs_fsck_place_test.c \
+	    tests/refs_fsck_eng_test.c tests/refs_fsck_copy_test.c \
+	    tests/refs_fsck_alloc_test.c tests/refs_fsck_twin_test.c tests/refs_fsck_parent_test.c \
+	    tests/refs_fsck_rec_test.c tests/refs_fsck_refuse_test.c tests/refs_fsck_used_test.c \
+	    tests/refs_fsck_run_test.c tests/refs_wcz_commit_test.c \
+	    tests/refs_fsck_v1x_test.c tests/refs_fsck_replay_test.c
 
 LIB_OBJ  := $(patsubst %.c,$(B)/obj/%.o,$(notdir $(LIB_SRC)))
 TEST_OBJ := $(patsubst %.c,$(B)/obj/%.o,$(notdir $(TEST_SRC)))
@@ -189,8 +203,9 @@ tools: $(B)/refs-info $(B)/refs-ls $(B)/refs-cat $(B)/refs-extract $(B)/refs-rec
 	$(B)/refs-log $(B)/refs-usn $(B)/refs-efs \
 	$(B)/mkfs.refs \
 	$(B)/refs-upgrade \
+	$(B)/fsck.refs \
 	$(B)/rb-write \
-	$(B)/rb-imgcat \
+	$(B)/rb-imgcat $(B)/rb-damage \
 	$(B)/rb-tdump \
 	$(B)/rb-cslot \
 	$(B)/fuzz-image \
@@ -229,6 +244,11 @@ $(B)/refs-upgrade.test: tools/refs-upgrade.c tests/refs_upgrade_testvals.c \
 		$(B)/librefs.a $(wildcard $(CORE)/*.h) refs_upgrade.h refs_tool.h
 	$(CC) $(ALLCFLAGS) -DREFS_UPG_TEST_VALUES $(LDFLAGS) -o $@ tools/refs-upgrade.c \
 		tests/refs_upgrade_testvals.c $(B)/librefs.a $(CODEC_LIBS)
+
+# fsck.refs (spec 058)
+$(B)/fsck.refs: tools/fsck-refs.c $(B)/librefs.a $(wildcard $(CORE)/*.h) \
+		refs_fsck.h refs_strict.h refs_tool.h
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tools/fsck-refs.c $(B)/librefs.a $(CODEC_LIBS)
 
 $(B)/refs-info: tools/refs-info.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_user.h
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) $(LDFLAGS) -o $@ tools/refs-info.c $(B)/librefs.a $(CODEC_LIBS)
@@ -301,6 +321,10 @@ $(B)/rb-tdump: tests/rb-tdump.c $(B)/librefs.a $(wildcard $(CORE)/*.h)
 $(B)/rb-cslot: tests/rb-cslot.c $(B)/librefs.a $(wildcard $(CORE)/*.h)
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tests/rb-cslot.c $(B)/librefs.a $(CODEC_LIBS)
 
+# test helper: one kind of damage to a volume (spec 058 T090)
+$(B)/rb-damage: tests/rb-damage.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_fsck.h refs_strict.h
+	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tests/rb-damage.c $(B)/librefs.a $(CODEC_LIBS)
+
 $(B)/rb-imgcat: tests/rb-imgcat.c $(B)/librefs.a $(wildcard $(CORE)/*.h) refs_img.h
 	$(CC) $(ALLCFLAGS) $(LDFLAGS) -o $@ tests/rb-imgcat.c $(B)/librefs.a $(CODEC_LIBS)
 
@@ -363,6 +387,8 @@ $(B)/fuzz_wseq: FUZZ_DEFS :=
 # the log replay (spec 041 T040): mkfs.refs volumes made at start, the log
 # entries built with the test log builder
 FUZZERS += fuzz_replay
+# every repair of fsck.refs with its undo (spec 058 SC-004)
+FUZZERS += fuzz_fsck
 $(B)/fuzz_replay: FUZZ_EXTRA += tests/refs_mkfs_testvals.c $(CORE)/tests/refs_mlog_build.c
 $(B)/fuzz_replay: tests/refs_mkfs_testvals.c $(CORE)/tests/refs_mlog_build.c
 # refs-upgrade (spec 043 T005, T051): the parser; classification and check

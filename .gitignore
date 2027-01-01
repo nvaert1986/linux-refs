@@ -37,6 +37,7 @@ ktest-results.ktap
 
 # libFuzzer findings (keep a finding as a regression seed in fuzz/corpus/)
 crash-*
+!tests/crash/crash-run.sh
 leak-*
 timeout-*
 oom-*

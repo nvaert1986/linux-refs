@@ -416,7 +416,8 @@ int refs_arow_decode(const struct refs_row *row, unsigned int vkey,
  * Unknown flag bits and the +0x16 of a row nothing changed are written as
  * held: decode then encode of an untouched row is byte identical.
  *
- * Return: 0, -EINVAL for a row whose bitmap and bitmap offset disagree,
+ * Return: 0, -EINVAL for a row whose bitmap and bitmap offset disagree or
+ * whose bitmap covers more than one container (F-WR-016),
  * -ENOSPC when @cap is too small.
  */
 int refs_arow_encode(const struct refs_arow *a, u8 *val, u32 cap, u32 *len)
@@ -424,7 +425,7 @@ int refs_arow_encode(const struct refs_arow *a, u8 *val, u32 cap, u32 *len)
 	u32 need = refs_arow_val_len(a);
 
 	if (a->bmoff != (a->bm ? REFS_AROW_BMOFF_BITMAP : 0) ||
-	    (a->bm && !refs_arow_bm_ok(a)))
+	    (a->bm && (!refs_arow_bm_ok(a) || a->len > refs_arow_bmax(a))))
 		return -EINVAL;
 	if (cap < need)
 		return -ENOSPC;

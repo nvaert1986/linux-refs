@@ -90,7 +90,7 @@ Reruns of different segments may run side by side with different
 
 The part `spaces-rw` (spec 056, release 2.5) needs linux-storage-spaces
 with `--read-write` at `SSPACES_DIR` (2.0.0-beta1 or later); without it
-the part fails, it never skips. It builds the 6.18.64 module and KASAN
+the part fails, it never skips. It builds the 6.18.x module and KASAN
 device-mapper kernels, runs `tests/lab/itest-spaces-rw.sh --host` (every
 lab pool's read-write verdict; a read-only export leaves the members
 byte-identical) and then the kernel writer on every writable space on

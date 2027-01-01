@@ -108,6 +108,7 @@ void refs_strict_vadd(struct refs_strict_report *r, enum refs_strict_sev sev,
 		r->errors++;
 	else if (sev == REFS_STRICT_WARN)
 		r->warnings++;
+	r->last = NULL;
 	if (r->n == r->cap) {
 		u32 cap = r->cap ? 2 * r->cap : 64;
 		void *p = realloc(r->f, cap * sizeof(*r->f));
@@ -121,5 +122,19 @@ void refs_strict_vadd(struct refs_strict_report *r, enum refs_strict_sev sev,
 	f->sev = sev;
 	f->check = check;
 	f->fact = fact;
+	f->at = (struct refs_strict_place){};
 	vsnprintf(f->text, sizeof(f->text), fmt, ap);
+	r->last = f;
+}
+
+/**
+ * refs_strict_at() - give the finding just added its repair class and place
+ * @r: the report
+ * @at: the place
+ */
+void refs_strict_at(struct refs_strict_report *r,
+		    const struct refs_strict_place *at)
+{
+	if (r->last)
+		r->last->at = *at;
 }

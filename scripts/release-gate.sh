@@ -12,12 +12,12 @@
 #                itest-containers (1.5), itest-large;
 #                the 2.4 lab steps (tests/lab/w24/gate-steps.sh: needs
 #                /mnt/vm/linux-refs/exp EXP-875 to EXP-900);
-#                every kernel built (6.18, 6.18.64, 7.0.14, 7.3.5, 7.4 built in
-#                and as a module; 6.18.64 kasan, fuzz, perf and lockdep;
-#                6.18.64 and 7.3.5 nowrite, the module without
+#                every kernel built (6.18, 6.18.x, 7.0.14, 7.3.x, 7.4 built in
+#                and as a module; 6.18.x kasan, fuzz, perf and lockdep;
+#                6.18.x and 7.3.x nowrite, the module without
 #                CONFIG_REFS_FS_WRITE); REFS_FS_FUZZ off
 #                in every release configuration; lab passes: 6.18 batch a,
-#                6.18.64/7.0.14/7.3.5/7.4 all batches, the modules batch a, KASAN
+#                6.18.x/7.0.14/7.3.x/7.4 all batches, the modules batch a, KASAN
 #                all batches (panic_on_warn); first of all, every batch
 #                lab-pass.sh defines must be in LAB_BATCHES (k, j and o
 #                were in no gate up to 2.0.0-beta6)
@@ -46,7 +46,9 @@
 #                of the four segments: the harnesses that reach the changed
 #                code (SHORT), the writer fuzzer as in segment 1, and of the
 #                kernel campaign a quarter of the corpus inputs and a
-#                quarter of the mutated volumes
+#                quarter of the mutated volumes. With --write-harnesses
+#                (2.0.0-beta8: only fsck.refs and one commit fix changed)
+#                the harnesses that write take the place of SHORT
 #   spaces       ReFS on Storage Spaces (specs 019, 020; from 1.4): the
 #                linux-storage-spaces tools (SSPACES_DIR), make
 #                itest-spaces, the kernel driver on the exported spaces
@@ -56,7 +58,7 @@
 #   spaces-rw    ReFS writing on Storage Spaces (spec 056, 2.5): needs
 #                linux-storage-spaces with --read-write (2.0.0-beta1 or
 #                later; the part fails otherwise, never skips); its tools,
-#                the 6.18.64 module and KASAN device-mapper kernels, the
+#                the 6.18.x module and KASAN device-mapper kernels, the
 #                read-write verdict of every lab pool and the read-only
 #                export that writes nothing (itest-spaces-rw.sh --host),
 #                then the kernel writer on every writable space through
@@ -87,7 +89,7 @@
 #                format v2 with per-commit and K cuts, kernel sequences
 #                on KASAN after the kernel crash runs, the fuzz images of
 #                the Windows sample. It builds the kernels it uses
-#                (6.18.64 module, kasan, lockdep, nowrite) first, so it
+#                (6.18.x module, kasan, lockdep, nowrite) first, so it
 #                runs before checks; from 2.0.0-beta7 the 1.1 and 1.2 steps
 #                of scripts/gate-v1x.sh (refs-fuse end to end, crash cuts
 #                and kills on refs-fuse and the KASAN kernel, kernel
@@ -137,9 +139,9 @@
 #                --q1time), v1x:NAME (one of the 1.x steps of write and
 #                checks; v1x:list prints the names, v1x:fuse, v1x:kernel and
 #                v1x:checks run all of that kind; the kernel ones use the
-#                6.18.64 KASAN kernel, built before), w24steps (checks' 2.4 lab steps) or
+#                6.18.x KASAN kernel, built before), w24steps (checks' 2.4 lab steps) or
 #                wsl:module, wsl:kasan (write's 2.4 kernel itest on that
-#                6.18.64 kernel, built before). Results in the gate folder's trial/;
+#                6.18.x kernel, built before). Results in the gate folder's trial/;
 #                never marks anything passed, never stores a baseline
 #   carry PART --from REV --reason TEXT [--note FILE]
 #                PART (checks, spaces, write, upgrade) passed on REV and
@@ -228,10 +230,12 @@ opts=("$@")	# for "all": the options again, without the part
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo" || exit 2
 quick=0 utime=1980 wtime='' count=40000 vms=3 workers=8 ucpus=12-19 labvms=3 bjobs=6
-fuzz_from='' resume=0 unready=0
+fuzz_from='' resume=0 unready=0 shortset=''
 rsteps=1 cuts=200 wsample=10 rset=/mnt/vm/linux-refs-work/b6-seeds/roundtrip-2 dry=0
 qtime=1980 qcuts=8 kfuzz=4
 q1time=660 v1xops=1000 rset1x=/mnt/vm/linux-refs-w21/wfuzz-1x
+# journals of ReFS 1.1 and 1.2 (EXP-565, EXP-581), for the unit tests
+w1x=${W1X_DIR:-/mnt/vm/linux-refs-work/b7-s8/w1x}
 srcuts=50 srops=200 srseed=5601
 qrset=/mnt/vm/linux-refs-work/b6-seeds/wfuzz-23 qversions=3.1,3.2,3.3,3.4,3.7,3.14
 kseq=/mnt/vm/linux-refs-w21/kseq-1208n
@@ -249,6 +253,7 @@ while [[ ${1:-} == --* ]]; do
 	--qrset) qrset=$2; shift ;;
 	--qversions) qversions=$2; shift ;;
 	--kfuzz) kfuzz=$2; shift ;;
+	--write-harnesses) shortset='write' ;;
 	--rsteps) rsteps=$2; shift ;;
 	--cuts) cuts=$2; shift ;;
 	--wsample) wsample=$2; shift ;;
@@ -290,6 +295,8 @@ trial=0
 [[ $part == trial ]] && trial=1
 # shellcheck source=tests/kernel/workvol.sh
 . tests/kernel/workvol.sh
+# shellcheck source=tests/kernel/kernels.sh
+. tests/kernel/kernels.sh
 refs_workvol_check release-gate
 G=${REFS_GATE_DIR:-/mnt/vm/linux-refs-gate}/$commit
 ((dry)) && G=$G/dry-run
@@ -308,15 +315,16 @@ LAB_BATCHES="a b g k n o c d e f h j"
 # the write-path harnesses first in their segment: the writer's of 2.1
 # (spec 039 FR-003: fuzz_wns, fuzz_wdata, fuzz_wusn in segments 1 to 3),
 # then 2.0's (spec 040 T084, 031 T053, 032 T042, 033); 2.2's writer fuzzer
-# harnesses (spec 044: fuzz_wseq, fuzz_wgate) in segment 4, the shortest
+# harnesses (spec 044: fuzz_wseq, fuzz_wgate) and the one of fsck.refs (spec
+# 058) in segment 4, the shortest
 HARNESSES=("fuzz_wns fuzz_wtree fuzz_btree fuzz_ckpt fuzz_data fuzz_efsraw" "fuzz_wdata fuzz_alloc fuzz_dev fuzz_ns fuzz_open fuzz_strict fuzz_globals"
 	   "fuzz_wusn fuzz_wobj fuzz_page fuzz_part fuzz_compress fuzz_img fuzz_log fuzz_wrp"
-	   "fuzz_wseq fuzz_wgate fuzz_mkfs_opts fuzz_supb fuzz_vbr fuzz_ea fuzz_efs fuzz_recover fuzz_usn")
+	   "fuzz_wseq fuzz_wgate fuzz_fsck fuzz_mkfs_opts fuzz_supb fuzz_vbr fuzz_ea fuzz_efs fuzz_recover fuzz_usn")
 # the harnesses of part "short": names and trees in the writer, whole volumes
 # with every name looked up in the other case, tree walk and lookup, records
 # and names, streams
 SHORT="fuzz_wns fuzz_open fuzz_btree fuzz_ns fuzz_data"
-WRITE_HARNESSES=" fuzz_mkfs_opts fuzz_wobj fuzz_alloc fuzz_wtree fuzz_wns fuzz_wdata fuzz_wusn fuzz_wseq fuzz_wgate "
+WRITE_HARNESSES=" fuzz_fsck fuzz_mkfs_opts fuzz_wobj fuzz_alloc fuzz_wtree fuzz_wns fuzz_wdata fuzz_wusn fuzz_wseq fuzz_wgate "
 
 report='' fail=0 before='' booted=()
 # kept NAME: the report before has the step as ok (--resume); a build runs
@@ -447,7 +455,7 @@ fuzz_off() {
 # previous release's), with one rerun before a regression counts; skipped
 # (logged) until a baseline and the volume pairs exist
 perf() {
-	local base bz=$K/6.18.64-perf/arch/x86/boot/bzImage pairs=() p
+	local base bz=$K/$REFS_K618-perf/arch/x86/boot/bzImage pairs=() p
 	# the read baselines only (VERSION-write.json is the writer's, 039)
 	base=$(find tests/perf/baseline -name '*.json' ! -name '*-write.json' \
 		2>/dev/null | sort -V | tail -1)
@@ -521,7 +529,15 @@ checks() {
 		# and the strict checker says of it what it said before
 		v1x_part checks -
 		step "make quality" make -s quality
-		step "make test" env REFS_RSET_1X="$rset1x" make -s test
+		# without these folders 28 cases skip themselves in silence
+		# (found 2026-12-30: they had never run in a gate)
+		step "images for the unit tests" ls -L "$C/w20steps/exp726_step01.raw" \
+			"$C/ea/exp087_after.raw" "$w1x/exp581_step01.raw"
+		step "make test" env REFS_RSET_1X="$rset1x" REFS_FSCK_DIR="$C" \
+			REFS_W20_DIR="$C/w20steps" REFS_EA_DIR="$C/ea" \
+			REFS_W1X_DIR="$w1x" make -s test
+		# to compare with the last gate: more of them is less tested
+		((dry)) || echo "- note unit test cases that skipped themselves: $(grep -c '^ *ok .*# SKIP' "$G/make_test.log")" >>"$report"
 		step "make itest" make -s itest
 		# release 1.5: disk images (spec 021: qemu-img conversions and
 		# the Windows-made images of cache/vhdx)
@@ -539,11 +555,17 @@ checks() {
 		# captures in /mnt/vm/linux-refs/exp (EXP-875 to EXP-900)
 		step "lab steps 2.4 (w24)" env REFS_CACHE="$C" JOBS="$workers" \
 			tests/lab/w24/gate-steps.sh userspace/build "$G/w24-steps"
+		# release 2.7 (2.0.0-beta8, spec 058): every kind of damage
+		# fsck.refs repairs, on Windows-made volumes of each version
+		step "fsck.refs: damage, repair, undo" env CACHE="$C" RSET_1X="$rset1x" JOBS="$workers" \
+			tests/lab/fsck-damage.sh "$G/fsck-damage"
+		step "3.14 with the flag of refsutil leak" env CACHE="$C" JOBS="$workers" \
+			tests/lab/flag8-write.sh "$G/leak-flag"
 		((dry)) || step "no test left out" skipped_in "$G"/make_*test*.log
 	) &
 	upid=$!
-	use_kernels 6.18-builtin {6.18.64,7.0.14,7.3.5,7.4}-{builtin,module} \
-		6.18.64-{kasan,fuzz,perf,lockdep,nowrite} 7.3.5-nowrite
+	use_kernels 6.18-builtin {$REFS_K618,7.0.14,$REFS_K73,7.4}-{builtin,module} \
+		$REFS_K618-{kasan,fuzz,perf,lockdep,nowrite} $REFS_K73-nowrite
 	(
 		kernels
 		grep -q '^- FAIL build' "$report" && exit 1
@@ -557,23 +579,23 @@ checks() {
 		# then labvms VMs at a time, the longest pass first
 		# shellcheck disable=SC2086 # the batch list is words
 		{
-			echo "lab 6.18.64 kasan|env REFS_NEED_LAB_IMAGES=1 REFS_APPEND=panic_on_warn=1 tests/kernel/lab-pass.sh $K/6.18.64-kasan/arch/x86/boot/bzImage $b"
-			for v in 6.18.64 7.0.14 7.3.5 7.4; do
+			echo "lab $REFS_K618 kasan|env REFS_NEED_LAB_IMAGES=1 REFS_APPEND=panic_on_warn=1 tests/kernel/lab-pass.sh $K/$REFS_K618-kasan/arch/x86/boot/bzImage $b"
+			for v in $REFS_K618 7.0.14 $REFS_K73 7.4; do
 				echo "lab $v builtin|env REFS_NEED_LAB_IMAGES=1 tests/kernel/lab-pass.sh $K/$v-builtin/arch/x86/boot/bzImage $b"
 			done
-			for v in 6.18.64 7.0.14 7.3.5 7.4; do
+			for v in $REFS_K618 7.0.14 $REFS_K73 7.4; do
 				echo "lab $v module|env REFS_NEED_LAB_IMAGES=1 REFS_MODULE=$K/$v-module/fs/refs/refs.ko tests/kernel/lab-pass.sh $K/$v-module/arch/x86/boot/bzImage a"
 			done
 			# spec 039 FR-004: the kernel write tests on every
 			# kernel built (the write part runs them on the
-			# 6.18.64 module, KASAN and lockdep kernels)
-			for v in 6.18 6.18.64 7.0.14 7.3.5 7.4; do
+			# 6.18.x module, KASAN and lockdep kernels)
+			for v in 6.18 $REFS_K618 7.0.14 $REFS_K73 7.4; do
 				echo "kernel write itest $v builtin|env REFS_NEED_LAB_IMAGES=1 tests/kernel/write-itest.sh $K/$v-builtin/arch/x86/boot/bzImage"
 			done
-			for v in 7.0.14 7.3.5 7.4; do
+			for v in 7.0.14 $REFS_K73 7.4; do
 				echo "kernel write itest $v module|env REFS_NEED_LAB_IMAGES=1 REFS_MODULE=$K/$v-module/fs/refs/refs.ko tests/kernel/write-itest.sh $K/$v-module/arch/x86/boot/bzImage"
 			done
-			echo "kernel write gates 7.3.5 nowrite|env REFS_MODULE=$K/7.3.5-nowrite/fs/refs/refs.ko tests/kernel/write-gate-itest.sh $K/7.3.5-nowrite/arch/x86/boot/bzImage --nowrite"
+			echo "kernel write gates $REFS_K73 nowrite|env REFS_MODULE=$K/$REFS_K73-nowrite/fs/refs/refs.ko tests/kernel/write-gate-itest.sh $K/$REFS_K73-nowrite/arch/x86/boot/bzImage --nowrite"
 		} | {
 			# the pipe's subshell owns the passes: it waits for them
 			while IFS='|' read -r name cmd; do
@@ -619,8 +641,8 @@ need_kernels() {
 kernels() {
 	local v
 	# nowrite: the module without CONFIG_REFS_FS_WRITE (spec 038 T028)
-	(($#)) || set -- "6.18 builtin" "6.18.64 builtin module kasan fuzz perf lockdep nowrite" \
-		"7.0.14 builtin module" "7.3.5 builtin module nowrite" \
+	(($#)) || set -- "6.18 builtin" "$REFS_K618 builtin module kasan fuzz perf lockdep nowrite" \
+		"7.0.14 builtin module" "$REFS_K73 builtin module nowrite" \
 		"7.4 builtin module"
 	for v; do
 		(
@@ -701,6 +723,7 @@ segment() {	# segment N, or: segment short
 	local n=$1 corpus total upid h rng ustat run name=segment-$1
 	if [[ $n == short ]]; then
 		n=1 name=short run=$SHORT
+		[[ $shortset == write ]] && run=${WRITE_HARNESSES# }
 	else
 		run=${HARNESSES[n - 1]:-}
 	fi
@@ -708,7 +731,7 @@ segment() {	# segment N, or: segment short
 	begin "$name"
 	step "build harnesses and tools" make -s -C userspace -j"$bjobs" fuzz-build tools
 	# the parts before built them, unless another work tree did since
-	need_kernels "6.18.64 kasan fuzz"
+	need_kernels "$REFS_K618 kasan fuzz"
 	((fail)) && finish "$name"
 	# the kernel campaign: the corpus + COUNT per kernel, fixed seeds per
 	# commit (KASAN 1.., fuzz kernel 1000001..). The fuzz_open corpus grows
@@ -770,12 +793,12 @@ segment() {	# segment N, or: segment short
 	step "kernel campaign (KASAN kernel)" tests/kernel/campaign.sh \
 		--corpus-dir "$G/corpus-fuzz_open" \
 		--count "$count" --seed 1 --chunks "$rng" --vms "$vms" \
-		"$K/6.18.64-kasan/arch/x86/boot/bzImage" "$G/campaign-kasan" &
+		"$K/$REFS_K618-kasan/arch/x86/boot/bzImage" "$G/campaign-kasan" &
 	local kpid=$!
 	step "kernel campaign (fuzz kernel)" tests/kernel/campaign.sh \
 		--corpus-dir "$G/corpus-fuzz_open" \
 		--count "$count" --seed 1000001 --chunks "$rng" --vms "$vms" \
-		"$K/6.18.64-fuzz/arch/x86/boot/bzImage" "$G/campaign-fuzz"
+		"$K/$REFS_K618-fuzz/arch/x86/boot/bzImage" "$G/campaign-fuzz"
 	wait "$kpid" || fail=1
 	wait "$upid"
 	ustatus "$name" "$run" "$ustat" >>"$report" || fail=1
@@ -863,11 +886,11 @@ wperf() {
 		return 0
 	fi
 	rm -rf "$out"
-	# refs-fuse, then the kernel half on the 6.18.64 module kernel (not
+	# refs-fuse, then the kernel half on the 6.18.x module kernel (not
 	# KASAN), one test VM per image
-	REFS_MODULE="$K/6.18.64-module/fs/refs/refs.ko" \
+	REFS_MODULE="$K/$REFS_K618-module/fs/refs/refs.ko" \
 		tests/perf/wbench.sh --out "$out" --bounds tests/perf/write-bounds.txt \
-		--kernel "$K/6.18.64-module/arch/x86/boot/bzImage" \
+		--kernel "$K/$REFS_K618-module/arch/x86/boot/bzImage" \
 		"$rset/3.4-4k/seed.raw:3.4" "$rset/3.7-4k/seed.raw:3.7" \
 		"$rset/3.14-4k/seed.raw:3.14" || return 1
 	# stored by write() once every step passed (never by a failed part)
@@ -908,8 +931,8 @@ write() {
 	step "build logdev" make -s -C tests/crash
 	# the kernels this part uses (write runs before checks from 2.3; a
 	# kernel already built is only brought up to date)
-	use_kernels 6.18.64-{module,kasan,lockdep,nowrite}
-	kernels "6.18.64 module kasan lockdep nowrite"
+	use_kernels $REFS_K618-{module,kasan,lockdep,nowrite}
+	kernels "$REFS_K618 module kasan lockdep nowrite"
 	grep -q '^- FAIL' "$report" && { fail=1; finish write; }
 	# spec 044 FR-020, FR-027: the writer fuzzer's corpus first, on the
 	# core executor, refs-fuse and (below, after the crash runs) the kernel
@@ -987,13 +1010,13 @@ write() {
 	step "fault classes found (SC-001)" nice -n 19 ionice -c3 \
 		tests/lab/w21/fault-check.sh --rset "$rset" --mnt "$mnt/j" \
 		--jobs "$bjobs" --out "$W/fault-check"
-	# the kernel: the write itests (038) on the 6.18.64 module and on the
+	# the kernel: the write itests (038) on the 6.18.x module and on the
 	# KASAN and lockdep kernels (panic_on_warn), the step files of the set
 	# (029 B, the Linux side), then the crash runs and the soak on KASAN
 	for k in module kasan lockdep; do
-		bz=$K/6.18.64-$k/arch/x86/boot/bzImage
+		bz=$K/$REFS_K618-$k/arch/x86/boot/bzImage
 		local env=(env REFS_APPEND=panic_on_warn=1)
-		[[ $k == module ]] && env=(env REFS_MODULE="$K/6.18.64-module/fs/refs/refs.ko")
+		[[ $k == module ]] && env=(env REFS_MODULE="$K/$REFS_K618-module/fs/refs/refs.ko")
 		step "kernel write itest $k" "${env[@]}" REFS_NEED_LAB_IMAGES=1 \
 			tests/kernel/write-itest.sh "$bz"
 		# the KUnit suites ran in that step; they take 5 to 13 minutes of
@@ -1017,10 +1040,10 @@ write() {
 	# the read-only build (FR-021): every request for writing refused,
 	# nothing written (spec 038 T028, spec 042 FR-004)
 	step "kernel write gates nowrite" env \
-		REFS_MODULE="$K/6.18.64-nowrite/fs/refs/refs.ko" \
+		REFS_MODULE="$K/$REFS_K618-nowrite/fs/refs/refs.ko" \
 		tests/kernel/write-gate-itest.sh \
-		"$K/6.18.64-nowrite/arch/x86/boot/bzImage" --nowrite
-	bz=$K/6.18.64-kasan/arch/x86/boot/bzImage
+		"$K/$REFS_K618-nowrite/arch/x86/boot/bzImage" --nowrite
+	bz=$K/$REFS_K618-kasan/arch/x86/boot/bzImage
 	# spec 042 FR-020, SC-006: the five stale views on writable mounts
 	step "kernel stale views kasan" env REFS_APPEND=panic_on_warn=1 \
 		tests/kernel/stale-views.sh "$bz" --out "$W/stale-views"
@@ -1036,6 +1059,13 @@ write() {
 			--image "$rset/${f%%:*}/seed.raw" --version "${f#*:}" \
 			--seed 2 --kill --out "$W/kernel-crash/${f%%:*}-kill"
 	done
+	# spec 058 T094: a volume `refsutil leak /a` repaired (checkpoint flags
+	# 0x268A), written by the kernel driver
+	step "kernel crash 3.14 leak flag cuts" \
+		tests/lab/w21/cut-accept.sh "$W/kernel-crash/leak-flag-cuts" -- \
+		env REFS_APPEND=panic_on_warn=1 tests/lab/w21/kernel-crash.sh "$bz" \
+		--image "${FLAG8:-/mnt/vm/linux-refs-work/ckpt-0x268a}/exp404-objtab.after.raw" \
+		--version 3.14 --cuts "$cuts" --seed 1 --out "$W/kernel-crash/leak-flag-cuts"
 	# spec 044 FR-008, FR-027: the corpus, then kfuzz sequences of step
 	# format v2 per version on the KASAN kernel (one VM boot each; seeds
 	# 60,000,000 upward, FR-021), judged as the crash runs are, with the
@@ -1113,10 +1143,10 @@ spaces() {
 	export SSPACES_DIR=$ss
 	step "linux-storage-spaces tools" make -s -C "$ss" tools
 	step "make itest-spaces" make -s itest-spaces
-	need_kernels "6.18.64 builtin module kasan" "7.3.5 builtin"
+	need_kernels "$REFS_K618 builtin module kasan" "$REFS_K73 builtin"
 	step "kernel driver on the exported spaces" tests/lab/itest-spaces-kernel.sh
-	use_kernels 6.18.64-{builtin,module,kasan}-dm 7.3.5-builtin-dm
-	for v in "6.18.64 builtin" "6.18.64 module" "6.18.64 kasan" "7.3.5 builtin"; do
+	use_kernels $REFS_K618-{builtin,module,kasan}-dm $REFS_K73-builtin-dm
+	for v in "$REFS_K618 builtin" "$REFS_K618 module" "$REFS_K618 kasan" "$REFS_K73 builtin"; do
 		# shellcheck disable=SC2086 # v is words
 		step "build $v dm" env JOBS="$bjobs" tests/kernel/build-kernel.sh $v
 	done
@@ -1156,8 +1186,8 @@ spaces_rw() {
 		finish spaces-rw
 	fi
 	((dry)) || sspaces_rev >"$G/spaces-rw.sspaces"
-	use_kernels 6.18.64-{module,kasan}-dm
-	for v in "6.18.64 module" "6.18.64 kasan"; do
+	use_kernels $REFS_K618-{module,kasan}-dm
+	for v in "$REFS_K618 module" "$REFS_K618 kasan"; do
 		# shellcheck disable=SC2086 # v is words
 		step "build $v dm" env JOBS="$bjobs" tests/kernel/build-kernel.sh $v
 	done
@@ -1169,15 +1199,15 @@ spaces_rw() {
 	((dry || resume)) || rm -rf "$S"
 	((dry)) || mkdir -p "$S/mnt"
 	for v in module kasan; do
-		step "kernel writer on the spaces, 6.18.64 $v (itest-spaces-rw)" \
+		step "kernel writer on the spaces, $REFS_K618 $v (itest-spaces-rw)" \
 			tests/lab/itest-spaces-rw.sh --mnt "$S/mnt" --out "$S/$v" \
-			--variant "6.18.64-$v" --seed "$srseed" --ops "$srops"
+			--variant "$REFS_K618-$v" --seed "$srseed" --ops "$srops"
 	done
 	# spec 056 T079 (TR-006): copy= views in the VM, a damaged page served
 	# from another copy, every image unchanged (the KASAN dm kernel built
 	# above; needs a trial run first, owner rule)
-	step "copy= views, 6.18.64 kasan (copies-itest)" \
-		tests/kernel/copies-itest.sh "$K/6.18.64-kasan-dm/arch/x86/boot/bzImage"
+	step "copy= views, $REFS_K618 kasan (copies-itest)" \
+		tests/kernel/copies-itest.sh "$K/$REFS_K618-kasan-dm/arch/x86/boot/bzImage"
 	{
 		echo
 		echo "Manual steps (spec 056; the part cannot pass them itself):"
@@ -1508,8 +1538,8 @@ trial() {
 		trap 'fusermount3 -u -q "$mnt" 2>/dev/null; rmdir "$mnt" 2>/dev/null' EXIT
 	fi
 	[[ " $* " == *" v1x:k"[cefk]* || " $* " == *" wsl:kasan"* ]] &&
-		need_kernels "6.18.64 kasan"
-	[[ " $* " == *" wsl:module"* ]] && need_kernels "6.18.64 module"
+		need_kernels "$REFS_K618 kasan"
+	[[ " $* " == *" wsl:module"* ]] && need_kernels "$REFS_K618 module"
 	((fail)) && finish trial
 	for a; do
 		if [[ $a == v1x:* ]]; then
@@ -1528,11 +1558,11 @@ trial() {
 			k=${a#wsl:}
 			h="trial kernel wsl itest $k"
 			if [[ $k == module ]]; then
-				step "$h" env REFS_MODULE="$K/6.18.64-module/fs/refs/refs.ko" \
-					tests/kernel/write-wsl-itest.sh "$K/6.18.64-module/arch/x86/boot/bzImage"
+				step "$h" env REFS_MODULE="$K/$REFS_K618-module/fs/refs/refs.ko" \
+					tests/kernel/write-wsl-itest.sh "$K/$REFS_K618-module/arch/x86/boot/bzImage"
 			else
 				step "$h" env REFS_APPEND=panic_on_warn=1 \
-					tests/kernel/write-wsl-itest.sh "$K/6.18.64-kasan/arch/x86/boot/bzImage"
+					tests/kernel/write-wsl-itest.sh "$K/$REFS_K618-kasan/arch/x86/boot/bzImage"
 			fi
 		elif [[ $a == wfuzz1x* ]]; then
 			n=1

@@ -31,12 +31,16 @@
  * @WM_KIND_NAME: directory names, schema 0x130
  * @WM_KIND_STREAM: a stream table, 16-byte keys of a start VCN, schema 0x1A0
  * @WM_KIND_KEYED: keys that start the value (F-BTREE-066), schema 0xE080
+ * @WM_KIND_RANGE: an allocator table, keys (first block, blocks), schema
+ *	0xE010: row @id is the 8 blocks at 8 * @id (24 when it is
+ *	@long_id), and every separator is checked
  */
 enum wm_kind {
 	WM_KIND_OBJ,
 	WM_KIND_NAME,
 	WM_KIND_STREAM,
 	WM_KIND_KEYED,
+	WM_KIND_RANGE,
 };
 
 /**
@@ -82,6 +86,8 @@ struct wm_row {
  * @clock: page clock of the pages written
  * @names: the keys are directory names (schema 0x130), else see @kind
  * @kind: see enum wm_kind
+ * @long_id: WM_KIND_RANGE: the row that is 24 blocks long (0: none)
+ * @old_seps: WM_KIND_RANGE: the separators may be the old, wrong ones
  * @root16: index root +0x16 every root of the tree must carry
  * @namelen: length of the names in UTF-16 units
  * @schema: schema of the table
@@ -141,6 +147,8 @@ struct wm {
 	u64 clock;
 	bool names;
 	enum wm_kind kind;
+	u64 long_id;
+	bool old_seps;
 	u16 root16;
 	u32 namelen;
 	u32 schema;
@@ -188,6 +196,7 @@ int wm_insert(struct wm *h, u64 id, u8 gen, u32 plen);
 int wm_update(struct wm *h, u64 id, u8 gen, u32 plen);
 int wm_delete(struct wm *h, u64 id);
 void wm_commit(struct wm *h);
+int wm_old_seps(struct wm *h, u64 *ids, u32 max, u32 *n);
 int wm_abort(struct wm *h);
 int wm_check(struct wm *h, const char **why);
 int wm_check_refused(struct wm *h, const char **why);

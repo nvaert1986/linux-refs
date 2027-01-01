@@ -232,6 +232,9 @@ static void wgate_allow_items(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(14, 0x682));
 	/* F-CKPT-056: resilient Storage Spaces, bit 0x2 clear */
 	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(14, 0x2680));
+	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(14, 0x268A));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(14, 0x260A));
+	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(7, 0xA));
 	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(7, 0x0));
 	KUNIT_EXPECT_TRUE(test, refs_wallow_ckpt_flags(4, 0x0));
 	KUNIT_EXPECT_FALSE(test, refs_wallow_ckpt_flags(14, 0x0));
@@ -772,6 +775,8 @@ static void wgate_upgrade_paths(struct kunit *test)
 		{ 7, 0x26, 0x2, 0x40, 0, NULL },
 		/* F-CKPT-056: native forms on resilient Storage Spaces */
 		{ 14, 0x66, 0x2680, 0x40, 0, NULL },
+		{ 14, 0x66, 0x268A, 0x40, 0, NULL },
+		{ 14, 0x06, 0x268A, 0x40, -EROFS, "checkpoint flags 0x268a" },
 		{ 7, 0x26, 0x0, 0x40, 0, NULL },
 		{ 4, 0x06, 0x0, 0x40, 0, NULL },
 		{ 14, 0x06, 0x2680, 0x40, -EROFS, "checkpoint flags 0x2680" },

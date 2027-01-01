@@ -433,6 +433,32 @@ mkdir /d
         rep = opstate.classify(step, recs, before, model.manifest(), "1.1")
         self.assertEqual(rep["violations"], [])
 
+    def test_extend_of_a_longer_file(self):
+        """The volume refused an operation the generator counted on, so the
+        file is longer than the generator thought when "extend" comes: the
+        executor cuts it (truncate), and so does the model"""
+        step = steplib.parse_text("""step v2 seed=1 gen=3
+create /f size=9000 pattern=lab seed=1
+trunc /f size=0
+extend /f size=4096
+mkdir /d
+""")
+        recs = [{"index": i, "return": r, "end_ns": 2 * i + 2,
+                 "start_ns": 2 * i + 1}
+                for i, r in enumerate(("ok", "ENOTSUP", "ok", "ok"))]
+        model = steplib.load_manifest("-", steplib.RULES["3.7"]())
+        for line in ("create /f size=9000 pattern=lab seed=1",
+                     "trunc /f size=4096", "mkdir /d"):
+            model.apply(steplib.parse_line(line.split(), 0, True))
+        rep = opstate.classify(step, recs, "-", model.manifest(), "3.7")
+        self.assertEqual(rep["violations"], [])
+        # a size the file never had
+        model = steplib.load_manifest("-", steplib.RULES["3.7"]())
+        for line in ("create /f size=5000 pattern=lab seed=1", "mkdir /d"):
+            model.apply(steplib.parse_line(line.split(), 0, True))
+        rep = opstate.classify(step, recs, "-", model.manifest(), "3.7")
+        self.assertTrue(rep["violations"])
+
     def test_refused_and_not_tried(self):
         """A stream the executor cannot write and 1.2 does not take"""
         step = steplib.parse_text("""step v2 seed=1 gen=3

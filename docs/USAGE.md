@@ -27,6 +27,7 @@ without root:
 | `refs-recover` | Finds deleted files in the old copies of directory pages and copies them out, each with a status (new in 1.5) |
 | `refs-log` | Lists what the redo log records after the newest checkpoint: the last changes before a crash or power loss (new in 1.5) |
 | `refs-usn` | Lists the change journal (USN journal), where it is on: every change to every file, oldest first (new in 1.5) |
+| `fsck.refs` | Checks a volume and repairs damage that has one right answer, with an undo file (new in 2.0.0-beta8, experimental) |
 
 ```
 refs-info disk.vhd
@@ -402,7 +403,7 @@ given to a remount unchanged.
 ### fstab, systemd and mount(2) callers
 
 The fstab line of a kernel mount that writes must say `rw`; `defaults`
-alone is read-only. Use pass number 0 (there is no `fsck.refs` yet) and
+alone is read-only. Use pass number 0 (`fsck.refs` checks nothing at boot) and
 `nofail`: a refused read-write mount fails the mount, and without
 `nofail` systemd stops the boot in emergency mode.
 
@@ -836,6 +837,12 @@ read it with `-o ro`. A remount of a read-only kernel mount to `rw` is
 refused for such a volume ("the volume needs its redo log replayed:
 unmount it and mount it with -o rw (log replay needs a fresh read-write
 mount)").
+
+**A volume marked as shut down cleanly can still have changes in its redo
+log.** Windows leaves this behind when it could not save its last changes. From
+2.0.0-beta8 such a volume counts as not shut down cleanly, as in Windows: a mount
+warns about it, and a read-write mount or `fsck.refs --repair` replays the log
+first. This also works for a volume Windows itself refuses to mount.
 
 **ReFS 1.1 and 1.2** have no redo log: the newest checkpoint is all there is,
 for Windows too, and renames of the last few seconds before the crash can be
@@ -1330,7 +1337,8 @@ Windows test runner refuses them.
 Windows does not make (ReFS 3.1 to 3.4, 3.7 and 3.14, and from 2.0.0-beta7 also
 1.1 and 1.2; other versions are refused with exit status 2): sizes and link counts against the data, both object table
 copies equal, free counts against the bitmaps, the clean-dismount mark, the log
-position, the log control blocks, page clocks. Errors give exit status 1; it never repairs anything.
+position, the log control blocks, page clocks, and from 2.0.0-beta8 the counters
+of the containers on 3.4. Errors give exit status 1; it never repairs anything (`fsck.refs` can, see below).
 Warnings do not: on ReFS 1.1 and 1.2 Windows itself leaves some things that
 are reported as one, for example a row count of table 0x2 that is too low
 (after a folder was made and removed shortly after). That one does no harm,
@@ -1342,6 +1350,71 @@ before you mount it read-write for the first time:
 refs-info --check --strict volume.img
 refs-info --check --strict --json volume.img
 ```
+
+## fsck.refs (2.0.0-beta8, experimental)
+
+`fsck.refs` checks a volume that is not mounted, and repairs damage that has
+one right answer. See `fsck.refs(8)` for all options.
+
+```
+fsck.refs disk.img                                     check, write nothing
+fsck.refs --repair --undo-file disk.undo disk.img      repair, asks per kind of damage
+fsck.refs --undo disk.undo disk.img                    take that repair back
+```
+
+It reads ReFS 1.1, 1.2, 3.1 to 3.4, 3.7 and 3.14, on a disk, a partition or in
+an image file. A repair needs a raw image or a device: VHD, VHDX and qcow2
+images are only checked.
+
+**Before a repair**
+
+- **Make a copy of the volume if you can.** The undo file brings back every
+  block the repair changed, but only until the volume is used again.
+- **Keep the undo file on another disk.** The tool warns when it is on the same
+  one. `--no-undo` repairs without it.
+- **Failing disk?** Copy the disk first and repair the copy.
+
+**What a repair does.** Each kind of damage is repaired in memory first. The
+result is checked as a whole and compared with the list of files from before.
+Only when the damage is gone and nothing else changed is it written, the undo
+file first. When it does not work out, the volume stays as it was and the tool
+says why.
+
+**It never deletes a file or guesses.** Damage in a folder or in the record of
+a file that cannot be calculated is reported, not repaired. To get files off
+such a volume, use `refs-extract` or `refs-recover`.
+
+| Damage | What the repair does | ReFS versions |
+|---|---|---|
+| A copy of the superblock | Written again from a good one | all |
+| One of the two checkpoints | Written again | all |
+| One copy of the object table, a system table or the upper case table | Written again from the other copy | 3.1 to 3.4, 3.7, 3.14 |
+| The integrity state table | Written again, empty | 3.7, 3.14 |
+| The table of parent folders | Built again from the folders | 3.1 to 3.4, 3.7, 3.14 |
+| Clusters in use that nothing uses (lost space) | Given back, only when every owner of clusters is known | all |
+| Clusters of files that are marked free | Marked in use | all |
+| Counts of free space and of table rows | Counted again | 3.1 to 3.4, 3.7, 3.14 |
+| Counters of containers | Counted again | 3.1 to 3.4 |
+| Limits in the tables of free space, written wrong by 2.0.0-beta2 to beta7 | Written as Windows does | 3.4, 3.7, 3.14 |
+| The size in the record of a file | Taken from the file's data | all |
+| The number of names in the record of a file | Counted again | 3.1 to 3.4, 3.7, 3.14 |
+| The boot sector or its copy | Written again from the other one | all |
+
+A kind of repair is only switched on for a version of ReFS after Windows has
+accepted a volume that was repaired that way.
+
+**Volumes that were not shut down cleanly.** The check replays the redo log in
+memory and checks that state. A repair first asks whether to replay the log on
+the volume, as a read-write mount does. ReFS 1.x has no log: there the tool
+asks whether to take the state of the last checkpoint. A 1.x volume with an
+active change journal is not repaired in that state; let Windows mount it once.
+
+**At boot.** `fsck -A` runs `fsck.refs -a` for a line in fstab with a pass
+number. That only says whether the volume was shut down cleanly: it checks and
+repairs nothing.
+
+Exit status: 0 nothing wrong, 1 repaired, 4 errors left, 8 the check could not
+be done, 16 wrong options, 32 stopped by the user (added up, as for `fsck(8)`).
 
 ## refs-upgrade (2.2, beta)
 

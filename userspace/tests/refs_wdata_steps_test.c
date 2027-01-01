@@ -617,29 +617,10 @@ static void wdata_steps_convert(struct kunit *test)
 				refs_put_le64(tv->val + k, m.r[0].vlcn);
 				hits++;
 			}
-		/*
-		 * Windows wrote the node in the delta-key form (node flag 0x08
-		 * and the key index high halves, F-BTREE-060); the writer
-		 * writes plain nodes (F-WR-077): those bytes are taken as ours
-		 */
-		if (hits == 1 && tlen == tv->len) {
-			struct refs_iroot ir;
-
-			if (!refs_iroot_parse(tv->val, tv->len, &ir)) {
-				u32 h = ir.ihdr_off;
-				u32 ks = refs_le32(tv->val + h +
-						   REFS_IHDR_KIDX_START_OFF);
-				u32 nr = refs_le32(tv->val + h +
-						   REFS_IHDR_ROW_COUNT_OFF);
-
-				tv->val[h + REFS_IHDR_NODE_FLAGS_OFF] &= ~0x08;
-				for (k = 0; k < nr && h + ks + 4 * k + 4 <= tlen; k++)
-					memcpy(tv->val + h + ks + 4 * k + 2,
-					       ours + h + ks + 4 * k + 2, 2);
-			}
-			if (!memcmp(ours, tv->val, tlen))
-				equal++;
-		}
+		/* the node in the delta-key form too (F-BTREE-060) */
+		if (hits == 1 && tlen == tv->len &&
+		    !memcmp(ours, tv->val, tlen))
+			equal++;
 		refs_wext_free(&m);
 next:
 		sfile_close(b);
@@ -793,15 +774,14 @@ static bool name_is(const u8 *n, u16 units, const char *a)
 
 /*
  * A one-run stream table of ours against Windows' @val: Windows' LCN
- * replaced by ours (once), the delta-key form and the free gap taken as
- * ours (F-WR-077, F-BTREE-062)
+ * replaced by ours (once), the free gap taken as ours (F-BTREE-062)
  */
 static bool one_run_same(struct refs_wdata_ctx *c, struct refs_wext_map *m,
 			 const struct refs_wext_map *wm, bool integ, u8 *val,
 			 u32 len, u8 *ours)
 {
 	struct refs_iroot ir;
-	u32 k, hits = 0, tlen, h, ks, nr, re;
+	u32 k, hits = 0, tlen, h, ks, re;
 	u8 lb[8];
 
 	if (refs_wres_table(c->v, m, c->size, integ, false, ours, 65536,
@@ -817,13 +797,9 @@ static bool one_run_same(struct refs_wdata_ctx *c, struct refs_wext_map *m,
 		return false;
 	h = ir.ihdr_off;
 	ks = refs_le32(val + h + REFS_IHDR_KIDX_START_OFF);
-	nr = refs_le32(val + h + REFS_IHDR_ROW_COUNT_OFF);
 	re = refs_le32(val + h + REFS_IHDR_ROWS_END_OFF);
-	val[h + REFS_IHDR_NODE_FLAGS_OFF] &= ~0x08;
 	if (re < ks && h + ks <= len)
 		memset(val + h + re, 0, ks - re);
-	for (k = 0; k < nr && h + ks + 4 * k + 4 <= tlen; k++)
-		memcpy(val + h + ks + 4 * k + 2, ours + h + ks + 4 * k + 2, 2);
 	return !memcmp(ours, val, tlen);
 }
 

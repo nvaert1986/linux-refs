@@ -387,22 +387,35 @@ enum refs_acls refs_alloc_class(const struct refs_alloc *al,
  *	rule: "set 0x2000 or 0x4000 only exactly from the bitmap"; F-WR-100:
  *	the states Windows leaves after every step)
  *
+ * A metadata container or the last one that is marked full (0x4001) and has
+ * free clusters again goes back to 0x0001 (F-WR-100). The mark is never set
+ * here.
+ *
  * Return: true for a container of class DATA on 3.7 or 3.14 (its state is
- * one of 0x0000, 0x2000 and 0x4000, F-WR-042); false otherwise, @state
+ * one of 0x0000, 0x2000 and 0x4000, F-WR-042), and for one whose 0x4001 has
+ * to go; false otherwise, @state
  * untouched: 3.4 keeps 0x0000 throughout (F-WR-100), 3.1 to 3.3 never
  * change a state word (F-WR-130) and other classes keep their word.
  */
 bool refs_alloc_data_state(const struct refs_alloc *al, u32 k, u32 *state)
 {
-	const struct refs_acont *c;
-	u64 alloc;
-
 	const struct refs_ver_rules *vr = refs_ver_rules(al->vkey);
+	const struct refs_acont *c;
+	enum refs_acls cls;
+	u64 alloc;
 
 	if (!vr || !vr->data_states || k >= al->ncont)
 		return false;
 	c = &al->cont[k];
-	if (refs_alloc_class(al, c) != REFS_ACLS_DATA)
+	cls = refs_alloc_class(al, c);
+	if (cls == REFS_ACLS_META || cls == REFS_ACLS_TAIL) {
+		if (c->flags != (REFS_CF_FULL | REFS_CF_META) ||
+		    refs_alloc_cont_alloc(al, c->start, c->len) == c->len)
+			return false;
+		*state = REFS_CF_META;
+		return true;
+	}
+	if (cls != REFS_ACLS_DATA)
 		return false;
 	alloc = refs_alloc_cont_alloc(al, c->start, c->len);
 	*state = !alloc ? REFS_CF_EMPTY : alloc == c->len ? REFS_CF_FULL :
@@ -955,6 +968,12 @@ static bool free_class_ok(const struct refs_alloc *al,
 	if (vr && vr->old)
 		return cls != REFS_ACLS_LOG && cls != REFS_ACLS_RESERVED &&
 		       cls != REFS_ACLS_UNKNOWN;
+	/*
+	 * Windows uses the last container too when the others are full (file
+	 * data seen on 3.14); the backup superblocks there are in the fixed set
+	 */
+	if (cls == REFS_ACLS_TAIL)
+		return k == REFS_WA_DATA || k == REFS_WA_PAGE;
 	if (k == REFS_WA_DATA)
 		return cls == REFS_ACLS_DATA || cls == REFS_ACLS_META;
 	/* pages may sit in a data container too (F-WR-117) */

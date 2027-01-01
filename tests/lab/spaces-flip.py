@@ -42,7 +42,10 @@ import shlex
 import subprocess
 import sys
 
-CACHE_GLOBS = ("/mnt/vm/*/cache", "/mnt/vm/*/cache/*")
+# the second pair: folders of the cache that live on another disk, a symlink
+# in their place
+CACHE_GLOBS = ("/mnt/vm/*/cache", "/mnt/vm/*/cache/*",
+               "/run/media/*/linux-refs-lab", "/run/media/*/linux-refs-lab/*")
 
 
 class FlipError(Exception):
@@ -50,7 +53,7 @@ class FlipError(Exception):
 
 
 def in_cache(path):
-    """True when PATH (resolved) lies under /mnt/vm/<project>/cache."""
+    """True when PATH (resolved) lies in the image cache (CACHE_GLOBS)."""
     real = os.path.realpath(path)
     for pattern in CACHE_GLOBS:
         if fnmatch.fnmatch(real, pattern):

@@ -345,7 +345,10 @@ int refs_wsep_name(const u16 *upcase, refs_key_cmp cmp, const void *cmp_ctx,
  * Return: REFS_WSEP_DIR for directories (0x130), REFS_WSEP_VCN for stream
  * tables (0x1A0, 0x200; 0x120 on 3.1 and 3.2: 0x1A0's rows, F-V31-007,
  * and leaves after a split based on the VCN of the separator to their
- * left, F-WR-131 W-3b), REFS_WSEP_LAST for every other table.
+ * left, F-WR-131 W-3b), REFS_WSEP_RANGE for the allocator tables (0xE010),
+ * REFS_WSEP_LAST for every other table. The block reference counts (0xE0B0)
+ * and the integrity state (0xE080) have separators of ranges too, but the
+ * writer never splits a page there: it only updates rows of the same size.
  */
 enum refs_wsep_table refs_wsep_table_of(u32 schema)
 {
@@ -356,6 +359,8 @@ enum refs_wsep_table refs_wsep_table_of(u32 schema)
 	case REFS_WSEP_SCHEMA_STREAM2:
 	case REFS_WSEP_SCHEMA_STREAM31:
 		return REFS_WSEP_VCN;
+	case REFS_WSEP_SCHEMA_RANGE:
+		return REFS_WSEP_RANGE;
 	}
 	return REFS_WSEP_LAST;
 }
@@ -425,6 +430,24 @@ static int sep_vcn(refs_key_cmp cmp, const void *cmp_ctx, const u8 *left,
 		}
 	}
 	return sep_last(left, llen, out, outmax, outlen);
+}
+
+/**
+ * refs_wsep_range_last() - the last block a key of a range table covers
+ * @key: a key (first block, blocks), at least 16 bytes; a separator of the
+ *	right form (last block, 1) too
+ * @klen: its length
+ *
+ * Return: the block; the first one when the key has no usable length.
+ */
+u64 refs_wsep_range_last(const u8 *key, u16 klen)
+{
+	u64 first = refs_le64(key), n;
+
+	if (klen < REFS_WSEP_VCN_KEY_LEN)
+		return first;
+	n = refs_le64(key + 8);
+	return n && first + (n - 1) >= first ? first + (n - 1) : first;
 }
 
 /* Ranges (first, count): the last one the left page covers, then 1 */

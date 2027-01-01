@@ -198,7 +198,9 @@ the target Windows are open).
 |---|---|
 | Reading | Yes |
 | Writing, deleting, renaming, changing anything | No: every mount is read-only, every change fails with `EROFS` |
-| `fsck`, repair, formatting, labelling | No |
+| Check and repair | **`fsck.refs`** (new in 2.0.0-beta8, experimental): checks ReFS 1.1, 1.2, 3.1 to 3.4, 3.7 and 3.14; repairs damage that has one right answer, never at the cost of a file, with an undo file (the kinds per version are in [USAGE](USAGE.md)). A repair needs a raw image or a device |
+| Formatting | `mkfs.refs` (2.0, experimental), see [USAGE](USAGE.md) |
+| Labelling | No |
 | NFS export of a kernel mount | **Yes, of a read-only mount** (new in 2.0.0-beta3, from 1.6): handles of the volume's own IDs and the creation time, valid across remounts of an unchanged volume, `ESTALE` for a deleted file; `.refs-streams` entries only while cached; reconnecting an uncached directory needs ReFS 3.4, 3.7 or 3.14 (`ESTALE` elsewhere). Not of a read-write mount: while it is writable no handle resolves (`ESTALE`, logged), until a remount to read-only |
 | Idmapped mounts (kernel driver) | **Yes** (new in 2.0.0-beta3, from 1.6), read-only and read-write |
 | Volume label and UUID | **Read** (new in 2.0.0-beta3, from 1.6): `refs-info`, `FS_IOC_GETFSLABEL` (kernel, refs-fuse), `FS_IOC_GETFSUUID` (kernel, the volume serial); the label on ReFS 3.4, 3.7 and 3.14. Setting the label: no |

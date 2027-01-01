@@ -328,6 +328,133 @@ static void map_first_allocation_refused(struct kunit *test)
 }
 
 /*
+ * A free into a used row over several containers, as Windows merges full
+ * ones on 3.14 (F-WR-139): only the container of the freed clusters gets a
+ * bitmap, the rest stays one used row on each side; every row can be written
+ * and is valid. With 64 KiB clusters the bitmap of the whole row would
+ * have fitted a page.
+ */
+static void map_free_long_used(struct kunit *test)
+{
+	static const u32 conts[] = { 0x4000, 0x400 };
+	static const u16 ncs[] = { 0, REFS_AROW_NC_USED };
+	struct refs_alloc *alp = fx_new(test);
+	u32 i;
+
+	for (i = 0; i < 4; i++) {
+		u32 cc = conts[i & 1], len, k;
+		u16 nc = ncs[i >> 1];
+		struct refs_arow *r;
+		u8 *val;
+
+		val = kunit_kzalloc(test, 8192, GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, val);
+		KUNIT_ASSERT_EQ(test, refs_alloc_init(alp, 14, 8ULL * cc, cc), 0);
+		KUNIT_ASSERT_EQ(test, fx_whole(alp, REFS_AT_MEDIUM, cc, 6ULL * cc,
+					       true), 0);
+		row(alp, REFS_AT_MEDIUM, 0)->nc = nc;
+		fx_sums(alp);
+		/* in the middle, then over the end of one container */
+		KUNIT_ASSERT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM,
+							3 * cc + 5, 2, false), 0);
+		KUNIT_ASSERT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 3);
+		r = row(alp, REFS_AT_MEDIUM, 0);
+		KUNIT_EXPECT_EQ(test, r->len, 2 * cc);
+		KUNIT_EXPECT_NULL(test, r->bm);
+		KUNIT_EXPECT_EQ(test, r->free, 0);
+		KUNIT_EXPECT_EQ(test, r->nc, nc);
+		r = row(alp, REFS_AT_MEDIUM, 1);
+		KUNIT_EXPECT_EQ(test, r->start, 3 * cc);
+		KUNIT_EXPECT_EQ(test, r->len, cc);
+		KUNIT_EXPECT_NOT_NULL(test, r->bm);
+		KUNIT_EXPECT_EQ(test, r->free, 2);
+		r = row(alp, REFS_AT_MEDIUM, 2);
+		KUNIT_EXPECT_EQ(test, r->start, 4 * cc);
+		KUNIT_EXPECT_EQ(test, r->len, 3 * cc);
+		KUNIT_EXPECT_EQ(test, r->flags, REFS_AF_WHOLE);
+		KUNIT_EXPECT_EQ(test, r->free, 0);
+		KUNIT_EXPECT_EQ(test, r->nc, nc);
+		KUNIT_ASSERT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM,
+							6 * cc - 2, 4, false), 0);
+		KUNIT_EXPECT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 5);
+		KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].free, 6);
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+		for (k = 0; k < alp->t[REFS_AT_MEDIUM].n; k++) {
+			r = row(alp, REFS_AT_MEDIUM, k);
+			KUNIT_EXPECT_EQ(test, refs_arow_encode(r, val, 8192, &len),
+					0);
+			KUNIT_EXPECT_TRUE(test, !r->bm || r->len == cc);
+		}
+		/* taken back whole by an abort */
+		KUNIT_ASSERT_EQ(test, refs_alloc_begin(alp), 0);
+		KUNIT_ASSERT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 2 * cc,
+							1, false), 0);
+		KUNIT_EXPECT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 6);
+		refs_alloc_abort(alp);
+		KUNIT_ASSERT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 5);
+		KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 0)->len, 2 * cc);
+		/* a count that does not say whose clusters it counts: refused */
+		row(alp, REFS_AT_MEDIUM, 0)->nc = 7;
+		KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, cc, 1,
+							false), -EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, alp->why, REFS_AQ_FREE_USED);
+		/* the first and the last container, and one freed whole */
+		refs_alloc_release(alp);
+		KUNIT_ASSERT_EQ(test, refs_alloc_init(alp, 14, 8ULL * cc, cc), 0);
+		KUNIT_ASSERT_EQ(test, fx_whole(alp, REFS_AT_MEDIUM, cc, 6ULL * cc,
+					       true), 0);
+		row(alp, REFS_AT_MEDIUM, 0)->nc = nc;
+		fx_sums(alp);
+		KUNIT_ASSERT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, cc, 1,
+							false), 0);
+		KUNIT_EXPECT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 2);
+		KUNIT_ASSERT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM,
+							7 * cc - 1, 1, false), 0);
+		KUNIT_EXPECT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 3);
+		KUNIT_ASSERT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 4 * cc,
+							cc, false), 0);
+		KUNIT_ASSERT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 5);
+		r = row(alp, REFS_AT_MEDIUM, 2);
+		KUNIT_EXPECT_EQ(test, r->start, 4 * cc);
+		KUNIT_EXPECT_EQ(test, r->len, cc);
+		KUNIT_EXPECT_EQ(test, r->free, cc);
+		KUNIT_EXPECT_EQ(test, r->nc, 0);
+		KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+		refs_alloc_release(alp);
+	}
+}
+
+/*
+ * A page freed in a container full of pages, +0x16 0xFFFF (F-WR-139, F-WR-140):
+ * the bitmap row counts the pages that are left
+ */
+static void map_free_full_meta(struct kunit *test)
+{
+	struct refs_alloc *alp = fx_new(test);
+	struct refs_arow *r;
+
+	KUNIT_ASSERT_EQ(test, refs_alloc_init(alp, 14, 0x20000, 0x4000), 0);
+	KUNIT_ASSERT_EQ(test, fx_whole(alp, REFS_AT_MEDIUM, 0x4000, 0xC000, true),
+			0);
+	fx_sums(alp);
+	alp->sum[REFS_AT_MEDIUM].meta = 0xC000;
+	KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 0)->nc, REFS_AROW_NC_USED);
+	/* the middle one of three merged containers */
+	KUNIT_ASSERT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0x8100, 4, true),
+			0);
+	KUNIT_ASSERT_EQ(test, alp->t[REFS_AT_MEDIUM].n, 3);
+	r = row(alp, REFS_AT_MEDIUM, 1);
+	KUNIT_EXPECT_NOT_NULL(test, r->bm);
+	KUNIT_EXPECT_EQ(test, r->free, 4);
+	KUNIT_EXPECT_EQ(test, r->nc, 0x4000 - 4);
+	KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 0)->nc, REFS_AROW_NC_USED);
+	KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 2)->nc, REFS_AROW_NC_USED);
+	KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].meta, 0xC000 - 4);
+	KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+	refs_alloc_release(alp);
+}
+
+/*
  * T009, Q-115 G-25: a free into a used row without bitmap turns it into a
  * bitmap row in place (+0x16 kept, 0xFFFF becomes 0); a free into a 3.4
  * range with no 0x21 row adds a bitmap row for the container (+0x16 the
@@ -765,6 +892,8 @@ static struct kunit_case refs_alloc_map_test_cases[] = {
 	KUNIT_CASE(map_find_run),
 	KUNIT_CASE(map_first_allocation),
 	KUNIT_CASE(map_first_allocation_refused),
+	KUNIT_CASE(map_free_long_used),
+	KUNIT_CASE(map_free_full_meta),
 	KUNIT_CASE(map_free_unknown_states),
 	KUNIT_CASE(map_tables),
 	KUNIT_CASE(map_across_rows),

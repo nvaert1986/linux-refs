@@ -8,7 +8,8 @@
 # status here only says whether the Windows check itself passed.
 #
 # Usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [--keep]
-#                    [--accept-test] [--expected MANIFEST] [--usn] [--unread] [--show-vm]
+#                    [--accept-test] [--expected MANIFEST] [--usn] [--unread] [--again]
+#                    [--show-vm]
 #
 #   IMAGE   a raw partition image (the ReFS volume alone), a raw GPT disk or a
 #           fixed VHD (a whole disk). The original is never attached: a copy is.
@@ -46,8 +47,17 @@
 #           only recorded (stage unread-ro); then every file is read on the
 #           volume mounted for writing (manifest-rw.json), and after that the
 #           read-only scan has to pass. Not with --mount-only.
+#   --again after the step (or the checks) take the volume offline, mount it for
+#           writing once more in the same session, list and hash every file
+#           (manifest-again.json) and look at the event logs again: a volume that
+#           Windows changed has to survive Windows' next mount (pingpong.sh). Not with
+#           --mount-only, and not on ReFS 1.x, which mounts twice already.
 #   --show-vm
 #           print the VM the image would run on and stop (no VM, no lock)
+#
+# WINCHECK_LOCK_HELD=1: the caller holds the VM lock itself, for several
+# sessions in a row with no other VM in between:
+#   flock -o LOCK_FILE env WINCHECK_LOCK_HELD=1 PROGRAM...
 #
 # ReFS 1.x (spec 057 T013, RT-1 to RT-3): Windows Server 2012 and 2012 R2 have
 # no refsutil, and the guest script does not try a read-only mount there. It
@@ -125,12 +135,12 @@ PASS_FILTER='.complete == true and ((.errors // []) | length) == 0 and ([.stages
 # jq filter: what --accept-test adds to result.json of a marked volume
 ACCEPT_TEST_FILTER='. + {test_build: true, accept_test: true, evidence: "test-build volume: evidence for a gap, not a release gate result"}'
 READY_TIMEOUT=300
-RUN_TIMEOUT=3600
+RUN_TIMEOUT="${WINCHECK_TIMEOUT:-3600}"	# seconds; a step of many GiB needs more
 
 usage() {
 	cat >&2 <<'USAGE'
 usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [--keep] [--accept-test]
-                   [--expected MANIFEST] [--usn] [--unread] [--show-vm]
+                   [--expected MANIFEST] [--usn] [--unread] [--again] [--show-vm]
        wincheck.sh --members DISK... (--pool-version N | --vm NAME) [--space NAME]
                    [--step FILE | --mount-only] [--out DIR] [--keep]
   IMAGE: raw partition image, raw GPT disk or fixed VHD (never attached itself)
@@ -150,6 +160,8 @@ usage: wincheck.sh IMAGE [--step FILE | --mount-only] [--vm NAME] [--out DIR] [-
   --unread     an upgraded volume whose files nobody opened since: the read-only
                scan may fail before the files were read on the volume mounted
                for writing, and has to pass afterwards
+  --again      after the step: offline, mounted for writing once more, every file
+               listed and hashed (manifest-again.json), the event logs once more
   --show-vm    print the VM the image would run on and stop
   --step FILE  step file (format v1) executed in the guest
   --mount-only online read-write, idle 60 s, offline, capture; no scan, no step
@@ -179,6 +191,7 @@ expected=""
 show_vm=0
 usn=0
 unread=0
+again=0
 v1x=0	# a ReFS 1.x volume (spec 057)
 disk4k=0	# a volume with 4096-byte sectors, in a carrier
 positional=()
@@ -237,6 +250,10 @@ while (($#)); do
 		unread=1
 		shift
 		;;
+	--again)
+		again=1
+		shift
+		;;
 	--show-vm)
 		show_vm=1
 		shift
@@ -277,6 +294,11 @@ fi
 if ((mount_only && unread)); then
 	usage
 	echo "wincheck.sh: --mount-only cannot be combined with --unread (it lets nothing read the volume)" >&2
+	exit 2
+fi
+if ((again && (mount_only || members_mode))); then
+	usage
+	echo "wincheck.sh: --again cannot be combined with --mount-only or --members" >&2
 	exit 2
 fi
 if [[ -n "$vm_override" ]] && [[ -z "${LAB_VM_NAME[$vm_override]:-}" ]]; then
@@ -388,6 +410,9 @@ if [[ -n "$vm_override" ]]; then
 	esac
 	vm="$vm_override"
 fi
+if ((again && v1x)); then
+	lab_die "--again is not for ReFS $ver: its check mounts the volume twice already"
+fi
 if ((show_vm)); then
 	echo "$vm"
 	exit 0
@@ -436,7 +461,12 @@ name=$(vbox_name "$vm")
 
 # --- the VM lock -------------------------------------------------------------
 exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
+if [[ "${WINCHECK_LOCK_HELD:-0}" == 1 ]]; then
+	# the caller holds it for a row of sessions: see WINCHECK_LOCK_HELD above
+	if flock -n 9; then
+		lab_die "WINCHECK_LOCK_HELD=1, but nobody holds $LOCK_FILE"
+	fi
+elif ! flock -n 9; then
 	lab_log "waiting for the VM lock ($LOCK_FILE)"
 	flock 9
 fi
@@ -444,7 +474,12 @@ fi
 # lock with it
 # shellcheck disable=SC2329 # called by vbox.sh too
 VBoxManage() { command VBoxManage "$@" 9>&-; }
-[[ "$(vbox_state "$vm")" == "poweroff" ]] || lab_die "VM $name must be powered off"
+case "$(vbox_state "$vm")" in
+poweroff) ;;
+aborted) # the host went down with the VM running: the snapshot is restored below
+	lab_log "VM $name was cut off in an earlier run; it starts from its snapshot" ;;
+*) lab_die "VM $name must be powered off" ;;
+esac
 
 disk="$out/disk.vhd"
 # the attached VHD copies, one per SATA port from 1 (one for a single image)
@@ -553,6 +588,9 @@ fi
 if ((unread)); then
 	args+=(-Unread)
 fi
+if ((again)); then
+	args+=(-Again)
+fi
 if ((disk4k)); then
 	args+=(-Disk4k)
 fi
@@ -572,6 +610,9 @@ vbox_guest_run "$vm" "$RUN_TIMEOUT" "$GUEST_PS" "${args[@]}" 2>&1 | tr -d '\r' >
 set -e
 
 back=(result.json manifest-ro.json manifest-rw.json manifest-after.json ops.json guest-script.log)
+if ((again)); then
+	back+=(manifest-again.json)
+fi
 if ((usn)); then
 	back+=(before.usn-query.txt before.usn.csv after.usn-query.txt after.usn.csv)
 fi
@@ -644,6 +685,10 @@ if ((usn)); then
 			exit 1
 		fi
 	done
+fi
+if ((again)) && [[ ! -s "$out/manifest-again.json" ]]; then
+	lab_log "manifest-again.json did not come back from the guest (see $out/guest.log)"
+	exit 1
 fi
 # ReFS 1.x: no newer Windows may have raised a version in it
 if ((v1x)); then

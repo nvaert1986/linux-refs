@@ -34,6 +34,8 @@
 #define refs_strict_supported refs_strict_supported_s8
 #define refs_strict_run refs_strict_run_s8
 #define refs_strict_free refs_strict_free_s8
+#define refs_strict_new_fix refs_strict_new_fix_s8
+#define refs_strict_new_run refs_strict_new_run_s8
 #include "../refs_strict.c"
 #undef refs_strict_supported
 #undef refs_strict_run

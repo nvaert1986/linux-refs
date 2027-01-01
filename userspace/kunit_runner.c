@@ -14,7 +14,7 @@
 #include "refs_pcache.h"
 #include "refs_user.h"
 
-#define MAX_SUITES 128
+#define MAX_SUITES 160
 
 static struct kunit_suite *suites[MAX_SUITES];
 static int nsuites;

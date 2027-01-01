@@ -447,6 +447,32 @@ struct v1 {
 static void find(struct v1 *s, enum rule id, const char *fmt, ...)
 	__printf(3, 4);
 
+/* The repair class of a rule (spec 058): only what has one right value */
+static enum refs_strict_cls rule_cls(enum rule id)
+{
+	switch (id) {
+	case R_SB_BAD:
+		return REFS_CLS_SUPB;
+	case R_CK_BAD:
+		return REFS_CLS_CKPT;
+	case R_AL_WORDS:
+		return REFS_CLS_COUNT;
+	case R_AL_DATA:
+	case R_AL_PAGE:
+	case R_AL_OWN:
+	case R_AL_0C:
+	case R_AL_FIXED:
+		return REFS_CLS_INUSE;
+	case R_LEAK:
+	case R_LEAK_0C:
+		return REFS_CLS_LEAK;
+	case R_SIZE:
+		return REFS_CLS_SIZE;
+	default:
+		return REFS_CLS_NONE;
+	}
+}
+
 static void find(struct v1 *s, enum rule id, const char *fmt, ...)
 {
 	enum refs_strict_sev sev = rules[id].sev;
@@ -459,6 +485,7 @@ static void find(struct v1 *s, enum rule id, const char *fmt, ...)
 	va_start(ap, fmt);
 	refs_strict_vadd(s->r, sev, rules[id].check, rules[id].fact, fmt, ap);
 	va_end(ap);
+	refs_strict_at(s->r, &(struct refs_strict_place){ .cls = rule_cls(id) });
 }
 
 /* A line of information: what was not checked, or not known */
@@ -1425,6 +1452,7 @@ struct rec {
 	u64 jmax;		/* the maximum size there */
 	u64 jsize;		/* the size of its stream */
 	const u8 *si;
+	const struct row *row;	/* its own, in the directory's table */
 	u32 data;		/* unnamed 0x80 attributes */
 	u32 n38;
 	u32 n90;
@@ -1482,6 +1510,24 @@ static void split_part(struct walk *w, struct rec *c, const struct row *r)
 		     w->where, refs_le32(r->key + 8), r->vlen, off, total, max);
 }
 
+/* The size in the record of @c has to be @size (spec 058 R12) */
+static void keep_size(struct v1 *s, const struct rec *c, u64 size)
+{
+	const struct refs_strict_fix in = {
+		.cls = REFS_CLS_SIZE, .field = REFS_WREC_F_SIZE,
+		.dir = c->dir, .want = size,
+	};
+	struct refs_strict_fix *f;
+
+	if (!s->r->keep || c->journal)
+		return;
+	f = refs_strict_new_fix(s->r, &in, c->row->klen);
+	if (f)
+		memcpy(f->key, c->row->key, c->row->klen);
+	else
+		s->nomem = true;
+}
+
 /* The stream summary against the standard information and the extents */
 static void check_sizes(struct walk *w, struct rec *c, const u8 *v,
 			const struct extents *x, bool walked)
@@ -1510,9 +1556,11 @@ static void check_sizes(struct walk *w, struct rec *c, const u8 *v,
 		find(s, R_STREAMFL,
 		     "%s: the stream summary starts with 0x%x, 1 or 0x80000001 expected",
 		     where, refs_le32(v + 0x28));
-	if (size != si_size)
+	if (size != si_size) {
 		find(s, R_SIZE, "%s: size %llu in the record, %llu in its stream table",
 		     where, ULL(si_size), ULL(size));
+		keep_size(s, c, size);
+	}
 	if (size > U64_MAX - CLUSTER || alloc != (size + CLUSTER - 1) / CLUSTER * CLUSTER)
 		find(s, R_ALLOCSZ, "%s: allocated size %llu for a size of %llu",
 		     where, ULL(alloc), ULL(size));
@@ -1718,6 +1766,7 @@ static void check_record(struct walk *dw, const struct row *r, struct dir *d,
 		return;
 	}
 	c.si = r->val + SI_OFF;
+	c.row = r;
 	attr = refs_le32(c.si + 0x20);
 	c.journal = !d && dw->owner == OBJ_SYSTEM &&
 		    refs_le64(c.si + 0x28) == OBJ_SYSTEM &&
@@ -2725,6 +2774,51 @@ static void check_alloc(struct v1 *s)
 		     ULL(bleaks), ULL(bfirst));
 }
 
+static void keep_bit(struct v1 *s, u64 at, enum refs_strict_cls cls, bool blocks)
+{
+	struct refs_strict_report *r = s->r;
+	struct refs_strict_run *p = r->nruns ? &r->runs[r->nruns - 1] : NULL;
+	const struct refs_strict_run run = {
+		.lcn = at, .len = 1, .cls = cls, .blocks = blocks,
+	};
+
+	if (p && p->cls == cls && p->blocks == blocks && p->lcn + p->len == at)
+		p->len++;
+	else if (refs_strict_new_run(r, &run))
+		s->nomem = true;
+}
+
+/*
+ * For a repair: every cluster and every block of the runs whose bit is wrong
+ * by the rules of check_alloc(), with nothing left out for the list
+ */
+static void keep_alloc(struct v1 *s)
+{
+	const u64 ck[2] = { s->vol->sb.ckpt_lcn[0], s->vol->sb.ckpt_lcn[1] };
+	u64 i, b;
+
+	for (i = 0; i < s->nclusters; i++) {
+		bool own = bit(s->data, i) || bit(s->named, i);
+
+		/* fixed_block() has marked its blocks as pages */
+		for (b = i * BPC; b < (i + 1) * BPC; b++)
+			own = own || bit(s->page, b) || bit(s->run, b);
+		if (own != bit(s->used, i))
+			keep_bit(s, i, own ? REFS_CLS_INUSE : REFS_CLS_LEAK,
+				 false);
+	}
+	for (b = 0; b < s->nblocks; b++) {
+		if (!bit(s->run, b))
+			continue;
+		if (bit(s->page, b) && !bit(s->busy, b))
+			keep_bit(s, b, REFS_CLS_INUSE, true);
+		else if (!bit(s->page, b) && bit(s->busy, b) &&
+			 b >= NFIXED_0C && b / BPC != (s->nblocks - 1) / BPC &&
+			 b / BPC != ck[0] / BPC && b / BPC != ck[1] / BPC)
+			keep_bit(s, b, REFS_CLS_LEAK, true);
+	}
+}
+
 static void walk_roots(struct v1 *s, const u8 *ck)
 {
 	static const struct {
@@ -2893,6 +2987,12 @@ int refs_strict_v1x_run(struct refs_volume *vol, struct refs_strict_report *r)
 		check_pc(&s);
 	}
 	check_alloc(&s);
+	if (r->keep && !s.partial) {
+		keep_alloc(&s);
+		r->data = s.data;
+		s.data = NULL;
+		r->exact = true;
+	}
 	if (s.clock_over)
 		find(&s, R_CLOCK,
 		     "%llu pages with a clock above the checkpoint's 0x%llx (first at block 0x%llx, highest 0x%llx)",

@@ -9,6 +9,7 @@
  * Invented names and values only.
  */
 #include <fcntl.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,7 @@ struct rt {
 	u32 plen;
 	u64 lsn;		/* the next entry's LSN */
 	u64 prev;
+	bool clean;	/* rt_window() keeps the clean mark (F-WR-142) */
 };
 
 static void rt_init(struct kunit *test, struct rt *r, const char *ver)
@@ -1477,7 +1479,8 @@ static void rt_window(struct kunit *test, struct rt *r, u8 *k, u16 *kl,
 	path[1].schema = own[r->o.minor == 4 ? 0 : r->o.minor == 7 ? 1 : 2];
 	refs_put_le64(v, 0x01D0000012345678ULL);
 	refs_put_le32(off, 8);
-	rt_unclean(test, r);
+	if (!r->clean)
+		rt_unclean(test, r);
 	rt_batch(test, r, &rec, 1);
 	rt_entry(test, r);
 }
@@ -1493,7 +1496,8 @@ static void replay_write(struct kunit *test)
 {
 	size_t i;
 
-	for (i = 0; i < ARRAY_SIZE(vers); i++) {
+	for (i = 0; i < 2 * ARRAY_SIZE(vers); i++) {
+		const char *ver = vers[i % ARRAY_SIZE(vers)];
 		struct rt *r = calloc(1, sizeof(*r));
 		struct refs_wsess *w = calloc(1, sizeof(*w));
 		u8 k[REFS_WDIR_NAME_KEY_MAX], v[16];
@@ -1509,7 +1513,8 @@ static void replay_write(struct kunit *test)
 
 		KUNIT_ASSERT_NOT_NULL(test, r);
 		KUNIT_ASSERT_NOT_NULL(test, w);
-		rt_init(test, r, vers[i]);
+		rt_init(test, r, ver);
+		r->clean = i >= ARRAY_SIZE(vers);
 		rt_window(test, r, k, &kl, v);
 		KUNIT_ASSERT_EQ(test, refs_filedev_open(r->path, &rw), 0);
 		ctl_read(test, rw, &c0);
@@ -1518,7 +1523,7 @@ static void replay_write(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(r->path, &rw), 0);
 		ret = refs_replay_prepare(rw, NULL, REFS_REPLAY_WRITE, 0, &res);
 		if (ret)
-			printf("        # %s: %d %s\n", vers[i], res.why, res.msg);
+			printf("        # %s: %d %s\n", ver, res.why, res.msg);
 		KUNIT_ASSERT_EQ(test, ret, 0);
 		KUNIT_EXPECT_EQ(test, res.clock, r->ck_clock + 1);
 		KUNIT_EXPECT_EQ(test, res.applied, 1);
@@ -1581,7 +1586,8 @@ static void replay_crash(struct kunit *test)
 {
 	size_t i;
 
-	for (i = 0; i < ARRAY_SIZE(vers); i++) {
+	for (i = 0; i < 2 * ARRAY_SIZE(vers); i++) {
+		const char *ver = vers[i % ARRAY_SIZE(vers)];
 		struct rt *a = calloc(1, sizeof(*a)), *b = calloc(1, sizeof(*b));
 		u8 k[REFS_WDIR_NAME_KEY_MAX], v[16];
 		struct span *sp = NULL;
@@ -1595,8 +1601,10 @@ static void replay_crash(struct kunit *test)
 
 		KUNIT_ASSERT_NOT_NULL(test, a);
 		KUNIT_ASSERT_NOT_NULL(test, b);
-		rt_init(test, a, vers[i]);
-		rt_init(test, b, vers[i]);
+		rt_init(test, a, ver);
+		rt_init(test, b, ver);
+		a->clean = i >= ARRAY_SIZE(vers);
+		b->clean = a->clean;
 		rt_window(test, a, k, &kl, v);
 		rt_window(test, b, k, &kl, v);
 		/* the reference run on the twin: its events */
@@ -1646,19 +1654,19 @@ static void replay_crash(struct kunit *test)
 			KUNIT_EXPECT_TRUE(test, vol->ck.unclean);
 			KUNIT_EXPECT_EQ_MSG(test, vol->ck.clock, j > disc ?
 					    a->ck_clock + 1 : a->ck_clock,
-					    "%s cut at %u of %u", vers[i], j, n);
+					    "%s cut at %u of %u", ver, j, n);
 			refs_volume_close(vol);
 			/* the next mount: the same result */
 			ret = refs_replay_prepare(rw, NULL, REFS_REPLAY_WRITE, 0,
 						  &res);
 			if (ret)
 				printf("        # %s cut at %u of %u (discard %u): %s\n",
-				       vers[i], j, n, disc, res.msg);
+				       ver, j, n, disc, res.msg);
 			KUNIT_EXPECT_EQ(test, ret, 0);
 			KUNIT_EXPECT_EQ(test, dir_row(test, rw, k, kl, &f, NULL,
 						      NULL), 0);
 			KUNIT_EXPECT_EQ_MSG(test, f.ok, true, "%s cut at %u",
-					    vers[i], j);
+					    ver, j);
 			KUNIT_EXPECT_MEMEQ(test, f.val + 0x28 + 8, v, 8);
 			KUNIT_ASSERT_EQ(test, refs_volume_open(rw, NULL, &vol),
 					0);
@@ -1668,7 +1676,7 @@ static void replay_crash(struct kunit *test)
 			cuts++;
 		}
 		printf("        # %s: %u events, discard checkpoint at %u, %u cuts\n",
-		       vers[i], n, disc, cuts);
+		       ver, n, disc, cuts);
 		for (j = 0; j < nsp; j++)
 			free(sp[j].old);
 		free(sp);
@@ -1756,7 +1764,118 @@ static void replay_ctl(struct kunit *test)
 	free(blk);
 }
 
+/*
+ * Entries after the position of a checkpoint that carries the clean mark:
+ * Windows replays them all the same, so the open takes the volume for one that
+ * was not shut down cleanly and writing without a replay is refused. Entries
+ * of an earlier pass (the volume as mkfs.refs left it has none) do not count,
+ * nor does the older checkpoint or a reopen of the writer.
+ */
+static void replay_clean_mark(struct kunit *test)
+{
+	struct rt *r = calloc(1, sizeof(*r));
+	const struct refs_open_opts again = { .again = true };
+	char msg[REFS_WGATE_MSG_LEN];
+	u8 blk[REFS_MLOG_BLOCK];
+	struct refs_volume *vol;
+	struct refs_dev *raw;
+	unsigned int i;
+	u32 k, n;
+
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	for (i = 0; i < 3; i++) {
+		rt_init(test, r, vers[i]);
+		for (k = 0; k < 3; k++) {
+			if (k)
+				rt_entry(test, r);
+			KUNIT_ASSERT_EQ(test, refs_filedev_open(r->path, &raw), 0);
+			KUNIT_ASSERT_EQ(test, refs_volume_open(raw, NULL, &vol), 0);
+			KUNIT_EXPECT_EQ(test, vol->ck.unclean, k > 0);
+			KUNIT_EXPECT_EQ(test, refs_mlog_pending(vol, &n), 0);
+			KUNIT_EXPECT_EQ(test, n, k);
+			msg[0] = 0;
+			KUNIT_EXPECT_EQ(test, refs_wgate_unclean(vol, 0, msg,
+								 sizeof(msg)),
+					k ? -EROFS : 0);
+			/* the clock of a replay does not open it either */
+			refs_volume_close(vol);
+			KUNIT_ASSERT_EQ(test, refs_volume_open(raw, &again, &vol), 0);
+			KUNIT_EXPECT_FALSE(test, vol->ck.unclean);
+			KUNIT_EXPECT_EQ(test, refs_wgate_unclean(vol, vol->ck.clock,
+								 msg, sizeof(msg)),
+					k ? -EROFS : 0);
+			KUNIT_EXPECT_EQ(test, !!strstr(msg, "redo log"), !!k);
+			refs_volume_close(vol);
+			refs_dev_put(raw);
+		}
+		rt_free(r);
+		/* one entry of a form the scan does not know: it counts */
+		rt_init(test, r, vers[i]);
+		rt_entry(test, r);
+		pread_all(test, r->path, r->log_area + (u32)r->prev * 4096ULL, blk,
+			  sizeof(blk));
+		refs_put_le32(blk + 0x38, 2);
+		pwrite_all(test, r->path, r->log_area + (u32)r->prev * 4096ULL, blk,
+			   sizeof(blk));
+		KUNIT_ASSERT_EQ(test, refs_filedev_open(r->path, &raw), 0);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(raw, NULL, &vol), 0);
+		KUNIT_EXPECT_TRUE(test, vol->ck.unclean);
+		KUNIT_EXPECT_EQ(test, refs_mlog_pending(vol, &n), 0);
+		KUNIT_EXPECT_EQ(test, n, 1);
+		refs_volume_close(vol);
+		refs_dev_put(raw);
+		rt_free(r);
+	}
+	free(r);
+}
+
+/*
+ * A clean volume with a log that cannot be opened: it opens all the same, and
+ * the look at its log keeps no memory (fuzz_upgrade_class found the control
+ * blocks left behind once for every open).
+ */
+static void replay_clean_no_ctl(struct kunit *test)
+{
+	struct rt *r = calloc(1, sizeof(*r));
+	u64 ctl[2], lcn, end, clusters;
+	u8 blk[REFS_MLOG_BLOCK] = {};
+	struct refs_volume *vol;
+	struct refs_dev *raw;
+	unsigned int i, k;
+	size_t used;
+	u32 n;
+
+	KUNIT_ASSERT_NOT_NULL(test, r);
+	for (i = 0; i < 3; i++) {
+		rt_init(test, r, vers[i]);
+		KUNIT_ASSERT_EQ(test, refs_filedev_open(r->path, &raw), 0);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(raw, NULL, &vol), 0);
+		KUNIT_ASSERT_EQ(test, refs_mlog_find(vol, &lcn, &end, &clusters,
+						     ctl), 0);
+		for (k = 0; k < 2; k++)
+			pwrite_all(test, r->path, ctl[k] * vol->vbr.cluster_size,
+				   blk, sizeof(blk));
+		KUNIT_EXPECT_EQ(test, refs_mlog_pending(vol, &n), 0);
+		used = mallinfo2().uordblks;
+		for (k = 0; k < 100; k++) {
+			KUNIT_EXPECT_EQ(test, refs_mlog_pending(vol, &n), 0);
+			KUNIT_EXPECT_EQ(test, n, 0);
+		}
+		KUNIT_EXPECT_LT(test, mallinfo2().uordblks,
+				used + REFS_MLOG_BLOCK);
+		refs_volume_close(vol);
+		KUNIT_ASSERT_EQ(test, refs_volume_open(raw, NULL, &vol), 0);
+		KUNIT_EXPECT_FALSE(test, vol->ck.unclean);
+		refs_volume_close(vol);
+		refs_dev_put(raw);
+		rt_free(r);
+	}
+	free(r);
+}
+
 static struct kunit_case replay_cases[] = {
+	KUNIT_CASE(replay_clean_mark),
+	KUNIT_CASE(replay_clean_no_ctl),
 	KUNIT_CASE(replay_rows),
 	KUNIT_CASE(replay_update_short),
 	KUNIT_CASE(replay_empty),

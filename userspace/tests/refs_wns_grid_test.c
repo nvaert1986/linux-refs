@@ -3778,26 +3778,26 @@ static void wns_gate(struct kunit *test)
 			snprintf(ea.dataset, sizeof(ea.dataset), "w20");
 			gate_image(test, &ea);
 			seen++;
-			/* every change of an entry with EAs is refused */
+			/* entries with EAs change like the others */
 			KUNIT_ASSERT_EQ(test, copy_image(p, 0, tmp, sizeof(tmp)),
 					0);
 			KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(tmp, &dev), 0);
 			op_attr = 0x2;
 			KUNIT_EXPECT_EQ(test, op_run(test, dev, "e", "lower.txt",
 						     OP_SETATTR, NULL, &nw, &dir),
-					-EOPNOTSUPP);
+					0);
 			KUNIT_EXPECT_EQ(test, op_run(test, dev, "e", "lower.txt",
 						     OP_RENAME, "x.txt", &nw, &dir),
-					-EOPNOTSUPP);
+					0);
 			KUNIT_EXPECT_EQ(test, op_run(test, dev, "e", "mixed.txt",
 						     OP_UNLINK, NULL, &nw, &dir),
-					-EOPNOTSUPP);
+					0);
 			op_off = 1;
 			op_wdata = (const u8 *)"z";
 			op_wlen = 1;
 			KUNIT_EXPECT_EQ(test, op_run(test, dev, "e", "space.txt",
 						     OP_WRITE, NULL, &nw, &dir),
-					-EOPNOTSUPP);
+					0);
 			/* an entry without EAs next to them changes */
 			KUNIT_EXPECT_EQ(test, op_run(test, dev, "e", "n255.txt",
 						     OP_SETATTR, NULL, &nw, &dir),

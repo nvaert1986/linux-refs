@@ -277,6 +277,14 @@ put("fuzz_wrp", "guid", struct.pack("<IHH", 0xABCD, 5, 0) + bytes(range(16)) + b
 put("fuzz_wrp", "ms-data", struct.pack("<IHH", 0x80001234, 300, 0) + bytes(300))
 put("fuzz_wrp", "symlink", struct.pack("<IHH", 0xA000000C, 12, 0) + bytes(12))
 put("fuzz_wrp", "target", b"../data/file.txt")
+# fuzz_fsck (spec 058 T092): the base and the clean mark, then changes of
+# metadata pages: page, offset, length, bytes
+for b in range(7):
+    put("fuzz_fsck", "b%d-clean" % b, bytes([b]))
+    put("fuzz_fsck", "b%d-unclean" % b, bytes([b | 0x80]))
+    put("fuzz_fsck", "b%d-page" % b, bytes([b]) + struct.pack("<HHB", 3, 0x71, 1) + b"\x55")
+    put("fuzz_fsck", "b%d-three" % b, bytes([b]) + b"".join(
+        struct.pack("<HHB", k, 0x90, 4) + bytes(4) for k in (0, 7, 30)))
 put("fuzz_efs", "v4", open(os.path.join(tmp, "efs4"), "rb").read())
 put("fuzz_efs", "fek", struct.pack("<IIII", 32, 32, 0x6610, 0) + bytes(range(32)))
 

@@ -62,6 +62,7 @@
 #include "refs_le.h"
 #include "refs_shim.h"
 #include "refs_util.h"
+#include "refs_wobj.h"
 #include "refs_wtree.h"
 #include "refs_wtx.h"
 #include "refs_wver.h"
@@ -104,14 +105,13 @@ static int tab_open(struct sctx *c, unsigned int idx, struct stab **out)
 	if (ret)
 		return ret;
 	s->idx = idx;
-	s->t.pc = c->tx->pc;
-	s->t.cmap = refs_global_roots[idx].real ? NULL : c->tx->cmap;
-	s->t.root = refs_wtx_root(c->tx, idx);
-	s->t.table_id = s->tbl.table_id;
-	s->t.cmp = s->tbl.cmp;
-	ret = refs_wtree_open(&s->wt, &s->t, c->pol);
-	if (!ret)
-		ret = refs_wtree_attach(&s->wt, &s->ctx, c->tx);
+	/*
+	 * the transaction may have changed the table already (the container
+	 * tables: refs_wcz_store()), its root is not on the device then
+	 */
+	ret = refs_wobj_tree_open(c->tx, &s->tbl, refs_global_roots[idx].real ?
+				  NULL : c->tx->cmap, refs_wtx_root(c->tx, idx),
+				  c->pol, &s->t, &s->wt, &s->ctx, NULL);
 	if (ret)
 		return ret;
 	s->open = true;
@@ -242,14 +242,39 @@ static void cslot_mark(struct refs_alloc *al, int k, bool meta)
 
 /* Wrong +0x16 rows a commit writes though it changes nothing else in them */
 #define NC_ALL	64
+/*
+ * How many wrong separators a commit corrects besides those its own rows
+ * reach. Each costs one new page in the ranges of table 0x20, where the
+ * commit's own pages go, too: a quarter of what can be taken there, so that
+ * the correction never is what fails a commit. The next commit does the rest.
+ */
+static u32 sep_room(const struct sctx *c)
+{
+	const struct refs_atable *t = &c->al->t[REFS_AT_CONTAINER];
+	u32 i, cpp = c->tx->pc->v->clusters_per_page;
+	u64 room = 0, held = 0;
 
-/* The rows and containers the log entries from @from to @to touched */
-static int collect(struct sctx *c, u32 from, u32 to)
+	if (!c->al->sep.n || !cpp)
+		return 0;
+	for (i = 0; i < t->n; i++) {
+		room += t->rows[i].free;
+		held += refs_hold_count(&c->al->hold, t->rows[i].start,
+					t->rows[i].len);
+	}
+	room = room > held ? (room - held) / 4 / cpp : 0;
+	return room < c->al->sep.n ? (u32)room : c->al->sep.n;
+}
+
+/*
+ * The rows and containers the log entries from @from to @to touched; in the
+ * @first round also rows that need a correction
+ */
+static int collect(struct sctx *c, u32 from, u32 to, bool first)
 {
 	struct refs_alloc *al = c->al;
 	bool live = refs_ver_rules(al->vkey)->cmode == REFS_CM_LIVE;
 	u32 st;
-	u32 e;
+	u32 e, n;
 	int ret = 0;
 
 	c->ndk = 0;
@@ -294,6 +319,13 @@ static int collect(struct sctx *c, u32 from, u32 to)
 	/* wrong counts nothing touches, where they are few: gone at once */
 	for (e = 0; !ret && al->nc.n <= NC_ALL && e < al->nc.n; e++)
 		ret = dk_add(c, REFS_AT_MEDIUM, al->nc.r[e].start);
+	/*
+	 * wrong separators: all in one round, as every page they rewrite
+	 * asks for another round and a commit has only a few
+	 */
+	n = first ? sep_room(c) : 0;
+	for (e = 0; !ret && e < n; e++)
+		ret = dk_add(c, al->sep.r[e].tbl, al->sep.r[e].start);
 	/* the slots of every container the session keeps, at every commit */
 	for (e = 0; !ret && al->cslot && e < al->ncont; e++)
 		if (al->cont[e].cslot)
@@ -366,6 +398,25 @@ static void nc_written(struct refs_alloc *al, struct refs_arow *r)
 		(size_t)(al->nc.n - i) * sizeof(*al->nc.r));
 }
 
+/*
+ * Is the row next to a separator that has to be corrected (sep_find() of
+ * refs_alloc_load.c)? It is off the list then.
+ */
+static bool sep_written(struct refs_alloc *al, enum refs_atab tbl, u64 start)
+{
+	bool hit = false;
+	u32 i, k = 0;
+
+	for (i = 0; i < al->sep.n; i++) {
+		if (al->sep.r[i].tbl == tbl && al->sep.r[i].start == start)
+			hit = true;
+		else
+			al->sep.r[k++] = al->sep.r[i];
+	}
+	al->sep.n = k;
+	return hit;
+}
+
 /* Write one row of the allocator's memory into its tree */
 static int write_row(struct sctx *c, enum refs_atab tbl, u64 start)
 {
@@ -397,7 +448,8 @@ static int write_row(struct sctx *c, enum refs_atab tbl, u64 start)
 	if (ret)
 		goto out;
 	if (olen && !memcmp(okey, key, sizeof(key))) {
-		if (olen == vlen && !memcmp(oval, val, vlen))
+		if (!sep_written(al, tbl, start) && olen == vlen &&
+		    !memcmp(oval, val, vlen))
 			goto out;
 		ret = refs_wtree_update(&s->wt, key, sizeof(key), val, vlen, 0);
 		goto out;
@@ -755,7 +807,7 @@ static int settle_rounds(struct sctx *c, u32 max)
 	for (round = 0; round < max; round++) {
 		u32 from = al->txn.settled, to = al->txn.n;
 
-		ret = collect(c, from, to);
+		ret = collect(c, from, to, !round);
 		if (ret)
 			return ret;
 		al->txn.settled = to;

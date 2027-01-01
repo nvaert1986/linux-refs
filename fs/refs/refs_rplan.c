@@ -1052,6 +1052,7 @@ static const struct {
 	{ 7, 0x26, 0x2 },
 	{ 14, 0x66, 0x2682 },
 	{ 14, 0x66, 0x26C2 },
+	{ 14, 0x66, REFS_WCKPT_LEAK_FIXED_314 },
 	/*
 	 * on a resilient Storage Spaces space bit 0x2 is clear (F-CKPT-056,
 	 * V); the window is written as the writer writes (flags kept, root 11
@@ -1382,9 +1383,10 @@ int refs_rplan_build(struct refs_volume *vol, unsigned int flags,
 	 * position of the kept control block's start; the replay is part of
 	 * that checkpoint (F-WR-062 step 4, V), and Windows accepts the
 	 * volume with the full replay's content (F-WR-062 "A cut right after
-	 * the discard checkpoint", V). Nothing is read of the window.
+	 * the discard checkpoint", V). Nothing is read of the window. A
+	 * discard checkpoint has no payload: one with the clean mark is not it.
 	 */
-	if (p->discard == p->log.ckpt_lsn) {
+	if (p->discard == p->log.ckpt_lsn && !vol->ck.pl_len) {
 		p->complete = true;
 		goto out;
 	}

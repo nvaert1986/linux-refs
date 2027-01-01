@@ -1,0 +1,134 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH FSCK.REFS 8 2026-12-30 "linux-refs 2.0.0-beta8" "System Administration"
+.nh
+.SH NAME
+fsck.refs \- check a ReFS volume
+.SH SYNOPSIS
+.B fsck.refs
+.RB [ \-n ]
+.RB [ \-q ]
+.RB [ \-\-partition
+.IR N ]
+.I DEVICE
+.br
+.B fsck.refs \-\-repair
+.RB [ \-y ]
+.BI \-\-undo\-file " FILE"
+.RB [ \-\-partition
+.IR N ]
+.I DEVICE
+.br
+.B fsck.refs \-\-undo
+.I FILE
+.RB [ \-\-partition
+.IR N ]
+.I DEVICE
+.br
+.B fsck.refs \-a
+.I DEVICE
+.SH DESCRIPTION
+.B fsck.refs
+checks a ReFS volume that is not mounted: every table, folder and file
+record, the clusters in use against the free space, and the counts that go
+with them. It reads the volumes of Windows Server 2012 to 2025 and Windows 8.1
+to 11 (ReFS 1.1, 1.2, 3.1 to 3.4, 3.7 and 3.14). It does not read the data of
+the files.
+.PP
+.I DEVICE
+is a block device, a partition or an image file (raw, VHD, VHDX or qcow2).
+.PP
+The report groups what it finds by kind of damage. For each kind it says what
+it means for your files and whether it can be repaired, and it prints the
+first findings. Under
+.B Not checked
+it names what it had to leave out.
+.PP
+.B This version only checks.
+A repair (\fB\-\-repair\fR, \fB\-\-undo\fR) is refused: each kind of repair is
+switched on after Windows has accepted a volume repaired that way.
+.SH OPTIONS
+.TP
+.B \-n
+Check and report, write nothing. This is what the tool does without options.
+.TP
+.B \-\-repair
+Repair what can be repaired without losing a file. The tool asks once per kind
+of damage.
+.TP
+.B \-y
+As \fB\-\-repair\fR, without asking.
+.TP
+.BI \-\-undo\-file " FILE"
+Keep the old content of every block a repair changes in
+.IR FILE ,
+a new file that is not on the volume itself.
+.TP
+.B \-\-no\-undo
+Repair without an undo file.
+.TP
+.BI \-\-undo " FILE"
+Take a repair back with its undo file.
+.TP
+.BR \-a ", " \-p
+The short look at boot, for
+.BR fsck (8):
+print whether the volume was shut down cleanly. No check, no repair, no
+question.
+.TP
+.BR \-q ", " \-\-quiet
+Print the result only.
+.TP
+.BI \-\-partition " N"
+The ReFS volume in partition
+.I N
+of a disk image.
+.TP
+.BR \-h ", " \-\-help
+Print the options.
+.TP
+.BR \-V ", " \-\-version
+Print the version of linux-refs.
+.SH EXIT STATUS
+The sum of these, as for
+.BR fsck (8):
+.TP
+.B 0
+Nothing is wrong. Warnings, such as lost space, do not count.
+.TP
+.B 1
+Errors were repaired.
+.TP
+.B 4
+Errors are left.
+.TP
+.B 8
+The check or the repair could not be done.
+.TP
+.B 16
+The command line is wrong.
+.TP
+.B 32
+The user stopped it.
+.SH NOTES
+A volume that is mounted or in use can be checked, but it may change during
+the check: the tool warns that the result may then be wrong.
+.PP
+The last changes of a volume that was not shut down cleanly are in its log.
+The check replays the log in memory, writes nothing, and checks that state.
+With
+.B \-\-repair
+the tool first asks whether to replay the log on the volume, as a read-write
+mount does; the undo file covers that too. After a no, or when the log cannot
+be replayed, the volume is only checked.
+.PP
+ReFS 1.x has no log: the state of the last checkpoint is checked, and
+.B \-\-repair
+asks whether to take that state. A 1.x volume with an active change journal
+that was not shut down cleanly is not repaired; Windows can.
+.SH SEE ALSO
+.BR refs\-info (1),
+.BR refs\-recover (1),
+.BR mkfs.refs (8),
+.BR refs\-upgrade (8),
+.BR refs (5),
+.BR fsck (8)

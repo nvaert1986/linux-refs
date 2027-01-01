@@ -40,6 +40,7 @@
  */
 #include "refs_btree.h"
 #include "refs_le.h"
+#include "refs_mlog.h"
 #include "refs_obj.h"
 #include "refs_util.h"
 #include "refs_w1x_walk.h"
@@ -532,6 +533,7 @@ static const struct {
 	/* deduplicated by Server 2025; 0x20 cleared by our commit (F-CKPT-055) */
 	{ 14, 0x66, 0x27B2, WG_LOG_ANY },
 	{ 14, 0x66, 0x2792, WG_LOG_ANY },
+	{ 14, 0x66, REFS_WCKPT_LEAK_FIXED_314, WG_LOG_ANY },
 	/* 3.4 (or 3.3) upgraded to 3.7 by Server 2022 (F-WR-125) */
 	{ 7, 0x06, 0x2, WG_LOG_ANY },
 	/* 3.4 (or 3.3) upgraded to 3.14 by Server 2025 (F-WR-125) */
@@ -743,6 +745,11 @@ static int v1x_last(struct refs_volume *vol, int ret, char *msg, size_t len)
  *  - every other volume without the payload is refused: one the replay
  *    does not cover (refs_replay_needed() false), one opened before the
  *    replay wrote, and every caller that did not replay (@clock 0).
+ * A checkpoint with the payload can have log entries after its position, too:
+ * Server 2025 left a volume so when it could not write its last checkpoint.
+ * Windows replays them at its next mount (F-WR-142), so writing on the
+ * checkpoint's state would mix two states. Opening such a volume marks it as
+ * not clean and 041's replay takes it; one that is still here is refused.
  * A read-only mount never replays and still reads the last checkpoint.
  * 1.x has no log (F-V1X-041): never replayed, @clock says nothing. Such a
  * volume is refused here when it has an active change journal; the gates after
@@ -750,15 +757,24 @@ static int v1x_last(struct refs_volume *vol, int ret, char *msg, size_t len)
  * See specs/042-plain-rw/IMPL-NOTES.md, "The merged flow".
  *
  * Return: 0 for a clean volume or the replay's own checkpoint; -EROFS
- * with @msg set.
+ * with @msg set; -ENOMEM or an I/O error.
  */
 int refs_wgate_unclean(struct refs_volume *vol, u64 clock, char *msg,
 		       size_t len)
 {
 	if (refs_wver_rf1x(refs_wver_key(&vol->vbr)))
 		return v1x_unclean(vol, msg, len);
-	if (!vol->ck.unclean)
-		return 0;
+	if (!vol->ck.unclean) {
+		u32 n;
+		int ret = refs_mlog_pending(vol, &n);
+
+		if (ret)
+			return ret;
+		if (!n)
+			return 0;
+		return say(msg, len,
+			   "volume marked clean, but its redo log holds changes Windows has not finished");
+	}
 	if (clock && vol->ck.clock == clock)
 		return 0;
 	/*

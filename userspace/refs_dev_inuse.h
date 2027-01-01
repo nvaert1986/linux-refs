@@ -32,4 +32,6 @@ bool refs_inuse_mountinfo_has(const char *text, unsigned int major,
 int refs_inuse_check(const struct refs_inuse_env *env, const struct stat *st,
 		     char *why, size_t whylen);
 
+bool refs_inuse_same_disk(dev_t a, dev_t b);
+
 #endif /* REFS_DEV_INUSE_H */

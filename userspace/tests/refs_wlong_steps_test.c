@@ -7,8 +7,9 @@
  * checker and a full read without error, and the same for a cut after every
  * write. The form of the folder's own record: one level when the name row
  * fits, else R-12's root over one leaf, which stays; 3.14 has one level only,
- * but takes a leaf from before an upgrade. Invented names only. Userspace
- * only.
+ * but takes a leaf from before an upgrade. Also a file whose first change
+ * needs more extent rows than one level holds. Invented names only.
+ * Userspace only.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,8 @@
 #include "refs_le.h"
 #include "refs_mkfs.h"
 #include "refs_ns.h"
+#include "refs_stream.h"
+#include "refs_strict.h"
 #include "refs_upgrade.h"
 #include "refs_user.h"
 #include "refs_volume.h"
@@ -37,8 +40,9 @@ enum wl_vol {
 	WL_314U
 };
 
-/* a volume of @ver at @path, which the caller removes */
-static int wl_mkfs_at(const char *ver, u32 cs, char *path, size_t plen)
+/* a volume of @ver and @size bytes at @path, which the caller removes */
+static int wl_mkfs_size(const char *ver, u32 cs, const char *size, char *path,
+			size_t plen)
 {
 	const char *tmp = getenv("TMPDIR");
 	char err[512], csz[16];
@@ -47,7 +51,7 @@ static int wl_mkfs_at(const char *ver, u32 cs, char *path, size_t plen)
 	struct refs_mkfs_layout l;
 	struct refs_mkfs_in in;
 	const char *const argv[] = { "mkfs.refs", "-q", "-V", ver, "-c", csz,
-				     "--size", "1207959552", path, NULL };
+				     "--size", size, path, NULL };
 	int fd, ret;
 
 	snprintf(csz, sizeof(csz), "%u", cs);
@@ -74,6 +78,11 @@ static int wl_mkfs_at(const char *ver, u32 cs, char *path, size_t plen)
 		}
 	}
 	return ret;
+}
+
+static int wl_mkfs_at(const char *ver, u32 cs, char *path, size_t plen)
+{
+	return wl_mkfs_size(ver, cs, "1207959552", path, plen);
 }
 
 static int wl_mkfs(const char *ver, u32 cs, struct refs_dev **out)
@@ -766,6 +775,122 @@ static void wlong_old_counts(struct kunit *test)
 	wl_old_counts(test, WL_37U, 65536);
 }
 
+static int wl_row(void *ctx, const struct refs_row *row)
+{
+	(*(u32 *)ctx)++;
+	return 0;
+}
+
+/*
+ * The state on @dev: the strict checker, and with @size the table of "/f":
+ * more than 138 rows, below a root of level 1. The file is not read whole
+ * (7 GiB of zeros): its last bytes.
+ */
+static void wl_runs_good(struct kunit *test, struct refs_dev *dev, u64 size,
+			 u32 cut)
+{
+	static const u8 name[] = { '/', 0, 'f', 0 };
+	struct refs_strict_report rep = {};
+	struct refs_stream_info si;
+	struct refs_tree_info ti = {};
+	struct refs_volume *vol = NULL;
+	struct refs_stream *st = NULL;
+	struct refs_ns *ns = NULL;
+	struct refs_recval rv;
+	struct refs_entry e;
+	u8 nb[1024], tail[16];
+	u32 n = 0, done = 0;
+
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &vol), 0);
+	KUNIT_ASSERT_EQ(test, refs_ns_open(vol, &ns), 0);
+	KUNIT_EXPECT_EQ(test, refs_strict_run(vol, &rep), 0);
+	KUNIT_EXPECT_EQ_MSG(test, rep.errors, 0, "cut %u: %s", cut,
+			    rep.n ? rep.f[0].text : "");
+	refs_strict_free(&rep);
+	if (size) {
+		KUNIT_ASSERT_EQ(test, refs_ns_resolve(ns, name, 2, &e, nb), 0);
+		KUNIT_ASSERT_EQ(test, refs_ns_record(ns, &e, &rv), 0);
+		KUNIT_ASSERT_EQ(test, refs_stream_open_rec(vol, &rv, REFS_S_DATA,
+							   NULL, 0, &st), 0);
+		refs_stream_stat(st, &si);
+		KUNIT_EXPECT_EQ(test, si.size, size);
+		KUNIT_EXPECT_EQ(test, refs_stream_rows_info(st, wl_row, &n, &ti),
+				0);
+		KUNIT_EXPECT_GT(test, n, 138);
+		KUNIT_EXPECT_EQ(test, ti.root_level, 1);
+		KUNIT_EXPECT_EQ(test, refs_stream_read(st, size - sizeof(tail),
+						       tail, sizeof(tail), &done),
+				0);
+		KUNIT_EXPECT_EQ(test, done, sizeof(tail));
+		refs_stream_close(st);
+		refs_recval_free(&rv);
+	}
+	refs_ns_close(ns);
+	refs_volume_close(vol);
+}
+
+/*
+ * A new file (3.14: resident data) whose first change is a SetLength to
+ * @mib MiB on a sparse 50 GiB volume: more runs than one level of the stream
+ * table holds (138 at 4 KiB, F-WR-118), so the table gets pages at once, as
+ * the table of a file that grows there does. The writer goes on after it, and
+ * a cut after every write leaves a good volume.
+ */
+static void wl_first_runs(struct kunit *test, const char *ver, u32 cs,
+			  bool integ, u64 mib)
+{
+	const u64 size = mib << 20;
+	struct refs_dev *base = NULL, *v = NULL;
+	char path[4096], msg[256];
+	struct ws s = {};
+	u32 n, i, *pts;
+
+	KUNIT_ASSERT_EQ(test, wl_mkfs_size(ver, cs, "53687091200", path,
+					   sizeof(path)), 0);
+	KUNIT_EXPECT_EQ(test, refs_filedev_open(path, &base), 0);
+	unlink(path);
+	KUNIT_ASSERT_NOT_NULL(test, base);
+	KUNIT_ASSERT_EQ(test, ws_start(&s, base, 0, msg, sizeof(msg)), 0);
+	/* the switch takes empty resident data only */
+	KUNIT_EXPECT_EQ(test, wl_do(&s, WS_CREATE, "/f", NULL, integ ? 0 : 100),
+			0);
+	if (integ)
+		KUNIT_EXPECT_EQ(test, wl_do(&s, WS_INTEG, "/f", NULL, 1), 0);
+	KUNIT_EXPECT_EQ(test, wl_do(&s, WS_TRUNC, "/f", NULL, size), 0);
+	KUNIT_ASSERT_FALSE(test, s.w.poisoned);
+	/* the next change, before and after a commit, goes on with that table */
+	KUNIT_EXPECT_EQ(test, wl_do(&s, WS_APPEND, "/f", NULL, 5000), 0);
+	KUNIT_EXPECT_EQ(test, ws_commit(&s), 0);
+	KUNIT_EXPECT_EQ(test, wl_do(&s, WS_APPEND, "/f", NULL, 5000), 0);
+	KUNIT_EXPECT_EQ(test, wl_do(&s, WS_CREATE, "/g", NULL, 5000), 0);
+	KUNIT_EXPECT_EQ(test, ws_commit(&s), 0);
+	KUNIT_ASSERT_EQ(test, ws_view_create(s.ov, &v), 0);
+	wl_runs_good(test, v, size + 10000, 0);
+	refs_dev_put(v);
+	n = refs_wdev_nevents(s.rec) + 1;
+	pts = calloc(n, sizeof(*pts));
+	KUNIT_ASSERT_NOT_NULL(test, pts);
+	n = ws_points(s.rec, n, 1, pts);
+	KUNIT_EXPECT_GT(test, n, 10);
+	for (i = 0; i < n; i++) {
+		KUNIT_ASSERT_EQ(test, ws_cut(s.rec, base, pts[i], 1,
+					     WS_LOSS_NONE, 512, &v), 0);
+		wl_runs_good(test, v, 0, pts[i]);
+		refs_dev_put(v);
+	}
+	free(pts);
+	ws_free(&s);
+	refs_dev_put(base);
+}
+
+static void wlong_first_runs(struct kunit *test)
+{
+	wl_first_runs(test, "3.14", 4096, false, 7000);
+	wl_first_runs(test, "3.14", 4096, true, 7000);
+	wl_first_runs(test, "3.14", 65536, false, 9000);
+	wl_first_runs(test, "3.7", 4096, false, 7000);
+}
+
 static struct kunit_case refs_wlong_steps_cases[] = {
 	KUNIT_CASE(wlong_34),
 	KUNIT_CASE(wlong_37),
@@ -775,6 +900,7 @@ static struct kunit_case refs_wlong_steps_cases[] = {
 	KUNIT_CASE(wlong_upgraded_first),
 	KUNIT_CASE(wlong_old_counts),
 	KUNIT_CASE(wlong_old_counts_lost),
+	KUNIT_CASE(wlong_first_runs),
 	{}
 };
 

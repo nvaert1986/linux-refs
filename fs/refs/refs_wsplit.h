@@ -17,9 +17,12 @@
  *	(F-WR-050, F-BTREE-061), every other row kind is @REFS_WSEP_LAST
  * @REFS_WSEP_VCN: a stream table: the last VCN the left page covers
  *	(F-WR-118, F-BTREE-063)
- * @REFS_WSEP_RANGE: table 0x0D of ReFS 1.x, keys (first block, blocks): the
- *	last block of the left page's last range, then 1. Never from
- *	refs_wsep_table_of(): the table's policy asks for it
+ * @REFS_WSEP_RANGE: the allocator tables, keys (first block, blocks): the
+ *	last block of the left page's last range, then 1 (F-WR-141,
+ *	F-V1X-061). Windows takes the first word as the last block the page may
+ *	hold: with a copy of the row's key there, Server 2025 cannot put a
+ *	full row back at the end of the page and does not mount the volume
+ *	again
  */
 enum refs_wsep_table {
 	REFS_WSEP_LAST,
@@ -32,6 +35,8 @@ enum refs_wsep_table {
 #define REFS_WSEP_VCN_KEY_LEN	16
 /* An extent row's key: u64 start VCN, u32 cluster count (F-REC-066, F-REC-067) */
 #define REFS_WSEP_EXT_KEY_LEN	12
+/* Schema of the allocator tables: 0x20 to 0x22, 0x0C to 0x0E on 1.x */
+#define REFS_WSEP_SCHEMA_RANGE	0xE010
 /*
  * The share of a stream table leaf that stays left in a split: 248 of 580
  * extent rows (F-WR-118: V for the counts on 3.4, 3.7 and 3.14, D for the
@@ -49,6 +54,7 @@ int refs_wsep_name(const u16 *upcase, refs_key_cmp cmp, const void *cmp_ctx,
 		   u8 *out, u16 *outlen);
 enum refs_wsep_table refs_wsep_table_of(u32 schema);
 u64 refs_wsep_vcn_last(const u8 *key, u16 klen);
+u64 refs_wsep_range_last(const u8 *key, u16 klen);
 int refs_wsep_key(enum refs_wsep_table kind, const u16 *upcase,
 		  refs_key_cmp cmp, const void *cmp_ctx, const u8 *left,
 		  u16 llen, const u8 *right, u16 rlen, u8 *out, u16 outmax,

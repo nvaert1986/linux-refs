@@ -22,7 +22,7 @@
 #     in its member (nothing repaired).
 #
 # Usage: tests/lab/copies-spaces-itest.sh BZIMAGE [POOL]
-#   BZIMAGE: a 6.18.64 dm kernel built with SSPACES_DIR (dm-sspaces.ko
+#   BZIMAGE: a 6.18.x dm kernel built with SSPACES_DIR (dm-sspaces.ko
 #   beside it); POOL: default pool002 (two-way); pool003 is three-way.
 #   SSPACES_DIR (default ~/Projects/linux-storage-spaces-w20),
 #   SSPACES_CACHE (default /mnt/vm/linux-storage-spaces/cache), COPIES_WORK.

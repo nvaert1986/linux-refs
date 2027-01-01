@@ -328,6 +328,15 @@ static void ed_cont_28(struct kunit *test, u8 *pg, u32 size, void *ctx)
 	refs_put_le64(v + 0x28, refs_le64(v + 0x28) + 1);
 }
 
+/* container ID 2 (the first container): +0x28 one above +0x20 */
+static void ed_cont_28_over(struct kunit *test, u8 *pg, u32 size, void *ctx)
+{
+	u8 key[16] = { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0 };
+	u8 *v = row_val(test, pg, size, key);
+
+	refs_put_le64(v + 0x28, refs_le64(v + 0x20) + 1);
+}
+
 /* table 0x21's row at cluster 0: free count one lower */
 static void ed_row_free(struct kunit *test, u8 *pg, u32 size, void *ctx)
 {
@@ -585,6 +594,83 @@ static void s6_resv6_34(struct kunit *test)
 	unlink(path);
 }
 
+/* A sparse copy of a lab volume in TMPDIR */
+static void lab_copy(struct kunit *test, const char *name, char *path,
+		     size_t plen)
+{
+	const char *dir = getenv("TMPDIR");
+	off_t at = 0, end, size;
+	static u8 buf[65536];
+	char src[512];
+	int in, out;
+
+	snprintf(src, sizeof(src), "%s/%s", getenv("REFS_FSCK_DIR"), name);
+	snprintf(path, plen, "%s/strict-old-XXXXXX", dir ? dir : "/tmp");
+	in = open(src, O_RDONLY);
+	KUNIT_ASSERT_TRUE(test, in >= 0);
+	out = mkstemp(path);
+	KUNIT_ASSERT_TRUE(test, out >= 0);
+	size = lseek(in, 0, SEEK_END);
+	KUNIT_ASSERT_EQ(test, ftruncate(out, size), 0);
+	while ((at = lseek(in, at, SEEK_DATA)) >= 0) {
+		end = lseek(in, at, SEEK_HOLE);
+		while (at < end) {
+			size_t len = end - at < (off_t)sizeof(buf) ?
+				     (size_t)(end - at) : sizeof(buf);
+			ssize_t n = pread(in, buf, len, at);
+
+			KUNIT_ASSERT_TRUE(test, n > 0);
+			KUNIT_ASSERT_EQ(test, pwrite(out, buf, n, at), n);
+			at += n;
+		}
+	}
+	close(in);
+	close(out);
+}
+
+/*
+ * S9 on 3.4 volumes upgraded by Windows (F-WR-078): one from 3.2 follows the
+ * rule for +0x28 to the cluster, one from 3.1 only stays within +0x20
+ */
+static void s9_upgraded(struct kunit *test)
+{
+	static const struct {
+		const char *name;
+		bool exact;
+	} v[] = {
+		{ "upgrade31/exp050_after.raw", false },
+		{ "upgrade32/exp126_after.raw", true },
+	};
+	char path[256];
+	struct res r;
+	u32 i;
+
+	if (!getenv("REFS_FSCK_DIR"))
+		kunit_skip(test, "REFS_FSCK_DIR not set");
+	for (i = 0; i < ARRAY_SIZE(v); i++) {
+		lab_copy(test, v[i].name, path, sizeof(path));
+		run(test, path, &r);
+		KUNIT_EXPECT_EQ(test, r.n, 0);
+
+		root_edit(test, path, REFS_ROOT_CONTAINER, ed_cont_28, NULL);
+		root_edit(test, path, REFS_ROOT_CONTAINER2, ed_cont_28, NULL);
+		run(test, path, &r);
+		if (v[i].exact)
+			expect_only(test, &r, "S9", "F-WR-078",
+				    REFS_STRICT_ERR);
+		else
+			KUNIT_EXPECT_EQ(test, r.n, 0);
+
+		root_edit(test, path, REFS_ROOT_CONTAINER, ed_cont_28_over,
+			  NULL);
+		root_edit(test, path, REFS_ROOT_CONTAINER2, ed_cont_28_over,
+			  NULL);
+		run(test, path, &r);
+		expect_only(test, &r, "S9", "F-WR-078", REFS_STRICT_ERR);
+		unlink(path);
+	}
+}
+
 static struct kunit_case refs_strict_old_test_cases[] = {
 	KUNIT_CASE(ver_table),
 	KUNIT_CASE(clean_volumes),
@@ -594,6 +680,7 @@ static struct kunit_case refs_strict_old_test_cases[] = {
 	KUNIT_CASE(s6_s9_s16),
 	KUNIT_CASE(s6_padding),
 	KUNIT_CASE(s6_resv6_34),
+	KUNIT_CASE(s9_upgraded),
 	{}
 };
 

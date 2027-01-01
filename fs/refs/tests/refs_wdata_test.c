@@ -1010,6 +1010,63 @@ static void wdata_unwritten_split(struct kunit *test)
 	wfx_free(w);
 }
 
+/* wfx_alloc_ops counting what comes back (wdata_free_whole_runs()) */
+static struct {
+	u32 calls;
+	u32 clusters;
+} fw;
+
+static int fw_free_at(void *ctx, enum refs_walloc_kind k, u64 lcn, u32 n,
+		      struct refs_w1x_own *own)
+{
+	fw.calls++;
+	fw.clusters += n;
+	return wfx_alloc_ops.free_at(ctx, k, lcn, n, own);
+}
+
+/*
+ * A truncate gives a run's clusters back in one call, not one by one: a
+ * deleted file of 1 GiB took 260,000 calls and 19 s with refs-fuse
+ */
+static void wdata_free_whole_runs(struct kunit *test)
+{
+	struct refs_walloc_ops ops = wfx_alloc_ops;
+	struct wfx *w = wfx_make(test, 1);
+	struct refs_wdata_ctx c = {};
+	struct refs_wext_geom g;
+	struct refs_wext_map m;
+	u32 base;
+	u8 b = 1;
+
+	ops.free_at = fw_free_at;
+	memset(&fw, 0, sizeof(fw));
+	wfx_mem(w);
+	wfx_open(w);
+	base = used_clusters(w);
+	KUNIT_ASSERT_EQ(test, refs_wext_geom_get(&w->vol->vbr, &g), 0);
+	refs_wext_init(&m, &g);
+	c.dev = w->mem;
+	c.v = &w->vol->vbr;
+	c.cmap = &w->vol->cmap;
+	c.al = &ops;
+	c.al_ctx = &w->al;
+	c.m = &m;
+	KUNIT_ASSERT_EQ(test, refs_wdata_extend(&c, 16 * 4096), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 1);
+	KUNIT_ASSERT_EQ(test, refs_wdata_truncate(&c, 12 * 4096), 0);
+	KUNIT_EXPECT_EQ(test, fw.calls, 1);
+	KUNIT_EXPECT_EQ(test, fw.clusters, 4);
+	/* a written cluster splits the run: a call for each of the three */
+	KUNIT_ASSERT_EQ(test, refs_wdata_write(&c, 8 * 4096, &b, 1), 0);
+	KUNIT_ASSERT_EQ(test, m.n, 3);
+	KUNIT_ASSERT_EQ(test, refs_wdata_truncate(&c, 0), 0);
+	KUNIT_EXPECT_EQ(test, fw.calls, 4);
+	KUNIT_EXPECT_EQ(test, fw.clusters, 16);
+	KUNIT_EXPECT_EQ(test, used_clusters(w), base);
+	refs_wext_free(&m);
+	wfx_free(w);
+}
+
 /*
  * A raw EFS restore cluster by cluster (refs_wdata_efs_mask(), F-FEAT-072
  * F-9, F-11): a 0x40 row per cluster without data, the clusters holding
@@ -2000,6 +2057,7 @@ static struct kunit_case refs_wdata_test_cases[] = {
 	KUNIT_CASE(wdata_merge_window),
 	KUNIT_CASE(wdata_replace_model),
 	KUNIT_CASE(wdata_unwritten_split),
+	KUNIT_CASE(wdata_free_whole_runs),
 	KUNIT_CASE(wdata_paths_model),
 	KUNIT_CASE(wdata_res_sizes),
 	KUNIT_CASE(wdata_res_convert),

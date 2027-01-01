@@ -153,17 +153,24 @@ struct twalk {
 	enum refs_atab tbl;
 	u32 rows;
 	u32 max_rows;
+	const struct refs_aopen_opts *o;
 };
 
 static int table_row(void *ctx, const struct refs_row *row)
 {
 	struct twalk *w = ctx;
+	struct refs_row fix = *row;
 	struct refs_arow a;
 	int ret;
 
 	if (++w->rows > w->max_rows)
 		return -EFBIG;
-	ret = refs_arow_decode(row, w->al->vkey, w->al->cont_clusters, w->tbl,
+	if (w->o && w->o->row) {
+		ret = w->o->row(w->o->row_ctx, w->tbl, &fix);
+		if (ret)
+			return ret;
+	}
+	ret = refs_arow_decode(&fix, w->al->vkey, w->al->cont_clusters, w->tbl,
 			       &a);
 	if (ret)
 		return ret;
@@ -175,6 +182,80 @@ static int table_row(void *ctx, const struct refs_row *row)
 	if (ret) {
 		refs_arow_release(&a);
 		return ret == -ENOMEM ? ret : -REFS_EFSCORRUPTED;
+	}
+	return 0;
+}
+
+/* fsck.refs: the summary of a table from its rows (F-WR-018) */
+static void recount(struct refs_alloc *al, enum refs_atab tbl)
+{
+	struct refs_asum *s = &al->sum[tbl];
+	u32 i;
+
+	s->free = 0;
+	s->total = tbl == REFS_AT_MEDIUM ? al->clusters : 0;
+	for (i = 0; i < al->t[tbl].n; i++)
+		refs_alloc_sum_row(al, tbl, &al->t[tbl].rows[i], true);
+}
+
+/* The separators of a table, with whether each has the form (block, 1) */
+struct sepwalk {
+	struct {
+		u64 last;
+		bool form;
+	} *s;
+	u32 n;
+	u32 cap;
+};
+
+static int sep_row(void *ctx, const struct refs_row *row)
+{
+	struct sepwalk *w = ctx;
+	void *p;
+
+	if (row->key_len != REFS_AROW_KEY_LEN)
+		return -REFS_EFSCORRUPTED;
+	p = refs_alloc_grow(w->s, &w->cap, sizeof(*w->s), w->n + 1);
+	if (!p)
+		return -ENOMEM;
+	w->s = p;
+	w->s[w->n].last = refs_le64(row->key);
+	w->s[w->n++].form = refs_le64(row->key + 8) == 1;
+	return 0;
+}
+
+/*
+ * The writer up to 2.0.0-beta6 made a separator of these tables a copy of
+ * the left page's last key, and did not raise one when that page's last row
+ * grew past it. Windows takes the first word as the last block the page may
+ * hold: Server 2025 then writes no checkpoint and does not mount the volume
+ * again. A row of the page left of each such separator is noted; writing it
+ * corrects the separator (raise_range() of refs_wedit.c).
+ */
+static int sep_find(struct refs_alloc *al, enum refs_atab tbl,
+		    const struct sepwalk *w)
+{
+	const struct refs_atable *t = &al->t[tbl];
+	struct refs_asep *p;
+	u32 i, k;
+
+	for (i = 0; i < w->n; i++) {
+		int c = refs_atable_lookup(t, w->s[i].last);
+
+		if (w->s[i].form &&
+		    (c < 0 || t->rows[c].start + t->rows[c].len - 1 <=
+			      w->s[i].last))
+			continue;
+		k = c >= 0 ? (u32)c : refs_atable_lower(t, w->s[i].last);
+		if (c < 0 && !k--)
+			continue;	/* no row left of it */
+		p = refs_alloc_grow(al->sep.r, &al->sep.cap, sizeof(*p),
+				    al->sep.n + 1);
+		if (!p)
+			return -ENOMEM;
+		al->sep.r = p;
+		p[al->sep.n].tbl = tbl;
+		p[al->sep.n++].start = t->rows[k].start;
 	}
 	return 0;
 }
@@ -267,6 +348,7 @@ bool refs_alloc_test_no_hold;
 
 /* The hold seed: every page the older checkpoint reaches */
 struct seed {
+	const struct refs_aopen_opts *o;
 	struct refs_alloc *al;
 	struct refs_volume *vol;
 	struct refs_ns *ns;
@@ -299,13 +381,53 @@ static int row_none(void *ctx, const struct refs_row *row)
 	return 0;
 }
 
+/* A bad table fsck.refs builds again: nothing of it to hold */
+static bool skipped(const struct seed *s, u64 table_id)
+{
+	u32 i;
+
+	for (i = 0; s->o && i < s->o->nskip; i++)
+		if (s->o->skip[i] == table_id)
+			return true;
+	return false;
+}
+
+static int add_dir(struct seed *s, u64 id)
+{
+	u32 i;
+
+	for (i = 0; i < s->ndirs; i++)
+		if (s->dirs[i] == id)
+			return 0;
+	if (s->ndirs == s->dcap) {
+		void *n = refs_alloc_grow(s->dirs, &s->dcap, sizeof(*s->dirs),
+					  s->ndirs + 1);
+
+		if (!n)
+			return -ENOMEM;
+		s->dirs = n;
+	}
+	s->dirs[s->ndirs++] = id;
+	return 0;
+}
+
 static int obj_tree(void *ctx, const struct refs_object *o)
 {
 	struct seed *s = ctx;
 	struct refs_tree t = { .pc = &s->vol->pc, .cmap = &s->vol->cmap,
 			       .root = &o->root, .table_id = o->id };
 
-	return refs_tree_iter(&t, row_none, NULL, NULL);
+	struct refs_tree_info ti = {};
+	int ret;
+
+	if (skipped(s, o->id))
+		return 0;
+	ret = refs_tree_iter(&t, row_none, NULL, &ti);
+	/* a bad parent-child table does not name the folders */
+	if (!ret && ti.schema == REFS_SCHEMA_DIRECTORY &&
+	    skipped(s, refs_global_roots[REFS_ROOT_PARENT_CHILD].table_id))
+		ret = add_dir(s, o->id);
+	return ret;
 }
 
 static int attr_none(void *ctx, const struct refs_attr *a)
@@ -382,25 +504,6 @@ static int seed_entry(void *ctx, const struct refs_entry *e)
 	return ret;
 }
 
-static int add_dir(struct seed *s, u64 id)
-{
-	u32 i;
-
-	for (i = 0; i < s->ndirs; i++)
-		if (s->dirs[i] == id)
-			return 0;
-	if (s->ndirs == s->dcap) {
-		void *n = refs_alloc_grow(s->dirs, &s->dcap, sizeof(*s->dirs),
-					  s->ndirs + 1);
-
-		if (!n)
-			return -ENOMEM;
-		s->dirs = n;
-	}
-	s->dirs[s->ndirs++] = id;
-	return 0;
-}
-
 static int pc_row(void *ctx, const struct refs_row *row)
 {
 	if (row->key_len < 32)
@@ -417,6 +520,8 @@ static int walk_older(struct seed *s)
 
 	for (i = 0; i < old->ck.nroots; i++) {
 		root_tree(old, i, &t);
+		if (skipped(s, t.table_id))
+			continue;
 		ret = refs_tree_iter(&t, row_none, NULL, NULL);
 		if (ret < 0)
 			return ret;
@@ -430,7 +535,8 @@ static int walk_older(struct seed *s)
 	ret = add_dir(s, REFS_NS_ROOT);
 	if (!ret) {
 		root_tree(old, REFS_ROOT_PARENT_CHILD, &t);
-		ret = refs_tree_iter(&t, pc_row, s, NULL);
+		if (!skipped(s, t.table_id))
+			ret = refs_tree_iter(&t, pc_row, s, NULL);
 	}
 	for (i = 0; !ret && i < s->ndirs; i++)
 		ret = refs_ns_list(s->ns, s->dirs[i], REFS_NS_INFO, seed_entry,
@@ -443,7 +549,8 @@ static int walk_older(struct seed *s)
  * Seed the hold from the older checkpoint (F-WR-021). No valid older
  * checkpoint, or a walk that fails, makes the hold unknown.
  */
-static int seed_hold(struct refs_volume *vol, struct refs_alloc *al)
+static int seed_hold(struct refs_volume *vol, struct refs_alloc *al,
+		     const struct refs_aopen_opts *o)
 {
 	/*
 	 * the mount's mirror views too (spec 056 FR-023): a page of the
@@ -452,7 +559,7 @@ static int seed_hold(struct refs_volume *vol, struct refs_alloc *al)
 	struct refs_open_opts oo = { .older_ckpt = true,
 				     .copies = vol->pc.copies };
 	struct refs_volume *old;
-	struct seed s = { .al = al };
+	struct seed s = { .o = o, .al = al };
 	int ret;
 
 	if (!vol->ck.other_valid) {
@@ -812,12 +919,20 @@ int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
 	for (i = 0; !ret && i < REFS_AT_COUNT; i++) {
 		struct refs_tree t;
 		struct twalk w = { .al = al, .vol = vol, .tbl = tabs[i].tbl,
-				   .max_rows = max_rows };
+				   .max_rows = max_rows, .o = o };
+		struct sepwalk sw = {};
 
 		root_tree(vol, tabs[i].root, &t);
+		t.sep = sep_row;
+		t.sep_ctx = &sw;
 		ret = refs_tree_iter(&t, table_row, &w, NULL);
 		if (!ret)
+			ret = sep_find(al, tabs[i].tbl, &sw);
+		refs_free(sw.s);
+		if (!ret)
 			ret = load_area(vol, tabs[i].root, tabs[i].tbl, al);
+		if (!ret && o && o->row && tabs[i].tbl != REFS_AT_SMALL)
+			recount(al, tabs[i].tbl);
 	}
 	if (!ret && refs_ver_rules(al->vkey)->old)
 		ret = old_data_start(al);
@@ -856,7 +971,7 @@ int refs_alloc_open(struct refs_volume *vol, const struct refs_aopen_opts *o,
 	al->meta_cont0 = !al->next_meta;
 	al->clock = vol->ck.clock;
 	if (!ret)
-		ret = seed_hold(vol, al);
+		ret = seed_hold(vol, al, o);
 	if (!ret && o && o->nc && o->nc->known) {
 		al->nc = *o->nc;
 		memset(o->nc, 0, sizeof(*o->nc));

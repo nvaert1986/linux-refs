@@ -19,7 +19,7 @@
 # VM), started through run.sh as a ::rw=soak disk (REFS_SOAK_ROOT, the
 # init mounts it experimental_write,commit=5 and runs the program as its
 # soak command); the records come back in the VM listing. REFS_MODULE and
-# REFS_APPEND pass through to run.sh (the gate uses the 6.18.64 module
+# REFS_APPEND pass through to run.sh (the gate uses the 6.18.x module
 # kernel, not KASAN). After each VM: the unmount and the program's exit
 # status from the listing, run.sh's own checks, refs-info --check --strict.
 #

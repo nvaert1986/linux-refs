@@ -355,6 +355,8 @@ static int tree_iter_frames(const struct refs_tree *t, refs_row_fn fn, void *ctx
 
 		ret = inner_child(t, pg, i, &row, f->has_hi ? &f->hi : NULL,
 				  &ref);
+		if (!ret && t->sep && i < pg->nrows - 1)
+			ret = t->sep(t->sep_ctx, &row);
 		if (ret)
 			break;
 		ret = vset_add(&vs, ref.lcn[0]);

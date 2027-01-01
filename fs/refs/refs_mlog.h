@@ -298,6 +298,16 @@ int refs_mlog_scan(struct refs_volume *vol, const struct refs_mlog *log,
 		   u64 pos, struct refs_mlog_win *win, enum refs_rwhy *why,
 		   u64 *detail);
 void refs_mlog_win_free(struct refs_mlog_win *win);
+#if defined(REFS_FS_WRITE) || !defined(__KERNEL__)
+int refs_mlog_pending(struct refs_volume *vol, u32 *n);
+#else
+/* the driver without the writer has no log code: such a volume counts as clean */
+static inline int refs_mlog_pending(struct refs_volume *vol, u32 *n)
+{
+	*n = 0;
+	return 0;
+}
+#endif
 int refs_mlog_records(const u8 *buf, u32 len, u64 lsn, u32 poff,
 		      unsigned int flags, refs_mlog_fn fn, void *ctx);
 int refs_mlog_path(const struct refs_mlog_rec *r, u32 i, u32 *holder,

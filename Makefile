@@ -73,6 +73,8 @@ test:
 	tests/tools/install-test.sh
 	tests/tools/gate-scripts-test.sh
 	tests/tools/refs-upgrade-man-test.sh userspace/build
+	tests/tools/fsck-refs-test.sh userspace/build
+	tests/tools/pingpong-test.sh $(TESTB)
 	tests/upgrade/exit-codes.sh userspace/build
 	tests/upgrade/old-records.sh userspace/build
 	tests/mkfs/exit-codes.sh $(TESTB)
@@ -106,6 +108,8 @@ install: tools
 	install -m 0644 man/refs.5 "$(DESTDIR)$(MAN5DIR)/"
 	install -m 0755 userspace/build/refs-upgrade "$(DESTDIR)$(SBINDIR)/"
 	install -m 0644 man/refs-upgrade.8 "$(DESTDIR)$(MAN8DIR)/"
+	install -m 0755 userspace/build/fsck.refs "$(DESTDIR)$(SBINDIR)/"
+	install -m 0644 man/fsck.refs.8 "$(DESTDIR)$(MAN8DIR)/"
 
 uninstall:
 	rm -f $(addprefix "$(DESTDIR)$(BINDIR)"/,$(ALL_TOOLS)) \
@@ -113,6 +117,7 @@ uninstall:
 	rm -f "$(DESTDIR)$(SBINDIR)/mkfs.refs" "$(DESTDIR)$(MAN8DIR)/mkfs.refs.8"
 	rm -f "$(DESTDIR)$(MAN5DIR)/refs.5"
 	rm -f "$(DESTDIR)$(SBINDIR)/refs-upgrade" "$(DESTDIR)$(MAN8DIR)/refs-upgrade.8"
+	rm -f "$(DESTDIR)$(SBINDIR)/fsck.refs" "$(DESTDIR)$(MAN8DIR)/fsck.refs.8"
 
 itest: test
 	tests/lab/itest.sh $(ITEST_ARGS)

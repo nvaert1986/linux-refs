@@ -380,6 +380,7 @@ void refs_alloc_release(struct refs_alloc *al)
 	refs_free(al->hold.runs);
 	refs_free(al->deny.runs);
 	refs_free(al->nc.r);
+	refs_free(al->sep.r);
 	memset(al, 0, sizeof(*al));
 }
 
@@ -926,6 +927,10 @@ static void sum_unadjust(struct refs_alloc *al, enum refs_atab tbl, u64 delta,
  * flags, +0x15 and +0x16 as found. The summary is unchanged (every piece
  * is all free). Rows not aligned to the container size are not split:
  * -EOPNOTSUPP, the caller reports REFS_AQ_LONG_ROW.
+ *
+ * The same for a free into a used row without bitmap over several
+ * containers, as Windows merges them on 3.14 (F-WR-139): only with a +0x16
+ * that holds for every piece, 0 (data) or 0xFFFF (a piece's own length).
  */
 static int split_long_row(struct refs_alloc *al, enum refs_atab tbl, int i,
 			  u64 lcn)
@@ -938,7 +943,8 @@ static int split_long_row(struct refs_alloc *al, enum refs_atab tbl, int i,
 	void *n;
 	int ret;
 
-	if (old.start % bmax || old.len % bmax)
+	if (old.start % bmax || old.len % bmax ||
+	    (refs_arow_is_used(&old) && old.nc && old.nc != REFS_AROW_NC_USED))
 		return -EOPNOTSUPP;
 	ps = lcn - lcn % bmax;
 	pe = ps + bmax;
@@ -967,7 +973,8 @@ static int split_long_row(struct refs_alloc *al, enum refs_atab tbl, int i,
 		pieces[k] = old;
 		pieces[k].start = start[k];
 		pieces[k].len = len[k];
-		pieces[k].free = refs_arow_free_of(len[k], 0, false, false);
+		pieces[k].free = refs_arow_free_of(len[k], 0, false,
+						   refs_arow_is_used(&old));
 	}
 	refs_atxn_push_row(&al->txn, REFS_AU_REPLACE, &old);
 	memmove(&t->rows[i + np], &t->rows[i + 1],
@@ -1022,11 +1029,14 @@ static int row_replace(struct refs_alloc *al, enum refs_atab tbl,
  * A free into a used row without bitmap of table 0x21 (F-WR-100, Q-115
  * G-25, V): the same row (key and length) becomes a bitmap row with every
  * bit set before the clear, flags 0x1, +0x14 0x18; +0x16 is kept (V: 0x7C
- * on the 3.7 row of the format-time container), except the 0xFFFF of a
- * used data row, which becomes 0 (H: data never counts, F-WR-016)
+ * on the 3.7 row of the format-time container), except 0xFFFF, "the whole
+ * length" (F-WR-143, V): a free of pages starts from the length, as only a
+ * container full of pages has them under that count (F-WR-139, V); a free of
+ * file data (@meta false) makes it 0, the count of a row with only data
+ * (F-WR-139, V): such a row has 0xFFFF from an older version of ours
  */
 static int used_row_expand(struct refs_alloc *al, enum refs_atab tbl,
-			   struct refs_arow *r)
+			   struct refs_arow *r, bool meta)
 {
 	struct refs_arow nr = *r;
 	int ret;
@@ -1042,7 +1052,8 @@ static int used_row_expand(struct refs_alloc *al, enum refs_atab tbl,
 	nr.bmoff = REFS_AROW_BMOFF_BITMAP;
 	nr.free = 0;
 	if (nr.nc == REFS_AROW_NC_USED)
-		nr.nc = 0;
+		nr.nc = meta && nr.fmt == 2 && nr.len < REFS_AROW_NC_USED ?
+			(u16)nr.len : 0;
 	ret = row_replace(al, tbl, r, &nr);
 	if (ret)
 		refs_free(nr.bm);
@@ -1223,11 +1234,21 @@ static int table_bits(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 				r = &t->rows[i];
 			}
 		}
+		if (!set && refs_arow_is_used(r) && tbl == REFS_AT_MEDIUM &&
+		    !r->pinned && r->len > refs_arow_bmax(r)) {
+			ret = split_long_row(al, tbl, i, lcn);
+			if (ret == -EOPNOTSUPP)
+				al->why = REFS_AQ_FREE_USED;
+			if (ret)
+				break;
+			i = refs_atable_lookup(t, lcn);
+			r = &t->rows[i];
+		}
 		piece = (u64)n < r->start + r->len - lcn ?
 			n : (u32)(r->start + r->len - lcn);
 		if (!set && refs_arow_is_used(r) && tbl == REFS_AT_MEDIUM &&
 		    !r->pinned) {
-			ret = used_row_expand(al, tbl, r);
+			ret = used_row_expand(al, tbl, r, meta);
 			if (ret)
 				break;
 		}

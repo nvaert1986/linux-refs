@@ -148,6 +148,7 @@ struct load {
 	u32 npages;
 	u32 cap;
 	bool nomem;
+	const struct refs_w1x_mend *mend;
 };
 
 static void load_page(void *ctx, const u64 *lcns, u32 nlcns,
@@ -221,8 +222,11 @@ static int load_row(void *ctx, const struct refs_row *row)
 	}
 	refs_w1x_bm_words(v + ROW_FIXED, r.bits, &r.clear, &from, &run);
 	if (refs_le32(v + 0x1C) != r.clear || refs_le32(v + 0x20) != from ||
-	    refs_le32(v + 0x24) != run)
-		return alloc_bad(l->t, "a row's words against its bitmap");
+	    refs_le32(v + 0x24) != run) {
+		if (!l->mend)
+			return alloc_bad(l->t, "a row's words against its bitmap");
+		r.dirty = l->mend->words;
+	}
 	for (i = r.bits; i < 8 * bm_len(r.bits); i++)
 		if (bit_get(v + ROW_FIXED, i))
 			return alloc_bad(l->t, "bits behind a row's bitmap");
@@ -323,7 +327,23 @@ static int load_check(struct load *l, const struct refs_volume *vol)
  */
 int refs_w1x_alloc_load(struct refs_w1x_alloc *a, const struct refs_volume *vol)
 {
-	struct load l = { .a = a };
+	return refs_w1x_alloc_load_mend(a, vol, NULL);
+}
+
+/**
+ * refs_w1x_alloc_load_mend() - the same for a repair (spec 058 R8 to R10)
+ * @a: as refs_w1x_alloc_load()
+ * @vol: the same
+ * @m: NULL, or what may be wrong and who puts it right before the tables are
+ *	checked against each other
+ *
+ * Return: as refs_w1x_alloc_load(), or the error of @m->fix.
+ */
+int refs_w1x_alloc_load_mend(struct refs_w1x_alloc *a,
+			     const struct refs_volume *vol,
+			     const struct refs_w1x_mend *m)
+{
+	struct load l = { .a = a, .mend = m };
 	struct refs_pctx pc = vol->pc;
 	int ret = 0;
 	u32 t;
@@ -347,6 +367,8 @@ int refs_w1x_alloc_load(struct refs_w1x_alloc *a, const struct refs_volume *vol)
 	}
 	if (!ret && l.nomem)
 		ret = -ENOMEM;
+	if (!ret && m)
+		ret = m->fix(m->ctx, a);
 	if (!ret)
 		ret = load_check(&l, vol);
 	refs_free(l.pages);

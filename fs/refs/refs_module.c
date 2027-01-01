@@ -46,4 +46,4 @@ MODULE_PARM_DESC(test_any_container_size,
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Microsoft ReFS support");
 /* the release (userspace/Makefile VERSION): modinfo names it */
-MODULE_VERSION("2.0.0-beta7");
+MODULE_VERSION("2.0.0-beta8");

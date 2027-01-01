@@ -138,7 +138,24 @@ struct refs_w1x_alloc {
 	bool poisoned;
 };
 
+/**
+ * struct refs_w1x_mend - loading damaged tables for a repair (spec 058)
+ * @fix: called with all rows read and nothing compared yet; may change the
+ *	bitmaps, with the row's @clear and @dirty
+ * @ctx: for @fix
+ * @words: a row whose words do not fit its bitmap is written again; without
+ *	it the row is taken as its bitmap says and stays as it is
+ */
+struct refs_w1x_mend {
+	int (*fix)(void *ctx, struct refs_w1x_alloc *a);
+	void *ctx;
+	bool words;
+};
+
 int refs_w1x_alloc_load(struct refs_w1x_alloc *a, const struct refs_volume *vol);
+int refs_w1x_alloc_load_mend(struct refs_w1x_alloc *a,
+			     const struct refs_volume *vol,
+			     const struct refs_w1x_mend *m);
 int refs_w1x_alloc_twin(struct refs_w1x_alloc *a, const struct refs_volume *vol);
 void refs_w1x_alloc_release(struct refs_w1x_alloc *a);
 u32 refs_w1x_arow_size(const struct refs_w1x_arow *r);

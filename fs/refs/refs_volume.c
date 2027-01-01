@@ -8,7 +8,34 @@
 #include "refs_le.h"
 #include "refs_util.h"
 #include "refs_volume.h"
+#include "refs_mlog.h"
 #include "refs_copy.h"
+
+/*
+ * A checkpoint can carry the clean mark and still have log entries after its
+ * position: Server 2025 left a volume so when it could not write its last
+ * checkpoint. Windows goes by the position and replays them (F-WR-142), so
+ * the volume counts as not shut down cleanly here too. Not for the older
+ * checkpoint, which has the newer one's entries after it, nor for the
+ * writer's own reopens. A log that cannot be read does not stop the open:
+ * refs_wgate_unclean() asks again before anything is written.
+ */
+static int log_left(struct refs_volume *vol, const struct refs_open_opts *opts)
+{
+	u32 n;
+	int ret;
+
+	if (vol->vbr.v1x || vol->ck.unclean ||
+	    (opts && (opts->again || opts->older_ckpt)))
+		return 0;
+	ret = refs_mlog_pending(vol, &n);
+	if (!ret && n) {
+		vol->ck.unclean = true;
+		refs_warn("the volume is marked clean, but its redo log holds %u entries Windows has not finished",
+			  n);
+	}
+	return ret == -ENOMEM ? ret : 0;
+}
 
 /* Check the object table root of one copy (schema, F-CKPT-029) */
 static int check_objtab_root(struct refs_volume *vol, int copy)
@@ -225,6 +252,9 @@ int refs_volume_open(struct refs_dev *dev, const struct refs_open_opts *opts,
 	/* 6. signs of compression (F-FEAT-029, spec 005 FR-061); 3.x only */
 	if (!vol->vbr.v1x)
 		compression_signs(vol);
+	ret = log_left(vol, opts);
+	if (ret)
+		goto fail;
 	/* 1.x: no payload in the checkpoint (F-V1X-028, F-V1X-026, F-V1X-027);
 	 * 3.x reads as of its newest checkpoint as before (F-CKPT-046), its
 	 * state is shown by refs-info

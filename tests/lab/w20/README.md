@@ -110,6 +110,14 @@ directories on a cached lab image, no VM).
 On ReFS 1.1 and 1.2 `refsutil` is skipped (there is none) and `--expected` is
 compared with `manifest-rw.json`.
 
+## A second mount in the same session (`--again`)
+
+`wincheck.sh --again` takes the volume offline after the step, mounts it for
+writing once more, hashes every file into `manifest-again.json` and reads the
+event logs again (stages `mount-again`, `scan-again`, `systemlog-again`; the
+stage `systemlog` runs before the step). `../w21/pingpong.sh` uses it.
+`WINCHECK_TIMEOUT=SECONDS` replaces the hour the guest script may take.
+
 ## Sequences (part E)
 
 `sequence.sh IMAGE --steps N --seed S` lets Windows run N steps on one

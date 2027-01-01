@@ -1,3 +1,197 @@
+# linux-refs 2.0.0-beta8 release notes (pre-release)
+
+Release date: 2027-01-01. Release gate: passed, with the exceptions named below.
+
+The eighth pre-release of the 2.x line (release 2.7 of the plan). New is
+`fsck.refs`, which checks a ReFS volume and repairs it.
+**Which version to use:** the 1.6.x series stays the recommended, read-only
+version. 2.0.x is a beta; writing and repairing are **beta** too. Back up the
+volume or image first, and use them only on disks and images you can afford
+to lose.
+
+**If you wrote to a ReFS 3.14 volume with 2.0.0-beta2 to beta7, let this
+version change something on it before you use it in Windows again.** Windows
+Server 2025 can refuse such a volume for good after a change there, such as
+adding or deleting a file. Mount it read-write once with this version and make
+or delete one file, or run `fsck.refs --repair`. The same goes for a ReFS 3.14
+volume that `mkfs.refs` of those versions made. More is under "Fixed".
+
+## Changed since 2.0.0-beta7
+
+- **`fsck.refs` checks and repairs ReFS volumes** (experimental): 1.1, 1.2, 3.1
+  to 3.4, 3.7 and 3.14. The volume must not be mounted.
+  - **Without options it only checks** and writes nothing. It says what each
+    kind of damage means for your files.
+  - **`--repair` repairs damage that has one right answer:** a bad copy of
+    the superblock, a checkpoint, a table or the boot sector, lost space,
+    wrong counts, and wrong sizes or numbers of names in the records of
+    files. Which kinds are switched on for which version is in USAGE,
+    "fsck.refs": only those Windows accepted. Repaired volumes of every
+    version were read, written and mounted again by the Windows that made
+    them.
+  - **It never deletes a file or guesses.** Damaged folders and file records
+    that cannot be calculated are reported only.
+  - **An undo file** keeps the old content of every changed block; `--undo`
+    takes the repair back, as long as the volume was not used in between.
+  - **A volume that was not shut down cleanly** gets its log replayed first,
+    after a question.
+- **`refs-info --check --strict` checks the counters of the containers on ReFS
+  3.4** too, as it did on 3.1 to 3.3.
+
+## Fixed since 2.0.0-beta7
+
+- **Windows Server 2025 could refuse a ReFS 3.14 volume that linux-refs wrote
+  to** (both drivers, 2.0.0-beta2 to beta7). The drivers stored a wrong limit
+  in the table of free space when that table grew over more than one page,
+  which happens on nearly every volume larger than about 1 GiB. Windows mounted
+  the volume. When it then changed a part of 64 MiB that was completely full or
+  completely empty and lay at such a limit, it stopped saving changes, and
+  every later mount failed with "The device is not in a valid state to perform
+  this request". Adding or deleting files was enough, also on a volume that was
+  less than half full.
+  - **Your volume is corrected by itself** with the first change this version
+    makes at a read-write mount; with very little room in the table that takes
+    several commits. `fsck.refs --repair` corrects it too, and
+    `refs-info --check --strict` reports the wrong limits until then. Windows
+    changed and mounted corrected volumes without trouble.
+  - The same limits were wrong on every ReFS 3.x version, and all are
+    corrected. The failure was only seen on 3.14: tests with Windows Server
+    2019 (3.4) and 2022 (3.7) did not show it, which does not prove that it
+    cannot happen there.
+  - **If Windows already refuses the volume**, mount it read-write with this
+    version, or run `fsck.refs --repair`: both finish the changes Windows could
+    not save, from its redo log. Make a copy of the volume first. A read-only
+    mount shows the state before those changes; `-o ro,replay` shows them too.
+- **Changes Windows had not finished could be overwritten** (both drivers,
+  2.0.0-beta2 to beta7, ReFS 3.x). A volume can be marked as shut down cleanly
+  while its redo log still holds changes, as in the fault above. A read-write
+  mount took it for clean. Now it counts as not shut down cleanly, as in
+  Windows: a read-write mount and `fsck.refs --repair` replay the log first, and
+  a mount warns about it.
+- **Reserving a large file in one step could stop the mount on ReFS 3.14**
+  (both drivers). When the first change to a new file needed more than 138
+  separate pieces of free space, it failed with an I/O error; the mount could
+  only be read from then on, and the changes since the last commit were lost.
+  This was `fallocate` or `truncate` to more than about 6 GB, or a write on a
+  nearly full, scattered volume.
+- **Deleting files could fail on ReFS 3.7 and 3.14 volumes that Windows had filled
+  for a large part** (both drivers, 2.0.0-beta2 to beta7). Windows writes several
+  completely full parts of 64 MiB as one entry in the table of free space, and
+  the drivers could not free anything inside such an entry. refs-fuse gave an
+  I/O error; the kernel driver would have failed at the next commit. The mount
+  could only be read from then on, and the changes since the last commit were
+  lost; the volume itself stayed intact. (With 64 KiB clusters the kernel driver
+  could have written an entry that is not valid. That was seen in a unit test
+  only: Windows made no such entries on the 64 KiB volumes tested.)
+- **Deleting a file with data in the last 64 MiB of the volume failed** in the same
+  way (both drivers, 2.0.0-beta2 to beta7, ReFS 3.4, 3.7 and 3.14). Windows uses
+  that part when the rest is full.
+- **A change could fail when it freed a page in a part of 64 MiB that was completely
+  full of metadata pages** (both drivers, ReFS 3.7 and 3.14). The mount could only
+  be read from then on; the changes since the last commit were lost.
+- **Writing could stop on ReFS 3.14 volumes with compressed files** (both
+  drivers, 2.0.0-beta5 to beta7). When one commit gave back the space of
+  compressed data and also filled or emptied a part of the volume, it failed
+  with an I/O error. The mount could only be read from then on, and the
+  changes since the last commit were lost; what had been committed before
+  stayed intact. The volume is not damaged by it.
+- **Deleting or shrinking a large file with refs-fuse was very slow**
+  (2.0.0-beta2 to beta7): a file of 1 GB took about 19 seconds to delete. Now
+  it takes 0.02 seconds.
+- **ReFS 3.14 volumes on which Windows' `refsutil leak /a` repaired something
+  can be written now.** They were mounted
+  read-only, because Windows marks them with a flag the writer did not know.
+  The flag is kept.
+- **`refs-info --check --strict` reported lost space that was in use**, on
+  volumes where the table of parent folders misses a folder. The files of that
+  folder were not counted. No released tool gives such space back, so nothing
+  was lost.
+- **`refs-info --check --strict` reported an error that is none** (S13) on some
+  ReFS 3.4 volumes that a newer Windows had mounted.
+
+## Known limitations
+
+- **The kernel driver can write data into the wrong file in a rare case**
+  (2.0.0-beta2 to beta8, ReFS 3.7 and 3.14; found after this version was
+  frozen, corrected in 2.0.0-beta10). It needs a file with three or more names
+  (hard links) that a program keeps open: the name it was opened by is deleted
+  and a new file gets that name, then another of the old names is deleted.
+  What the program writes after that can end up in the new file. Until then, do
+  not delete and reuse names of a hard-linked file while a program has it open
+  for writing, or write with `refs-fuse`, which refuses the new file.
+- **A full disk stops the writer on ReFS 3.1 to 3.3** (2.0.0-beta4 to beta8):
+  growing a file beyond the free space gives an I/O error, and the mount can
+  only be read from then on. The volume itself stays in order, but the changes
+  of the last seconds, since the last commit, are lost. Mount it again to go
+  on. Corrected in 2.0.0-beta10.
+- **Many new volumes of ReFS 3.1 to 3.3 take few files from this driver, or
+  none**: it writes metadata only in the part Windows' format reserves for it,
+  and answers "No space left on device" when that is full. Windows does not
+  have this limit.
+- **Full parts of 64 MiB are marked as if they held no file data** (2.0.0-beta2
+  to beta8, ReFS 3.7 and 3.14). Windows does not compact or compress those
+  parts. Corrected in 2.0.0-beta10.
+- **`refs-fuse` can stop writing on such a volume** (2.0.0-beta2 to beta8). When
+  Windows has deleted something in a marked part after us, deleting or
+  shrinking a file there with `refs-fuse` gives an I/O error, and the mount can
+  only be read from then on. The cause is a check of our own that is too strict.
+  The volume stays in order, but the changes since the last commit, the last
+  seconds, are lost. The kernel driver does not have this check, so delete the
+  file with that, or in Windows. Corrected in 2.0.0-beta10.
+- `fsck.refs` repairs raw images and devices only; VHD, VHDX and qcow2 images
+  are checked.
+- **`fsck.refs` does not repair a damaged table together with wrong data on
+  free space**: the table hides who owns which clusters. The volume stays as
+  it is, and the report names both.
+- **A ReFS 1.x volume with an active change journal that was not shut down
+  cleanly** is not repaired. Let Windows mount it once.
+- The limitations of 2.0.0-beta7 (below) still apply, except those listed as
+  fixed above.
+
+## Release gate
+
+Passed (spec 039 and the gate of releases 2.3 to 2.7), with the exceptions
+named here. The gate ran on 2026-12-31 on 2bca7c6 and 9db6f73. Between the
+two, one thing changed in the driver, the FUSE driver and the tools: a memory
+leak of 8 KiB when a volume with a damaged log is opened. After 9db6f73 only
+documents changed.
+
+- write (on 2bca7c6): 702 of 703 steps passed. In the last one, 280 of 281
+  random sequences passed; the checking script stopped on the other one. With
+  the script corrected, the recorded run is clean.
+- checks (on 2bca7c6): 51 of 53 steps passed. Two failed because other tests
+  shared the machine: the test kernel stopped twice at a time limit in a slow
+  unit test, and the speed of reading was measured too low. Both passed when
+  they ran again alone.
+- On 9db6f73 again: `make test`, the kernel driver's write test and every lab
+  volume, the last two on a kernel that checks memory use (KASAN): passed. Two
+  of the twelve groups of lab volumes stopped at time limits of the tests while
+  other work shared the machine, and passed when they ran again.
+- Storage Spaces, reading: one step stopped at the same time limit, which also
+  kept the last step from starting. Both ran by hand with more time: 39 of 39
+  volumes on each kernel, no failures. Reading and writing: passed.
+- refs-upgrade: passed, no findings.
+- Fuzzing: segments 1 to 4 passed, no findings. In segment 1 the writer fuzzer
+  failed at first, because one of its starting volumes was made by an older
+  `mkfs.refs` and had the wrong limits that this version corrects; with a new
+  volume it passed. The segments ran for the full time, but most fuzzers made
+  fewer runs than for 2.0.0-beta7 (54 to 112 % per fuzzer), because they shared
+  the machine.
+- Windows sample, short form: 58 of 58 volumes written by this version were
+  read, checked, changed and mounted again by the Windows that knows them:
+  Server 2012, 2012 R2, 2016, 2019, 2022 and 2025. On one Server 2016 pool the
+  integrity scan repaired 0x3000 bytes, as it does on the same pool before we
+  write to it.
+- Windows and Linux writing to the same volume in turn, new in this gate, with
+  `refs-fuse`: 11 rounds each on ReFS 3.4, 3.7 and 3.14. 3.4 passed as it is.
+  On 3.7 and 3.14, `refs-fuse` stopped writing in the fifth round (see "Known
+  limitations"; 2.0.0-beta7 stops at the same place on the 3.7 volume). The
+  volumes were in order. From that round on, the test ran with a build without
+  the check that is too strict, and all rounds passed.
+- Speed: measured in turn with 2.0.0-beta7 on a quiet machine. Reading, and
+  writing with the kernel driver and `refs-fuse`, are as fast as before.
+  Mounting takes up to about one millisecond longer.
+
 # linux-refs 2.0.0-beta7 release notes (pre-release)
 
 Release date: 2026-12-31. Release gate: passed, with the exceptions named

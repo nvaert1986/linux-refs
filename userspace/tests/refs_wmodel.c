@@ -21,6 +21,7 @@
 #define WM_SCHEMA_STREAM	0x1A0
 /* A table whose rows start their value with the key (F-BTREE-066) */
 #define WM_SCHEMA_KEYED	0xE080
+#define WM_SCHEMA_RANGE	0xE010
 #define WM_KEY_MAX	(4 + 2 * WM_NAME_MAX)
 
 /* --- the page store ------------------------------------------------------- */
@@ -261,6 +262,11 @@ u16 wm_key(const struct wm *h, u64 id, u8 *k)
 		refs_put_le64(k + 8, 0);
 		return 16;
 	}
+	if (h->kind == WM_KIND_RANGE) {
+		refs_put_le64(k, 8 * id);
+		refs_put_le64(k + 8, h->long_id && id == h->long_id ? 24 : 8);
+		return 16;
+	}
 	if (!h->names) {
 		rb_obj_key(k, id);
 		return 16;
@@ -283,7 +289,7 @@ u16 wm_key(const struct wm *h, u64 id, u8 *k)
 /* Keyed rows (F-BTREE-066) start their value with the 16-byte key */
 static u32 wm_vbase(const struct wm *h)
 {
-	return h->kind == WM_KIND_KEYED ? 16 : 0;
+	return h->kind == WM_KIND_KEYED || h->kind == WM_KIND_RANGE ? 16 : 0;
 }
 
 /* Length of the head of a value: the key if keyed, number and generation */
@@ -502,7 +508,7 @@ static int wm_open_body(struct wm *h, const struct refs_bparams *bp,
 	memset(h, 0, sizeof(*h));
 	if (names && (namelen < 8 || namelen > WM_NAME_MAX))
 		return -EINVAL;
-	if ((unsigned int)kind > WM_KIND_KEYED)
+	if ((unsigned int)kind > WM_KIND_RANGE)
 		return -EINVAL;
 	rb_vbr(sec, bp);
 	ret = refs_vbr_parse(sec, sizeof(sec), rb_bytes(bp), false, &h->v);
@@ -568,6 +574,9 @@ static int wm_open_body(struct wm *h, const struct refs_bparams *bp,
 	} else if (kind == WM_KIND_KEYED) {
 		h->cmp = refs_cmp_obj_key;
 		h->schema = WM_SCHEMA_KEYED;
+	} else if (kind == WM_KIND_RANGE) {
+		h->cmp = refs_cmp_u64_pair;
+		h->schema = WM_SCHEMA_RANGE;
 	} else {
 		h->cmp = refs_cmp_obj_key;
 		h->schema = WM_SCHEMA_OBJ;
@@ -877,6 +886,44 @@ static int wm_fail(const char **why, const char *what)
 	return -1;
 }
 
+/* The separators of a range table: (last block of the page or above, 1) */
+struct wm_sep {
+	u64 end;	/* the block after the last row */
+	u64 sep;
+	bool have;
+	bool bad;
+};
+
+static int wm_sep_end(struct wm_sep *s)
+{
+	if (s->have && s->end && s->end - 1 > s->sep)
+		s->bad = true;
+	s->have = false;
+	return 0;
+}
+
+static int wm_sep_row(void *ctx, const struct refs_row *row)
+{
+	struct wm_sep *s = ctx;
+
+	wm_sep_end(s);
+	if (row->key_len != 16 || refs_le64(row->key + 8) != 1)
+		s->bad = true;
+	s->sep = refs_le64(row->key);
+	s->have = true;
+	return 0;
+}
+
+static int wm_range_row(void *ctx, const struct refs_row *row)
+{
+	struct wm_sep *s = ctx;
+
+	if (s->have && refs_le64(row->key) > s->sep)
+		wm_sep_end(s);
+	s->end = refs_le64(row->key) + refs_le64(row->key + 8);
+	return 0;
+}
+
 /* The rows of @root against @m, the F-BTREE-062 checks, the recount */
 static int wm_tree(struct wm *h, const struct refs_pageref *root,
 		   const struct wm_row *m, u32 n, bool walk, u32 *pages,
@@ -918,6 +965,15 @@ static int wm_tree(struct wm *h, const struct refs_pageref *root,
 	/* the reader counts an embedded root as a page, as the checker does */
 	if (info.pages != *pages)
 		return wm_fail(why, "checker and reader count other pages");
+	if (h->kind == WM_KIND_RANGE && !h->old_seps) {
+		struct wm_sep s = {};
+
+		t.sep = wm_sep_row;
+		t.sep_ctx = &s;
+		if (refs_tree_iter(&t, wm_range_row, &s, NULL) || s.bad)
+			return wm_fail(why, "separator of a range table");
+		t.sep = NULL;
+	}
 	if (refs_wtree_recount(&t, &rpages, &rrows))
 		return wm_fail(why, "recount fails");
 	if (rrows != n || rpages + 1 != *pages)
@@ -936,6 +992,67 @@ static u32 wm_root16_of(struct wm *h, const struct refs_pageref *root)
 	v = refs_le16(pg->data + REFS_HDR_SIZE + 0x16);
 	refs_page_put(pg);
 	return v;
+}
+
+/**
+ * wm_old_seps() - the separators as the writer up to 2.0.0-beta6 made them
+ * @h: the harness, a range table of two levels
+ * @ids: gets a row of the page left of each separator
+ * @max: room in @ids
+ * @n: how many
+ *
+ * Every separator (last block, 1) of the root becomes a copy of the last
+ * row's key. The checks of the separators stop until the caller clears
+ * @h->old_seps.
+ *
+ * Return: 0, or an error.
+ */
+int wm_old_seps(struct wm *h, u64 *ids, u32 max, u32 *n)
+{
+	struct refs_pageref ref;
+	struct refs_page *pg;
+	struct refs_wnode r;
+	u8 key[16], val[REFS_REF_ROW_SIZE];
+	u32 i;
+	int ret;
+
+	*n = 0;
+	ret = refs_page_read(&h->pc, NULL, &h->wt.root, WM_TID, REFS_PAGE_ROOT,
+			     &pg);
+	if (ret)
+		return ret;
+	ret = refs_wnode_load(&r, &h->v, pg, h->schema, h->cmp, h->cmp_ctx);
+	refs_page_put(pg);
+	if (ret)
+		return ret;
+	if (r.level != 1)
+		ret = -EINVAL;
+	for (i = 0; !ret && i + 1 < r.nrows; i++) {
+		u32 vlen = r.rows[i].val_len;
+		u64 id = refs_le64(r.rows[i].key) / 8;
+		bool found;
+		u32 pos = wm_find(h, id, &found);
+
+		if (vlen > sizeof(val) || *n >= max || (!found && !pos)) {
+			ret = -EINVAL;
+			break;
+		}
+		/* the page's last row: a separator can lie above it */
+		id = h->m[found ? pos : pos - 1].id;
+		memcpy(val, r.rows[i].val, vlen);
+		wm_key(h, id, key);
+		refs_wnode_remove_at(&r, i);
+		ret = refs_wnode_add(&r, key, 16, val, vlen, 0);
+		ids[(*n)++] = id;
+	}
+	if (!ret)
+		ret = wm_put(h, &r, &h->wt.root, &ref);
+	if (!ret) {
+		h->wt.root = ref;
+		h->old_seps = true;
+	}
+	refs_wnode_release(&r);
+	return ret;
 }
 
 /**

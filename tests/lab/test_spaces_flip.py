@@ -94,6 +94,8 @@ class FlipTest(unittest.TestCase):
     def test_cache_paths_refused(self):
         self.assertTrue(sf.in_cache("/mnt/vm/linux-storage-spaces/cache/spaces/p1/d0.raw"))
         self.assertTrue(sf.in_cache("/mnt/vm/linux-refs/cache"))
+        self.assertTrue(sf.in_cache("/run/media/user/disk/linux-refs-lab/re-spaces/s1/d0.raw"))
+        self.assertFalse(sf.in_cache("/run/media/user/disk/other/d0.raw"))
         self.assertFalse(sf.in_cache("/mnt/vm/linux-refs/scratch/d0.raw"))
         self.assertFalse(sf.in_cache(self.members[0]))
 

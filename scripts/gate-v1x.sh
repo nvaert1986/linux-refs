@@ -81,7 +81,7 @@ v1x_step() {
 	local name=$1 mnt=$2 W=$G/write/v1x v x p n args=() bz top=()
 	local cut=tests/lab/w21/cut-accept.sh
 	local crashlog=$PWD/userspace/build/crashlog
-	bz=$K/6.18.64-kasan/arch/x86/boot/bzImage
+	bz=$K/$REFS_K618-kasan/arch/x86/boot/bzImage
 	IFS=- read -r _ v x p <<<"$name"
 	x=${x//_/-}
 	if [[ -f $rset1x/$v-64k-$x/top.txt ]]; then

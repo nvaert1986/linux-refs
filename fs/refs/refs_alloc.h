@@ -604,6 +604,29 @@ struct refs_ancfix {
 };
 
 /**
+ * struct refs_asep - a separator of a table that is not as Windows writes it
+ * @tbl: the table
+ * @start: a row of the page left of it
+ */
+struct refs_asep {
+	enum refs_atab tbl;
+	u64 start;
+};
+
+/**
+ * struct refs_asepfix - the wrong separators the writer up to 2.0.0-beta7
+ *	left in the allocator tables (sep_find() of refs_alloc_load.c)
+ * @r: those no commit has corrected yet
+ * @n: entries in @r
+ * @cap: room in @r
+ */
+struct refs_asepfix {
+	struct refs_asep *r;
+	u32 n;
+	u32 cap;
+};
+
+/**
  * struct refs_alloc - the allocator's in-memory state (the parts of spec
  *	031 Parts A and B)
  * @vkey: version key (refs_wver_key())
@@ -672,6 +695,7 @@ struct refs_ancfix {
  *	refs_alloc_cslot_seal()); it places no new metadata there
  * @nc: the rows of table 0x21 with a wrong +0x16 (nc_find() of
  *	refs_alloc_load.c)
+ * @sep: the wrong separators in the allocator tables
  */
 struct refs_alloc {
 	u32 vkey;
@@ -706,6 +730,7 @@ struct refs_alloc {
 	bool meta_cont0;
 	bool cslot;
 	struct refs_ancfix nc;
+	struct refs_asepfix sep;
 };
 
 /*

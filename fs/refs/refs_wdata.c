@@ -375,7 +375,9 @@ static int write_new(struct refs_wdata_ctx *c, u64 vcn, u64 n, const u8 *data,
  * "decrement instead of freeing while the entry is not 0"), one with flag
  * bits is not released (055 FR-005, checked before any change); a cluster
  * of a compressed container goes out of its type 5 bitmap and counts
- * (F-WR-083 (1), refs_wcz_release())
+ * (F-WR-083 (1), refs_wcz_release()). Clusters side by side on the disk go
+ * back in one call; a run never leaves its container (F-CONT-011: the
+ * virtual clusters after a container's last one name nothing).
  */
 static int free_runs(struct refs_wdata_ctx *c, struct refs_wext *d, u32 nd)
 {
@@ -383,7 +385,8 @@ static int free_runs(struct refs_wdata_ctx *c, struct refs_wext *d, u32 nd)
 	int ret = 0;
 
 	for (i = 0; i < nd && !ret; i++) {
-		u64 k, lcn;
+		u64 k, lcn, from = 0;
+		u32 len = 0;	/* clusters from @from on, not freed yet */
 
 		if (d[i].flags == REFS_WEXT_NODATA)
 			continue;	/* maps no clusters (F-REC-070) */
@@ -405,10 +408,21 @@ static int free_runs(struct refs_wdata_ctx *c, struct refs_wext *d, u32 nd)
 				continue;
 			}
 			ret = real_of(c, &d[i], k, &lcn);
-			if (!ret)
+			if (ret)
+				break;
+			if (len && lcn == from + len) {
+				len++;
+				continue;
+			}
+			if (len)
 				ret = c->al->free_at(c->al_ctx, REFS_WA_DATA,
-						     lcn, 1, NULL);
+						     from, len, NULL);
+			from = lcn;
+			len = 1;
 		}
+		if (!ret && len)
+			ret = c->al->free_at(c->al_ctx, REFS_WA_DATA, from,
+					     len, NULL);
 	}
 	refs_wext_free_runs(d, nd);
 	return ret;

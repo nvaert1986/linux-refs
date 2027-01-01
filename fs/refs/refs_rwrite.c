@@ -41,7 +41,11 @@ static int set_why(struct refs_replay *out, enum refs_rwhy why, u64 detail,
  *	with the same clocks, allocator clock and log position, no payload,
  *	its own LCN and a new self checksum
  *
- * Return: 0, -EINVAL when the newest checkpoint has a payload, or an error.
+ * The newest checkpoint has a payload when it was marked clean with log
+ * entries left (F-WR-142): the copy goes without it. After a cut both have
+ * the same clock, and whichever is taken, the log is replayed again.
+ *
+ * Return: 0, -EINVAL when the volume needs no replay, or an error.
  */
 int refs_rwrite_step1(struct refs_dev *dev, const struct refs_volume *vol,
 		      u8 *out)
@@ -51,7 +55,7 @@ int refs_rwrite_step1(struct refs_dev *dev, const struct refs_volume *vol,
 	u32 ref_off;
 	int type, ret;
 
-	if (!vol->ck.unclean || vol->ck.pl_off || vol->ck.pl_len)
+	if (!vol->ck.unclean)
 		return -EINVAL;
 	type = refs_wr_self_csum_type(v->cluster_size);
 	if (type < 0)
@@ -59,6 +63,14 @@ int refs_rwrite_step1(struct refs_dev *dev, const struct refs_volume *vol,
 	ret = refs_read_cluster(dev, v, vol->ck.lcn, out);
 	if (ret)
 		return ret;
+	if (vol->ck.pl_len) {
+		if (!refs_in_bounds(v->cluster_size, vol->ck.pl_off,
+				    vol->ck.pl_len))
+			return -REFS_EFSCORRUPTED;
+		memset(out + vol->ck.pl_off, 0, vol->ck.pl_len);
+	}
+	refs_put_le32(out + REFS_CKPT_PAYLOAD_OFF, 0);
+	refs_put_le32(out + REFS_CKPT_PAYLOAD_LEN, 0);
 	refs_put_le64(out + REFS_HDR_SELF_LCN_OFF, target);
 	ref_off = refs_le32(out + REFS_CKPT_SELF_REF_OFF);
 	return refs_self_csum_seal(out, v->cluster_size, ref_off,
