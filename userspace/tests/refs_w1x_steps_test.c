@@ -10240,7 +10240,7 @@ static void w1x_ns_over_dir(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, refs_w1x_free_pages(r.s->w.al1), free0);
 		}
 
-		/* what rename(2) refuses, and the name in another case */
+		/* what rename(2) refuses */
 		KUNIT_ASSERT_EQ(test, do_mkdir(&r, b), 0);
 		KUNIT_ASSERT_EQ(test, do_mkdir(&r, p[1]), 0);
 		do_create(test, &r, p[3], 0);
@@ -10263,7 +10263,14 @@ static void w1x_ns_over_dir(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, pc_row(test, r.s, dir_of(test, r.s, b), id));
 		KUNIT_ASSERT_EQ(test, do_mkdir(&r, a), 0);
 		do_move(test, &r, p[1], a);
-		over_refused(test, &r, a, x, -EOPNOTSUPP);
+		/* the empty one in another case: the name as given (F-WR-144) */
+		r.now += 1000;
+		KUNIT_ASSERT_EQ(test, core_move(test, r.s, a, x, r.now), 0);
+		tree_del(&r.t, b, r.now);
+		tree_move(&r.t, a, x, r.now);
+		run_commit(test, &r);
+		do_move(test, &r, x, a);
+		KUNIT_ASSERT_EQ(test, do_mkdir(&r, b), 0);
 
 		/* names that make the record move its rows into a page */
 		KUNIT_ASSERT_EQ(test, do_mkdir(&r, p[5]), 0);

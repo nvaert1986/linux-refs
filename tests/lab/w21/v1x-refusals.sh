@@ -16,13 +16,17 @@
 #
 # The open questions of the spec: OQ-32 is refused (cases). OQ-09, OQ-33 to
 # OQ-35 and OQ-37 have a safe choice and no refusal: nothing to ask for here.
-# OQ-20 is mkfs.refs (FR-050, --mkfs).
+# mkfs.refs makes 1.1 and 1.2 since 2.0.0-beta9 (spec 059): it is asked for a
+# 1.x version there is not (--mkfs).
+#
+# Two renames over a name in another case were refusals until spec 060 (FR-007,
+# F-WR-144): they have to be done now, with no error for the strict checker.
 #
 # Usage: v1x-refusals.sh --rset DIR --bin DIR --out DIR [--mkfs FILE]
 # --rset: the 1.x set of roundtrip-set.sh (1.1-64k-fresh, ...), only read;
 # --bin: the directory of refs-wstep and refs-kunit; --out: made, the volumes
 # (about 5 MB) and the logs go there; --mkfs: a mkfs.refs that must refuse
-# to make 1.x.
+# to make 1.3.
 # Exit status: 0 all refused as they should, 1 one was not, 2 usage or setup.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -122,6 +126,23 @@ written() {
 		bad "$ver $fr: $(basename "$img") written: $(head -c 200 "$out/w.d/result.json") $last"
 	else
 		echo "ok   $ver $fr: $(basename "$img"): written, no error after"
+	fi
+}
+
+# replaced IMAGE SOURCE TARGET NAME: a rename over TARGET given in another case
+# is done; the folder then lists the name as given and not the old one, NAME
+replaced() {
+	local img=$1 src=$2 dst=$3 old=$4 last
+	((n++))
+	printf 'rename\t%s\t%s\n' "$src" "$dst" >"$out/rep.ops"
+	wstep "$img" rep
+	last=$(tail -n 1 "$out/rep.d/checks.jsonl")
+	if [[ $(errno_of "$out/rep.d") != 0 || $last != *'"errors":0,'* ||
+	      $last != *'"read_errors":0,'* || $last != *"\"path\":\"${dst#/}\""* ||
+	      $last == *"\"path\":\"${old#/}\""* || $last == *"\"path\":\"${src#/}\""* ]]; then
+		bad "$ver spec 060 FR-007: rename $src $dst: $(head -c 300 <<<"$last")"
+	else
+		echo "ok   $ver spec 060 FR-007: rename $src $dst replaces $old"
 	fi
 }
 
@@ -230,8 +251,8 @@ PY
 	op FR-029 "$f" ENOTDIR "rename$T/r/dir$T/r/file"
 	op FR-029 "$f" EISDIR "rename$T/r/file$T/r/dir"
 	op FR-029 "$f" EINVAL "rename$T/r/dir$T/r/dir/in"
-	op FR-029 "$f" EOPNOTSUPP "rename$T/r/other$T/r/FILE"
-	op FR-029 "$f" EOPNOTSUPP "rename$T/r/dir$T/r/EMPTY"
+	replaced "$f" /r/other /r/FILE /r/file
+	replaced "$f" /r/dir /r/EMPTY /r/empty
 
 	# FR-023, FR-039, FR-042 to FR-044
 	op FR-023 "$f" ENOSPC "falloc$T/r/file${T}1000000000000${T}0"
@@ -285,21 +306,21 @@ PY
 		bad "$ver $(basename "$f") has changed"
 	fi
 	rm -f "$f.was"
-
-	if [[ -n $mkfs ]]; then
-		((n++))
-		truncate -s 1G "$out/mkfs.raw"
-		before=$(sha256sum <"$out/mkfs.raw")
-		if "$mkfs" -V "$ver" "$out/mkfs.raw" >"$out/mkfs.log" 2>&1 ||
-		   ! grep -qi 'version' "$out/mkfs.log" ||
-		   [[ $before != "$(sha256sum <"$out/mkfs.raw")" ]]; then
-			bad "$ver FR-050: mkfs.refs ($out/mkfs.log)"
-		else
-			echo "ok   $ver FR-050: mkfs.refs refuses the version"
-		fi
-		rm -f "$out/mkfs.raw"
-	fi
 done
+
+if [[ -n $mkfs ]]; then
+	((n++))
+	truncate -s 1G "$out/mkfs.raw"
+	before=$(sha256sum <"$out/mkfs.raw")
+	if "$mkfs" -V 1.3 "$out/mkfs.raw" >"$out/mkfs.log" 2>&1 ||
+	   ! grep -qi 'version' "$out/mkfs.log" ||
+	   [[ $before != "$(sha256sum <"$out/mkfs.raw")" ]]; then
+		bad "FR-050: mkfs.refs -V 1.3 ($out/mkfs.log)"
+	else
+		echo "ok   FR-050: mkfs.refs refuses version 1.3"
+	fi
+	rm -f "$out/mkfs.raw"
+fi
 
 # damage and shapes for which there is no volume here
 cases FR-009 refs_wgate wgate_v1x_unclean wgate_v1x_torn

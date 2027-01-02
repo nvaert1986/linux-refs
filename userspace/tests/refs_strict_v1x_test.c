@@ -2618,30 +2618,40 @@ static bool m_free_at(struct ed *e, const struct hit *t, u64 block)
 	       !rbit(t, (block - refs_le64(t->val)) / 4);
 }
 
-/* A run of table 0x0C that can take four blocks more in its last word */
+/* A run of table 0x0C whose last four blocks are free and can go */
 static bool m_run(struct ed *e, const struct hit *t, u64 arg)
 {
-	u32 bits = refs_le32(t->val + 0x14);
+	u32 bits = refs_le32(t->val + 0x14), i;
 
-	return refs_le64(t->val) && bits % 64 && bits % 64 <= 60 &&
-	       refs_le64(t->val) + bits + 4 < e->nblocks;
+	if (!refs_le64(t->val) || bits < 8 || !((bits - 4) % 64))
+		return false;
+	for (i = bits - 4; i < bits; i++)
+		if (rbit(t, i))
+			return false;
+	return true;
 }
 
-/* The reserve one cluster longer, or format's last cluster in no run */
+/*
+ * The reserve one cluster short (one more is right: Windows' format adds
+ * single clusters, F-WR-088), or format's last cluster in no run
+ */
 static int run_edit(struct ed *e, bool last)
 {
 	struct path p, q;
 	struct hit t, c;
 	u64 b = e->nblocks - 8;
+	bool on = false;
 	int ret = last ? find_global(e, &p, ROOT_0C, m_covers, e->nblocks - 1,
 				     &t) :
 			 find_global(e, &p, ROOT_0C, m_run, 0, &t);
 
 	if (!ret && last && refs_le64(t.val) != e->nblocks - 4)
 		ret = N_A;
-	if (!ret && !last)
-		b = refs_le64(t.val) + refs_le64(t.val + 8);
-	if (!ret) {
+	if (!ret && !last) {
+		b = refs_le64(t.val) + refs_le64(t.val + 8) - 4;
+		on = rbit(&t, refs_le32(t.val + 0x14) - 5);
+	}
+	if (!ret && last) {
 		ret = find_global(e, &q, ROOT_0D, m_free_at, b, &c);
 		path_free(&q);
 	}
@@ -2653,18 +2663,17 @@ static int run_edit(struct ed *e, bool last)
 		rb_put64(t.val, b);
 		rb_put64(t.key, b);
 	} else {
-		add32(t.val + 8, 4);
-		add32(t.val + 0x14, 4);
-		add32(t.val + 0x1C, 4);
+		add32(t.val + 8, -4);
+		add32(t.val + 0x14, -4);
 		if (t.key != t.val)
-			add32(t.key + 8, 4);
+			add32(t.key + 8, -4);
 	}
 	ret = seal(e, &p);
-	/* the cluster is the run's, and its words follow the new bits */
+	/* the cluster is the run's or free, and the words follow the bits */
 	if (!ret)
-		ret = al_set(e, ROOT_0D, b, true);
+		ret = al_set(e, ROOT_0D, b, last);
 	if (!ret && !last)
-		ret = al_set(e, ROOT_0C, b, false);
+		ret = al_set(e, ROOT_0C, b - 1, on);
 	return ret;
 }
 

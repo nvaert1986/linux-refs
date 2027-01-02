@@ -672,7 +672,7 @@ static int meta_walk(struct refs_volume *vol, struct refs_alloc *al, u32 *n)
  * from a source of 3.2 or later). The ranges of the log and of the tables
  * 0x20 and 0x22 have used rows without a bitmap, which count whole. Such a
  * row of another container holds data, and may hold pages too (up to @open
- * clusters, @n where the walk was made).
+ * clusters, @n where the walk was made; its own +0x16 before that).
  */
 static s64 nc_rest(const struct refs_alloc *al, const u32 *n, u64 *open)
 {
@@ -713,6 +713,10 @@ static s64 nc_rest(const struct refs_alloc *al, const u32 *n, u64 *open)
 				rest -= next - at;
 			else
 				*open += next - at;
+			/* a full container with data and pages (F-WR-139) */
+			if (!n && c == REFS_ACLS_DATA && at == r->start &&
+			    next == end && r->nc != REFS_AROW_NC_USED)
+				rest -= r->nc;
 			at = next;
 		}
 	}

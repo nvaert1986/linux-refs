@@ -273,8 +273,9 @@ static bool dn_step(const char *name, enum dn_how how, bool dir)
 }
 
 /*
- * A folder over an empty one given in another case than it has, cached and
- * held: refused as for files, whatever is cached (case-cached.h)
+ * A held folder and another renamed over its name in another case: where a
+ * folder takes the place of an empty one the listing shows the name as given
+ * (F-WR-144), else both stay
  */
 static bool dn_case(void)
 {
@@ -287,12 +288,83 @@ static bool dn_case(void)
 	fd = dn_hold("c1", true, &st);
 	if (fd < 0)
 		return false;
+	if (dn_over) {
+		ok = dn_live("c2") && dn_mv("c2", "C1") &&
+		     dn_use(fd, &st, "C1", "c1/in", true) &&
+		     (access(dn_path("c2"), F_OK) ||
+		      dn_fail("still there", "c2", 0));
+		close(fd);
+		return ok;
+	}
 	ok = (rename(dn_path("c2"), dn_path("C1")) && errno == EOPNOTSUPP) ||
 	     dn_fail("rename over a folder", "C1", 0);
 	ok = ok && dn_do("stat", "c1", stat(dn_path("c1"), &st)) &&
 	     dn_do("stat", "c2/in", stat(dn_path("c2/in"), &st));
 	close(fd);
 	return ok;
+}
+
+/* @text at the start of @name, read from the volume */
+static bool dn_is(const char *name, const char *text)
+{
+	int fd = open(dn_path(name), O_RDONLY);
+	ssize_t len = strlen(text);
+	char b[16];
+	bool ok;
+
+	if (fd < 0)
+		return dn_fail("open", name, errno);
+	posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+	ok = read(fd, b, sizeof(b)) == len && !memcmp(b, text, len);
+	close(fd);
+	return ok || dn_fail("data of", name, 0);
+}
+
+/*
+ * A file with three names, held through one that is deleted and given to a new
+ * file; then the name it was made by goes. It has to be found by the third,
+ * never by the name that is another file's now.
+ */
+static bool dn_linked(void)
+{
+	bool ok;
+	int fd, top;
+
+	if (!dn_put("l-made", "old"))
+		return false;
+	/* no hard links on this version: nothing to test */
+	if (link(dn_path("l-made"), dn_path("l-left")))
+		return errno == EOPNOTSUPP || errno == EPERM ||
+		       dn_fail("link", "l-left", errno);
+	if (!dn_do("link", "l-held",
+		   link(dn_path("l-made"), dn_path("l-held"))))
+		return false;
+	fd = open(dn_path("l-held"), O_RDWR);
+	if (fd < 0)
+		return dn_fail("open", "l-held", errno);
+	ok = dn_do("delete", "l-held", unlink(dn_path("l-held")));
+	/* refs-fuse keeps the name until the last close: no new file, no mix-up */
+	top = ok ? open(dn_path("l-held"), O_CREAT | O_EXCL | O_WRONLY, 0644) : -1;
+	if (ok && top < 0 && errno == EBUSY) {
+		close(fd);
+		return dn_is("l-left", "old");
+	}
+	if (top >= 0) {
+		close(top);
+		ok = dn_do("delete", "l-held", unlink(dn_path("l-held")));
+	}
+	ok = ok && dn_put("l-held", "new") &&
+	     dn_do("delete", "l-made", unlink(dn_path("l-made")));
+	/* the new one is on the volume: its own data do not hide a stray write */
+	top = open(dn_top, O_RDONLY | O_DIRECTORY);
+	ok = ok && dn_do("syncfs", "l-held", top < 0 ? -1 : syncfs(top));
+	if (top >= 0)
+		close(top);
+	if (ok && pwrite(fd, "mine", 4, 0) != 4)
+		ok = dn_fail("write through the held", "l-held", errno);
+	ok = ok && dn_do("fsync", "l-held", fsync(fd));
+	close(fd);
+	return ok && dn_is("l-held", "new") && dn_is("l-left", "mine");
 }
 
 /*
@@ -322,6 +394,7 @@ static void dead_names(const char *mnt, bool over,
 	   dn_step("f3", DN_AGAIN, false));
 	DN("a held file deleted, another renamed to it",
 	   dn_step("f4", DN_RENAME_TO, false));
+	DN("a held name of a linked file deleted and made again", dn_linked());
 #undef DN
 }
 

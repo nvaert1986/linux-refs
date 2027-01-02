@@ -87,6 +87,10 @@ static const struct {
 		"Limits in the tables of free space are wrong",
 		"Beta versions of linux-refs wrote them. Windows may refuse the volume after a change. No file is affected."
 	},
+	[REFS_CLS_NC] = {
+		"Full parts of the volume are marked as if they held no file data",
+		"Beta versions of linux-refs wrote that. Windows does not compact or compress them. No file is affected."
+	},
 };
 
 #define BIT_OF(c)	(1U << REFS_CLS_##c)
@@ -99,8 +103,8 @@ static const struct {
 			 BIT_OF(LINKS) | BIT_OF(ROWS))
 
 /*
- * What Windows accepted (spec 058 T091, 2026-12-30): every file read and
- * right, no error, mounted again after its own writes, the damage not back
+ * What Windows accepted (spec 058 T091, 2026-12-30; NC: T107, 2027-01-01):
+ * every file read and right, no error, mounted again after its own writes, the damage not back
  */
 static const struct {
 	u16 ver;
@@ -112,8 +116,8 @@ static const struct {
 	{ 2, PROVEN_3X | BIT_OF(CONT) },
 	{ 3, PROVEN_3X | BIT_OF(CONT) },
 	{ 4, PROVEN_3X | BIT_OF(CONT) | BIT_OF(SEP) },
-	{ 7, PROVEN_3X | BIT_OF(INTEG) | BIT_OF(SEP) },
-	{ 14, PROVEN_3X | BIT_OF(INTEG) | BIT_OF(SEP) },
+	{ 7, PROVEN_3X | BIT_OF(INTEG) | BIT_OF(SEP) | BIT_OF(NC) },
+	{ 14, PROVEN_3X | BIT_OF(INTEG) | BIT_OF(SEP) | BIT_OF(NC) },
 };
 
 /**

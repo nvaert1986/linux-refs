@@ -467,27 +467,3 @@ int refs_wea_rows(const struct refs_vbr *v, const u8 *info, const u8 *list,
 		       &at);
 	return 0;
 }
-
-/**
- * refs_wea_ref_ok() - may a file's reference row take an EA change
- * @row: the row's value as found (a sub-type 2 reference, F-NS-017)
- * @len: its length
- * @packed: the file's packed EA size after the change, 0 for none
- *
- * Q-117 E-4 (V): every reference row of a file with EAs holds the packed
- * EA size at u16 +0x48, the same on all its names, and +0x4C to +0x53
- * are 0; the u16 at +0x4A is set by Windows with the first EA, to a value
- * whose meaning is open. So a change keeps +0x4A as found and is allowed
- * only where the file had EAs before and keeps some.
- *
- * Return: 0; -EOPNOTSUPP for a row without the EA bytes (the 72-byte old
- * form), a first EA (+0x48 was 0) and the removal of the last one.
- */
-int refs_wea_ref_ok(const u8 *row, u32 len, u32 packed)
-{
-	if (!row || len < REFS_WEA_REF_END || packed > 0xFFFF)
-		return -EOPNOTSUPP;
-	if (!refs_le16(row + REFS_WEA_REF_SIZE) != !packed)
-		return -EOPNOTSUPP;
-	return 0;
-}

@@ -61,6 +61,30 @@ static int ea_data(const u8 *v, u32 len, const u8 **data, u32 *dlen)
 }
 
 /**
+ * refs_ea_sizes() - the two EA sizes of an EA information
+ * @info: the whole 0xD0 value
+ * @len: its length
+ * @packed: result: the packed size
+ * @unpacked: result: the length of the list
+ *
+ * Return: 0 or -REFS_EFSCORRUPTED.
+ */
+int refs_ea_sizes(const u8 *info, u32 len, u16 *packed, u32 *unpacked)
+{
+	const u8 *d;
+	u32 dlen;
+	int ret = ea_data(info, len, &d, &dlen);
+
+	if (ret)
+		return ret;
+	if (dlen != EA_INFO_LEN)
+		return ea_bad("EA information of another size");
+	*packed = refs_le16(d + EA_INFO_PACKED_OFF);
+	*unpacked = refs_le32(d + EA_INFO_UNPACKED_OFF);
+	return 0;
+}
+
+/**
  * refs_ea_parse() - check and index an EA information and EA list
  * @info: the whole 0xD0 value
  * @info_len: its length

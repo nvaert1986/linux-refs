@@ -466,6 +466,7 @@ enum refs_aundo_kind {
  * @table: table of the row
  * @set: REFS_AU_BITS: the change was a set
  * @meta: REFS_AU_BITS: the clusters were metadata (+0x16 followed)
+ * @nc_cut: REFS_AU_BITS: how far +0x16 went down to stay within the set bits
  * @n: REFS_AU_BITS: clusters
  * @start: REFS_AU_BITS: first cluster; others: the key start of the row
  * @old: REFS_AU_TOUCH: the row before (no bitmap); REFS_AU_REPLACE: the
@@ -478,6 +479,7 @@ struct refs_aundo {
 	u8 table;
 	bool set;
 	bool meta;
+	u16 nc_cut;
 	u32 n;
 	u64 start;
 	struct refs_arow old;
@@ -683,6 +685,9 @@ struct refs_asepfix {
  *	clusters, never released
  * @deny_free: the clusters of @deny the allocator counts as free; left
  *	out of the free space reported (refs_alloc_free_data())
+ * @other_len: the clusters of the containers that take no file data, free
+ *	or not (refs_alloc_set_other()); a container's class stays as it is
+ *	while the volume is open
  * @data_start: 3.1 to 3.3: the first cluster file data may take (the
  *	summary's u64 +0x40 on 3.1 and 3.2, the start of the class 2 zone on
  *	3.3, F-WR-103); 0 on the other versions
@@ -726,6 +731,7 @@ struct refs_alloc {
 	u64 clock;
 	struct refs_hold deny;
 	u64 deny_free;
+	u64 other_len;
 	u64 data_start;
 	bool meta_cont0;
 	bool cslot;
@@ -922,6 +928,7 @@ void refs_alloc_margin_use(struct refs_alloc *al, bool open);
 u64 refs_alloc_free_avail(const struct refs_alloc *al);
 bool refs_alloc_is_free(const struct refs_alloc *al, u64 lcn);
 void refs_alloc_set_deny(struct refs_alloc *al);
+void refs_alloc_set_other(struct refs_alloc *al);
 
 /* refs_alloc_hold.c: the hold list */
 int refs_hold_reserve(struct refs_hold *h, u32 more);

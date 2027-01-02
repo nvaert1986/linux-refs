@@ -82,7 +82,8 @@ version() {
 # a minor version given to a per-version function
 # mkfs.refs (spec 059): @minor of its options and its layout input holds the key
 # REFS_WVER_11 or REFS_WVER_12 for 1.x (refs_mkfs.h), never 1 or 2 for them
-mkfs_key='/refs_mkfs[a-z0-9_]*\.c:[0-9]+:.*\brefs_wver_rf1x\((in|o)->minor\)'
+# and so does the harness of those options
+mkfs_key='/(refs_mkfs[a-z0-9_]*|fuzz_mkfs_opts)\.c:[0-9]+:.*\brefs_wver_rf1x\((in|o)(->|\.)minor\)'
 callers() {
 	local bad=0
 

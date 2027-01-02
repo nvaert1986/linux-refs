@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS-FUSE 1 2026-12-10 "linux-refs 2.0.0-beta9" "User Commands"
+.TH REFS-FUSE 1 2026-12-10 "linux-refs 2.0.0-beta10" "User Commands"
 .nh
 .SH NAME
 refs-fuse \- mount a ReFS volume with FUSE, read-only unless asked to write
@@ -362,12 +362,12 @@ attributes) are refused with
 .B EOPNOTSUPP
 on 3.4 and 3.7; the mount stays
 .BR nodev .
-On ReFS 3.x a folder cannot move to another folder under a new name in one
-step
-.RB ( EOPNOTSUPP ;
-move it, then rename it).
-A rename over an existing file given in another case than it is stored is
-.BR EOPNOTSUPP .
+On ReFS 3.x a folder does not replace an existing folder, also not an empty
+one
+.RB ( EOPNOTSUPP ).
+A rename over an existing file finds it in any case, and the directory then
+shows the name as given; a rename between two names of one file, or to the same
+name in another case, changes nothing.
 Mode changes other than the
 write bits of a file, owner changes, renames and folders in the stream
 folder, and holes and zeroed ranges the writer cannot make (in small files

@@ -11,9 +11,9 @@ link	/plain/control.txt	/plain/control2.txt
 link	/ea/one.txt	/ea/one-link.txt
 rename	/ea/one.txt	/plain/one.txt
 commit
-eadel	/ea/one.txt	USER.TEST
-eadel	/ea/one.txt	USER.ADDED
-link	/ea/one.txt	/ea/one-link.txt
+eadel	/plain/one.txt	USER.TEST
+eadel	/ea/one-link.txt	USER.ADDED
+link	/plain/one.txt	/ea/one.txt
 easet	/plain/control2.txt	user.x	4	e7	0
 delete	/ea/need.txt
 commit

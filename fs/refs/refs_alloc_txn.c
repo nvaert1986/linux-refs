@@ -344,6 +344,7 @@ static int undo_one(struct refs_alloc *al, struct refs_aundo *e)
 			refs_arow_clear(r, e->start, e->n, e->meta, NULL);
 		else
 			refs_arow_set(r, e->start, e->n, e->meta, NULL);
+		r->nc += e->nc_cut;
 		break;
 	case REFS_AU_TOUCH:
 		refs_free(r->bm);

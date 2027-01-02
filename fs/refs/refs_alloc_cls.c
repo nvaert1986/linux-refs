@@ -1340,6 +1340,24 @@ u64 refs_alloc_free_data(const struct refs_alloc *al)
 }
 
 /**
+ * refs_alloc_set_other() - count the clusters no file data can take
+ * @al: the allocator, its tables loaded
+ *
+ * The length of every container that is not of class DATA, into
+ * @al->other_len: at most this much of the free count is outside
+ * refs_alloc_free_data().
+ */
+void refs_alloc_set_other(struct refs_alloc *al)
+{
+	u32 i;
+
+	al->other_len = 0;
+	for (i = 0; i < al->ncont; i++)
+		if (refs_alloc_class(al, &al->cont[i]) != REFS_ACLS_DATA)
+			al->other_len += al->cont[i].len;
+}
+
+/**
  * refs_alloc_set_deny() - count the free clusters of the deny set
  * @al: the allocator, @al->deny filled (refs_wrc_deny())
  *

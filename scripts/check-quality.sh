@@ -158,8 +158,9 @@ fi
 echo "== LTO build"
 # 1.5.0: the Arch package build (LTO by default) failed on a warning a
 # normal build never shows; build directory userspace/build/lto (ignored)
-lto_out=$(make -s -C userspace -j"$(nproc)" B=build/lto CFLAGS="-O2 -flto=auto" \
-	LDFLAGS="-flto=auto" tools 2>&1 | grep -E 'warning|error' || true)
+# without the caller's MAKEFLAGS: make -jN quality made make itself warn
+lto_out=$(env -u MAKEFLAGS -u MFLAGS make -s -C userspace -j"$(nproc)" \
+	B=build/lto CFLAGS="-O2 -flto=auto" LDFLAGS="-flto=auto" tools 2>&1 | grep -E 'warning|error' || true)
 if [[ -n "$lto_out" ]]; then
 	echo "$lto_out" | head -20
 	fail=1

@@ -319,6 +319,7 @@ int refs_fsck_fix_vbr(struct refs_dev *dev, void *ctx);
 int refs_fsck_rewrite(struct refs_alloc *al, enum refs_atab tbl, u32 k, u16 nc);
 int refs_fsck_fix_count(struct refs_dev *dev, void *ctx);
 int refs_fsck_fix_sep(struct refs_dev *dev, void *ctx);
+int refs_fsck_fix_nc(struct refs_dev *dev, void *ctx);
 int refs_fsck_fix_inuse(struct refs_dev *dev, void *ctx);
 int refs_fsck_fix_leak(struct refs_dev *dev, void *ctx);
 int refs_fsck_free_lost(struct refs_wtx *tx,

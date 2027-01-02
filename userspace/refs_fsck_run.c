@@ -54,6 +54,8 @@ static const struct refs_fsck_step steps[] = {
 	{ "the lost space", BIT_OF(LEAK), 0, refs_fsck_fix_leak, NULL },
 	{ "the limits in the tables of free space", BIT_OF(SEP), 0,
 	  refs_fsck_fix_sep, NULL },
+	{ "the marks of full parts of the volume", BIT_OF(NC), 0,
+	  refs_fsck_fix_nc, NULL },
 };
 
 static void __printf(2, 3) say(const struct refs_fsck_run *run,

@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH REFS 5 2026-12-10 "linux-refs 2.0.0-beta9" "File Formats"
+.TH REFS 5 2026-12-10 "linux-refs 2.0.0-beta10" "File Formats"
 .nh
 .SH NAME
 refs \- the ReFS kernel driver: mount options, writing, fstab
@@ -284,11 +284,7 @@ holes and zeroed ranges in a file with integrity streams, turning integrity stre
 on 1.2 new file and folder names with one of 113 mostly rare lower-case
 letters (such as U+00FF and U+1F00), which Server 2012 R2 lists but may not
 open
-.RB ( EINVAL );
-.IP \(bu 2
-a rename over an existing file or an empty folder whose name is given in
-another case
-.RB ( EOPNOTSUPP );
+.RB ( EINVAL ).
 .PP
 As in Windows, about 134 MiB of the volume stays free (about 415 MiB on 1.2
 volumes over 704 MiB);

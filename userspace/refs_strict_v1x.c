@@ -2655,7 +2655,9 @@ static void fixed_block(struct v1 *s, u64 b, const char *what)
 
 /*
  * The runs of table 0xc (F-WR-088): format's first blocks, the clusters of
- * the checkpoints and of the superblock copies, and the reserve
+ * the checkpoints and of the superblock copies, and the reserve. The table
+ * grows by a row of one cluster when a page of the three tables finds no free
+ * block, as in Windows' format from about 4.6 TiB on.
  */
 static void check_runs(struct v1 *s)
 {
@@ -2675,7 +2677,7 @@ static void check_runs(struct v1 *s)
 		}
 		have += !fixed && bit(s->run, b);
 	}
-	if (have != want)
+	if (have < want || (have - want) % BPC)
 		find(s, R_AL_RESERVE, "table 0xc holds a reserve of %llu blocks, %llu expected",
 		     ULL(have), ULL(want));
 }

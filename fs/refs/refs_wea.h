@@ -92,11 +92,6 @@ u32 refs_wea_rows_buf(const struct refs_vbr *v, u32 llen, u32 tail,
 extern int refs_wea_pad;
 u32 refs_wea_tail(u32 llen, int pad);
 
-/* A reference row's EA bytes (F-NS-017): u16 +0x48 the packed size */
-#define REFS_WEA_REF_SIZE	0x48
-#define REFS_WEA_REF_END	0x54	/* +0x48 to +0x53 */
-int refs_wea_ref_ok(const u8 *row, u32 len, u32 packed);
-
 void refs_wea_free(struct refs_wea_list *l);
 
 #endif /* REFS_WEA_H */

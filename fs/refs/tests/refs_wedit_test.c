@@ -1626,15 +1626,15 @@ static void wedit_name_seps(struct kunit *test)
 /* --- spec 057 T025: the order of 1.x directory tables ---------------------- */
 
 /*
- * A folder of 10,000 names and as many file-ID rows with numbers above
- * 2^32, put in out of order: the tree reads back in the 1.x order. The
- * pages are 3.x ones; the order is the comparator's alone.
+ * @nid file-ID rows with numbers above 2^32 and @nname names, put in out of
+ * order: the tree reads back in the 1.x order. The pages are 3.x ones; the
+ * order is the comparator's alone.
  */
-static void wedit_v1x_order(struct kunit *test)
+static void v1x_order(struct kunit *test, u32 nid, u32 nname)
 {
-	enum { N = 10000 };
 	static struct wh h;
-	u32 *ids = refs_alloc(2 * N * sizeof(*ids)), i, j, below = 0;
+	const u32 n = nid + nname;
+	u32 *ids = refs_alloc(n * sizeof(*ids)), i, j, below = 0;
 	u8 a[64], b[64];
 	int c;
 
@@ -1642,40 +1642,54 @@ static void wedit_v1x_order(struct kunit *test)
 	wh_open(test, &h, 3, WK_V1X, 0x130, 12);
 	h.vbase = 16;
 	h.sparse = true;
-	for (i = 0; i < N; i++) {
-		ids[i] = i;
-		ids[N + i] = V1X_NAMES + i;
-	}
-	for (i = 2 * N; i > 1; i--) {
+	for (i = 0; i < n; i++)
+		ids[i] = i < nid ? i : V1X_NAMES + i - nid;
+	for (i = n; i > 1; i--) {
 		u32 t = ids[i - 1];
 
 		j = rnd(&h) % i;
 		ids[i - 1] = ids[j];
 		ids[j] = t;
 	}
-	for (i = 0; i < 2 * N; i++) {
+	for (i = 0; i < n; i++) {
 		int ret = do_insert(test, &h, ids[i], 0, h.vbase, false);
 
 		KUNIT_ASSERT_EQ(test, ret, 0);
 	}
 	wh_check(test, &h);
-	KUNIT_EXPECT_EQ(test, h.nm, 2 * N);
+	KUNIT_EXPECT_EQ(test, h.nm, n);
 	/* the model's order is the 1.x one, and not that of the numbers */
-	for (i = 1; i < 2 * N; i++) {
+	for (i = 1; i < n; i++) {
 		u16 al = mkkey(&h, h.m[i - 1].id, a);
 		u16 bl = mkkey(&h, h.m[i].id, b);
 
 		KUNIT_ASSERT_EQ(test, h.cmp(h.upcase, a, al, b, bl, &c), 0);
 		KUNIT_ASSERT_TRUE(test, c < 0);
-		if (i < N && refs_le64(a + 16) > refs_le64(b + 16))
+		if (i < nid && refs_le64(a + 16) > refs_le64(b + 16))
 			below++;
 	}
-	KUNIT_EXPECT_GT(test, below, 0);
-	for (i = 0; i < 2 * N; i += 3)
+	KUNIT_EXPECT_EQ(test, !!below, !!nid);
+	for (i = 0; i < n; i += 3)
 		KUNIT_ASSERT_EQ(test, do_delete(test, &h, ids[i], false), 0);
 	wh_check(test, &h);
 	wh_close(&h);
 	refs_free(ids);
+}
+
+/* three cases: each has its own time limit on a slow (KASAN) kernel */
+static void wedit_v1x_order_ids(struct kunit *test)
+{
+	v1x_order(test, 10000, 0);
+}
+
+static void wedit_v1x_order_names(struct kunit *test)
+{
+	v1x_order(test, 0, 10000);
+}
+
+static void wedit_v1x_order_mixed(struct kunit *test)
+{
+	v1x_order(test, 5000, 5000);
 }
 
 /* --- Q-107 (3): records of the old schema in 0x520 ------------------------ */
@@ -2080,7 +2094,9 @@ static struct kunit_case refs_wedit_test_cases[] = {
 	KUNIT_CASE(wedit_merge),
 	KUNIT_CASE(wedit_every_second),
 	KUNIT_CASE(wedit_name_seps),
-	KUNIT_CASE(wedit_v1x_order),
+	KUNIT_CASE(wedit_v1x_order_ids),
+	KUNIT_CASE(wedit_v1x_order_names),
+	KUNIT_CASE(wedit_v1x_order_mixed),
 	KUNIT_CASE(wedit_sys520_kept),
 	KUNIT_CASE(wedit_fail),
 	KUNIT_CASE(wedit_v1x_embedded),

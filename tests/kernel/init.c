@@ -990,6 +990,20 @@ static void write_checks(const char *dev, const char *serial)
 		       stat("/wmnt/mxb", &st) == -1 && stat("/wmnt/mxr", &st) == -1 &&
 		       stat("/wmnt/mx", &st) == -1, "a name is still there");
 	}
+	/* a folder moves under a new name in one rename (spec 060), and goes */
+	WCHECK("folder /a/md to /c/me with its file",
+	       mkdir("/wmnt/a/md", 0755) == 0 &&
+	       wpattern("/wmnt/a/md/f", O_CREAT | O_EXCL, 0, 9000, 43) &&
+	       rename("/wmnt/a/md", "/wmnt/c/me") == 0 &&
+	       wcheck("/wmnt/c/me/f", 0, 9000, 43) &&
+	       access("/wmnt/a/md", F_OK) == -1 && errno == ENOENT &&
+	       rename("/wmnt/c/me", "/wmnt/c/me/x") == -1 && errno == EINVAL,
+	       strerror(errno));
+	WCHECK("folder /c/me to /mf, removed",
+	       rename("/wmnt/c/me", "/wmnt/mf") == 0 &&
+	       wcheck("/wmnt/mf/f", 0, 9000, 43) &&
+	       unlink("/wmnt/mf/f") == 0 && rmdir("/wmnt/mf") == 0,
+	       strerror(errno));
 	/*
 	 * inode numbers (as refs-fuse, 037 "Stable inode numbers"): on 3.4 a
 	 * move changes only the moved flag of the file ID (F-REC-023), and
@@ -2141,25 +2155,47 @@ static void file_content(const char *path, off_t size)
 	close(fd);
 }
 
-/* CPU seconds the walker (pid 1, the init) has used, user and system */
-static long walker_cpu(void)
+/* The CPU ticks of process @pid and of its children that ended, or 0 */
+static unsigned long pid_ticks(const char *pid)
 {
-	unsigned long ut = 0, st = 0;
-	char buf[512], *p;
-	FILE *f = fopen("/proc/1/stat", "r");
-	long hz = sysconf(_SC_CLK_TCK);
+	unsigned long ut, st, cut, cst;
+	char path[64], buf[512], *p;
+	int ppid;
+	FILE *f;
 
+	snprintf(path, sizeof(path), "/proc/%.20s/stat", pid);
+	f = fopen(path, "r");
 	if (!f)
-		return -1;
+		return 0;
 	p = fgets(buf, sizeof(buf), f);
 	fclose(f);
-	/* after the name: state and fields 4 to 13, then utime and stime */
+	/* after the name: state, ppid, fields 5 to 13, then the four times */
 	p = p ? strrchr(buf, ')') : NULL;
-	if (!p || hz <= 0 ||
-	    sscanf(p + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu",
-		   &ut, &st) != 2)
+	if (!p || sscanf(p + 1, " %*c %d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu %lu %lu",
+			 &ppid, &ut, &st, &cut, &cst) != 5)
+		return 0;
+	/* kernel threads say nothing about the walk */
+	return ppid == 2 || !strcmp(pid, "2") ? 0 : ut + st + cut + cst;
+}
+
+/*
+ * CPU seconds the init and the programs it started have used, user and
+ * system: a long call may be one of a child's
+ */
+static long walker_cpu(void)
+{
+	long hz = sysconf(_SC_CLK_TCK);
+	unsigned long sum = 0;
+	struct dirent *e;
+	DIR *d = opendir("/proc");
+
+	if (!d)
 		return -1;
-	return (long)((ut + st) / (unsigned long)hz);
+	while ((e = readdir(d)))
+		if (isdigit((unsigned char)e->d_name[0]))
+			sum += pid_ticks(e->d_name);
+	closedir(d);
+	return hz > 0 ? (long)(sum / (unsigned long)hz) : -1;
 }
 
 /*
@@ -2413,6 +2449,8 @@ static void handles_cold(void)
 
 	drop_caches();
 	for (i = 0; i < fh_n; i++) {
+		if (progress)
+			(*progress)++;	/* the watchdog */
 		fd = open_by_handle_at(walk_mfd, fh_keep[i].h,
 				       O_PATH | O_NOFOLLOW);
 		r = fd < 0 ? -errno : fstat(fd, &st) ? -errno :

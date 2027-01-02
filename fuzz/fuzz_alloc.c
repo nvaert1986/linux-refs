@@ -25,8 +25,9 @@
  * format 2 rows of table 0x21, FR-001) follows the metadata takes and frees,
  * and the free figure of table 0x21's summary follows the takes and frees of
  * pages and data. The rows of 3.7/3.14 data containers take the forms of
- * F-WR-100 (full: used without bitmap, +0x16 0xFFFF; partly used: a bitmap
- * row, +0x16 0; empty: +0x16 0, either form, an untouched row keeps its)
+ * F-WR-100 and F-WR-139 (full: used without bitmap; partly used: a bitmap
+ * row; both with +0x16 = the clusters of its pages, 0xFFFF when they are all
+ * of a full row; empty: +0x16 0, either form, an untouched row keeps its)
  * and the state word the settle would write (refs_alloc_data_state(),
  * F-WR-078) follows the model's clusters.
  * Calls must succeed where the model says nothing stands in
@@ -37,8 +38,8 @@
  * margin unless a delete may use it, 037 FR-015), a take that finds
  * a run exists
  * only when it fails, and a free of a fully allocated, unheld place of the
- * kind it was taken with. Every cluster is compared every step. Any
- * mismatch aborts.
+ * kind it was taken with. Every cluster is compared every step, but for
+ * containers where nothing changed since the last. Any mismatch aborts.
  *
  * Mode 2, the row decoder: bytes become the key and value of a leaf row of
  * one of the three tables. refs_arow_decode() must refuse the row or give
@@ -85,6 +86,7 @@ struct model {
 	struct place live[MAXLIVE];
 	u32 nlive;
 	u16 nc0[NCONT];		/* +0x16 of the table 0x21 rows at the start */
+	bool counted;		/* +0x16 counted file data at the start */
 	u64 free_med;		/* free clusters of table 0x21 (its summary) */
 	u64 s_free_med;
 	u64 tfreed;		/* pages and data the transaction freed (held) */
@@ -92,6 +94,8 @@ struct model {
 	u64 res;		/* Total Reserved, F-WR-096 */
 	u64 margin;		/* the writer's margin (037 FR-015) */
 	bool mopen;		/* a delete, rename or truncate may use it */
+	u64 sig[NCONT];		/* part_sig() at the last compare(), 0: none */
+	u32 held[NCONT];	/* held clusters then */
 };
 
 static struct refs_alloc al;
@@ -716,14 +720,96 @@ static void do_abort(struct model *m)
 	txn_end(m);
 }
 
-/* Tables, hold list and counters against the model; then the T012 check */
-static void compare(struct model *m, unsigned int step)
+/* +0x16 of a row that counted file data: between its pages and all in use */
+static bool nc_bounds(const struct refs_arow *r, u64 pages, u64 used)
 {
-	struct refs_acheck rep = {};
-	u64 held = 0, i, j, fd = 0;
+	if (used == r->len && r->nc == REFS_AROW_NC_USED)
+		return true;
+	return r->nc >= pages && r->nc <= used;
+}
+
+/*
+ * As if the volume was in Windows between two mounts, after 2.0.0-beta2 to
+ * beta9 had written 0xFFFF on its full rows of data: +0x16 of a bitmap row
+ * counts every used cluster, a full row of data has 0xFFFF
+ */
+static void count_data(const struct model *m)
+{
 	u32 k;
 
-	for (i = 0; i < m->ncl; i++) {
+	for (k = 0; k < al.t[REFS_AT_MEDIUM].n; k++) {
+		struct refs_arow *r = &al.t[REFS_AT_MEDIUM].rows[k];
+		u64 i, pages = 0;
+
+		if (r->fmt != 2 || r->len != m->cs)
+			continue;
+		for (i = r->start; i < r->start + r->len; i++)
+			pages += m->kind[i] == REFS_WA_PAGE + 1;
+		if (r->bm)
+			r->nc = r->len - r->free;
+		else if (!r->free && !pages)
+			r->nc = REFS_AROW_NC_USED;
+	}
+}
+
+static u64 mix(u64 h, const void *p, size_t n)
+{
+	const u8 *b = p;
+	u64 w;
+
+	for (; n >= 8; n -= 8, b += 8) {
+		memcpy(&w, b, 8);
+		h = (h ^ w) * 0x9E3779B97F4A7C15ULL;
+		h ^= h >> 32;
+	}
+	for (; n; n--)
+		h = (h ^ *b++) * 0x100000001B3ULL;
+	return h;
+}
+
+/*
+ * Everything the cluster checks of compare() read for container @k: the rows
+ * that cover it, the holds in it and the model. The same value as at the last
+ * step: the checks would give the same answers, so they are left out.
+ */
+static u64 part_sig(const struct model *m, u32 k)
+{
+	const u64 start = k * m->cs, end = start + m->cs;
+	u64 h = 1;
+	u32 t, i;
+
+	for (t = 0; t < REFS_AT_COUNT; t++) {
+		for (i = 0; i < al.t[t].n; i++) {
+			const struct refs_arow *r = &al.t[t].rows[i];
+			const u64 v[4] = { t, r->start, r->len,
+					   (u64)r->free << 1 | !!r->bm };
+
+			if (r->start >= end || r->start + r->len <= start)
+				continue;
+			h = mix(h, v, sizeof(v));
+			if (r->bm)
+				h = mix(h, r->bm, r->bm_len);
+		}
+	}
+	for (i = 0; i < al.hold.n; i++) {
+		const struct refs_hold_run *r = &al.hold.runs[i];
+		const u64 v[2] = { r->start, r->len };
+
+		if (r->start < end && r->start + r->len > start)
+			h = mix(h, v, sizeof(v));
+	}
+	h = mix(h, m->alloc + start, m->cs);
+	h = mix(h, m->hseq + start, m->cs * sizeof(m->hseq[0]));
+	return h ? h : 1;
+}
+
+/* Cluster by cluster: what the tables and the hold list say, and the model */
+static u32 compare_part(const struct model *m, u32 k, unsigned int step)
+{
+	u32 held = 0;
+	u64 i;
+
+	for (i = k * m->cs; i < (k + 1) * m->cs; i++) {
 		if (m->hseq[i])
 			held++;
 		if (refs_alloc_is_free(&al, i) == (bool)m->alloc[i])
@@ -736,6 +822,25 @@ static void compare(struct model *m, unsigned int step)
 				 step, (unsigned long long)i,
 				 (bool)m->hseq[i], m->hseq[i]);
 	}
+	return held;
+}
+
+/* Tables, hold list and counters against the model; then the T012 check */
+static void compare(struct model *m, unsigned int step)
+{
+	struct refs_acheck rep = {};
+	u64 held = 0, i, j, fd = 0;
+	u32 k;
+
+	for (k = 0; k < NCONT; k++) {
+		u64 sig = part_sig(m, k);
+
+		if (sig != m->sig[k]) {
+			m->held[k] = compare_part(m, k, step);
+			m->sig[k] = sig;
+		}
+		held += m->held[k];
+	}
 	/*
 	 * +0x16 of a format 2 row: the start value, plus the clusters taken
 	 * as pages, minus those freed (the kind array holds exactly the
@@ -747,15 +852,14 @@ static void compare(struct model *m, unsigned int step)
 		int ci = cont_idx(m, r->start, r->len);
 
 		/*
-		 * F-WR-100: the row of a 3.7/3.14 data container is a used row
-		 * without bitmap when full (+0x16 0xFFFF), a bitmap row when
-		 * partly used (+0x16 its page clusters, 0 for data only); an
-		 * empty one has +0x16 0. A row that holds pages (F-WR-117)
-		 * keeps its bitmap when full, so +0x16 keeps their count.
+		 * F-WR-100, F-WR-139: the row of a 3.7/3.14 data container is
+		 * a used row without bitmap when full, a bitmap row when partly
+		 * used; +0x16 is its page clusters (F-WR-117), 0 for data only,
+		 * 0xFFFF for a full row of pages only. An empty one has 0.
 		 */
 		if (al.vkey != 4 && ci >= 0 && r->len == m->cs &&
 		    refs_alloc_class(&al, &al.cont[ci]) == REFS_ACLS_DATA) {
-			u64 pages = 0;
+			u64 pages = 0, nc;
 			bool used_row;
 			u32 st = 1;
 
@@ -763,11 +867,15 @@ static void compare(struct model *m, unsigned int step)
 				used += m->alloc[i] != 0;
 				pages += m->kind[i] == REFS_WA_PAGE + 1;
 			}
-			used_row = used == r->len && !pages;
+			used_row = used == r->len;
+			nc = used_row && pages == r->len ? REFS_AROW_NC_USED :
+							   pages;
+			if (m->counted && nc_bounds(r, pages, used))
+				nc = r->nc;
 			/* an untouched empty row keeps the bitmap it had */
 			if ((used_row && r->bm) ||
 			    (used && !used_row && !r->bm) ||
-			    r->nc != (used_row ? REFS_AROW_NC_USED : pages))
+			    r->nc != nc)
 				MISMATCH("step %u: data %#llx: bm %d nc %u, model %llu/%llu/%llu",
 					 step, (unsigned long long)r->start,
 					 !!r->bm, r->nc, (unsigned long long)used,
@@ -785,6 +893,12 @@ static void compare(struct model *m, unsigned int step)
 		if (want != REFS_AROW_NC_USED)
 			for (i = r->start; i < r->start + r->len; i++)
 				want += m->kind[i] == REFS_WA_PAGE + 1;
+		if (m->counted && r->bm) {
+			for (i = r->start, used = 0; i < r->start + r->len; i++)
+				used += m->alloc[i] != 0;
+			if (r->nc <= used)
+				continue;
+		}
 		if (r->nc != want)
 			MISMATCH("step %u: row %#llx+%#llx: +0x16 is %u, model %llu",
 				 step, (unsigned long long)r->start,
@@ -854,6 +968,9 @@ static void fuzz_ops(void)
 	m->ncl = NCONT * cs;
 	FUZZ_ASSERT(!build_volume(minor, cs, opt & 8, opt & 0x10, &err));
 	al.next_meta = opt & 4;
+	m->counted = opt & 0x20;
+	if (m->counted)
+		count_data(m);
 	if ((opt & 2) && cs == 0x400) {
 		/* a summary area: the reserve guard is on (F-WR-096) */
 		struct refs_aarea *a = &al.area[REFS_AT_MEDIUM];
@@ -907,6 +1024,8 @@ static void fuzz_ops(void)
 			refs_alloc_commit(&al);
 			if (m->active)
 				txn_end(m);
+			if (m->counted && (b1 & 1))
+				count_data(m);
 			break;
 		case 7:
 			/* a sync commit, or an async one and its later flush */

@@ -20,6 +20,9 @@
  * (its -EAGAIN retry, or a bound after it) shows the model before or
  * after that operation.
  *
+ * A rename can give its target in upper case (spec 060): the view must show
+ * each name as it was given last (F-WR-144).
+ *
  * EAs (spec 050): set and remove of four names on 3.14, in the model as a
  * list in Windows' order (F-WR-080), checked through the reader; lists
  * are written in Windows' form, padded to 8 (F-FEAT-054, refs_wea_pad).
@@ -76,6 +79,7 @@ struct mobj {
 
 struct model {
 	int name[NNAME];	/* object of each name, -1: none */
+	bool upper[NNAME];	/* it was given in upper case */
 	struct mobj o[NOBJ];
 	bool links;		/* the version has hard links */
 };
@@ -116,6 +120,10 @@ static const char *const eanames[NEA] = { "ea0", "ea1", "ea2", "ea3" };
 
 static const char *const paths[NNAME] = {
 	"/f0", "/f1", "/f2", "/f3", "/d/f0", "/d/f1", "/d/f2", "/d/f3",
+};
+
+static const char *const upaths[NNAME] = {
+	"/F0", "/F1", "/F2", "/F3", "/d/F0", "/d/F1", "/D/F2", "/D/F3",
 };
 
 /* the content of every write: cheap, and a function of key and offset */
@@ -187,6 +195,7 @@ static void m_apply(struct model *m, const struct fop *f)
 	switch (f->kind) {
 	case 0:		/* create */
 		m->name[f->a] = m_new(m);
+		m->upper[f->a] = false;
 		break;
 	case 1:		/* write */
 		content(f->seed, paths[f->a] + 1, f->off, o->data + f->off,
@@ -214,10 +223,12 @@ static void m_apply(struct model *m, const struct fop *f)
 		if (m->name[f->b] >= 0)
 			m_drop_name(m, f->b);
 		m->name[f->b] = obj;
+		m->upper[f->b] = f->op.dst == upaths[f->b];
 		break;
 	}
 	case 5:		/* link */
 		m->name[f->b] = m->name[f->a];
+		m->upper[f->b] = false;
 		break;
 	case 6:		/* the named stream, whole */
 	{
@@ -328,7 +339,8 @@ static bool view_is(struct refs_dev *dev, const struct model *m)
 			ok = ret == -ENOENT;
 			continue;
 		}
-		if (ret || e.is_dir || e.rec_err) {
+		if (ret || e.is_dir || e.rec_err ||
+		    refs_le16(e.name) != (m->upper[i] ? 'F' : 'f')) {
 			ok = false;
 			break;
 		}
@@ -474,7 +486,7 @@ static bool decode(const u8 *in, unsigned int idx, struct fop *f)
 		return oa >= 0;
 	case 4:
 		f->op.kind = WS_RENAME;
-		f->op.dst = paths[b];
+		f->op.dst = in[2] & 2 ? upaths[b] : paths[b];
 		f->op.a = in[2] & 1;	/* RENAME_NOREPLACE */
 		if (f->op.a && cur.name[b] >= 0 && a != b)
 			return false;

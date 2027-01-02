@@ -512,10 +512,16 @@ int refs_kns_mknod(REFS_IDMAP_CONST struct mnt_idmap *idmap, struct inode *dir,
  * The name the writer addressed @inode by is gone and it has others:
  * address it by another name the dcache knows (looked up as the open
  * transaction has it, without the removed name). Core lock held.
+ *
+ * An alias a program holds outlives its name (d_delete() only unhashes it),
+ * and the name can be another file's by now: only the entry of this very file
+ * will do (dead-names.h). Without one, @inode stays without an address.
  */
 static void refs_kns_readdress(struct inode *inode, struct dentry *gone)
 {
+	const struct refs_file_id *want = &REFS_I(inode)->id;
 	struct dentry *a, *alias = NULL, *parent;
+	struct refs_file_id id;
 	struct refs_entry e;
 	bool changed;
 	u16 units = 0;
@@ -523,7 +529,7 @@ static void refs_kns_readdress(struct inode *inode, struct dentry *gone)
 
 	spin_lock(&inode->i_lock);
 	for_each_alias(a, inode)
-		if (a != gone) {
+		if (a != gone && !d_unhashed(a)) {
 			alias = dget(a);
 			break;
 		}
@@ -536,8 +542,13 @@ static void refs_kns_readdress(struct inode *inode, struct dentry *gone)
 	    !refs_kns_lookup(d_inode(parent), buf, units, &e,
 			     buf + 2 * REFS_NS_NAME_MAX, &changed) &&
 	    !e.rec_err) {
-		refs_kns_set_entry(inode, &e);
-		REFS_I(inode)->wpdir = REFS_I(d_inode(parent))->e.dir_id;
+		refs_entry_id(&e, &id);
+		if (id.dir == want->dir && id.number == want->number &&
+		    id.moved == want->moved) {
+			refs_kns_set_entry(inode, &e);
+			REFS_I(inode)->wpdir =
+				REFS_I(d_inode(parent))->e.dir_id;
+		}
 	}
 	kfree(buf);
 	dput(parent);
@@ -1248,8 +1259,10 @@ static void refs_kns_replaced(struct inode *target, struct inode *ndir,
 		refs_kns_no_addr(target, true);
 		return;
 	}
-	if (adir != REFS_I(ndir)->e.dir_id || ti->e.name_len != nu ||
-	    memcmp(ti->e.name, n16, 2 * nu))
+	/* it can have had the name in another case (F-WR-144) */
+	if (adir != REFS_I(ndir)->e.dir_id ||
+	    !refs_name_eq_nocase(REFS_SB(target->i_sb)->upcase, ti->e.name,
+				 ti->e.name_len, n16, nu))
 		return;
 	if (!refs_kns_other_addr(target, ndentry, REFS_I(ndir)->e.dir_id, n16,
 				 nu))

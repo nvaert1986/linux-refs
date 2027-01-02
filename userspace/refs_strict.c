@@ -58,6 +58,8 @@
 #define ALLOC_KIND_RESV6	6
 #define VBR_FROM31		0x0A
 #define ALLOC_FREE_MAX		0xFFFF
+#define ALLOC_NC		0x16	/* u16 clusters without file data (F-WR-139) */
+#define ALLOC_NC_ALL		0xFFFF
 #define FIXED_LOW		0x24	/* clusters 0 to 0x23 (F-WR-033) */
 
 /* The table-specific area of a root page's index root (F-BTREE-025) */
@@ -103,6 +105,7 @@ struct arow {
 	u64 len;
 	bool bitmap;		/* a bitmap row (F-WR-016) */
 	bool used;		/* no bitmap, free 0: the whole range in use */
+	u16 nc;			/* its +0x16 */
 	const u8 *bm;		/* the bitmap (a copy), @len bits */
 };
 
@@ -1048,6 +1051,7 @@ static int keep_row(struct strict *st, u64 table, u64 start, u64 len,
 		a->bitmap = true;
 	} else {
 		a->used = kind == ALLOC_KIND_WHOLE && cnt == 0;
+		a->nc = refs_le16(row->val + ALLOC_NC);
 	}
 	st->nrows++;
 	return 0;
@@ -1909,6 +1913,48 @@ out:
 	free(set);
 	free(sub);
 	free(subset);
+}
+
+/*
+ * +0x16 of the full rows of table 0x21 on 3.7 and 3.14 (F-WR-139): 0xFFFF
+ * is right without file data only. With file data it is the number of the
+ * other clusters; a row over several containers of both kinds has no one
+ * right value and is left out. No damage to the allocation (F-WR-140).
+ */
+static void check_full_nc(struct strict *st)
+{
+	u32 i, bad = 0, minor = st->vol->ck.minor;
+	u64 c, first = 0, len = 0, want = 0;
+
+	if (minor != 7 && minor != 14)
+		return;
+	for (i = 0; i < st->nrows; i++) {
+		const struct arow *a = &st->rows[i];
+		u64 data = 0;
+
+		if (a->table != 0x21 || !a->used || a->nc != ALLOC_NC_ALL ||
+		    a->start >= st->nclusters ||
+		    a->len > st->nclusters - a->start)
+			continue;
+		for (c = 0; c < a->len; c++)
+			data += bit(st->data, a->start + c);
+		if (!data ||
+		    (data < a->len && a->len > st->vol->vbr.clusters_per_container))
+			continue;
+		if (!bad++) {
+			first = a->start;
+			len = a->len;
+			want = a->len - data;
+		}
+	}
+	if (!bad)
+		return;
+	add(st->r, REFS_STRICT_WARN, "S6", "F-WR-139",
+	    "table 0x21: %u full rows with file data say that they have none, the first at 0x%llx: 0xffff, %llu expected (written by 2.0.0-beta2 to beta9; Windows does not compact them)",
+	    bad, (unsigned long long)first, (unsigned long long)want);
+	refs_strict_at(st->r, &(struct refs_strict_place){
+		.cls = REFS_CLS_NC, .obj = 0x21, .lcn = first, .len = len,
+		.have = ALLOC_NC_ALL, .want = want });
 }
 
 /* S4, S5: records against their data and their names */
@@ -3702,6 +3748,8 @@ int refs_strict_run(struct refs_volume *vol, struct refs_strict_report *r)
 	s19_done(&st);
 	if (st.ov)
 		s16_reserve(&st);
+	if (r->exact)
+		check_full_nc(&st);
 	/* 3.4: verified on volumes with a clean payload */
 	if (st.ov || (vol->vbr.minor == 4 && r->clean))
 		s9_check(&st);

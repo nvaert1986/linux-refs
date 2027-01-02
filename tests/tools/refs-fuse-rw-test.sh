@@ -854,6 +854,156 @@ for e in exp203 exp204 exp205; do
 	rm -f "$itmp/q.raw"
 done
 
+# ---- a folder moves under a new name in one step (spec 060) ----
+# The tree below it, a file open in it, a second move before any commit, and a
+# folder as target, which stays refused. With the journal on (exp233, exp234):
+# one pair of rename records with both parents.
+for e in exp203 exp204 exp205 exp233 exp234; do
+	[[ -f $W/${e}_step01.raw ]] || continue
+	copy q "$e"
+	start "$itmp/q.raw" "$RW" && {
+		mkdir -p "$m/P/dir/s1/s2" "$m/Q/have" && printf 'deep' >"$m/P/dir/s1/s2/f" &&
+			printf 'open' >"$m/P/dir/o" || fail "folder move $e: make"
+		exec 3<>"$m/P/dir/o"
+		python3 -I - "$m" <<'PY' || fail "folder move $e"
+import errno, os, sys
+m = sys.argv[1]
+def no(want, a, b):
+    try:
+        os.rename(m + a, m + b)
+    except OSError as e:
+        assert e.errno == want, (a, b, e)
+    else:
+        raise SystemExit("%s to %s worked" % (a, b))
+no(errno.EINVAL, "/P/dir", "/P/dir/s1/x")
+no(errno.EOPNOTSUPP, "/P/dir", "/Q/have")
+no(errno.EOPNOTSUPP, "/P/dir", "/Q/HAVE")
+no(errno.EINVAL, "/P/dir", "/Q/dot.")
+ino = os.stat(m + "/P/dir").st_ino
+os.rename(m + "/P/dir", m + "/Q/other")
+assert os.stat(m + "/Q/other").st_ino == ino
+assert not os.path.exists(m + "/P/dir") and os.listdir(m + "/P") == []
+assert sorted(os.listdir(m + "/Q")) == ["have", "other"]
+assert open(m + "/Q/other/s1/s2/f").read() == "deep"
+# a child goes up and its old parent below it, before a commit
+os.rename(m + "/Q/other/s1", m + "/P/up")
+os.rename(m + "/Q/other", m + "/P/up/s2/low")
+PY
+		printf 'X' >&3 || fail "folder move $e: write through the open file"
+		exec 3<&-
+		[[ $(cat "$m/P/up/s2/low/o") == Xpen && $(cat "$m/P/up/s2/f") == deep ]] ||
+			fail "folder move $e: content"
+		stop
+	}
+	strict "$itmp/q.raw" "folder move $e"
+	[[ $("$B/refs-cat" "$itmp/q.raw" /P/up/s2/low/o 2>/dev/null) == Xpen &&
+	   $("$B/refs-cat" "$itmp/q.raw" /P/up/s2/f 2>/dev/null) == deep ]] ||
+		fail "folder move $e: content after the unmount"
+	if [[ $e == exp23[34] ]]; then
+		"$B/refs-usn" "$itmp/q.raw" 2>/dev/null |
+			awk '$3 ~ /rename/ { print $3, $4 }' | tail -9 >"$tmp/usn"
+		# the paths as refs-usn finds them now: the folders moved on
+		printf '%s\n' "rename_old_name dir" "rename_new_name other" \
+			"rename_new_name|close other" "rename_old_name s1" \
+			"rename_new_name up" "rename_new_name|close up" \
+			"rename_old_name other" "rename_new_name low" \
+			"rename_new_name|close low" >"$tmp/usn.want"
+		sed 's, .*/, ,' "$tmp/usn" | cmp -s - "$tmp/usn.want" ||
+			fail "folder move $e: journal: $(diff "$tmp/usn.want" "$tmp/usn" | head -5)"
+	fi
+	rm -f "$itmp/q.raw"
+done
+
+# ---- a file renamed over a name in another case, and files with EAs ----
+# (spec 060 B and C) The folder shows the name as given, in the same folder,
+# from another one and over a name whose file keeps another; two names of one
+# file, and one name in another case, are left alone by the kernel. On 3.14
+# (exp205, exp234) a file with EAs gets a second name and moves.
+for e in exp203 exp204 exp205 exp233 exp234; do
+	[[ -f $W/${e}_step01.raw ]] || continue
+	copy q "$e"
+	links=1 eas=
+	[[ $e == exp203 ]] && links=
+	[[ $e == exp205 || $e == exp234 ]] && eas=1
+	start "$itmp/q.raw" "$RW" && {
+		python3 -I - "$m" "$links" "$eas" <<'PY' || fail "other case $e"
+import os, sys
+m, links, eas = sys.argv[1] + "/", sys.argv[2], sys.argv[3]
+def put(p, text):
+    with open(m + p, "w") as f:
+        f.write(text)
+def get(p):
+    with open(m + p) as f:
+        return f.read()
+os.mkdir(m + "C")
+os.mkdir(m + "D")
+for p in ("C/file", "C/two", "C/keep"):
+    put(p, "old")
+put("C/a", "a")
+put("D/b", "b")
+with open(m + "C/a") as held:
+    os.rename(m + "C/a", m + "C/FILE")
+    assert held.read() == "a"
+os.rename(m + "D/b", m + "C/Two")
+assert sorted(os.listdir(m + "C")) == ["FILE", "Two", "keep"]
+assert (get("C/file"), get("C/FILE"), get("C/TWO")) == ("a", "a", "b")
+put("C/file", "more")
+assert get("C/FILE") == "more"
+os.rename(m + "C/keep", m + "C/KEEP")
+assert "keep" in os.listdir(m + "C")
+if links:
+    put("C/t", "t")
+    os.link(m + "C/t", m + "D/t2")
+    put("D/s", "s")
+    os.rename(m + "D/s", m + "C/T")
+    assert get("C/t") == "s" and get("D/t2") == "t"
+    assert os.stat(m + "D/t2").st_nlink == 1
+    os.link(m + "C/T", m + "C/u")
+    for new in ("C/u", "C/U"):
+        os.rename(m + "C/T", m + new)
+        assert os.stat(m + "C/u").st_nlink == 2
+    names = os.listdir(m + "C")
+    assert "T" in names and "u" in names and "U" not in names, names
+if eas:
+    ea = "system.refs_ea."
+    put("C/e", "ea")
+    os.setxattr(m + "C/e", ea + "ONE", b"12345")
+    os.setxattr(m + "C/e", ea + "TWO", b"xy")
+    os.link(m + "C/e", m + "D/e2")
+    put("C/g", "g")
+    os.setxattr(m + "C/g", ea + "G", b"moved")
+    put("D/g2", "gone")
+    os.rename(m + "C/g", m + "D/G2")
+    os.setxattr(m + "D/e2", ea + "THREE", b"3")
+    os.removexattr(m + "C/e", ea + "ONE")
+    for p in ("C/e", "D/e2"):
+        assert os.getxattr(m + p, ea + "TWO") == b"xy"
+        assert os.getxattr(m + p, ea + "THREE") == b"3"
+    assert os.getxattr(m + "D/g2", ea + "G") == b"moved"
+    # the first and the last EA of a file with two names
+    for p in ("D/t2",):
+        os.link(m + p, m + "C/t3")
+        os.setxattr(m + "C/t3", ea + "F", b"first")
+        assert os.getxattr(m + p, ea + "F") == b"first"
+        os.removexattr(m + p, ea + "F")
+PY
+		stop
+	}
+	strict "$itmp/q.raw" "other case $e"
+	"$B/refs-ls" -R "$itmp/q.raw" >"$tmp/ls" 2>/dev/null
+	grep -q 'FILE' "$tmp/ls" && grep -q 'Two' "$tmp/ls" ||
+		fail "other case $e: names on the disk"
+	[[ $("$B/refs-cat" "$itmp/q.raw" /C/file 2>/dev/null) == more ]] ||
+		fail "other case $e: content after the unmount"
+	if [[ $e == exp23[34] ]]; then
+		"$B/refs-usn" "$itmp/q.raw" >"$tmp/usn" 2>/dev/null
+		grep 'file_delete' "$tmp/usn" | grep -q 'two' &&
+			grep 'rename_new_name' "$tmp/usn" | grep -q 'Two' ||
+			fail "other case $e: journal names"
+	fi
+	rm -f "$itmp/q.raw"
+done
+
 # ---- inode numbers: one per file for the mount, after a FORGET too ----
 # SIGUSR2 (test build) makes the kernel forget every unused inode, as
 # memory pressure does; the FUSE node IDs are new after it, st_ino stays

@@ -241,7 +241,7 @@ done
 
 # 2. the kernel writer through dm-sspaces, VMs of at most 24 members
 kb=$kernels/$variant-dm
-env=(VM_TIMEOUT=900 SSPACES_DIR="$ss" REFS_STEP_DIR="$out/steps")
+env=(VM_TIMEOUT=1800 SSPACES_DIR="$ss" REFS_STEP_DIR="$out/steps")
 [[ $variant == *-module ]] && env+=(REFS_MODULE="$kb/fs/refs/refs.ko")
 [[ $variant == *-kasan ]] && env+=(REFS_APPEND="panic_on_warn=1")
 declare -A plog

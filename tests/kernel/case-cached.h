@@ -125,14 +125,6 @@ static bool cc_cold(void)
 	return true;
 }
 
-/* a rename over @to is refused, and both files are as they were */
-static bool cc_no_mv(const char *from, const char *to)
-{
-	if (!rename(cc_path(from), cc_path(to)))
-		return cc_fail("rename over another spelling", to, 0);
-	return errno == EOPNOTSUPP || cc_fail("rename over", to, errno);
-}
-
 static bool cc_do(const char *what, const char *name, int ret)
 {
 	return !ret || cc_fail(what, name, errno);
@@ -187,19 +179,19 @@ static void case_cached(const char *mnt, bool links, void (*drop)(void),
 	   cc_put("A.txt", "two") && cc_is("a.txt A.TXT", "two") &&
 	   cc_is("B.txt b.txt", "one"));
 	/*
-	 * The core replaces a target under its stored name only (the name
-	 * Windows keeps else is not known). The answer must not depend on
-	 * the spelling the kernel has cached: not on the stored one, ...
+	 * The folder shows the name as given (F-WR-144), whatever spelling the
+	 * kernel has cached: the stored one, none, ...
 	 */
 	CC("rename over a file in another case",
 	   cc_put("from.txt", "new") && cc_put("to.txt", "old") &&
 	   cc_is("from.txt From.txt", "new") && cc_is("to.txt TO.TXT", "old") &&
-	   cc_no_mv("from.txt", "To.txt") &&
-	   cc_is("from.txt From.txt", "new") && cc_is("to.txt TO.TXT", "old"));
+	   cc_mv("from.txt", "To.txt") && cc_gone("from.txt From.txt") &&
+	   cc_is("to.txt TO.TXT To.txt", "new") && cc_listed("To.txt"));
 	CC("rename over a file in another case, nothing cached",
-	   cc_cold() && cc_no_mv("from.txt", "To.txt") &&
-	   cc_is("from.txt From.txt", "new") && cc_is("to.txt TO.TXT", "old"));
-	/* ... and not on another one, when the stored one is asked for */
+	   cc_put("from.txt", "old") && cc_cold() &&
+	   cc_mv("from.txt", "tO.txt") && cc_gone("from.txt From.txt") &&
+	   cc_is("to.txt TO.TXT To.txt", "old") && cc_listed("tO.txt"));
+	/* ... or another one */
 	CC("rename over a file cached in another case",
 	   cc_put("from1.txt", "1st") && cc_cold() && cc_is("TO.TXT", "old") &&
 	   cc_mv("from1.txt", "to.txt") && cc_gone("from1.txt") &&

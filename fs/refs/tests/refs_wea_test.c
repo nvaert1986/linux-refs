@@ -317,30 +317,13 @@ static void wea_rows(struct kunit *test)
 					    &n, buf, sizeof(buf)), -EINVAL);
 }
 
-/* F-FEAT-054 padding by default; Q-117 E-4 rule of reference rows */
-static void wea_pad_ref(struct kunit *test)
+/* F-FEAT-054 padding by default */
+static void wea_pad_default(struct kunit *test)
 {
-	u8 row[84] = {};
-
 	KUNIT_EXPECT_EQ(test, refs_wea_pad, 8);
 	KUNIT_EXPECT_EQ(test, refs_wea_tail(772, refs_wea_pad), 4);
 	KUNIT_EXPECT_EQ(test, refs_wea_tail(776, refs_wea_pad), 0);
 	KUNIT_EXPECT_EQ(test, refs_wea_tail(772, 1), 0);
-	/* no EAs before: a first EA needs +0x4A (refused), none stays none */
-	KUNIT_EXPECT_EQ(test, refs_wea_ref_ok(row, sizeof(row), 57),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, refs_wea_ref_ok(row, sizeof(row), 0), 0);
-	/* EAs before (size 0x39, +0x4A 7): a change keeps some, allowed */
-	row[0x48] = 0x39;
-	row[0x4A] = 7;
-	KUNIT_EXPECT_EQ(test, refs_wea_ref_ok(row, sizeof(row), 5227), 0);
-	KUNIT_EXPECT_EQ(test, refs_wea_ref_ok(row, sizeof(row), 0),
-			-EOPNOTSUPP);
-	/* the 72-byte old form has no EA bytes */
-	KUNIT_EXPECT_EQ(test, refs_wea_ref_ok(row, 72, 5227), -EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, refs_wea_ref_ok(row, sizeof(row), 0x10000),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, refs_wea_ref_ok(NULL, 84, 1), -EOPNOTSUPP);
 }
 
 static struct kunit_case refs_wea_test_cases[] = {
@@ -351,7 +334,7 @@ static struct kunit_case refs_wea_test_cases[] = {
 	KUNIT_CASE(wea_encode),
 	KUNIT_CASE(wea_lx_dev),
 	KUNIT_CASE(wea_rows),
-	KUNIT_CASE(wea_pad_ref),
+	KUNIT_CASE(wea_pad_default),
 	{}
 };
 

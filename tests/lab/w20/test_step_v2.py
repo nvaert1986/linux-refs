@@ -616,12 +616,12 @@ class NameTests(unittest.TestCase):
 
     def test_the_pool(self):
         """mixed case, a removed name again in other case, paths by another
-        case, both members of the pairs"""
+        case, both members of the pairs, a target given in another case"""
         for version in V1X + ("3.4", "3.14"):
             step = steplib.gen_step(7, 1500, version, fmt="v2",
                                     profile="names", prefix="wf")
             m = steplib.Model(steplib.RULES[version]())
-            mixed = turned = other = pairs = low = refused = 0
+            mixed = turned = other = pairs = low = refused = over = 0
             gone = {}
             for op in step["ops"]:
                 new = op.get("dst") or (op["path"] if op["op"] in
@@ -649,7 +649,15 @@ class NameTests(unittest.TestCase):
                         "stream" not in op:
                     old = m.stored(op["path"])
                     gone[steplib.fold_name(old)] = old
+                if op["op"] in ("rename", "move") and m._exists(new) and \
+                        m.lookup(new) is not m.lookup(src) and \
+                        m.stored(new).rpartition("/")[2] != name:
+                    over += 1
+                    m.apply(op)
+                    self.assertEqual(m.stored(new).rpartition("/")[2], name)
+                    continue
                 m.apply(op)
+            self.assertGreater(over, 5, version)
             self.assertGreater(mixed, 50, version)
             self.assertGreater(turned, 10, version)
             self.assertGreater(other, 50, version)

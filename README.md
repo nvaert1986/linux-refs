@@ -53,8 +53,8 @@ that were not shut down cleanly, adds `refs-upgrade` (3.4 to 3.7, 3.4 to
 3.14, 3.7 to 3.14), writes volumes Windows or `refs-upgrade` upgraded, and
 carries the 1.6 features; 2.0.0-beta7 adds writing to ReFS 1.1 and 1.2
 (Windows Server 2012 and 2012 R2); 2.0.0-beta9 makes 1.1 and 1.2 volumes
-with `mkfs.refs` (see [RELEASE-NOTES.md](RELEASE-NOTES.md)). The other tools
-never write.
+with `mkfs.refs`, and `fsck.refs` repairs volumes from 2.0.0-beta8 on (see
+[RELEASE-NOTES.md](RELEASE-NOTES.md)). The other tools never write.
 Release gate: [docs/TESTING.md](docs/TESTING.md).
 
 ## Safe by design

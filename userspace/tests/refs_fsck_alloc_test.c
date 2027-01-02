@@ -40,6 +40,14 @@ static const struct refs_fsck_step leak = {
 	"the lost clusters", BIT_OF(LEAK), 0, refs_fsck_fix_leak, NULL
 };
 
+static const struct refs_fsck_step sep = {
+	"the limits", BIT_OF(SEP), 0, refs_fsck_fix_sep, NULL
+};
+
+static const struct refs_fsck_step nc = {
+	"the marks of full rows", BIT_OF(NC), 0, refs_fsck_fix_nc, NULL
+};
+
 static void try(struct kunit *test, struct refs_fsck_eng *e,
 		const struct refs_fsck_step *st)
 {
@@ -337,10 +345,55 @@ static void alloc_lab(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, ran[0] > 5 && ran[1] > 5);
 }
 
+static u32 found(const struct refs_fsck_eng *e, enum refs_strict_cls cls)
+{
+	const struct refs_strict_report *r = refs_fsck_eng_report(e);
+	u32 i, n = 0;
+
+	for (i = 0; i < r->n; i++)
+		n += r->f[i].at.cls == cls;
+	return n;
+}
+
+/*
+ * R16 on volumes 2.0.0-beta7 filled (REFS_FSCK_FULL_DIR): 0xFFFF on full
+ * rows with file data alone (F-WR-139), and its wrong limits (F-WR-141).
+ * The repairs stay in memory, the volumes are not written.
+ */
+static void alloc_full_nc(struct kunit *test)
+{
+	static const char *const vol[] = {
+		"3.7-4k-fullcont.img", "3.14-4k-fullcont.img"
+	};
+	const char *dir = getenv("REFS_FSCK_FULL_DIR");
+	unsigned int i;
+
+	if (!dir)
+		kunit_skip(test, "REFS_FSCK_FULL_DIR not set");
+	for (i = 0; i < ARRAY_SIZE(vol); i++) {
+		struct refs_fsck_eng *e;
+		struct refs_dev *dev;
+		char path[512];
+
+		snprintf(path, sizeof(path), "%s/%s", dir, vol[i]);
+		KUNIT_ASSERT_EQ(test, refs_filedev_open(path, &dev), 0);
+		KUNIT_ASSERT_EQ(test, refs_fsck_eng_new(dev, LIMIT, NULL, &e), 0);
+		KUNIT_EXPECT_EQ(test, found(e, REFS_CLS_NC), 1);
+		try(test, e, &nc);
+		KUNIT_EXPECT_EQ(test, found(e, REFS_CLS_NC), 0);
+		if (found(e, REFS_CLS_SEP))
+			try(test, e, &sep);
+		KUNIT_EXPECT_EQ(test, left(e), 0);
+		refs_fsck_eng_free(e);
+		refs_dev_put(dev);
+	}
+}
+
 static struct kunit_case refs_fsck_alloc_cases[] = {
 	KUNIT_CASE(alloc_each),
 	KUNIT_CASE(alloc_area),
 	KUNIT_CASE(alloc_lab),
+	KUNIT_CASE(alloc_full_nc),
 	{}
 };
 

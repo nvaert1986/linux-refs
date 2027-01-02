@@ -122,10 +122,12 @@ class Refused(ModelError):
 # change of the v2 generator's choices, so a seed names one step (FR-016)
 # (1.1, 1.2 and the profile "names", new on 2026-12-25, change no step an
 # older seed names)
-GEN_VERSION = 4     # 2: the nodata refusals (2026-12-10); 3: symlink,
+GEN_VERSION = 5     # 2: the nodata refusals (2026-12-10); 3: symlink,
 #                     mknod and punch valid on 3.4, 3.7 and 3.14 (2026-12-17);
 #                     4: the pairs of F-V1X-042 on 1.2 too, the steps of all
-#                     other versions are those of 3 (2026-12-27)
+#                     other versions are those of 3 (2026-12-27); 5: a
+#                     rename over a name in another case, in the profile
+#                     "names" only (2026-12-31)
 # the errno names expect= takes (EOPNOTSUPP and ENOTSUP are one number)
 EXPECT_NAMES = sorted({e for e, _ in REFUSALS.values()} | {"ENOSPC"})
 
@@ -1921,7 +1923,8 @@ class GeneratorV2(Generator):
 
     def vary(self, op):
         """The operation with its paths in another case: they name the same
-        files (the name an operation gives is left alone)."""
+        files.  The name an operation gives is left alone, but that of a
+        rename over an entry: the folder then shows it as given (F-WR-144)."""
         if not self.pool or "via" in op or self.rng.random() >= 0.3:
             return op
         op = dict(op)
@@ -1932,6 +1935,9 @@ class GeneratorV2(Generator):
             parent, _, name = path.rpartition("/")
             if key == "path" and self.model._exists(path):
                 name = self.recase(name)
+            elif key == "dst" and op["op"] in ("rename", "move") and \
+                    self.model._exists(path):
+                name = self.recase(name, True)
             op[key] = self.recase(parent) + "/" + name
         return op
 

@@ -1,3 +1,81 @@
+# linux-refs 2.0.0-beta10 release notes (pre-release)
+
+Release date: 2027-01-02. Release gate: passed, with the exceptions named below.
+
+The tenth pre-release of the 2.x line: fixes for the writer, and names that
+could not be changed before.
+**Which version to use:** the 1.6.x series stays the recommended, read-only
+version. 2.0.x is a beta; writing, making and repairing volumes are **beta**
+too. Use them only on disks and images you can afford to lose.
+
+## Changed since 2.0.0-beta9
+
+- **Moving a folder to another folder and renaming it in one step** works on
+  ReFS 3.x (`mv a/folder b/other`).
+- **A file with extended attributes** can get its first hard link, and can be
+  moved to another folder.
+- **Replacing a file whose name is given in another case** works
+  (`mv new.txt REPORT.TXT` over `report.txt`).
+- **`fsck.refs` finds and repairs full parts of a volume that are marked as if
+  they held no file data.** 2.0.0-beta2 to beta9 wrote that on ReFS 3.7 and
+  3.14. Windows does not compact or compress those parts, and `refs-fuse` could
+  stop writing there (see "Fixed"). Windows Server 2022 and 2025 read, changed
+  and mounted again volumes repaired this way.
+
+## Fixed since 2.0.0-beta9
+
+- **The kernel driver could write data into the wrong file in a rare case**
+  (2.0.0-beta2 to beta9, ReFS 3.7 and 3.14): a file with three or more names,
+  open in a program, while two of its names were deleted and one of them was
+  given to a new file.
+- **A full disk stopped the writer on ReFS 3.1 to 3.3**: growing a file beyond
+  the free space gave an I/O error, and the mount could only be read from then
+  on. Now it is "No space left on device".
+- **Full parts of 64 MiB are marked as Windows does it** (ReFS 3.7 and 3.14).
+- **`refs-fuse` stopped writing when it deleted or shrank a file in such a
+  part** after Windows had deleted something there (2.0.0-beta2 to beta9): a
+  check of our own was too strict. The count is now lowered as Windows does it.
+- **`fsck.refs` and `refs-info --check --strict` reported an error that is none**
+  (S7) on ReFS 1.1 and 1.2 volumes that Windows made larger than about 4.6 TiB.
+
+## Release gate
+
+Passed, with the exceptions named here. The full gate ran on 2027-01-01 and
+2027-01-02 on c7e2847. After that only documents and the expectations of three
+tests changed, see "checks".
+
+- write: 705 of 705 steps passed: both drivers and the core, cuts at every
+  write, random sequences with power cuts, and ReFS 1.1 and 1.2.
+- checks: 49 of 54 steps passed at first. Three of the others were tests of
+  ours that still expected a refusal, or an older list of facts, where this
+  version does what was asked; corrected, they passed. In the lab volumes on
+  the kernel that checks memory use (KASAN), one of twelve groups ran into its
+  time limit while other work shared the machine, and passed when it ran again
+  (one of its two VMs twice, because the scripts around it had stopped). The
+  speed of reading was measured too low for the same reason, and passed when it
+  was measured alone.
+- Storage Spaces: reading and writing passed. Writing stopped at first in two
+  steps: a helper program was not built yet, and the KASAN kernel was slowed
+  down by other work until a watchdog of the test ended it. Both passed when
+  they ran again.
+- refs-upgrade: passed.
+- Fuzzing: segments 1 to 4, 4.1 billion runs, no findings.
+- Windows sample: 74 of 74 volumes, all but two of them written by this version
+  (the two by an earlier beta), were read, checked, changed and mounted again
+  by the Windows that knows them: Server 2012, 2012 R2, 2016, 2019, 2022 and
+  2025. With them are volumes for what is new: names replaced in another case
+  (7), files with extended attributes under every name (2), and folders moved
+  and renamed in one step (6). On one Server 2016 pool the integrity scan
+  reports the error it also reports on the same pool before we write to it.
+- Windows and Linux writing to the same volume in turn, with `refs-fuse`: 11
+  rounds each on ReFS 3.4 and 3.7 passed. On 3.14, nine rounds passed; in the
+  next one Windows had no room for the snapshot that its leak check needs, so
+  that check gave no result. Checked again later, the volume had no leaks and
+  no errors, and three more rounds from that state passed, each with the leak
+  check.
+- Speed: measured alone on a quiet machine. Reading is not slower than in
+  1.5.0, whose figures are the baseline; writing is within its bounds.
+
 # linux-refs 2.0.0-beta9 release notes (pre-release)
 
 Release date: 2027-01-01. Release gate: passed, in a shorter form, see below.

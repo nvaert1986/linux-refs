@@ -10,7 +10,7 @@ CLANG   ?= clang
 CFLAGS  ?= -O2 -g
 WARN    := -Wall -Wextra -Werror -Wno-unused-parameter -Wshadow \
 	   -Wstrict-prototypes -Wmissing-prototypes -Wpointer-arith -Wvla
-VERSION ?= 2.0.0-beta9
+VERSION ?= 2.0.0-beta10
 # Codecs for compressed data (spec 013): liblz4 and libzstd, each optional
 # (without one, files in its format are refused naming the package).
 # REFS_NO_LZ4=1 or REFS_NO_ZSTD=1 builds without one, for the tests.
@@ -158,7 +158,7 @@ TEST_SRC += $(CORE)/tests/refs_wusn_test.c tests/refs_wusn_grid_test.c
 # the 2.4 feature writers (specs 050 to 055)
 TEST_SRC += $(CORE)/tests/refs_wea_test.c $(CORE)/tests/refs_wrc_test.c \
 	    tests/refs_wrc_grid_test.c tests/refs_wea_grid_test.c tests/refs_wroom_test.c \
-	    tests/refs_wea_steps_test.c tests/refs_wlong_steps_test.c tests/refs_wstep.c tests/refs_wcase_test.c \
+	    tests/refs_wea_steps_test.c tests/refs_wlong_steps_test.c tests/refs_wmvdir_steps_test.c tests/refs_wstep.c tests/refs_wcase_test.c \
 	    $(CORE)/tests/refs_wsnap_test.c $(CORE)/tests/refs_wrp_test.c
 TEST_SRC += $(CORE)/tests/refs_alloc_cls_test.c $(CORE)/tests/refs_alloc_hold_test.c \
 	    $(CORE)/tests/refs_alloc_fixed_test.c $(CORE)/tests/refs_alloc_load_test.c \

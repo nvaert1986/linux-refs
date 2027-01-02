@@ -455,6 +455,44 @@ static void map_free_full_meta(struct kunit *test)
 }
 
 /*
+ * +0x16 counts file data too, as on a part that 2.0.0-beta2 to beta9 marked
+ * with 0xFFFF and Windows freed something in: freeing data keeps it within the
+ * set bits, and an undo brings the old count back
+ */
+static void map_free_counted_data(struct kunit *test)
+{
+	struct refs_alloc *alp = kunit_kzalloc(test, sizeof(*alp), GFP_KERNEL);
+	struct refs_arow *r;
+
+	KUNIT_ASSERT_NOT_NULL(test, alp);
+	KUNIT_ASSERT_EQ(test, refs_alloc_init(alp, 7, 0x20000, 0x4000), 0);
+	KUNIT_ASSERT_EQ(test, fx_bitmap(alp, REFS_AT_MEDIUM, 0x8000, 0x4000), 0);
+	fx_sums(alp);
+	KUNIT_ASSERT_EQ(test, refs_atable_set(alp, REFS_AT_MEDIUM, 0x8000, 0x100,
+					      false), 0);
+	r = row(alp, REFS_AT_MEDIUM, 0);
+	r->nc = 0x100;
+	KUNIT_ASSERT_EQ(test, refs_alloc_check(alp, NULL), 0);
+
+	KUNIT_ASSERT_EQ(test, refs_alloc_begin(alp), 0);
+	KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0x8010, 0x20,
+						false), 0);
+	KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 0)->nc, 0xE0);
+	KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+	refs_alloc_abort(alp);
+	KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 0)->nc, 0x100);
+	KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+
+	/* a count that is right stays as it is */
+	row(alp, REFS_AT_MEDIUM, 0)->nc = 0x40;
+	KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0x8010, 0x20,
+						false), 0);
+	KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 0)->nc, 0x40);
+	KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+	refs_alloc_release(alp);
+}
+
+/*
  * T009, Q-115 G-25: a free into a used row without bitmap turns it into a
  * bitmap row in place (+0x16 kept, 0xFFFF becomes 0); a free into a 3.4
  * range with no 0x21 row adds a bitmap row for the container (+0x16 the
@@ -821,12 +859,22 @@ static void map_metadata_counter(struct kunit *test)
 			0);
 	KUNIT_EXPECT_EQ(test, r->nc, 0);
 	KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].meta, 0);
-	/* the same free as data would leave nc above the set bits: refused */
+	/*
+	 * the same free as data would leave nc above the set bits: it is cut to
+	 * them, as Windows does (F-WR-140 (b)); the summary keeps its count
+	 */
 	KUNIT_ASSERT_EQ(test, refs_atable_set(alp, REFS_AT_MEDIUM, 0x4010, 8, true),
 			0);
 	KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].meta, 8);
+	KUNIT_ASSERT_EQ(test, refs_alloc_begin(alp), 0);
 	KUNIT_EXPECT_EQ(test, refs_atable_clear(alp, REFS_AT_MEDIUM, 0x4010, 8, false),
-			-REFS_EFSCORRUPTED);
+			0);
+	KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 1)->nc, 0);
+	KUNIT_EXPECT_EQ(test, row(alp, REFS_AT_MEDIUM, 1)->free, 0x4000);
+	KUNIT_EXPECT_EQ(test, alp->sum[REFS_AT_MEDIUM].meta, 8);
+	KUNIT_EXPECT_EQ(test, refs_alloc_check(alp, NULL), 0);
+	refs_alloc_abort(alp);
+	r = row(alp, REFS_AT_MEDIUM, 1);
 	KUNIT_EXPECT_EQ(test, r->nc, 8);
 	KUNIT_EXPECT_EQ(test, r->free, 0x4000 - 8);
 	expect_clean(test, alp);
@@ -894,6 +942,7 @@ static struct kunit_case refs_alloc_map_test_cases[] = {
 	KUNIT_CASE(map_first_allocation_refused),
 	KUNIT_CASE(map_free_long_used),
 	KUNIT_CASE(map_free_full_meta),
+	KUNIT_CASE(map_free_counted_data),
 	KUNIT_CASE(map_free_unknown_states),
 	KUNIT_CASE(map_tables),
 	KUNIT_CASE(map_across_rows),

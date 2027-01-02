@@ -503,8 +503,7 @@ static void data_states(struct kunit *test, const struct image *im,
 		} else {
 			KUNIT_EXPECT_NULL(test, t->rows[i].bm);
 			KUNIT_EXPECT_EQ(test, t->rows[i].free, step ? cl : 0);
-			KUNIT_EXPECT_EQ(test, t->rows[i].nc,
-					step ? 0 : REFS_AROW_NC_USED);
+			KUNIT_EXPECT_EQ(test, t->rows[i].nc, 0);
 		}
 		refs_alloc_release(al);
 		free(al);

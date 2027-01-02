@@ -81,6 +81,7 @@ struct refs_ea_wsl {
 #define REFS_EA_XATTR_USER	"user.refs_ea."
 #define REFS_EA_XATTR_NAME_MAX	255	/* XATTR_NAME_MAX */
 
+int refs_ea_sizes(const u8 *info, u32 len, u16 *packed, u32 *unpacked);
 int refs_ea_parse(const u8 *info, u32 info_len, const u8 *list,
 		  u32 list_len, struct refs_ea_set *set);
 int refs_ea_read_rec(struct refs_volume *vol, const struct refs_recval *rv,

@@ -5,10 +5,10 @@
  * and on a folder with children, changes, removes, the last remove, the
  * refusals of the interface and of 3.4 and 3.7 (nothing written), lists
  * padded to 8 (Windows' form) and unpadded (F-FEAT-054), files with hard
- * links (Q-117 E-4: no first EA, links and moves without new EA bytes);
+ * links and files that move (F-FEAT-080: the sizes in every reference row);
  * after each commit the strict checker without
  * error, the reader's list, attribute 0x40000, +0x50 and the folder's
- * reference row +0x48 (F-REC-020, F-NS-017). Other operations on an entry
+ * reference row +0x48, +0x4A (F-REC-020, F-NS-017). Other operations on an entry
  * with EAs keep its 0xD0 and 0xE0 rows byte for byte (FR-003), on our own
  * EAs and on Windows' EA images (REFS_EA_DIR; skipped without it).
  * Invented names and values only. Userspace only.
@@ -211,6 +211,8 @@ static int es_eas(struct ws *s, const char *path, struct refs_ea_set *set)
 struct ref_find {
 	const char *name;
 	int ea;
+	int pad;
+	u64 rest;
 };
 
 static int ref_cb(void *ctx, const struct refs_row *row)
@@ -225,28 +227,70 @@ static int ref_cb(void *ctx, const struct refs_row *row)
 		if (refs_le16(row->key + 4 + 2 * i) != (u8)f->name[i])
 			return 0;
 	f->ea = refs_le16(row->val + 0x48);
+	f->pad = refs_le16(row->val + 0x4A);
+	f->rest = refs_le64(row->val + 0x4C);
 	return 0;
+}
+
+/* The EA bytes of @name's reference row in folder @dir, NULL for the root */
+static struct ref_find es_ref(struct ws *s, const char *dir, const char *name)
+{
+	struct ref_find f = { .name = name, .ea = -1 };
+	struct refs_tree t = {};
+	struct refs_object o;
+	struct refs_entry e;
+	struct es_view v;
+	u64 id = REFS_NS_ROOT;
+	u8 nb[1024];
+
+	if (es_open(s, &v))
+		return f;
+	if (dir)
+		id = es_resolve(&v, dir, &e, nb) ? 0 : e.dir_id;
+	if (!refs_obj_lookup(v.vol, id, &o)) {
+		t.pc = &v.vol->pc;
+		t.cmap = &v.vol->cmap;
+		t.root = &o.root;
+		t.table_id = id;
+		refs_tree_iter(&t, ref_cb, &f, NULL);
+	}
+	es_close(&v);
+	return f;
 }
 
 /* +0x48 of folder @name's reference row in the root (F-NS-017) */
 static int es_ref48(struct ws *s, const char *name)
 {
-	struct ref_find f = { .name = name, .ea = -1 };
-	struct refs_tree t = {};
-	struct refs_object o;
-	struct es_view v;
+	return es_ref(s, NULL, name).ea;
+}
 
-	if (es_open(s, &v))
-		return -1;
-	if (!refs_obj_lookup(v.vol, REFS_NS_ROOT, &o)) {
-		t.pc = &v.vol->pc;
-		t.cmap = &v.vol->cmap;
-		t.root = &o.root;
-		t.table_id = REFS_NS_ROOT;
-		refs_tree_iter(&t, ref_cb, &f, NULL);
+/*
+ * The reference row of @name in @dir has the EA sizes of its own EAs, counted
+ * here entry by entry (F-FEAT-080); returns how many EAs
+ */
+static u32 es_sizes(struct kunit *test, struct ws *s, const char *dir,
+		    const char *name)
+{
+	struct ref_find f = es_ref(s, dir, name);
+	u32 i, packed = 0, full = 0, n;
+	struct refs_ea_set set;
+	char path[300];
+
+	snprintf(path, sizeof(path), "%s%s%s", dir ? dir : "", dir ? "/" : "",
+		 name);
+	KUNIT_EXPECT_EQ(test, es_eas(s, path, &set), 0);
+	for (i = 0; i < set.n; i++) {
+		u32 len = 8 + set.e[i].name_len + 1 + set.e[i].val_len;
+
+		packed += len - 4;
+		full += (len + 3) & ~3u;
 	}
-	es_close(&v);
-	return f.ea;
+	n = set.n;
+	KUNIT_EXPECT_EQ_MSG(test, f.ea, (int)packed, "%s", path);
+	KUNIT_EXPECT_EQ_MSG(test, f.pad, (int)(full - packed), "%s", path);
+	KUNIT_EXPECT_EQ(test, f.rest, 0);
+	refs_ea_free(&set);
+	return n;
 }
 
 static void es_strict(struct kunit *test, struct ws *s)
@@ -327,6 +371,7 @@ static void steps_314(struct kunit *test, u32 cs)
 	KUNIT_ASSERT_EQ(test, es_eas(&s, "d", &set), 0);
 	KUNIT_EXPECT_EQ(test, set.n, 1);
 	KUNIT_EXPECT_EQ(test, es_ref48(&s, "d"), set.packed);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, NULL, "d"), 1);
 	refs_ea_free(&set);
 
 	/* FR-003: other operations keep the rows byte for byte */
@@ -346,13 +391,20 @@ static void steps_314(struct kunit *test, u32 cs)
 	KUNIT_EXPECT_EQ(test, es_ref48(&s, "e"), set.packed);
 	refs_ea_free(&set);
 	/*
-	 * gap E-4 (+0x4A): the first link of a file with EAs and its move to
-	 * another folder make reference rows Windows gives a +0x4A value
+	 * the first link of a file with EAs and its move to another folder
+	 * make reference rows with both sizes, and keep the EAs' rows
 	 */
-	KUNIT_EXPECT_EQ(test, es_do(&s, WS_LINK, "/e/f2", "/e/l", 0, 0),
-			-EOPNOTSUPP);
-	KUNIT_EXPECT_EQ(test, es_do(&s, WS_RENAME, "/e/g", "/g", 0, 0),
-			-EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_LINK, "/e/f2", "/e/l", 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_RENAME, "/e/g", "/g", 0, 0), 0);
+	KUNIT_ASSERT_EQ(test, ws_commit(&s), 0);
+	es_strict(test, &s);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "e", "f2"), 2);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "e", "l"), 2);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, NULL, "g"), 1);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, NULL, "e"), 1);
+	KUNIT_ASSERT_EQ(test, es_rows(&s, "e/l", b2, &attr, &si50), 0);
+	KUNIT_EXPECT_EQ(test, b1->n, b2->n);
+	KUNIT_EXPECT_EQ(test, memcmp(b1->b, b2->b, b1->n), 0);
 
 	/* the unpadded form (F-FEAT-054: Windows accepts it), then padded */
 	refs_wea_pad = 1;
@@ -360,6 +412,8 @@ static void steps_314(struct kunit *test, u32 cs)
 	KUNIT_EXPECT_EQ(test, es_do(&s, WS_EADEL, "/e", "FOLDER.EA", 0, 0), 0);
 	KUNIT_ASSERT_EQ(test, ws_commit(&s), 0);
 	es_strict(test, &s);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "e", "f2"), 3);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "e", "l"), 3);
 	refs_wea_pad = 8;
 	KUNIT_EXPECT_EQ(test, es_do(&s, WS_EADEL, "/e/f2", "more", 0, 0), 0);
 	/* removes, an empty value too, the last one */
@@ -376,24 +430,163 @@ static void steps_314(struct kunit *test, u32 cs)
 	KUNIT_EXPECT_EQ(test, b2->rows, 0);
 	KUNIT_EXPECT_FALSE(test, attr & 0x40000);
 	KUNIT_EXPECT_EQ(test, es_ref48(&s, "e"), 0);
-	/* the file without EAs links again; the one with EAs deletes */
-	KUNIT_EXPECT_EQ(test, es_do(&s, WS_LINK, "/e/f2", "/e/l", 0, 0), 0);
-	KUNIT_EXPECT_EQ(test, es_do(&s, WS_DELETE, "/e/g", NULL, 0, 0), 0);
-	/* gap E-4: a first EA of a file with hard links needs +0x4A */
-	KUNIT_EXPECT_EQ(test, es_do(&s, WS_EASET, "/e/l", "first", 4, 0),
-			-EOPNOTSUPP);
-	/* a third name and a move of one: EA bytes as found (zero here) */
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "e", "f2"), 0);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "e", "l"), 0);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_DELETE, "/g", NULL, 0, 0), 0);
+	/* a first EA of a file with hard links, a third name, a move of it */
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_EASET, "/e/l", "first", 4, 0), 0);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_EASET, "/e/l", "sec", 17, 0), 0);
 	KUNIT_EXPECT_EQ(test, es_do(&s, WS_LINK, "/e/l", "/e/l2", 0, 0), 0);
 	KUNIT_EXPECT_EQ(test, es_do(&s, WS_RENAME, "/e/l2", "/l3", 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_RENAME, "/e/l", "/e/l4", 0, 0), 0);
+	/* a folder with EAs changes and moves under a new name */
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_MKDIR, "/q", NULL, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_EASET, "/q", "one", 3, 0), 0);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_EASET, "/q", "two", 2, 0), 0);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_RENAME, "/q", "/e/q2", 0, 0), 0);
+	/* a file with EAs over another, given in another case */
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_CREATE, "/m", NULL, 5000, 0), 0);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_EASET, "/m", "mine", 6, 0), 0);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_CREATE, "/e/n", NULL, 5000, 0), 0);
+	KUNIT_EXPECT_EQ(test, es_do(&s, WS_RENAME, "/m", "/e/N", 0, 0), 0);
 	KUNIT_ASSERT_EQ(test, ws_commit(&s), 0);
 	es_strict(test, &s);
-	KUNIT_EXPECT_EQ(test, es_ref48(&s, "l3"), 0);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, NULL, "l3"), 2);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "e", "l4"), 2);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "e", "f2"), 2);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "e", "q2"), 2);
+	KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "e", "N"), 1);
 	KUNIT_EXPECT_EQ(test, ws_finish(&s), 0);
 	es_strict(test, &s);
 	ws_free(&s);
 	refs_dev_put(base);
 	free(b1);
 	free(b2);
+}
+
+/*
+ * A record so full of EAs that no name row fits any more: a link and a move are
+ * refused with ENOSPC and nothing is written, also over a target; with a little
+ * less they work
+ */
+static void wea_steps_tight(struct kunit *test)
+{
+	static const u32 less[] = { 0, 40, 80, 120, 200, 2000 };
+	static const u32 css[] = { 4096, 65536 };
+	u32 i, k, refused = 0;
+
+	refs_wea_pad = 8;
+	for (k = 0; k < ARRAY_SIZE(css); k++) {
+		struct refs_dev *base = NULL;
+		struct ws s = {};
+		u32 lo = 1, hi = 65000;
+		char msg[256];
+		int ret;
+
+		KUNIT_ASSERT_EQ(test, es_mkfs("3.14", css[k], &base), 0);
+		KUNIT_ASSERT_EQ(test, ws_start(&s, base, 0, msg, sizeof(msg)),
+				0);
+		KUNIT_ASSERT_EQ(test, es_do(&s, WS_MKDIR, "/d", NULL, 0, 0), 0);
+		KUNIT_ASSERT_EQ(test, es_do(&s, WS_CREATE, "/d/old", NULL, 9,
+					    0), 0);
+		KUNIT_ASSERT_EQ(test, es_do(&s, WS_CREATE, "/f", NULL, 9000,
+					    0), 0);
+		while (lo < hi) {
+			u32 mid = (lo + hi + 1) / 2;
+
+			ret = es_do(&s, WS_EASET, "/f", "big", mid, 0);
+			KUNIT_ASSERT_TRUE(test, !ret || ret == -ENOSPC);
+			if (ret)
+				hi = mid - 1;
+			else
+				lo = mid;
+		}
+		KUNIT_EXPECT_GT(test, lo, 1000);
+		for (i = 0; i < ARRAY_SIZE(less); i++) {
+			bool linked;
+			u64 was;
+
+			KUNIT_ASSERT_EQ(test, es_do(&s, WS_EASET, "/f", "big",
+						    lo - less[i], 0), 0);
+			KUNIT_ASSERT_EQ(test, ws_commit(&s), 0);
+			was = ws_fingerprint(&s);
+			ret = es_do(&s, WS_RENAME, "/f", "/d/OLD", 0, 0);
+			KUNIT_EXPECT_TRUE(test, !ret || ret == -ENOSPC);
+			KUNIT_ASSERT_FALSE(test, s.w.poisoned);
+			if (ret)
+				KUNIT_EXPECT_EQ(test, was, ws_fingerprint(&s));
+			refused += !!ret;
+			if (!i)
+				KUNIT_EXPECT_EQ(test, ret, -ENOSPC);
+			if (!ret) {
+				KUNIT_ASSERT_EQ(test, ws_commit(&s), 0);
+				KUNIT_EXPECT_EQ(test, es_sizes(test, &s, "d",
+							       "OLD"), 1);
+				break;
+			}
+			ret = es_do(&s, WS_LINK, "/f", "/d/l", 0, 0);
+			linked = !ret;
+			KUNIT_EXPECT_TRUE(test, !ret || ret == -ENOSPC);
+			KUNIT_ASSERT_FALSE(test, s.w.poisoned);
+			if (linked) {
+				KUNIT_ASSERT_EQ(test, ws_commit(&s), 0);
+				break;
+			}
+			KUNIT_EXPECT_EQ(test, was, ws_fingerprint(&s));
+		}
+		/* a name of the linked or moved file goes on changing */
+		KUNIT_EXPECT_LT(test, i, (u32)ARRAY_SIZE(less));
+		KUNIT_EXPECT_EQ(test, ws_finish(&s), 0);
+		es_strict(test, &s);
+		ws_free(&s);
+		refs_dev_put(base);
+	}
+	KUNIT_EXPECT_GT(test, refused, 1);
+}
+
+/*
+ * The same with named streams instead of EAs, at every length near the limit: a
+ * record that has no room for the longer key of a 0x40 row is refused before
+ * anything is written
+ */
+static void wea_steps_wide(struct kunit *test)
+{
+	struct refs_dev *base = NULL;
+	struct ws s = {};
+	char msg[256];
+	u32 v, refused = 0, i;
+	u64 was;
+	int ret;
+
+	KUNIT_ASSERT_EQ(test, es_mkfs("3.14", 4096, &base), 0);
+	for (v = 0; v < 2048; v += 8) {
+		KUNIT_ASSERT_EQ(test, ws_start(&s, base, 0, msg, sizeof(msg)),
+				0);
+		es_do(&s, WS_MKDIR, "/d", NULL, 0, 0);
+		es_do(&s, WS_CREATE, "/f", NULL, 9000, 0);
+		for (i = 0; i < 2; i++)
+			es_do(&s, WS_XSET, "/f", i ? "a" : "b", i ? 1500 : v,
+			      0);
+		KUNIT_ASSERT_EQ(test, ws_commit(&s), 0);
+		was = ws_fingerprint(&s);
+		for (i = 0; i < 2; i++) {
+			ret = es_do(&s, i ? WS_RENAME : WS_LINK, "/f", "/d/g", 0,
+				    0);
+			KUNIT_EXPECT_FALSE(test, s.w.poisoned);
+			if (!ret)
+				break;
+			KUNIT_EXPECT_EQ(test, ret, -EOPNOTSUPP);
+			KUNIT_EXPECT_EQ(test, was, ws_fingerprint(&s));
+			refused++;
+		}
+		KUNIT_EXPECT_EQ(test, ws_finish(&s), 0);
+		if (refused < 6 || v % 256 == 0)
+			es_strict(test, &s);
+		ws_free(&s);
+	}
+	/* of the 256 lengths only the last two before the rows go to a page */
+	KUNIT_EXPECT_EQ(test, refused, 4);
+	refs_dev_put(base);
 }
 
 static void wea_steps_314(struct kunit *test)
@@ -626,6 +819,8 @@ static void wea_steps_dev(struct kunit *test)
 
 static struct kunit_case refs_wea_steps_cases[] = {
 	KUNIT_CASE(wea_steps_314),
+	KUNIT_CASE(wea_steps_tight),
+	KUNIT_CASE(wea_steps_wide),
 	KUNIT_CASE(wea_steps_old),
 	KUNIT_CASE(wea_steps_windows),
 	KUNIT_CASE(wea_steps_dev),

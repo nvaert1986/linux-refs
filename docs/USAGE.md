@@ -167,10 +167,8 @@ renames and folders inside `.refs-streams`, some holes (below), and changes the 
 (`EOPNOTSUPP`, logged once with the operation): files that are
 EFS-encrypted or have a reparse point stay read-only (unlink and rename
 of junctions work); files with extended attributes are written like
-others on ReFS 3.14 (2.4); a file with extended attributes cannot get
-its first hard link or move to another folder yet (Windows writes a
-value of unknown meaning into the new name's entry), while a file that
-already has several names gets more names and moves. On a volume with
+others on ReFS 3.14 (2.4), and get hard links and move to other folders
+(from 2.0.0-beta10). On a volume with
 block-cloned clusters a shared cluster is copied on write and its count
 lowered as Windows does, and a truncate or delete lowers the count
 instead of freeing it; clusters deduplication touched are never written
@@ -183,17 +181,23 @@ stay read-only.
   2.0.0-beta6 `mkdir` and the `rename` of a folder failed with `E2BIG` for
   longer names: on 3.3 and 3.4 from about 52 characters on, on 3.7 from 97
   (on a 3.7 volume that was 3.4 before, from about 55).
-- A folder cannot move to another folder and get a new name in one step on
-  ReFS 3.x: `mv a/dir b/other` fails with `EOPNOTSUPP`. Do it in two steps:
-  `mv a/dir b/dir`, then `mv b/dir b/other`. Files can, and on ReFS 1.1 and
-  1.2 folders can too.
+- A folder can move to another folder and get a new name in one step
+  (`mv a/dir b/other`). Up to 2.0.0-beta9 this failed with `EOPNOTSUPP` on
+  ReFS 3.x and needed two steps.
+- On ReFS 3.x a folder does not replace an existing folder, also not an empty
+  one (`EOPNOTSUPP`): remove that one first. On ReFS 1.1 and 1.2 it replaces
+  an empty folder.
 - Upper and lower case: as in Windows, a name is found in any case, and a
   folder never gets a second name that differs only in case (`EEXIST`),
   unless Windows marked the folder as case-sensitive. A
   rename over an existing file (on ReFS 1.1 and 1.2 also over an empty
-  folder) works only when the target is given as it is stored: with `to.txt` in the folder, `mv from.txt To.txt` fails with
-  `EOPNOTSUPP` and `mv from.txt to.txt` replaces it. From 2.0.0-beta7 both
-  drivers answer the same here, whatever was looked up before.
+  folder) finds the target in any case, and the folder then shows the name as
+  you gave it, as in Windows: with `to.txt` in the folder, `mv from.txt To.txt`
+  replaces it and leaves `To.txt`. Up to 2.0.0-beta9 this failed with
+  `EOPNOTSUPP`. A rename from one name of a file to another name of the same
+  file changes nothing, as on every Linux file system. That includes its own
+  name in another case: to turn `file` into `FILE`, rename it to something
+  else first.
 - On a read-write mount refs-fuse asks for a name again at each use (from
   2.0.0-beta7), so that a deleted or renamed file is gone under every
   spelling of its name. That makes many small lookups slower: 10,000 `stat`
@@ -567,11 +571,10 @@ Windows; `XATTR_CREATE` on an existing name is `EEXIST`, `XATTR_REPLACE`
 or a remove of a missing name `ENODATA`; a list whose packed size would
 pass 65,531 bytes is `E2BIG`, one the file's record cannot hold `ENOSPC`.
 With `-o wsl`, `chmod` and `chown` write WSL's `$LXMOD`, `$LXUID` and
-`$LXGID`. Lists are stored in Windows' own form. A file with hard links
-takes EA changes only when it has EAs already and keeps some: its first
-EA and the removal of its last one are `EOPNOTSUPP` (Windows writes a
-value of unknown meaning into each name's entry then), and so are the
-first hard link and a move to another folder of a file with EAs.
+`$LXGID`. Lists are stored in Windows' own form. From 2.0.0-beta10 this
+goes for files with hard links too, and a file with EAs can get hard links
+and move to another folder; when its list leaves no room in the file's
+record for the new name, that is `ENOSPC`.
 
 WSL keeps the Linux owner, group and mode of files in EAs (`$LXUID`,
 `$LXGID`, `$LXMOD`). With the mount option `wsl` (both drivers) those
@@ -660,7 +663,6 @@ is changed, and the mount goes on writing:
 | A new name Windows cannot open (as on 3.x) | refused | refused | `EINVAL` |
 | A new file or folder name with one of 113 lower-case letters that Server 2012 R2 may not find (below) | works | refused | `EINVAL` |
 | Making a file or folder whose name exists in another case | refused | refused | `EEXIST` |
-| Renaming over an existing file or an empty folder whose name is given in another case | refused | refused | `EOPNOTSUPP` |
 | Changing, deleting or replacing a file with the Windows read-only attribute | refused | refused | `EPERM` |
 | The attribute bits 0x80000 and 0x100000 | refused | refused | `EINVAL` |
 

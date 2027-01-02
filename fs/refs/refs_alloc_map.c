@@ -244,6 +244,8 @@ int refs_arow_clear(struct refs_arow *r, u64 lcn, u32 n, bool meta,
 		    struct refs_atxn *tx)
 {
 	bool log = tx && tx->active;
+	u16 cut = 0;
+	u64 set;
 	int ret;
 
 	if (!n)
@@ -270,8 +272,20 @@ int refs_arow_clear(struct refs_arow *r, u64 lcn, u32 n, bool meta,
 	r->free += n;
 	if (nc_tracked(r, meta))
 		r->nc -= n;
-	if (log)
+	/*
+	 * File data that +0x16 counts: 2.0.0-beta2 to beta9 wrote 0xFFFF on full
+	 * rows with data, and Windows goes on from that when it frees a part
+	 * (F-WR-139). +0x16 is never above the set bits (V, F-WR-016).
+	 */
+	set = r->len - r->free;
+	if (!meta && r->fmt == 2 && r->nc > set) {
+		cut = (u16)(r->nc - set);
+		r->nc = (u16)set;
+	}
+	if (log) {
 		refs_atxn_push_bits(tx, r->table, lcn, n, false, meta);
+		tx->log[tx->n - 1].nc_cut = cut;
+	}
 	return 0;
 }
 
@@ -1138,14 +1152,12 @@ void refs_alloc_stamp(struct refs_alloc *al, u64 clock)
 
 /*
  * F-WR-100: a full bitmap row of a data container becomes a used row
- * without bitmap (+0x16 0xFFFF, F-WR-016), an all-free one an all-free row
- * without bitmap (+0x16 0); any other row stays as it is. A full row that
- * holds pages (F-WR-117: pages go on into data containers) keeps its
- * bitmap: +0x16 0xFFFF would lose their count (F-WR-016 writer rule: keep
- * it equal to the row's metadata clusters), so a later free could neither
- * clear a page (no bitmap) nor count it down (+0x16 0 after the
- * expansion). What +0x16 Windows writes when it expands such a row is not
- * known.
+ * without bitmap, an all-free one an all-free row without bitmap (+0x16
+ * 0); any other row stays as it is. +0x16 of the full row (F-WR-139, V):
+ * the pages' clusters in it (F-WR-117: pages go on into data containers),
+ * so 0 with file data only, and 0xFFFF when they are all of it. Up to
+ * 2.0.0-beta9 a row with only data got 0xFFFF, and one with pages kept its
+ * bitmap; Windows reads both (F-WR-140).
  */
 static int data_row_settle(struct refs_alloc *al, enum refs_atab tbl,
 			   struct refs_arow *r)
@@ -1157,7 +1169,7 @@ static int data_row_settle(struct refs_alloc *al, enum refs_atab tbl,
 		return 0;
 	full = r->free == 0;
 	empty = r->free < REFS_AROW_FREE_MAX && r->free == r->len;
-	if ((!full && !empty) || (full && r->nc))
+	if (!full && !empty)
 		return 0;
 	nr = *r;
 	nr.bm = NULL;
@@ -1167,7 +1179,7 @@ static int data_row_settle(struct refs_alloc *al, enum refs_atab tbl,
 	nr.bmoff = 0;
 	nr.free = refs_arow_free_of(r->len, full ? r->len : 0, false, full);
 	if (nr.fmt == 2)
-		nr.nc = full ? REFS_AROW_NC_USED : 0;
+		nr.nc = empty ? 0 : r->nc < r->len ? r->nc : REFS_AROW_NC_USED;
 	return row_replace(al, tbl, r, &nr);
 }
 
@@ -1263,13 +1275,11 @@ static int table_bits(struct refs_alloc *al, enum refs_atab tbl, u64 lcn,
 		ret = sum_adjust(al, tbl, piece, set, meta);
 		if (ret)
 			break;
-		if (!meta) {
-			ret = data_row_settle(al, tbl, r);
-			if (ret) {
-				/* the bits of this piece are logged: undo them */
-				delta += piece;
-				break;
-			}
+		ret = data_row_settle(al, tbl, r);
+		if (ret) {
+			/* the bits of this piece are logged: undo them */
+			delta += piece;
+			break;
 		}
 		delta += piece;
 		lcn += piece;

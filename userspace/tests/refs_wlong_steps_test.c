@@ -410,6 +410,11 @@ static void wl_story(struct kunit *test, enum wl_vol k, u32 cs, bool cuts)
 		KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, "/y", "/o/y", 0), 0);
 		wl_commit(test, &s, "a leaf of 3.4");
 		wl_form(test, &s, "o/y", k, 1);
+		/* a move with a new name (spec 060): its 0x38 row in the leaf */
+		KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, "/o/y", up, 0), 0);
+		wl_commit(test, &s, "a leaf of 3.4, one step");
+		wl_form(test, &s, up + 1, k, 1);
+		KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, up, "/o/y", 0), 0);
 		wl_walk(test, &s, k, "/o/y", 0);
 	}
 	if (cuts)
@@ -511,6 +516,11 @@ static void wl_314_leaf(struct kunit *test, u32 cs)
 	wl_commit(test, &s, "move");
 	wl_form(test, &s, "o/k", WL_314, 0);
 	wl_leaf(test, &s, "/o/k");
+	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, "/o/k", "/t/kk", 0), 0);
+	wl_commit(test, &s, "move and rename");
+	wl_form(test, &s, "t/kk", WL_314, 0);
+	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, "/t/kk", "/o/k", 0), 0);
+	wl_leaf(test, &s, "/o/k");
 	wl_name(a, "/o/", 'k', 255);
 	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, "/o/k", a, 0), 0);
 	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, a, "/o/m", 0), 0);
@@ -534,8 +544,11 @@ static void wl_314_leaf(struct kunit *test, u32 cs)
 	refs_dev_put(base);
 }
 
-/* A folder with a leaf for its long name on 3.4, now on 3.14 */
-static void wl_314_from34(struct kunit *test, u32 cs)
+/*
+ * A folder with a leaf for its long name on 3.4, now on 3.14; renamed and
+ * then moved, or both in @one step (spec 060)
+ */
+static void wl_314_from34(struct kunit *test, u32 cs, bool one)
 {
 	char msg[256], y[300], z[300];
 	struct refs_dev *base = NULL;
@@ -546,14 +559,16 @@ static void wl_314_from34(struct kunit *test, u32 cs)
 	wl_name(y, "/", 'y', 200);
 	wl_form(test, &s, y + 1, WL_314U, 1);
 	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_CREATE, "/34/f", NULL, 5000), 0);
-	wl_name(z, "/", 'z', 255);
+	wl_name(z, one ? "/34/" : "/", 'z', 255);
 	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, y, z, 0), 0);
 	wl_name(y, "/34/", 'z', 255);
-	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, z, y, 0), 0);
+	if (!one)
+		KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, z, y, 0), 0);
 	wl_commit(test, &s, "a leaf of 3.4, on 3.14");
 	wl_form(test, &s, y + 1, WL_314U, 0);
-	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, y, "/34/z", 0), 0);
-	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, "/34/z", "/z", 0), 0);
+	if (!one)
+		KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, y, "/34/z", 0), 0);
+	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RENAME, one ? y : "/34/z", "/z", 0), 0);
 	wl_commit(test, &s, "short again");
 	wl_form(test, &s, "z", WL_314U, 0);
 	KUNIT_ASSERT_EQ(test, wl_do(&s, WS_RMDIR, "/z", NULL, 0), 0);
@@ -644,7 +659,8 @@ static void wlong_314_leaf(struct kunit *test)
 {
 	wl_314_leaf(test, 4096);
 	wl_314_leaf(test, 65536);
-	wl_314_from34(test, 4096);
+	wl_314_from34(test, 4096, false);
+	wl_314_from34(test, 4096, true);
 }
 
 static void wlong_upgraded_first(struct kunit *test)

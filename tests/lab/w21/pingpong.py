@@ -234,14 +234,13 @@ class Generator(steplib.Generator):
     what it frees does not count, because neither side promises to give freed
     space out again before its next commit."""
 
-    def __init__(self, seed, version, cluster, big_max, budget, linux=False):
+    def __init__(self, seed, version, cluster, big_max, budget):
         super().__init__(seed, version, MIB)
         self.model = LazyModel(steplib.RULES[version]())
         self.cluster = cluster
         self.big_max = big_max
         self.big_min = max(2 * MIB, big_max // 32)
         self.budget = budget
-        self.linux = linux
         self.spare = 0.8
         self.grown = 0
         self.ops = []
@@ -302,8 +301,6 @@ class Generator(steplib.Generator):
                  k not in rules.left_out]
         for _ in range(200):
             op = self.build(self.rng.choice(kinds))
-            if op and op["op"] == "rename" and self.linux:
-                op["dst"] = self.linux_name(op["path"], op["dst"])
             # most large files are left to the large operations
             if op and op["op"] in ("trunc", "overwrite", "sparse", "delete") \
                     and self.rng.random() < self.spare and \
@@ -312,17 +309,6 @@ class Generator(steplib.Generator):
             if self.add(op):
                 return True
         return False            # the budget is used up
-
-    def linux_name(self, src, dst):
-        """Our writer does not give a folder a new parent and a new name in
-        one step (docs/USAGE.md); Windows does, and its turns do it"""
-        if self.model.lookup(src).kind != "dir":
-            return dst
-        (sparent, sname), (dparent, dname) = (p.rsplit("/", 1)
-                                              for p in (src, dst))
-        if self.rng.random() < 0.5:
-            return sparent + "/" + dname
-        return dparent + "/" + sname
 
     def big_create(self):
         # a share is kept for the small operations that come after
@@ -615,8 +601,7 @@ class Volume:
         step = make_step(c["seed"] * 100003 + self.turn, c["ops"], plan,
                          self.version, self.history, big_max=big,
                          cluster=self.report["cluster_size"],
-                         budget=self.budget(plan),
-                         linux=side == "linux" or c["dry_windows"])
+                         budget=self.budget(plan))
         path = os.path.join(d, side + ".step")
         with open(path, "w", encoding="utf-8") as f:
             f.write(steplib.format_step(step))

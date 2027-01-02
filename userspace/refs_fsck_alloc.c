@@ -223,6 +223,57 @@ static int table_of(const struct refs_alloc *al, u64 lcn, enum refs_atab *tbl)
 	return 0;
 }
 
+/* ---- R16: +0x16 of full rows ---- */
+
+/*
+ * 0xFFFF says that a full row has no file data; with file data it is the
+ * number of the other clusters, 0 for none (F-WR-139). F-WR-140: read
+ * without harm, so a row over several containers of both kinds, which has no
+ * one right value, stays as it is; the check does not name it either.
+ */
+static int write_nc(struct refs_ns *ns, struct refs_wtx *tx,
+		    const struct refs_strict_report *map, void *ctx)
+{
+	struct refs_alloc *al = tx->al_ctx;
+	const struct refs_atable *t = &al->t[REFS_AT_MEDIUM];
+	bool any = false;
+	int ret = 0;
+	u32 i;
+
+	(void)ns;
+	(void)ctx;
+	for (i = 0; !ret && i < t->n; i++) {
+		const struct refs_arow *r = &t->rows[i];
+		u64 c, data = 0;
+
+		if (r->fmt != 2 || !refs_arow_is_used(r) ||
+		    r->nc != REFS_AROW_NC_USED)
+			continue;
+		for (c = 0; c < r->len; c++)
+			data += data_bit(map, r->start + c);
+		if (!data || (data < r->len && r->len > al->cont_clusters))
+			continue;
+		ret = refs_fsck_rewrite(al, REFS_AT_MEDIUM, i,
+					(u16)(r->len - data));
+		any = true;
+	}
+	return ret ? ret : any ? 0 : REFS_FSCK_NO_CHANGE;
+}
+
+/**
+ * refs_fsck_fix_nc() - R16: the metadata counts of full rows
+ * @dev: the device of a step
+ * @ctx: not used
+ *
+ * The writer up to 2.0.0-beta9 wrote 0xFFFF for file data alone.
+ *
+ * Return: 0 or an error.
+ */
+int refs_fsck_fix_nc(struct refs_dev *dev, void *ctx)
+{
+	return refs_fsck_commit(dev, NULL, NULL, write_nc, ctx);
+}
+
 struct bits {
 	enum refs_strict_cls cls;
 };

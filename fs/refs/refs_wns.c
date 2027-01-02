@@ -178,6 +178,7 @@
 #define WN_REF_TIMES	0x10
 /* Reference value: the EA size at +0x48 on 3.14 (F-NS-017) */
 #define WN_REF_EA	0x48
+#define WN_REF_EA_PAD	0x4A
 #define WN_OBJ_VAL_MAX	256
 /* Extent row flags at +0x08 (F-REC-064); EFS marks (F-FEAT-039, F-FEAT-072) */
 #define WN_EXT_FLAGS		0x08
@@ -4556,6 +4557,7 @@ static int below(struct refs_wtx *tx, u64 dir, u64 sub, bool *is_below)
 	struct refs_wtx_tbl tbl;
 	struct refs_tree t;
 	u32 depth;
+	bool has;
 	int ret = base_tree(tx, REFS_ROOT_PARENT_CHILD, &tbl, &t);
 
 	*is_below = false;
@@ -4577,6 +4579,15 @@ static int below(struct refs_wtx *tx, u64 dir, u64 sub, bool *is_below)
 		 */
 		if (!u.found)
 			return below_new(tx, dir);
+		/*
+		 * moved in this transaction: the base still has its old
+		 * parent, so commit first here as well (spec 060 FR-005)
+		 */
+		ret = refs_pc_has(tx, u.parent, dir, &has);
+		if (!ret && !has)
+			ret = -EAGAIN;
+		if (ret)
+			return ret;
 		dir = u.parent;
 		ret = 0;
 	}
@@ -5502,8 +5513,8 @@ struct wn_link {
 	u32 rlen;
 	u8 *nrec;	/* the record after the row edits */
 	u32 nrlen;
-	bool ea_set;	/* names_sync() puts @ea_size at +0x48 (spec 050) */
-	u16 ea_size;
+	u16 ea_size;	/* of every reference row (F-FEAT-080) */
+	u16 ea_pad;
 	bool rp;	/* the operation takes a reparse file (link_rp()) */
 };
 
@@ -5570,6 +5581,67 @@ static void link_free(struct wn_link *l)
 
 static int link_load_id(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			u64 holder, u64 number, struct wn_link *l);
+static int ea_fits(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len,
+		   u16 rklen, const struct wn_redit *re, u32 ne);
+
+/* +0x4A of a reference row, from the two EA sizes (F-FEAT-080) */
+static u16 ea_pad_of(u32 packed, u32 unpacked)
+{
+	return unpacked < packed || unpacked - packed > U16_MAX ? 0 :
+	       (u16)(unpacked - packed);
+}
+
+/*
+ * The EA sizes of the record @rec of @holder as its reference rows have them:
+ * the packed one and ea_pad_of(), from its 0xD0 row (F-FEAT-055); both 0
+ * without EAs, which only 3.14 has
+ */
+static int rec_ea_sizes(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len,
+			u16 *size, u16 *pad)
+{
+	struct wn_row row;
+	u32 full = 0;
+	int ret;
+
+	*size = 0;
+	*pad = 0;
+	if (wn_key(tx) != 14 || !refs_wrec_peek_si(14, rec, REFS_WREC_F_EA))
+		return 0;
+	ret = rec_find_type(tx, holder, rec, len, REFS_ATTR_EA_INFO, &row);
+	if (ret)
+		return ret == -ENOENT ? -REFS_EFSCORRUPTED : ret;
+	ret = refs_ea_sizes(row.val, row.vlen, size, &full);
+	if (!ret)
+		*pad = ea_pad_of(*size, full);
+	row_free(&row);
+	return ret;
+}
+
+/*
+ * Has the one-level 3.14 record @rec already more bytes than a 0x40 row leaves it?
+ * Its key is longer than that of a one-letter name, so the room is less
+ */
+static bool rec40_full(const struct refs_wtx *tx, const u8 *rec, u32 len)
+{
+	return wn_key(tx) == 14 && !rec[REFS_REC_IHDR_OFF + REFS_IHDR_LEVEL_OFF] &&
+	       len > refs_wtree_emb_cap(tx->pc->v, REFS_SCHEMA_FILE_314,
+					REFS_WDIR_REC40_KEY_LEN);
+}
+
+/*
+ * A record with EAs that takes the name rows @re must stay one level: what it
+ * looks like past that is not known (gap E-3), and the first page would come
+ * after the point of no return
+ */
+static int name_rows_fit(struct refs_wtx *tx, u64 holder, const u8 *rec, u32 len,
+			 const struct wn_redit *re, u32 ne, u16 ea_size)
+{
+	if (!ea_size || rec[REFS_REC_IHDR_OFF + REFS_IHDR_LEVEL_OFF])
+		return 0;
+	if (rec40_full(tx, rec, len))
+		return -ENOSPC;
+	return ea_fits(tx, holder, rec, len, REFS_WDIR_REC40_KEY_LEN, re, ne);
+}
 
 /*
  * Reparse files in the 0x40 record form (spec 051 FR-001, FR-016;
@@ -5661,7 +5733,7 @@ static int link_load_id(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		return -ENOMEM;
 	memcpy(l->rec, l->r40.val, l->r40.vlen);
 	l->rlen = l->r40.vlen;
-	return 0;
+	return rec_ea_sizes(tx, holder, l->rec, l->rlen, &l->ea_size, &l->ea_pad);
 }
 
 /*
@@ -5694,29 +5766,22 @@ static u16 ref_flags(const struct refs_wns_policy *pol, u16 flags)
 }
 
 /*
- * The twelve bytes after +0x48 of a 3.14 reference row written in @rval:
- * those of @from as found (F-NS-017; Q-117 E-4, V: every name of a file
- * with EAs holds the same packed size at +0x48 and +0x4C to +0x53 are 0,
- * while the meaning of +0x4A is open, so it is kept, spec 050 FR-003);
- * zero for a 72-byte row of the old form, which has no such bytes
+ * The EA fields of the 84-byte reference row @rval, whose other bytes there are
+ * 0 (F-FEAT-080): +0x48 the packed EA size, +0x4A what the unpacked one has more
  */
-static void ref_ea_copy(const struct refs_wns_policy *pol, u8 *rval,
-			const struct wn_row *from)
+static void ref_ea_put(const struct refs_wns_policy *pol, u8 *rval, u16 size,
+		       u16 pad)
 {
 	if (pol->ref_row_len <= WN_REF_EA)
 		return;
-	if (from->vlen >= pol->ref_row_len)
-		memcpy(rval + WN_REF_EA, from->val + WN_REF_EA,
-		       pol->ref_row_len - WN_REF_EA);
-	else
-		memset(rval + WN_REF_EA, 0, pol->ref_row_len - WN_REF_EA);
+	refs_put_le16(rval + WN_REF_EA, size);
+	refs_put_le16(rval + WN_REF_EA_PAD, pad);
 }
 
 /*
  * Every listed name but @skip (-1 for none) gets its reference row in its
  * parent rewritten from the record @rec (the copies of F-NS-012 to
- * F-NS-015), the EA bytes as found (ref_ea_copy()) or, after an EA change
- * (@l->ea_set), +0x48 the file's new packed EA size; a reference row that
+ * F-NS-015) and the file's EA sizes (@l->ea_size, @l->ea_pad); a reference row that
  * does not name (@number, @holder) is corruption. After the first change:
  * errors fail the transaction.
  */
@@ -5746,9 +5811,7 @@ static int names_sync(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			ret = ref_of_rec(wn_key(tx), pol, l->nrec, l->nrlen,
 					 number, holder, l->rval);
 		if (!ret)
-			ref_ea_copy(pol, l->rval, &l->ref);
-		if (!ret && l->ea_set && pol->ref_row_len > WN_REF_EA)
-			refs_put_le16(l->rval + WN_REF_EA, l->ea_size);
+			ref_ea_put(pol, l->rval, l->ea_size, l->ea_pad);
 		if (!ret)
 			ret = edit_open(tx, ns, n->parent, &l->ed);
 		if (!ret)
@@ -5890,7 +5953,10 @@ int refs_wns_link(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 			goto out;
 		memcpy(l->rec, c->src.val, c->src.vlen);
 		l->rlen = c->src.vlen;
-		ret = names_room(&l->names, 1);
+		ret = rec_ea_sizes(tx, dir_id, l->rec, l->rlen, &l->ea_size,
+				   &l->ea_pad);
+		if (!ret)
+			ret = names_room(&l->names, 1);
 		if (ret)
 			goto out;
 		l->names.count = 1;
@@ -5950,6 +6016,9 @@ int refs_wns_link(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 					 (c->src.klen - 4) / 2, l->okey, &okl);
 	/* the record must hold its new name rows (3.14, rec_fits()) */
 	if (!ret)
+		ret = name_rows_fit(tx, holder, l->rec, l->rlen, l->re, ne,
+				    l->ea_size);
+	if (!ret)
 		ret = rec_fits(tx, holder, l->rec, l->rlen, sizeof(l->rkey),
 			       l->re, ne);
 	/*
@@ -5985,8 +6054,10 @@ int refs_wns_link(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!ret)
 		ret = ref_of_rec(wn_key(tx), pol, l->nrec, l->nrlen, number,
 				 holder, l->rval);
-	if (!ret)
+	if (!ret) {
+		ref_ea_put(pol, l->rval, l->ea_size, l->ea_pad);
 		ret = edit_open(tx, ns, holder, &l->ed);
+	}
 	if (!ret && first) {
 		ret = refs_wtree_delete(&l->ed.wt, c->src.key, c->src.klen);
 		if (!ret)
@@ -6008,16 +6079,12 @@ int refs_wns_link(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = edit_close(&l->ed);
 	if (!ret && !first)
 		ret = names_sync(tx, ns, pol, l, -1, number, holder);
-	/*
-	 * the new name's row: the EA bytes of the name it was made from
-	 * (every name holds the same, Q-117 E-4); a first link has none,
-	 * fmove_rec_check() refused a file with EAs
-	 */
+	/* the new name's row, after names_sync() used the buffer */
 	if (!ret && !first) {
 		ret = ref_of_rec(wn_key(tx), pol, l->nrec, l->nrlen, number,
 				 holder, l->rval);
 		if (!ret)
-			ref_ea_copy(pol, l->rval, &c->src);
+			ref_ea_put(pol, l->rval, l->ea_size, l->ea_pad);
 	}
 	if (!ret)
 		ret = edit_open(tx, ns, to, &l->ed);
@@ -6410,6 +6477,23 @@ out:
 }
 
 /*
+ * The name rows of the 0x40 record @l of @holder for a rename of its name @src
+ * of @from to @nname of @to, into @l->re
+ */
+static int rename_ref_rows(struct refs_wtx *tx, struct wn_link *l, u64 holder,
+			   u64 from, const struct wn_row *src, u64 to,
+			   const u8 *nname, u16 nunits)
+{
+	int ret = link_name_row(tx, l, 0, from, src->key + 4,
+				(src->klen - 4) / 2, true);
+
+	if (!ret)
+		ret = link_name_row(tx, l, 1, to, nname, nunits, false);
+	return ret ? ret : name_rows_fit(tx, holder, l->rec, l->rlen, l->re, 2,
+					 l->ea_size);
+}
+
+/*
  * Rename or move of a reference to a 0x40 record (FR-019, FR-022;
  * F-WR-045): the reference row goes from (@from, its name) to (@to,
  * @nname), the record's 0x39 row with it, the change time is set in the
@@ -6437,10 +6521,8 @@ static int rename_ref(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	ret = refs_wrec_patch_si(wn_key(tx), l->rec, l->rlen,
 				 REFS_WREC_F_CHTIME, time);
 	if (!ret)
-		ret = link_name_row(tx, l, 0, from, src->key + 4,
-				    (src->klen - 4) / 2, true);
-	if (!ret)
-		ret = link_name_row(tx, l, 1, to, nname, nunits, false);
+		ret = rename_ref_rows(tx, l, holder, from, src, to, nname,
+				      nunits);
 	if (!ret)
 		ret = refs_wdir_name_key(REFS_WDIR_SUB_REF, nname, nunits,
 					 l->nkey, &nkl);
@@ -6484,14 +6566,13 @@ static int rename_ref(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = edit_close(&l->ed);
 	if (!ret)
 		ret = names_sync(tx, ns, pol, l, k, number, holder);
-	/* the moved name's row keeps its EA bytes (Q-117 E-4) */
 	if (!ret)
 		ret = ref_of_rec(wn_key(tx), pol, l->nrec, l->nrlen, number,
 				 holder, l->rval);
-	if (!ret)
-		ref_ea_copy(pol, l->rval, src);
-	if (!ret)
+	if (!ret) {
+		ref_ea_put(pol, l->rval, l->ea_size, l->ea_pad);
 		ret = edit_open(tx, ns, from, &l->ed);
+	}
 	if (!ret)
 		ret = refs_wtree_delete(&l->ed.wt, src->key, src->klen);
 	if (!ret && to == from)
@@ -8295,16 +8376,12 @@ int refs_wns_stream_delete(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
  * Extended attributes (spec 050 part C, T008, T009): the record's 0xD0 and
  * 0xE0 rows are taken out and written again from the changed list
  * (refs_wea.c), the standard information gets attribute 0x40000 and the
- * packed size at +0x50 (F-REC-020), a directory's reference row the same
- * size at +0x48 and the attributes with 0x40000 (F-NS-017), and with the
- * journal on one "EA change" pair (F-USN-007). Times stay (FR-016, gap
- * E-2). A file kept as a 0x40 record (hard links) changes its record and
- * every name's reference row: +0x48 the new packed size, +0x4A to +0x53
- * as found (Q-117 E-4, V: all names hold the same size, +0x4C to +0x53
- * are 0; the meaning of +0x4A is open). Refused, writing nothing: 3.4 and
- * 3.7 (F-WR-080); on a 0x40 record the first EA and the removal of the
- * last one (Windows sets +0x4A then: no value stated, gap E-4) and a
- * 72-byte reference row of the old form; a record with more than one
+ * packed size at +0x50 (F-REC-020), a directory's reference row and every
+ * name's of a file kept as a 0x40 record (hard links) both sizes
+ * (ref_ea_put(), F-FEAT-080) and the attributes with 0x40000 (F-NS-017), and
+ * with the journal on one "EA change" pair (F-USN-007). Times stay (FR-016,
+ * gap E-2). Refused, writing nothing: 3.4 and 3.7 (F-WR-080); an entry with
+ * a 72-byte reference row of the old form; a record with more than one
  * level and a change that would make the record spill (gap E-3, FR-008:
  * -ENOSPC).
  */
@@ -8535,7 +8612,7 @@ static int ea_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	u32 rlen, nrlen = 0, ne = 0, packed = 0, i;
 	u64 holder, number = 0, attr = 0;
 	bool dir = false;
-	u16 low = 0, rklen;
+	u16 low = 0, pad = 0, rklen;
 	int ret;
 
 	if (!tx || !ns || !name || !ops || !nops || nops > WN_EA_OPS)
@@ -8584,7 +8661,7 @@ static int ea_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		rec = o->c->drec.val;
 		rlen = o->c->drec.vlen;
 	} else {
-		/* a file with hard links: its 0x40 record (Q-117 E-4) */
+		/* a file with hard links: its 0x40 record */
 		o->lk = refs_zalloc(sizeof(*o->lk));
 		ret = o->lk ? link_load(tx, ns, dir_id, &o->c->src, o->lk,
 					&holder, &number) : -ENOMEM;
@@ -8610,18 +8687,12 @@ static int ea_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 				     ops[i].xflags);
 	if (!ret)
 		ret = ea_edits(tx, o, rec, rlen, &ne, &packed);
-	/*
-	 * the names of a 0x40 record: +0x48 takes the new size, +0x4A stays;
-	 * a first EA or the removal of the last needs a +0x4A value no fact
-	 * gives (gap E-4)
-	 */
+	/* the reference rows take both sizes (F-FEAT-080) */
+	if (!ret)
+		pad = ea_pad_of(packed, refs_wea_list_len(&o->l));
 	if (!ret && o->lk) {
-		ret = refs_wea_ref_ok(o->c->src.val, o->c->src.vlen, packed);
-		if (ret)
-			refs_log_ratelimited(REFS_LOG_WARN,
-					     "refs: write refused: the first or last extended attribute of a file with hard links (gap E-4, +0x4A)");
-		o->lk->ea_set = true;
 		o->lk->ea_size = (u16)packed;
+		o->lk->ea_pad = pad;
 	}
 	if (!ret)
 		ret = ea_fits(tx, holder, rec, rlen, rklen, o->re, ne);
@@ -8689,7 +8760,7 @@ static int ea_op(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		/* the copies in the reference row (F-NS-015, F-NS-017) */
 		refs_put_le32(o->c->src.val + 0x40,
 			      (u32)attr | REFS_WREC_ATTR_DIR_FORM);
-		refs_put_le16(o->c->src.val + WN_REF_EA, (u16)packed);
+		ref_ea_put(pol, o->c->src.val, (u16)packed, pad);
 		ret = edit_open(tx, ns, holder, &o->c->ed);
 		if (!ret)
 			ret = refs_wtree_update(&o->c->ed.wt, okey, sizeof(okey),
@@ -8734,9 +8805,8 @@ out:
  * Return: 0; with the transaction untouched: -EINVAL (name bytes, gap E-1;
  * an empty value with REFS_WEA_CREATE), -ERANGE (a name above 254 bytes),
  * -EEXIST, -ENODATA, -E2BIG (packed size above 0xFFFB), -ENOSPC (the
- * record would spill, gap E-3), -ENOENT, -EOPNOTSUPP (3.4 and 3.7, a file
- * with hard links (gap E-4), a spilled record, the entry's other
- * features), -REFS_EFSCORRUPTED (a damaged EA pair); after the first
+ * record would spill, gap E-3), -ENOENT, -EOPNOTSUPP (3.4 and 3.7, a spilled
+ * record, the entry's other features), -REFS_EFSCORRUPTED (a damaged EA pair); after the first
  * change any error, with the transaction failed.
  */
 int refs_wns_ea_set(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
@@ -13540,22 +13610,14 @@ static int fmove_rec_check(u8 vkey, const u8 *rec, u32 len, bool rp)
 	if (links != 1 || (tag && !rp))
 		return -EOPNOTSUPP;
 	/*
-	 * +0x50: the EA size on 3.14, part of the reparse tag on 3.4/3.7. A
-	 * file with EAs that becomes a 0x40 record gets reference rows whose
-	 * u16 +0x4A Windows sets to a value of open meaning (Q-117 E-4). @rp
-	 * (a 3.4 move, spec 051 FR-001): the record moves whole, +0x50 with
-	 * it (F-REC-020, F-WR-026)
+	 * +0x50: the EA size on 3.14 (its reference rows: ref_ea_put()), part
+	 * of the reparse tag on 3.4/3.7, which have no EAs. @rp (a 3.4 move,
+	 * spec 051 FR-001): the record moves whole, +0x50 with it (F-REC-020,
+	 * F-WR-026)
 	 */
-	if (tag && rp && vkey != 14)
+	if (vkey == 14 || (tag && rp))
 		return 0;
-	if (refs_wrec_peek_si(vkey, rec, REFS_WREC_F_EA)) {
-		if (vkey != 14)
-			return -EOPNOTSUPP;
-		refs_log_ratelimited(REFS_LOG_WARN,
-				     "refs: write refused: a new reference row of a file with extended attributes (gap E-4, +0x4A)");
-		return -EOPNOTSUPP;
-	}
-	return 0;
+	return refs_wrec_peek_si(vkey, rec, REFS_WREC_F_EA) ? -EOPNOTSUPP : 0;
 }
 
 /*
@@ -13575,7 +13637,7 @@ static int move_file_40(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	u64 number, v64;
 	u8 *rec = NULL;
 	u32 rlen = 0;
-	u16 nkl, low = 0;
+	u16 nkl, low = 0, ea, pad;
 	int ret, i;
 
 	if (!f)
@@ -13624,8 +13686,11 @@ static int move_file_40(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 						   REFS_WREC_F_REPARSE);
 		ret = refs_wdir_ref_val(pol->ref_row_len, &f->ref, f->rval);
 	}
+	if (!ret)
+		ret = rec_ea_sizes(tx, from, c->src.val, c->src.vlen, &ea, &pad);
 	if (ret)
 		goto out;
+	ref_ea_put(pol, f->rval, ea, pad);
 	ret = refs_wrec_name_row(refs_wver_key(tx->pc->v), to, nname, nunits, NULL,
 				 &f->nrow, f->nbuf, sizeof(f->nbuf));
 	/* the file keeps its ID (number, @from) as reference (F-USN-006) */
@@ -14144,63 +14209,115 @@ static int dir_rec_renamed(struct refs_wtx *tx, u64 sub, u64 parent,
 			   const u64 *chtime, u32 *len);
 static struct wn_row *wn_rename_drec(struct wn_rename *c);
 static u8 *wn_rename_rec(struct wn_rename *c);
+static u8 *wn_rename_nkey(struct wn_rename *c);
 static size_t wn_rename_size(void);
 static int dir_rec31_apply(struct refs_wtx *tx, u64 sub, struct wn_rename *c,
 			   u32 *len);
 
+/* Off the stack: the 0x39 row of a moved file */
+struct wn_mvfit {
+	struct refs_row row;
+	u8 buf[REFS_WREC_ROWBUF];
+	struct wn_redit re;
+};
+
+/*
+ * Can the record of file @src of @from become a 0x40 record with the name @nname
+ * of @to? One with EAs must stay one level (name_rows_fit()), and one that has no
+ * room as it is cannot be opened to take a row (rec40_full(), as for a link).
+ * Asked before a target is replaced
+ */
+static int move_fits(struct refs_wtx *tx, u64 from, const struct wn_row *src,
+		     u64 to, const u8 *nname, u16 nunits)
+{
+	struct wn_mvfit *f;
+	u16 size, pad;
+	int ret;
+
+	if (wn_key(tx) != 14)
+		return 0;
+	if (!refs_wrec_peek_si(14, src->val, REFS_WREC_F_EA))
+		return rec40_full(tx, src->val, src->vlen) ? -EOPNOTSUPP : 0;
+	f = refs_zalloc(sizeof(*f));
+	if (!f)
+		return -ENOMEM;
+	ret = rec_clean(tx, from, src->val, src->vlen);
+	if (!ret)
+		ret = rec_ea_sizes(tx, from, src->val, src->vlen, &size, &pad);
+	if (!ret)
+		ret = refs_wrec_name_row(wn_key(tx), to, nname, nunits, NULL,
+					 &f->row, f->buf, sizeof(f->buf));
+	if (!ret) {
+		f->re.row = f->row;
+		ret = name_rows_fit(tx, from, src->val, src->vlen, &f->re, 1,
+				    size);
+	}
+	refs_free(f);
+	return ret;
+}
+
 /*
  * The name @nname of @to that a move from another folder replaces
  * (F-WR-124: the target name's file is removed as by a delete of that
- * name, then the source moves as an ordinary move): @t is the entry
- * found. A directory is -EISDIR; a stored name that differs from @nname
- * (in case) is refused, as in a same-folder replace; an open file is
- * -EBUSY (owner 2026-12-06, as rename_over()); a name of the source's own
- * file (@number, @holder of a reference, 0 for none) is refused. The
- * delete is checked first without a change (@ns->check_only), then done;
+ * name, then the source moves as an ordinary move): @t is the row
+ * found, which can have the name in another case: it goes under its own (F-WR-144).
+ * A directory is -EISDIR; an open file is -EBUSY (owner 2026-12-06, as
+ * rename_over()). The delete is checked first without a change (@ns->check_only), then done;
  * its journal record is the replaced target's (WN_HC_REPLACE). Return: 0
  * with the target gone, or an error with the transaction untouched (or
  * failed, after the first change).
  */
 static int replace_target(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
-			  u64 to, const struct wn_del *t, const u8 *nname,
-			  u16 nunits, u64 number, u64 holder, u64 time)
+			  u64 to, const struct wn_row *t, u64 time)
 {
 	struct refs_wns_ctx cns = *ns;
+	const u8 *name = t->key + 4;
+	u16 units = (t->klen - 4) / 2;
 	u64 tnum, tdir = to;
 	int ret;
 
-	if (refs_le16(t->src.key + 2) != REFS_WDIR_SUB_RECORD) {
-		if (t->src.vlen < 0x48)
+	if (refs_le16(t->key + 2) != REFS_WDIR_SUB_RECORD) {
+		if (t->vlen < 0x48)
 			return -REFS_EFSCORRUPTED;
-		if (!refs_le64(t->src.val))
+		if (!refs_le64(t->val))
 			return -EISDIR;
 		/* a name of a 0x40 record (3.7, 3.14): (number, holder) */
-		tnum = refs_le64(t->src.val);
-		tdir = refs_le64(t->src.val + 8);
-		if (tnum == number && tdir == holder)
-			return -EOPNOTSUPP;	/* the same file: not stated */
+		tnum = refs_le64(t->val);
+		tdir = refs_le64(t->val + 8);
 	} else {
-		ret = refs_wrec_get_si(wn_key(tx), t->src.val, t->src.vlen,
+		ret = refs_wrec_get_si(wn_key(tx), t->val, t->vlen,
 				       REFS_WREC_F_NUMBER, &tnum);
 		if (ret)
 			return ret;
 	}
-	if (t->src.klen != 4 + 2u * nunits ||
-	    memcmp(t->src.key + 4, nname, 2u * nunits))
-		return -EOPNOTSUPP;
 	if (ns->is_open && ns->is_open(ns->open_ctx, tdir, tnum))
 		return -EBUSY;
 	cns.check_only = true;
-	ret = wns_unlink(tx, &cns, to, nname, nunits, time, WN_HC_REPLACE);
+	ret = wns_unlink(tx, &cns, to, name, units, time, WN_HC_REPLACE);
 	if (!ret)
-		ret = wns_unlink(tx, ns, to, nname, nunits, time,
+		ret = wns_unlink(tx, ns, to, name, units, time,
 				 WN_HC_REPLACE);
 	return ret == WN_FINAL ? -EINVAL : ret;
 }
 
+/*
+ * Are the reference rows @a and @b two names of one file (3.7, 3.14)? POSIX: a
+ * rename from one to the other succeeds and changes nothing, whatever the case of
+ * the names (spec 060 FR-010)
+ */
+static bool same_file(const struct wn_row *a, const struct wn_row *b)
+{
+	return refs_le16(a->key + 2) != REFS_WDIR_SUB_RECORD &&
+	       refs_le16(b->key + 2) != REFS_WDIR_SUB_RECORD &&
+	       a->vlen >= 0x48 && b->vlen >= 0x48 && refs_le64(a->val) &&
+	       refs_le64(a->val) == refs_le64(b->val) &&
+	       refs_le64(a->val + 8) == refs_le64(b->val + 8);
+}
+
 /* The checks rename_ref() makes of the 0x40 record before a change */
 static int move_ref_check(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
-			  u64 from, const struct wn_row *src)
+			  u64 from, const struct wn_row *src, u64 to,
+			  const u8 *nname, u16 nunits)
 {
 	struct wn_link *l = refs_zalloc(sizeof(*l));
 	u64 holder, number;
@@ -14210,6 +14327,9 @@ static int move_ref_check(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		return -ENOMEM;
 	l->rp = true;
 	ret = link_load(tx, ns, from, src, l, &holder, &number);
+	if (!ret)
+		ret = rename_ref_rows(tx, l, holder, from, src, to, nname,
+				      nunits);
 	link_free(l);
 	return ret;
 }
@@ -14218,11 +14338,12 @@ static int move_ref_check(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
  * A name of a 0x40 record (3.7, 3.14) moves to @to under @nname: not a
  * pending name; an existing one is replaced (F-WR-124, replace_target(),
  * after the record passed rename_ref()'s checks: a refusal after the
- * delete fails the transaction); then rename_ref()
+ * delete fails the transaction); then rename_ref(). @same: set when the two
+ * names are of one file, where nothing changes
  */
 static int move_ref(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		    u64 from, struct wn_del *c, struct wn_del *t, u64 to,
-		    const u8 *nname, u16 nunits, u64 time)
+		    const u8 *nname, u16 nunits, u64 time, bool *same)
 {
 	bool replaced = false;
 	int ret;
@@ -14235,11 +14356,12 @@ static int move_ref(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		return ret;
 	ret = entry_new(tx, ns, to, nname, nunits, t);
 	if (!ret) {
-		ret = move_ref_check(tx, ns, from, &c->src);
+		*same = same_file(&c->src, &t->src);
+		if (*same)
+			return 0;
+		ret = move_ref_check(tx, ns, from, &c->src, to, nname, nunits);
 		if (!ret)
-			ret = replace_target(tx, ns, to, t, nname, nunits,
-					     refs_le64(c->src.val),
-					     refs_le64(c->src.val + 8), time);
+			ret = replace_target(tx, ns, to, &t->src, time);
 		if (ret)
 			return ret;
 		replaced = true;
@@ -14277,6 +14399,8 @@ static int move_file(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!ret)
 		ret = fmove_rec_check(refs_wver_key(tx->pc->v), c->src.val,
 				      c->src.vlen, rp);
+	if (!ret)
+		ret = move_fits(tx, from, &c->src, to, nname, nunits);
 	if (ret)
 		return ret;
 	/*
@@ -14320,8 +14444,7 @@ static int move_file(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		if (!ret && low && low <= 0x39)
 			ret = -EOPNOTSUPP;	/* as move_file_40() */
 		if (!ret)
-			ret = replace_target(tx, ns, to, t, nname, nunits, 0, 0,
-					     time);
+			ret = replace_target(tx, ns, to, &t->src, time);
 		if (ret)
 			return ret;
 		replaced = true;
@@ -14361,13 +14484,16 @@ static int move_file(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
  * (F-WR-043) and is the only part of its record written again (F-WR-045
  * s6 corrected 2026-12-06): 0x39 under the new parent's key on 3.7 and
  * 3.14, 0x38 with the new parent and the record's times on 3.4; on 3.14
- * +0x58 of its standard information becomes 0 (dir_si_rewritten()).
+ * +0x58 of its standard information becomes 0 (dir_si_rewritten()). Under
+ * another name (spec 060) the rows are those of the move with that name in
+ * the two keys, and on 3.14 the folder gets the change time of a rename
+ * (F-WR-145, rename_dir()).
  *
  * Return: 0; with the transaction untouched: -ENOENT, -EINVAL for a move
  * below itself or a bad name, -EBUSY for a pending name, -EOPNOTSUPP for
- * what is not supported yet (files: T022, T023; a target that exists; on
- * 3.x a directory moved under another name); after the first change any error,
- * with the transaction failed.
+ * what is not supported yet (files: T022, T023; on 3.x a directory moved to a
+ * name that exists); after the first change any error, with the transaction
+ * failed.
  */
 int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		  u64 from, const u8 *name, u16 units, u64 to,
@@ -14376,8 +14502,9 @@ int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	struct wn_del *c, *t;
 	struct wn_rename *r = NULL;
 	u8 okey[REFS_WDIR_OWN_KEY_LEN];
-	bool is_below;
+	bool is_below, chtime, same = false;
 	u32 rlen = 0;
+	u16 nkl;
 	u64 sub;
 	int ret;
 
@@ -14419,13 +14546,10 @@ int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		goto out;
 	if (refs_le64(c->src.val)) {
 		/* a reference to a 0x40 record (3.7, 3.14) */
-		ret = move_ref(tx, ns, from, c, t, to, nname, nunits, time);
+		ret = move_ref(tx, ns, from, c, t, to, nname, nunits, time,
+			       &same);
 		goto out;
 	}
-	ret = -EOPNOTSUPP;
-	if (c->src.klen != 4 + 2u * nunits ||
-	    memcmp(c->src.key + 4, nname, 2u * nunits))
-		goto out;	/* a move with a new name */
 	sub = refs_le64(c->src.val + 8);
 	ret = below(tx, to, sub, &is_below);
 	if (!ret && is_below)
@@ -14451,14 +14575,27 @@ int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		goto out;
 	}
 	refs_wdir_own_key(okey);
+	ret = refs_wdir_name_key(REFS_WDIR_SUB_REF, nname, nunits,
+				 wn_rename_nkey(r), &nkl);
+	if (ret)
+		goto out;
+	/*
+	 * A new name changes the folder's change time on 3.14, in its record
+	 * and its reference row alike, as in rename_dir() (F-WR-113, F-WR-129,
+	 * F-WR-145). A move alone does not: Windows' own volume after one has
+	 * the old time in both places (F-WR-045 s6; Q-129)
+	 */
+	chtime = wn_key(tx) == 14 &&
+		 (c->src.klen != nkl ||
+		  memcmp(c->src.key, wn_rename_nkey(r), nkl));
 	ret = dir_find(tx, ns, sub, okey, sizeof(okey), false,
 		       wn_rename_drec(r));
 	if (!ret)
 		ret = entry_gate(tx, sub, wn_rename_drec(r)->val,
 				 wn_rename_drec(r)->vlen, true, WN_GATE_REN);
 	if (!ret)
-		ret = dir_rec_renamed(tx, sub, to, r, nname, nunits, NULL,
-				      &rlen);
+		ret = dir_rec_renamed(tx, sub, to, r, nname, nunits,
+				      chtime ? &time : NULL, &rlen);
 	if (!ret && ns->usn) {
 		struct refs_wusn_ent o, n;
 
@@ -14474,6 +14611,8 @@ int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	}
 	if (ret)
 		goto out;
+	if (chtime)
+		refs_put_le64(c->src.val + WN_REF_TIMES + 16, time);
 
 	/* from here on an error fails the transaction */
 	ret = dir_rec31_apply(tx, sub, r, &rlen);
@@ -14491,7 +14630,7 @@ int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!ret)
 		ret = edit_open(tx, ns, to, &c->ed);
 	if (!ret)
-		ret = refs_wtree_insert(&c->ed.wt, c->src.key, c->src.klen,
+		ret = refs_wtree_insert(&c->ed.wt, wn_rename_nkey(r), nkl,
 					c->src.val, c->src.vlen, c->src.flags);
 	if (!ret)
 		ret = edit_close(&c->ed);
@@ -14513,7 +14652,7 @@ int refs_wns_move(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		ret = refs_wtx_fail(tx, ret);
 out:
 	/* handles opened through the name follow it (F-USN-010) */
-	if (!ret)
+	if (!ret && !same)
 		refs_wpend_hrename(ns->pend, ns->upcase, from, name, units, to,
 				   nname, nunits);
 	if (r) {
@@ -14558,6 +14697,11 @@ static struct wn_row *wn_rename_drec(struct wn_rename *c)
 static u8 *wn_rename_rec(struct wn_rename *c)
 {
 	return c->rec;
+}
+
+static u8 *wn_rename_nkey(struct wn_rename *c)
+{
+	return c->nkey;
 }
 
 static size_t wn_rename_size(void)
@@ -14907,16 +15051,20 @@ static int rename_dir(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 
 static int rename_file(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		       u64 dir_id, struct wn_rename *c, const u8 *name,
-		       u16 units, u64 time, u16 nkl)
+		       u16 units, u64 time, u16 nkl, bool checked)
 {
 	u32 ilen;
 	int ret;
 
 	ret = entry_gate(tx, dir_id, c->src.val, c->src.vlen, false,
 			 WN_GATE_REN);
-	/* the file's 0x20 row must name it (F-NS-036, F-NS-042, Q-109) */
+	/*
+	 * the file's 0x20 row must name it (F-NS-036, F-NS-042, Q-109);
+	 * @checked: also before a target was replaced (rename_over_link())
+	 */
 	if (!ret)
-		ret = id_row_check(tx, ns, dir_id, &c->src, c->ikey, &c->idr);
+		ret = id_row_check_ex(tx, ns, dir_id, &c->src, c->ikey, &c->idr,
+				      !checked);
 	if (ret)
 		return ret;
 	ret = refs_wdir_id_named(name, units, c->ival, &ilen);
@@ -14950,24 +15098,19 @@ static int rename_file(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
  * Rename of a file over another file of the same directory (FR-021,
  * F-WR-045 s4): the target's name row gets the source's record (change
  * time set), the source's name row goes, the source's 0x20 row takes the
- * target's name, the target's 0x20 row goes and its data is freed. The
- * target's key stays as stored; a new name that differs from it (in
- * case) is refused, the key Windows keeps then is not stated.
+ * target's name, the target's 0x20 row goes and its data is freed. A name
+ * given in another case than the target has takes its place in every row
+ * (F-WR-144); the target's journal record has the old one.
  */
 static int rename_over(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		       u64 dir_id, struct wn_rename *c, const u8 *name,
-		       u16 units, u64 time)
+		       u16 units, u64 time, u16 nkl)
 {
+	bool respell = c->hit.klen != nkl || memcmp(c->hit.key, c->nkey, nkl);
 	u64 number;
 	u32 ilen;
 	int ret;
 
-	if (refs_le16(c->hit.key + 2) != REFS_WDIR_SUB_RECORD)
-		return c->hit.vlen >= 0x48 && !refs_le64(c->hit.val) ?
-		       -EISDIR : -EOPNOTSUPP;
-	if (c->hit.klen != 4 + 2u * units ||
-	    memcmp(c->hit.key + 4, name, 2u * units))
-		return -EOPNOTSUPP;
 	ret = entry_gate(tx, dir_id, c->src.val, c->src.vlen, false,
 			 WN_GATE_REN);
 	if (!ret)
@@ -15005,11 +15148,16 @@ static int rename_over(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	ret = data_free(tx, ns, &c->data);
 	if (!ret)
 		ret = edit_open(tx, ns, dir_id, &c->ed);
-	if (!ret)
+	if (!ret && !respell)
 		ret = refs_wtree_update(&c->ed.wt, c->hit.key, c->hit.klen,
 					c->src.val, c->src.vlen, c->src.flags);
+	else if (!ret)
+		ret = refs_wtree_delete(&c->ed.wt, c->hit.key, c->hit.klen);
 	if (!ret)
 		ret = refs_wtree_delete(&c->ed.wt, c->src.key, c->src.klen);
+	if (!ret && respell)
+		ret = refs_wtree_insert(&c->ed.wt, c->nkey, nkl, c->src.val,
+					c->src.vlen, c->src.flags);
 	if (!ret)
 		ret = refs_wtree_update(&c->ed.wt, c->ikey, sizeof(c->ikey),
 					c->ival, ilen, c->idr.flags);
@@ -15022,6 +15170,50 @@ static int rename_over(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!ret)
 		ret = dir_times(tx, ns, dir_id, time);
 	return ret ? refs_wtx_fail(tx, ret) : 0;
+}
+
+/*
+ * The same where the file, the target or both are names of 0x40 records (3.7,
+ * 3.14): the target's name goes as by a delete and its file keeps its other names,
+ * then the file is renamed, as in a move to another folder (F-WR-124; F-WR-144:
+ * the folder makes no difference). What could refuse the rename is asked first.
+ */
+static int rename_over_link(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
+			    u64 dir_id, struct wn_rename *c, const u8 *name,
+			    u16 units, u64 time, u16 nkl)
+{
+	bool link = refs_le16(c->src.key + 2) != REFS_WDIR_SUB_RECORD;
+	int ret;
+
+	if (refs_wver_rf34(refs_wver_key(tx->pc->v)))
+		return -REFS_EFSCORRUPTED;	/* no 0x40 rows on 3.4 */
+	if (link) {
+		ret = move_ref_check(tx, ns, dir_id, &c->src, dir_id, name,
+				     units);
+	} else {
+		ret = entry_gate(tx, dir_id, c->src.val, c->src.vlen, false,
+				 WN_GATE_REN);
+		if (!ret)
+			ret = id_row_check(tx, ns, dir_id, &c->src, c->ikey,
+					   &c->idr);
+		row_free(&c->idr);
+	}
+	if (!ret)
+		ret = replace_target(tx, ns, dir_id, &c->hit, time);
+	if (ret)
+		return ret;
+	ret = link ? rename_ref(tx, ns, dir_id, &c->src, dir_id, name, units,
+				time) :
+		     rename_file(tx, ns, dir_id, c, name, units, time, nkl,
+				 true);
+	return ret ? refs_wtx_fail(tx, ret) : 0;
+}
+
+/* A directory's row: it names no file (F-NS-010) */
+static bool row_is_dir(const struct wn_row *r)
+{
+	return refs_le16(r->key + 2) != REFS_WDIR_SUB_RECORD &&
+	       r->vlen >= 0x48 && !refs_le64(r->val);
 }
 
 /**
@@ -15106,15 +15298,26 @@ int refs_wns_rename(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	if (!ret && (c->hit.klen != c->src.klen ||
 		     memcmp(c->hit.key, c->src.key, c->src.klen))) {
 		/* rename over an entry (T021): a file over a file */
-		ret = refs_le16(c->src.key + 2) == REFS_WDIR_SUB_RECORD ?
-		      rename_over(tx, ns, dir_id, c, name, units, time) :
-		      -EOPNOTSUPP;
+		if (row_is_dir(&c->src))
+			ret = -EOPNOTSUPP;
+		else if (row_is_dir(&c->hit))
+			ret = -EISDIR;
+		else if (same_file(&c->src, &c->hit))
+			goto free;
+		else if (refs_le16(c->src.key + 2) == REFS_WDIR_SUB_RECORD &&
+			 refs_le16(c->hit.key + 2) == REFS_WDIR_SUB_RECORD)
+			ret = rename_over(tx, ns, dir_id, c, name, units, time,
+					  nkl);
+		else
+			ret = rename_over_link(tx, ns, dir_id, c, name, units,
+					       time, nkl);
 		goto out;
 	}
 	if (ret && ret != -ENOENT)
 		goto out;
 	if (refs_le16(c->src.key + 2) == REFS_WDIR_SUB_RECORD)
-		ret = rename_file(tx, ns, dir_id, c, name, units, time, nkl);
+		ret = rename_file(tx, ns, dir_id, c, name, units, time, nkl,
+				  false);
 	else if (c->src.vlen >= 0x48 && !refs_le64(c->src.val))
 		ret = rename_dir(tx, ns, dir_id, c, name, units, time, nkl);
 	else if (c->src.vlen >= 0x48 && !refs_wver_rf34(refs_wver_key(tx->pc->v)))
@@ -15128,6 +15331,7 @@ out:
 	if (!ret)
 		refs_wpend_hrename(ns->pend, ns->upcase, dir_id, old, old_units,
 				   dir_id, name, units);
+free:
 	row_free(&c->own);
 	row_free(&c->src);
 	row_free(&c->hit);
@@ -15268,6 +15472,20 @@ static void v1x_op_add(struct v1x_ops *s, u64 dir, enum v1x_op op,
 static void v1x_op_del(struct v1x_ops *s, u64 dir, const struct wn_row *r)
 {
 	v1x_op_add(s, dir, V1X_DEL, r->key, r->klen, NULL, 0, 0);
+}
+
+/*
+ * How the row of the new name @key comes into @to where @hit has the name: with
+ * its stored case the row is replaced, in another case that row goes and the name
+ * comes as given (F-WR-144)
+ */
+static enum v1x_op v1x_op_over(struct v1x_ops *s, u64 to,
+			       const struct wn_row *hit, const u8 *key, u16 klen)
+{
+	if (hit->klen == klen && !memcmp(hit->key + 4, key + 4, klen - 4))
+		return V1X_SET;
+	v1x_op_del(s, to, hit);
+	return V1X_ADD;
 }
 
 static void v1x_op_set(struct v1x_ops *s, u64 dir, const struct wn_row *r)
@@ -16029,6 +16247,7 @@ static int v1x_dir_ops(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 {
 	struct wn_row *ref = &c->src.row;
 	u64 sub, from = c->src.dir;
+	enum v1x_op op = V1X_ADD;
 	int ret = v1x_sub(tx, ns, ref, &c->drec, &sub);
 
 	if (!ret && from != to)
@@ -16044,7 +16263,9 @@ static int v1x_dir_ops(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		return ret;
 	refs_put_le16(c->nkey + 2, REFS_WDIR_SUB_REF);
 	v1x_op_del(&c->ops, from, ref);
-	v1x_op_add(&c->ops, to, over ? V1X_SET : V1X_ADD, c->nkey, nkl,
+	if (over)
+		op = v1x_op_over(&c->ops, to, &c->hit.row, c->nkey, nkl);
+	v1x_op_add(&c->ops, to, op, c->nkey, nkl,
 		   ref->val, ref->vlen, ref->flags);
 	if (!c->ops.paged)
 		v1x_op_add(&c->ops, sub, V1X_SET, c->drec.key, c->drec.klen,
@@ -16083,9 +16304,6 @@ static int v1x_target(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 	dir = refs_le16(c->src.row.key + 2) != REFS_WDIR_SUB_RECORD;
 	if (dir != (refs_le16(h->key + 2) != REFS_WDIR_SUB_RECORD))
 		return dir ? -ENOTDIR : -EISDIR;
-	/* which case of the name stays is not stated */
-	if (h->klen != nkl || memcmp(h->key + 4, c->nkey + 4, nkl - 4))
-		return -EOPNOTSUPP;
 	if (dir)
 		return 0;
 	ret = v1x_pages_done(tx, dir_id, h);
@@ -16276,8 +16494,9 @@ static int v1x_file_ops(struct refs_wtx *tx, const struct refs_wns_ctx *ns,
 		}
 	}
 	v1x_op_add(&c->ops, to, op, f->ikey, sizeof(f->ikey), c->ival, ilen, 0);
-	v1x_op_add(&c->ops, to, over ? V1X_SET : V1X_ADD, c->nkey, nkl,
-		   f->row.val, f->row.vlen, 0);
+	op = over ? v1x_op_over(&c->ops, to, &c->hit.row, c->nkey, nkl) :
+		    V1X_ADD;
+	v1x_op_add(&c->ops, to, op, c->nkey, nkl, f->row.val, f->row.vlen, 0);
 	ret = over ? v1x_file_unnamed(tx, ns, &c->hit, &c->ops) : 0;
 	if (!ret && over)
 		ret = v1x_file_drop(tx, &c->hit);

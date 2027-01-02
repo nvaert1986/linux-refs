@@ -2180,12 +2180,16 @@ static int q105_case(struct rp *r)
 
 	if (!a || !b)
 		return -ENOENT;
-	/* r1: A\s over B\t */
+	/*
+	 * r1: A\s over B\t. Here and below the target has its name in
+	 * another case: its record keeps that, the others have the name as
+	 * given (F-WR-144)
+	 */
 	ret = x_mk(r, a, "q5s");
 	if (!ret)
-		ret = x_mk(r, b, "q5t");
+		ret = x_mk(r, b, "Q5T");
 	if (!ret)
-		ret = q_op(r, x_move, &x, QN({ C(del), "q5t", b },
+		ret = q_op(r, x_move, &x, QN({ C(del), "Q5T", b },
 					     { ro, "q5s", a }, { rn, "q5t", b },
 					     { C(rn), "q5t", b }));
 	/* r3: A\s over A\t, the target first as across folders (Q-106 (1)) */
@@ -2194,9 +2198,9 @@ static int q105_case(struct rp *r)
 
 		ret = x_mk(r, a, "q5r");
 		if (!ret)
-			ret = x_mk(r, a, "q5w");
+			ret = x_mk(r, a, "Q5w");
 		if (!ret)
-			ret = q_op(r, q_rename, &y, QN({ C(del), "q5w", a },
+			ret = q_op(r, q_rename, &y, QN({ C(del), "Q5w", a },
 						       { ro, "q5r", a },
 						       { rn, "q5w", a },
 						       { C(rn), "q5w", a }));
@@ -2234,7 +2238,9 @@ static int q105_case(struct rp *r)
 		struct qarg l = { .dir = b, .name = "q5u", .to = b,
 				  .nname = "q5u2" };
 		struct qarg y = { .dir = a, .name = "q5v", .to = b,
-				  .nname = "q5u" };
+				  .nname = "q5U" };
+		/* then its last name goes, over by a file of the same folder */
+		struct qarg z = { .dir = b, .name = "q5x", .nname = "Q5u2" };
 
 		ret = x_mk(r, b, "q5u");
 		if (!ret)
@@ -2244,8 +2250,15 @@ static int q105_case(struct rp *r)
 		if (!ret)
 			ret = q_op(r, x_move, &y, QN({ C(hlc), "q5u", b },
 						     { ro, "q5v", a },
-						     { rn, "q5u", b },
-						     { C(rn), "q5u", b }));
+						     { rn, "q5U", b },
+						     { C(rn), "q5U", b }));
+		if (!ret)
+			ret = x_mk(r, b, "q5x");
+		if (!ret)
+			ret = q_op(r, q_rename, &z, QN({ C(del), "q5u2", b },
+						       { ro, "q5x", b },
+						       { rn, "Q5u2", b },
+						       { C(rn), "Q5u2", b }));
 	}
 	return ret;
 }

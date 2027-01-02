@@ -388,9 +388,7 @@ static void wcase_one(struct kunit *test, const char *ver, bool links)
 			break;
 		default:
 			snprintf(q, sizeof(q), "/d/n%03ub", i);
-			/* refused, as ever: no name goes over another's case */
-			bad += run(s, WS_RENAME, q, p) != -EOPNOTSUPP;
-			snprintf(p, sizeof(p), "/d/n%03uc", i);
+			/* the folder shows the name as given (F-WR-144) */
 			bad += run(s, WS_RENAME, q, p) != 0;
 		}
 		if (i % 60 == 59)
@@ -407,8 +405,9 @@ static void wcase_one(struct kunit *test, const char *ver, bool links)
 		snprintf(p, sizeof(p), "n%03uB", i);
 		snprintf(q, sizeof(q), "N%03ub", i);
 		bad += !finds(s, false, dir, q, i % 3 == 2 ? NULL : p);
-		snprintf(q, sizeof(q), "n%03uC", i);
-		bad += !finds(s, false, dir, q, NULL) != (i % 3 == 2);
+		snprintf(p, sizeof(p), "N%03uC", i);
+		snprintf(q, sizeof(q), "n%03uc", i);
+		bad += !finds(s, false, dir, q, i % 3 == 2 ? p : NULL);
 	}
 	expect_none(test, ver, &bad, "names after the renames");
 

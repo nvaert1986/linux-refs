@@ -39,6 +39,7 @@ enum refs_strict_sev {
  * @REFS_CLS_VBR: R14, the boot sector or its copy
  * @REFS_CLS_ROWS: R11, the row count in the root of a table
  * @REFS_CLS_SEP: R15, separators of the allocator's tables
+ * @REFS_CLS_NC: R16, the count of metadata clusters of a full row (+0x16)
  * @REFS_CLS_NR: their number
  */
 enum refs_strict_cls {
@@ -59,6 +60,7 @@ enum refs_strict_cls {
 	REFS_CLS_VBR,
 	REFS_CLS_ROWS,
 	REFS_CLS_SEP,
+	REFS_CLS_NC,
 	REFS_CLS_NR
 };
 

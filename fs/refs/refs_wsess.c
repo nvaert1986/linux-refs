@@ -68,6 +68,7 @@ static int al3_open(struct refs_wsess *w)
 	if (ret)
 		return ret;
 	refs_alloc_set_deny(w->al);
+	refs_alloc_set_other(w->al);
 	refs_alloc_walloc_ops(&w->ops);
 	return 0;
 }
@@ -137,6 +138,23 @@ static u64 al3_budget(struct refs_wsess *w)
 }
 
 /*
+ * Do @n clusters of file data fit where data may go? The budget counts the free
+ * clusters of the whole volume less the reserve, but data goes into the data
+ * containers only (F-WR-042), and on 3.1 to 3.3 the reserve does not cover what is
+ * free in the others (F-WR-103, F-WR-130): there a take failed inside the change
+ * (spec 060 D). The bound is what statfs shows. The data containers are only
+ * counted when the others, all free, could make the difference.
+ */
+static bool al3_data_room(const struct refs_wsess *w, u64 budget, u64 n)
+{
+	u64 keep = (u64)AL3_ROOM_PAGES * w->vol->vbr.clusters_per_page;
+
+	if (!n || budget >= n + keep + w->al->other_len + w->al->deny_free)
+		return true;
+	return al3_free_avail(w) >= n;
+}
+
+/*
  * The data plus AL3_ROOM_PAGES, whatever the change does (037 FR-015). A file that
  * is not sparse gets clusters up to its new end, also where nothing is
  * written (F-REC-085): a write or a truncate far past the end needs them all,
@@ -146,6 +164,7 @@ static bool al3_room(struct refs_wsess *w, const struct refs_wsess_ask *q)
 {
 	u32 cs = w->vol->vbr.cluster_size;
 	u64 own = q->data - q->waits;
+	u64 budget = refs_wsess_budget(w);
 
 	if (q->file && !q->sparse && q->end > q->has) {
 		u64 grow = (q->end + cs - 1) / cs -
@@ -155,9 +174,9 @@ static bool al3_room(struct refs_wsess *w, const struct refs_wsess_ask *q)
 		if (grow > own)
 			own = grow + (own ? 1 : 0);
 	}
-	return refs_wsess_budget(w) >=
-	       q->waits + own +
-	       (u64)AL3_ROOM_PAGES * w->vol->vbr.clusters_per_page;
+	return budget >= q->waits + own +
+			 (u64)AL3_ROOM_PAGES * w->vol->vbr.clusters_per_page &&
+	       al3_data_room(w, budget, q->waits + own);
 }
 
 static const struct refs_wsess_alloc_ops al3_ops = {

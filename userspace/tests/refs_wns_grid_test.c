@@ -4384,6 +4384,54 @@ out:
 	unlink(tmp);
 }
 
+/*
+ * A case-sensitive folder of 3.14 (Windows' own): only the exact name is
+ * replaced, a name in another case stays beside it (spec 060 FR-009)
+ */
+static void case_over(struct kunit *test, const struct nimage *im)
+{
+	static const char *const dir = "case-sensitive";
+	static const struct { const char *name; bool there; } want[] = {
+		{ "ov-a", true }, { "OV-A", true }, { "Ov-A", true },
+		{ "ov-x", false }, { "ov-y", false },
+	};
+	struct refs_wns_new nw = {};
+	struct refs_dev *dev = NULL;
+	struct refs_entry e;
+	struct nopen o = {};
+	u64 id, y = 0;
+	char tmp[4200], path[64];
+	u8 nb[2 * REFS_NS_NAME_MAX];
+	u32 i;
+
+	KUNIT_ASSERT_EQ(test, copy_image(im->path, im->offset, tmp, sizeof(tmp)),
+			0);
+	KUNIT_ASSERT_EQ(test, refs_filedev_open_rw(tmp, &dev), 0);
+	unlink(tmp);
+	KUNIT_EXPECT_EQ(test, op_once(test, dev, dir, "ov-a", false, &nw, &id), 0);
+	KUNIT_EXPECT_EQ(test, op_once(test, dev, dir, "OV-A", false, &nw, &id), 0);
+	KUNIT_EXPECT_EQ(test, op_once(test, dev, dir, "ov-x", false, &nw, &id), 0);
+	KUNIT_EXPECT_EQ(test, op_once(test, dev, dir, "ov-y", false, &nw, &id), 0);
+	y = nw.number;
+	KUNIT_EXPECT_EQ(test, op_run(test, dev, dir, "ov-x", OP_RENAME, "Ov-A",
+				     &nw, &id), 0);
+	KUNIT_EXPECT_EQ(test, op_run(test, dev, dir, "ov-y", OP_RENAME, "OV-A",
+				     &nw, &id), 0);
+	o.dev = dev;
+	KUNIT_ASSERT_EQ(test, refs_volume_open(dev, NULL, &o.vol), 0);
+	KUNIT_ASSERT_EQ(test, refs_ns_open(o.vol, &o.ns), 0);
+	for (i = 0; i < ARRAY_SIZE(want); i++) {
+		snprintf(path, sizeof(path), "%s/%s", dir, want[i].name);
+		KUNIT_EXPECT_EQ(test, !resolve(&o, path, &e, nb), want[i].there);
+		if (i == 1)
+			KUNIT_EXPECT_EQ(test, e.file_number, y);
+	}
+	KUNIT_EXPECT_EQ(test, strict_errors(test, o.vol), 0u);
+	refs_ns_close(o.ns);
+	refs_volume_close(o.vol);
+	refs_dev_put(dev);
+}
+
 static void wns_inherit(struct kunit *test)
 {
 	/* the integrity folders of the q060 runs (attribute 0x8000) */
@@ -4411,6 +4459,7 @@ static void wns_inherit(struct kunit *test)
 	im = find_image(14, 4096, "base");
 	if (im) {
 		inherit_one(test, im, "case-sensitive", false);
+		case_over(test, im);
 		seen++;
 	}
 	if (!seen)
@@ -5486,13 +5535,13 @@ static void xmove_run(struct kunit *test, u16 exp, u8 minor, bool up34)
 	KUNIT_EXPECT_EQ(test, xm_move(&x, "A/R", "t7", "A/Q", "t7"), 0);
 	xm_file(&x, "A/R", "s7", 0x71);
 	KUNIT_EXPECT_EQ(test, xm_move(&x, "A/R", "s7", "A/Q", "t7"), 0);
-	/* refusals: a folder as target, a target name in another case */
+	/* a folder as target is refused, a name in another case is not */
 	KUNIT_ASSERT_EQ(test, op_once(test, x.dev, "A/Q", "d", true, &x.nw,
 				      &x.dir), 0);
 	xm_file(&x, "A/P", "s8", 0x81);
 	KUNIT_EXPECT_EQ(test, xm_move(&x, "A/P", "s8", "A/Q", "d"), -EISDIR);
-	KUNIT_EXPECT_EQ(test, xm_move(&x, "A/P", "s8", "A/Q", "T1"),
-			-EOPNOTSUPP);
+	xm_file(&x, "A/Q", "t8", 0x82);
+	KUNIT_EXPECT_EQ(test, xm_move(&x, "A/P", "s8", "A/Q", "T8"), 0);
 	/* a move back home (F-WR-123) */
 	xm_file(&x, "A/P", "b1", 0xB1);
 	KUNIT_EXPECT_EQ(test, xm_move(&x, "A/P", "b1", "A/Q", "b1"), 0);
@@ -5510,10 +5559,10 @@ static void xmove_run(struct kunit *test, u16 exp, u8 minor, bool up34)
 		KUNIT_EXPECT_EQ(test, xm_link(&x, "A/P", "s6", "s6b"), 0);
 		xm_file(&x, "A/Q", "t6", 0x62);
 		KUNIT_EXPECT_EQ(test, xm_move(&x, "A/P", "s6", "A/Q", "t6"), 0);
-		/* two names of one file: not stated */
+		/* two names of one file: nothing changes (POSIX) */
 		KUNIT_EXPECT_EQ(test, xm_link(&x, "A/P", "s6b", "s6c"), 0);
-		KUNIT_EXPECT_EQ(test, xm_move(&x, "A/P", "s6c", "A/Q", "t6"),
-				-EOPNOTSUPP);
+		KUNIT_EXPECT_EQ(test, xm_move(&x, "A/P", "s6c", "A/Q", "t6"), 0);
+		KUNIT_EXPECT_EQ(test, xm_move(&x, "A/P", "s6c", "A/Q", "T6"), 0);
 	}
 
 	xm_open(&x, &o);
@@ -5522,7 +5571,10 @@ static void xmove_run(struct kunit *test, u16 exp, u8 minor, bool up34)
 	xm_is(&x, &o, "A/Q/t2", 0x21, 1);
 	xm_is(&x, &o, "A/Q/t4", 0x41, 1);
 	xm_is(&x, &o, "A/Q/t7", 0x71, 1);
-	xm_is(&x, &o, "A/P/s8", 0x81, 1);
+	xm_is(&x, &o, "A/P/s8", 0, 0);
+	xm_is(&x, &o, "A/Q/t8", 0x81, 1);
+	KUNIT_EXPECT_EQ(test, resolve(&o, "A/Q/t8", &e, nb), 0);
+	KUNIT_EXPECT_EQ(test, refs_le16(e.name), 'T');
 	xm_is(&x, &o, "A/P/b1", 0xB1, 1);
 	xm_is(&x, &o, "A/Q/b1", 0, 0);
 	KUNIT_EXPECT_EQ(test, resolve(&o, "A/Q/d", &e, nb), 0);
@@ -5543,8 +5595,8 @@ static void xmove_run(struct kunit *test, u16 exp, u8 minor, bool up34)
 		xm_ids(&x, &o, "A/P/b1", v);
 		KUNIT_EXPECT_EQ(test, v[1], 0ULL);
 		KUNIT_EXPECT_EQ(test, v[2], 0ULL);
-		/* P: s1, s2 (r1, r2); R: s4, s7 (r4, r7) */
-		KUNIT_EXPECT_EQ(test, fwd_rows(&o, p, REFS_WDIR_FWD_MOVED), 2u);
+		/* P: s1, s2 (r1, r2), s8; R: s4, s7 (r4, r7) */
+		KUNIT_EXPECT_EQ(test, fwd_rows(&o, p, REFS_WDIR_FWD_MOVED), 3u);
 		KUNIT_EXPECT_EQ(test, fwd_rows(&o, r, REFS_WDIR_FWD_MOVED), 2u);
 		KUNIT_EXPECT_EQ(test, fwd_rows(&o, q, REFS_WDIR_FWD_MOVED), 0u);
 		KUNIT_EXPECT_EQ(test, fwd_rows(&o, p, REFS_WDIR_FWD_REC40), 0u);
@@ -5575,6 +5627,8 @@ static void xmove_run(struct kunit *test, u16 exp, u8 minor, bool up34)
 	KUNIT_EXPECT_EQ(test, op_run(test, x.dev, "A/Q", "t4", OP_UNLINK, NULL,
 				     &x.nw, &x.dir), 0);
 	KUNIT_EXPECT_EQ(test, op_run(test, x.dev, "A/Q", "t7", OP_UNLINK, NULL,
+				     &x.nw, &x.dir), 0);
+	KUNIT_EXPECT_EQ(test, op_run(test, x.dev, "A/Q", "t8", OP_UNLINK, NULL,
 				     &x.nw, &x.dir), 0);
 	xm_open(&x, &o);
 	KUNIT_EXPECT_EQ(test, fwd_rows(&o, p, REFS_WDIR_FWD_MOVED), 0u);

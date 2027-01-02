@@ -28,6 +28,10 @@ BUILD = os.environ.get("REFS_BUILD", os.path.join(REPO, "userspace", "build"))
 WSTEP = os.path.join(BUILD, "refs-wstep")
 MKFS = os.path.join(BUILD, "mkfs.refs")
 RSET = os.environ.get("REFS_RSET", "/mnt/vm/linux-refs-w21/roundtrip-2")
+# volumes to use instead of a seed of RSET: mkfs-3.14-4k there was made by an
+# older mkfs.refs and has F-WR-141 in it, so a cut before the first commit fails
+SEEDS_NEW = os.environ.get("REFS_SEEDS_NEW",
+                           "/mnt/vm/linux-refs-work/fsoak-seeds")
 SIZE = 1207959552
 # a 3.1 volume whose container 0 is nearly full (spec 046, the gate's
 # writer fuzzer seeds, release-gate.sh --qrset)
@@ -104,9 +108,10 @@ class ExecutorTests(unittest.TestCase):
             out = os.path.join(self.tmp, "rt-" + folder)
             os.makedirs(out, exist_ok=True)
             step = steplib.read_step(path)
-            res = wfuzz.run_step(args_for(out), step,
-                                 os.path.join(RSET, folder, "seed.raw"), v,
-                                 "mixed", out)
+            seed = os.path.join(SEEDS_NEW, folder + "-beta8", "seed.raw")
+            if not os.path.isfile(seed):
+                seed = os.path.join(RSET, folder, "seed.raw")
+            res = wfuzz.run_step(args_for(out), step, seed, v, "mixed", out)
             self.assertTrue(res["ok"], "%s: %s\n%s" % (
                 folder, res["signature"], res["text"]))
 
