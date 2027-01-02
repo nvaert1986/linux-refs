@@ -198,9 +198,11 @@ volume that `mkfs.refs` of those versions made. More is under "Fixed".
     `refs-info --check --strict` reports the wrong limits until then. Windows
     changed and mounted corrected volumes without trouble.
   - The same limits were wrong on every ReFS 3.x version, and all are
-    corrected. The failure was only seen on 3.14: tests with Windows Server
-    2019 (3.4) and 2022 (3.7) did not show it, which does not prove that it
-    cannot happen there.
+    corrected. Windows Server 2019 uses such a 3.4 volume without an error, but
+    **when Windows Server 2022 or 2025 upgrades it, the upgrade fails and every
+    later mount too** (found on 2027-01-02, after 2.0.0-beta10). Corrected
+    before the upgrade, the volume passed on both. After the failed upgrade
+    `fsck.refs` cannot repair it; a read-only mount still shows the files.
   - **If Windows already refuses the volume**, mount it read-write with this
     version, or run `fsck.refs --repair`: both finish the changes Windows could
     not save, from its redo log. Make a copy of the volume first. A read-only

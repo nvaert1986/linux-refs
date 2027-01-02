@@ -35,16 +35,15 @@ accepted).
 you can afford to lose, never on data you need, and keep a copy. Choose
 2.0.x only if you want to try them; for reading, stay on 1.6.x.
 
-> **Did 2.0.0-beta2 to beta7 write to a ReFS 3.14 volume (Windows Server
-> 2025, Windows 11)?** Let this version change something on it before you use
-> it in Windows again: mount it read-write once and make or delete a file. The
-> older betas left a fault on it that can make Windows refuse the volume.
-> Details are in the [release notes](RELEASE-NOTES.md). The read-only 1.6.x
-> series is not affected.
->
-> **Known fault in this version:** the kernel driver can, in a rare case, write
-> data into the wrong file when names of a hard-linked file are deleted and used
-> again while a program has the file open. See "Known limitations" there.
+> **Did 2.0.0-beta2 to beta7 write to a ReFS 3.x volume?** Let this version
+> correct it before you use it in Windows again: mount it read-write once and
+> make or delete a file, or run `fsck.refs --repair`. Those betas left a fault
+> on it that can make Windows refuse the volume for good: Windows Server 2025
+> and Windows 11 after a change on a ReFS 3.14 volume, and Windows Server 2022
+> and 2025 when they upgrade a ReFS 3.4 volume. After such a failed upgrade
+> `fsck.refs` cannot repair the volume any more; a read-only mount still shows
+> the files. Details are in the [release notes](RELEASE-NOTES.md). The
+> read-only 1.6.x series is not affected.
 
 **Status:** 2.0 adds `mkfs.refs` and `refs-info --check --strict`;
 2.0.0-beta2 adds writing in refs-fuse and the kernel driver behind an
